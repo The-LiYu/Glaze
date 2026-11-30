@@ -12,3 +12,6 @@ Temp/
 /config.json
 /*.exe
 /dist/
+
+# 本地规划文档，不随仓库发布
+/docs/roadmap.md
