@@ -291,11 +291,15 @@ component NavItem inherits Rectangle {
         padding-left: 14px;
         padding-right: 12px;
         spacing: 10px;
-        // 图标位：与原 SVG 线稿对应的手绘图标
-        Ico {
-            kind: root.icon;
-            size: 16px;
-            tint: root.active ? #cfeeff : #7f8ea6;
+        // 图标位：与原 SVG 线稿对应的手绘图标（外面套一层竖排布局做垂直居中）
+        VerticalLayout {
+            width: 16px;
+            alignment: center;
+            Ico {
+                kind: root.icon;
+                size: 16px;
+                tint: root.active ? #cfeeff : #7f8ea6;
+            }
         }
         Text {
             text: root.label;
@@ -459,6 +463,7 @@ component VersionRow inherits Rectangle {
         spacing: 8px;
         VerticalLayout {
             spacing: 3px;
+            alignment: center;
             Text {
                 text: root.name;
                 color: root.active ? #eaf4ff : #dbe6f5;
@@ -473,19 +478,22 @@ component VersionRow inherits Rectangle {
                 overflow: elide;
             }
         }
-        Rectangle {
-            width: 56px;
-            height: 18px;
-            border-radius: 6px;
-            background: #ffffff12;
-            visible: root.badge != "";
-            Text {
-                text: root.badge;
-                color: #8fa3bd;
-                font-size: 10px;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-                overflow: elide;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 56px;
+                height: 18px;
+                border-radius: 6px;
+                background: #ffffff12;
+                visible: root.badge != "";
+                Text {
+                    text: root.badge;
+                    color: #8fa3bd;
+                    font-size: 10px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
             }
         }
     }
@@ -640,25 +648,8 @@ export component AppWindow inherits Window {
     callback version-search(string);
     callback cfg-changed();
 
-    // 背景光晕（原 CSS 三层 radial-gradient，这里降级为两块线性渐变）
-    Rectangle {
-        width: 62%;
-        height: 70%;
-        x: -parent.width * 0.06;
-        y: -parent.height * 0.34;
-        border-radius: 300px;
-        opacity: 0.16;
-        background: @linear-gradient(140deg, #4de1ff 0%, #4de1ff00 100%);
-    }
-    Rectangle {
-        width: 58%;
-        height: 66%;
-        x: parent.width * 0.56;
-        y: -parent.height * 0.26;
-        border-radius: 320px;
-        opacity: 0.2;
-        background: @linear-gradient(220deg, #8b5cf6 0%, #8b5cf600 100%);
-    }
+    // 背景光晕：CSS 的 radial-gradient 在 Slint 里只能近似成线性渐变，边缘会露出斜切硬边，
+    // 所以这里直接去掉，保持纯色底（属于可接受的特效阉割）
 
     root-layout := VerticalLayout {
         width: parent.width;
@@ -674,11 +665,15 @@ export component AppWindow inherits Window {
                 width: 100%;
                 padding-left: 14px;
                 spacing: 9px;
-                Rectangle {
+                VerticalLayout {
                     width: 18px;
-                    height: 18px;
-                    border-radius: 6px;
-                    background: @linear-gradient(135deg, #4de1ff 0%, #6ea8fe 45%, #8b5cf6 100%);
+                    alignment: center;
+                    Rectangle {
+                        width: 18px;
+                        height: 18px;
+                        border-radius: 6px;
+                        background: @linear-gradient(135deg, #4de1ff 0%, #6ea8fe 45%, #8b5cf6 100%);
+                    }
                 }
                 Text {
                     text: "Glaze";
@@ -1461,6 +1456,7 @@ export component AppWindow inherits Window {
 
     property <string> res-cat-name: root.res-cat == 0 ? "模组" : (root.res-cat == 1 ? "整合包" : (root.res-cat == 2 ? "数据包" : (root.res-cat == 3 ? "资源包" : "光影包")));
 }
+
 
 
 
