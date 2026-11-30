@@ -465,6 +465,7 @@ pub async fn ms_login_start(app: AppHandle, state: State<'_, AppState>) -> Resul
                     expires_at: profile.expires_at,
                     xuid: profile.xuid.clone(),
                     skin_path: String::new(),
+                    skin_url: profile.skin_url.clone(),
                 };
                 if let Some(st) = app2.try_state::<AppState>() {
                     if let Ok(mut s) = st.settings.lock() {
@@ -613,6 +614,22 @@ fn local_image(path: &str) -> String {
     }
 }
 
+/// 每个账号的皮肤图（画头像用）：离线给本地图的 data URL，正版给服务端图地址
+#[tauri::command]
+pub fn account_heads(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let s = state.settings.lock().map_err(|e| e.to_string())?;
+    Ok(s.accounts
+        .iter()
+        .map(|a| {
+            if a.kind == "microsoft" {
+                a.skin_url.clone()
+            } else {
+                local_image(&a.skin_path)
+            }
+        })
+        .collect())
+}
+
 async fn read_skin_state(app: &AppHandle, state: &AppState, index: i64) -> Result<SkinState, String> {
     let account = account_at(state, index)?;
     if account.kind != "microsoft" {
@@ -729,6 +746,7 @@ async fn ensure_fresh_account(app: &AppHandle, state: &AppState, mut account: Ac
     account.name = profile.name;
     account.xuid = profile.xuid;
     account.uuid = profile.uuid.clone();
+    account.skin_url = profile.skin_url;
     if let Ok(mut s) = state.settings.lock() {
         if let Some(pos) = s.accounts.iter().position(|a| a.uuid == profile.uuid) {
             s.accounts[pos] = account.clone();

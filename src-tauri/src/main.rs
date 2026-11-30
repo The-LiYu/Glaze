@@ -315,6 +315,7 @@ fn main() {
             cmds::skin_upload,
             cmds::skin_set_local,
             cmds::skin_preview,
+            cmds::account_heads,
             cmds::pick_image,
             cmds::launch_game,
             cmds::open_path,

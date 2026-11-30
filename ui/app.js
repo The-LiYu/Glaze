@@ -27,6 +27,7 @@ const state = {
   pendingRename: null,
   roots: [],
   activeRoot: "",
+  heads: [],
 };
 
 const $ = (id) => document.getElementById(id);
@@ -90,18 +91,50 @@ function currentAccount() {
   return state.settings.accounts[i] || null;
 }
 
+/* 皮肤头像：把 64×64 皮肤图里第 (8,8) 那块 8×8 的脸放大铺满元素 */
+function headCss(url, size) {
+  const bg = size * 8;
+  return `background-image:url('${url}');background-size:${bg}px ${bg}px;background-position:${-size}px ${-size}px;background-repeat:no-repeat;`;
+}
+
+function paintHead(el, url, size) {
+  if (url) {
+    el.classList.add("skin-head");
+    el.textContent = "";
+    el.setAttribute("style", headCss(url, size) + `width:${size}px;height:${size}px;`);
+  } else {
+    el.classList.remove("skin-head");
+    el.removeAttribute("style");
+  }
+}
+
+async function refreshHeads() {
+  try {
+    state.heads = await invoke("account_heads");
+  } catch (e) {
+    state.heads = [];
+  }
+}
+
 function renderAccount() {
   const acc = currentAccount();
   const avatar = $("acc-avatar");
   if (!acc) {
     avatar.textContent = "?";
     avatar.classList.remove("offline");
+    paintHead(avatar, "", 40);
     $("acc-name").textContent = "未登录";
     $("acc-sub").textContent = "登录后才能启动游戏";
     if ($("cfg-account-desc")) $("cfg-account-desc").textContent = "未登录";
     return;
   }
-  avatar.textContent = (acc.name || "?").slice(0, 1).toUpperCase();
+  const head = (state.heads || [])[state.settings.selected_account] || "";
+  if (head) {
+    paintHead(avatar, head, 40);
+  } else {
+    paintHead(avatar, "", 40);
+    avatar.textContent = (acc.name || "?").slice(0, 1).toUpperCase();
+  }
   avatar.classList.toggle("offline", acc.kind !== "microsoft");
   $("acc-name").textContent = acc.name;
   const kind = acc.kind === "microsoft" ? "微软正版" : "离线登录";
@@ -1047,6 +1080,10 @@ function updateTaskbar(p) {
 
 /* ---------------- 账号 ---------------- */
 function openAccountModal() {
+  refreshHeads().then(() => {
+    renderAccountList();
+    renderAccount();
+  });
   renderAccountList();
   $("modal-account").classList.add("show");
 }
@@ -1062,8 +1099,12 @@ function renderAccountList() {
   s.accounts.forEach((a, i) => {
     const item = document.createElement("div");
     item.className = "acc-item" + (i === s.selected_account ? " active" : "");
+    const head = (state.heads || [])[i] || "";
+    const avatar = head
+      ? `<div class="avatar skin-head" style="${headCss(head, 32)}width:32px;height:32px;border-radius:10px"></div>`
+      : `<div class="avatar ${a.kind === "microsoft" ? "" : "offline"}" style="width:32px;height:32px;border-radius:10px;font-size:13px">${escapeHtml((a.name || "?")[0].toUpperCase())}</div>`;
     item.innerHTML = `
-      <div class="avatar ${a.kind === "microsoft" ? "" : "offline"}" style="width:30px;height:30px;border-radius:9px;font-size:13px">${escapeHtml((a.name || "?")[0].toUpperCase())}</div>
+      ${avatar}
       <div class="n">${escapeHtml(a.name)}<div class="k">${a.kind === "microsoft" ? "微软正版" : "离线"}</div></div>
       <div class="skin" title="皮肤">皮肤</div>
       <div class="del" title="删除">✕</div>`;
@@ -1176,11 +1217,16 @@ async function skinApply() {
       renderSkinState(
         await invoke("skin_upload", { index: skinState.index, path: skinState.file, variant })
       );
+      await refreshHeads();
+      renderAccount();
+      renderAccountList();
       toast("皮肤已上传", "ok");
     } else {
       state.settings = await invoke("skin_set_local", { index: skinState.index, path: skinState.file });
       renderSkinState(await invoke("skin_info", { index: skinState.index }));
+      await refreshHeads();
       renderAccountList();
+      renderAccount();
       toast("本地皮肤已保存", "ok");
     }
   } catch (e) {
@@ -1196,7 +1242,9 @@ async function skinClear() {
     skinState.file = "";
     $("skin-file").textContent = "未选择文件";
     renderSkinState(await invoke("skin_info", { index: skinState.index }));
+    await refreshHeads();
     renderAccountList();
+    renderAccount();
     toast("已清除本地皮肤", "ok");
   } catch (e) {
     toast(String(e), "error");
@@ -1298,6 +1346,10 @@ function applyBootstrap(b, keepSelected = true) {
   $("path-game").textContent = b.game_dir;
   $("path-cache").textContent = b.cache_dir;
   $("foot-path").textContent = b.game_dir;
+  refreshHeads().then(() => {
+    renderAccount();
+    if ($("modal-account").classList.contains("show")) renderAccountList();
+  });
   renderAccount();
   renderRootSelect();
   renderHomeVersions();
@@ -1673,6 +1725,7 @@ listen("ms-login", (e) => {
       state.settings = b.settings;
       state.paths = { root: b.root, game: b.game_dir, cache: b.cache_dir };
       state.ram = { total: b.total_ram_mb, auto: b.auto_memory_mb };
+      await refreshHeads();
       renderAccount();
       renderSelection();
       renderAccountList();

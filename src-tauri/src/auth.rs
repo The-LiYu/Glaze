@@ -61,6 +61,8 @@ pub struct MsProfile {
     pub refresh_token: String,
     pub expires_at: u64,
     pub xuid: String,
+    /// 当前皮肤图地址（登录/刷新时顺手记下，给账号头像用）
+    pub skin_url: String,
 }
 
 fn auth_err(resp: &TokenResponse) -> String {
@@ -357,6 +359,7 @@ pub async fn login_with_ms(ms_access: &str, ms_refresh: &str, _expires_in: u64) 
     let (xsts, uhs) = xsts_authorize(&xbl).await?;
     let (mc_token, mc_expires) = minecraft_login(&xsts, &uhs).await?;
     let profile = fetch_profile(&mc_token).await?;
+    let skin_url = active_skin_url(&profile);
     Ok(MsProfile {
         name: profile.name,
         uuid: profile.id,
@@ -364,5 +367,17 @@ pub async fn login_with_ms(ms_access: &str, ms_refresh: &str, _expires_in: u64) 
         refresh_token: ms_refresh.to_string(),
         expires_at: now_secs() + if mc_expires == 0 { 3600 } else { mc_expires },
         xuid: uhs,
+        skin_url,
     })
+}
+
+/// 取当前皮肤图地址，统一成 https（WebView 里加载 http 图会被拦）
+pub fn active_skin_url(profile: &McProfileInfo) -> String {
+    profile
+        .skins
+        .iter()
+        .find(|s| s.state.eq_ignore_ascii_case("active"))
+        .or_else(|| profile.skins.first())
+        .map(|s| s.url.replace("http://", "https://"))
+        .unwrap_or_default()
 }
