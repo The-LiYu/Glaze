@@ -665,7 +665,7 @@ fn write_manifest(
             kind: kind.name().to_string(),
             version: ver.to_string(),
         }),
-        base_id: name.to_string(),
+        base_id: mc.to_string(),
         mc_version: mc.to_string(),
         installed_at: manifest::now_iso(),
         asset_index,
