@@ -150,10 +150,7 @@ pub struct LoginEvent {
 
 #[tauri::command]
 pub async fn ms_login_start(app: AppHandle, state: State<'_, AppState>) -> Result<auth::DeviceCode, String> {
-    let client_id = state.snapshot().ms_client_id;
-    if client_id.trim().is_empty() {
-        return Err("请先在「设置 → 正版登录」里填写 Azure client_id".into());
-    }
+    let client_id = auth::resolve_client_id(&state.snapshot().ms_client_id);
     let code = auth::start_device_code(&client_id).await?;
     let device_code = code.device_code.clone();
     let interval = code.interval;
@@ -261,7 +258,7 @@ async fn ensure_fresh_account(app: &AppHandle, state: &AppState, mut account: Ac
     if account.expires_at > auth::now_secs() + 120 {
         return Ok(account);
     }
-    let client_id = state.snapshot().ms_client_id;
+    let client_id = auth::resolve_client_id(&state.snapshot().ms_client_id);
     let _ = app.emit("launch-status", "正在刷新登录令牌…");
     let (ms, rt, exp) = auth::refresh_ms(&client_id, &account.refresh_token).await?;
     let profile = auth::login_with_ms(&ms, &rt, exp).await?;

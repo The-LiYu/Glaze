@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Launcher",
+  "productName": "Glaze",
   "version": "0.1.0",
-  "identifier": "com.personal.minecraft.launcher",
+  "identifier": "com.personal.glaze",
   "build": {
     "frontendDist": "../ui"
   },
@@ -11,7 +11,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Launcher",
+        "title": "Glaze",
         "width": 1120,
         "height": 720,
         "minWidth": 940,
@@ -39,3 +39,4 @@
     ]
   }
 }
+

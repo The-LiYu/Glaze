@@ -13,13 +13,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::Manager;
 
-/// 无界面模式：Launcher.exe --install <版本>，便于脚本化安装与自检
+/// 无界面模式：Glaze.exe --install <版本>，便于脚本化安装与自检
 fn run_cli(args: &[String]) -> Option<i32> {
     if let Some(pos) = args.iter().position(|a| a == "--install") {
         let id = match args.get(pos + 1) {
             Some(v) => v.clone(),
             None => {
-                eprintln!("用法：Launcher.exe --install <版本号>");
+                eprintln!("用法：Glaze.exe --install <版本号>");
                 return Some(2);
             }
         };
@@ -69,7 +69,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
         let id = match args.get(pos + 1) {
             Some(v) => v.clone(),
             None => {
-                eprintln!("用法：Launcher.exe --launch <版本号> [离线用户名]");
+                eprintln!("用法：Glaze.exe --launch <版本号> [离线用户名]");
                 return Some(2);
             }
         };
@@ -135,3 +135,4 @@ fn main() {
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
+

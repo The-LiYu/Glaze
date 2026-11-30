@@ -83,6 +83,7 @@ function renderAccount() {
     avatar.classList.remove("offline");
     $("acc-name").textContent = "未登录";
     $("acc-sub").textContent = "登录后才能启动游戏";
+    if ($("cfg-account-desc")) $("cfg-account-desc").textContent = "未登录";
     return;
   }
   avatar.textContent = (acc.name || "?").slice(0, 1).toUpperCase();
@@ -91,6 +92,8 @@ function renderAccount() {
   const kind = acc.kind === "microsoft" ? "微软正版" : "离线登录";
   const uuidShort = (acc.uuid || "").replace(/-/g, "").slice(0, 8);
   $("acc-sub").textContent = `${kind} · ${uuidShort}`;
+  const cfgDesc = $("cfg-account-desc");
+  if (cfgDesc) cfgDesc.textContent = `${acc.name}（${kind}）`;
 }
 
 /* ---------------- 主页版本列表 ---------------- */
@@ -344,7 +347,6 @@ function syncSetupForm() {
   $("set-isolation").classList.toggle("on", !!s.version_isolation);
   $("set-close").classList.toggle("on", !!s.close_on_launch);
   $("set-java-path").value = s.java_path || "";
-  $("set-client-id").value = s.ms_client_id || "";
   $("set-curseforge").value = s.curseforge_key || "";
   $("set-modrinth-ua").value = s.modrinth_ua || "";
   $("path-root").textContent = state.paths.root || "";
@@ -675,10 +677,9 @@ $("btn-detect-java").addEventListener("click", async () => {
   renderJavaList();
   toast("已重新检测 Java", "ok");
 });
-$("set-client-id").addEventListener("change", (e) => patchSettings({ ms_client_id: e.target.value.trim() }));
 $("set-curseforge").addEventListener("change", (e) => patchSettings({ curseforge_key: e.target.value.trim() }));
 $("set-modrinth-ua").addEventListener("change", (e) => patchSettings({ modrinth_ua: e.target.value.trim() }));
-$("btn-open-azure").addEventListener("click", () => invoke("open_url", { url: "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade" }));
+$("btn-goto-account").addEventListener("click", openAccountModal);
 
 /* 窗口控制 */
 $("win-min").addEventListener("click", () => appWindow.minimize());
@@ -734,5 +735,7 @@ listen("ms-login", (e) => {
 
 /* 拖拽区 + 启动 */
 boot();
+
+
 
 

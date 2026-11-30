@@ -12,7 +12,7 @@ use crate::settings::{Account, Settings};
 use super::install;
 use super::model::*;
 
-const LAUNCHER_NAME: &str = "PCLX-R";
+const LAUNCHER_NAME: &str = "Glaze";
 const LAUNCHER_VERSION: &str = "0.1.0";
 
 #[derive(Serialize, Clone)]
@@ -320,6 +320,7 @@ pub async fn launch(app: Option<AppHandle>, settings: &Settings, account: &Accou
 
 #[allow(dead_code)]
 fn _unused(_: &Path) {}
+
 
 
 

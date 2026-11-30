@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Launcher</title>
+  <title>Glaze</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -11,7 +11,7 @@
   <header class="titlebar" data-tauri-drag-region>
     <div class="brand" data-tauri-drag-region>
       <div class="mark" data-tauri-drag-region></div>
-      <span class="name" data-tauri-drag-region>Launcher</span>
+      <span class="name" data-tauri-drag-region>Glaze</span>
       <span class="ver" data-tauri-drag-region>v0.1.0</span>
     </div>
     <div class="win-btns">
@@ -239,20 +239,17 @@
           </div>
 
           <div class="panel setup-section">
-            <h3>正版登录（Microsoft）</h3>
+            <h3>账号</h3>
             <div class="hint">
-              需要你自己在 Azure 门户注册一个应用：<b>应用注册 → 新注册 → 受支持的账户类型选「仅个人 Microsoft 账户」→ 认证 → 允许公共客户端流 = 是</b>，
-              然后把「应用程序(客户端) ID」填到下面。设备码登录会在这个窗口里显示 8 位代码，你到 microsoft.com/link 输入即可。
+              正版登录已经在代码里内置好了 Azure 公共客户端，不需要填任何 ID。
+              入口在主页账号卡片的「切换账号 → 微软正版登录」：点开后会显示 8 位设备码，去 microsoft.com/link 输入并授权即可。
             </div>
             <div class="field">
               <div>
-                <div class="label">Azure client_id</div>
-                <div class="desc">形如 00000000-0000-0000-0000-000000000000</div>
+                <div class="label">当前账号</div>
+                <div class="desc" id="cfg-account-desc">未登录</div>
               </div>
-              <div class="control">
-                <input class="input wide" id="set-client-id" placeholder="粘贴你的 client_id" />
-                <button class="ghost-btn" id="btn-open-azure">打开 Azure</button>
-              </div>
+              <div class="control"><button class="ghost-btn" id="btn-goto-account">切换账号</button></div>
             </div>
           </div>
 
@@ -361,3 +358,5 @@
 <script src="app.js"></script>
 </body>
 </html>
+
+

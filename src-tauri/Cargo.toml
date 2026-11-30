@@ -6,7 +6,7 @@ edition = "2021"
 rust-version = "1.77"
 
 [[bin]]
-name = "Launcher"
+name = "Glaze"
 path = "src/main.rs"
 
 [build-dependencies]

@@ -8,6 +8,19 @@ pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// 内置 Azure 公共客户端 ID（仅个人 Microsoft 账户）。
+/// 如果想换，可在 config.json 里写 "ms_client_id": "..."，非空时优先用它。
+pub const DEFAULT_CLIENT_ID: &str = "580685e9-eb8e-465a-bd4c-917ca73eb643";
+
+pub fn resolve_client_id(configured: &str) -> String {
+    let v = configured.trim();
+    if v.is_empty() {
+        DEFAULT_CLIENT_ID.to_string()
+    } else {
+        v.to_string()
+    }
+}
+
 pub fn offline_uuid(name: &str) -> String {
     let mut hasher = Md5::new();
     hasher.update(format!("OfflinePlayer:{name}").as_bytes());
