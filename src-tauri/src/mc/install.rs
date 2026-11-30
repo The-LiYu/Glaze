@@ -495,6 +495,11 @@ pub async fn install(
         .as_ref()
         .map(|m| m.source.clone())
         .unwrap_or_else(|| if vjson.inherits_from.is_some() { "loader".into() } else { "vanilla".into() });
+    // 整合包实例被"重补全"时，别把包名/包版本丢了
+    let (pack_name, pack_version) = prev
+        .as_ref()
+        .map(|m| (m.pack_name.clone(), m.pack_version.clone()))
+        .unwrap_or_default();
     let manifest = manifest::InstallManifest {
         schema: 1,
         source,
@@ -504,6 +509,8 @@ pub async fn install(
         installed_at: manifest::now_iso(),
         asset_index: merged.assets.clone(),
         asset_count,
+        pack_name,
+        pack_version,
         files: manifest_files,
     };
     if let Err(e) = manifest::write(target, &manifest) {

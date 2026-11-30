@@ -456,8 +456,7 @@ async function startInstall() {
   }
 }
 
-/* 版本设置页的「重补全」：缺什么补什么 */
-async function repairVersion(name) {
+/* 版本设置页的「重补全」：缺什么补什么 */async function repairVersion(name) {
   if (state.installing) {
     toast("已有任务在进行", "error");
     return;
@@ -477,6 +476,34 @@ async function repairVersion(name) {
     renderDownloadList();
   }
 }
+
+/* 资源下载页：导入本地 .mrpack */
+async function importModpackDialog() {
+  if (state.installing) {
+    toast("已有任务在进行", "error");
+    return;
+  }
+  const path = await invoke("pick_modpack");
+  if (!path) return;
+  state.installing = path;
+  showTaskbar("读取整合包");
+  try {
+    const r = await invoke("import_modpack", { path });
+    const extra = r.files_missing.length
+      ? `\n有 ${r.files_missing.length}/${r.files_total} 个文件没有下载地址（作者未授权分发），清单已写到 glaze\\missing-files.txt：\n${r.files_missing.slice(0, 3).join("\n")}${r.files_missing.length > 3 ? "\n…" : ""}`
+      : "";
+    toast(`${r.name} 导入完成：${r.mc}${r.loader && r.loader !== "无" ? " · " + r.loader + " " + r.loader_version : ""}，${r.files_ok} 个文件${extra}`, r.files_missing.length ? "" : "ok");
+  } catch (e) {
+    if (String(e).includes("已取消")) toast("导入已取消");
+    else toast("导入失败：" + e, "error");
+  } finally {
+    state.installing = null;
+    hideTaskbar();
+    await refreshVersions();
+    renderResourcePage();
+  }
+}
+$("btn-import-pack").addEventListener("click", importModpackDialog);
 
 function openRenameDialog(name) {
   state.pendingRename = name;
@@ -822,6 +849,7 @@ function renderResourcePage() {
   if (r.type !== "全部类型" && !cat.types.includes(r.type)) r.type = "全部类型";
 
   document.querySelectorAll("#res-tabs .res-tab").forEach((t) => t.classList.toggle("active", t.dataset.cat === r.cat));
+  $("btn-import-pack").classList.toggle("hidden", r.cat !== "modpack");
   $("res-title").textContent = cat.label;
   $("dd-loader").style.display = cat.loader ? "" : "none";
 

@@ -385,6 +385,7 @@ select.input { appearance: none; padding-right: 26px; background-image: linear-g
 #toast { position: fixed; right: 20px; bottom: 20px; z-index: 80; display: flex; flex-direction: column; gap: 8px; align-items: flex-end; }
 .toast {
   padding: 10px 14px; border-radius: 10px; font-size: 12px; max-width: 420px;
+  white-space: pre-line; word-break: break-all;
   background: rgba(18, 24, 34, 0.96); border: 1px solid var(--border-strong);
   color: #dbe7f7; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
   animation: slide .2s ease;

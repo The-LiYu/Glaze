@@ -4,7 +4,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::auth;
 use crate::java::{self, JavaInfo};
-use crate::mc::{install, launch, loader};
+use crate::mc::{install, launch, loader, modpack};
 use crate::net::{Mirror, Progress};
 use crate::paths;
 use crate::instance;
@@ -296,6 +296,58 @@ pub async fn repair_version(app: AppHandle, state: State<'_, AppState>, name: St
         serde_json::json!({ "id": target, "name": target, "ok": result.is_ok(), "error": result.as_ref().err() }),
     );
     result.map(|_| target)
+}
+
+/// 选一个 .mrpack / .zip（原生文件选择器）
+#[tauri::command]
+pub async fn pick_modpack() -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .add_filter("Modrinth 整合包", &["mrpack"])
+            .add_filter("压缩包", &["zip"])
+            .pick_file()
+            .map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// 导入一个 .mrpack：自动装原版 + 加载器 + 包内文件
+#[tauri::command]
+pub async fn import_modpack(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    name: Option<String>,
+) -> Result<modpack::PackReport, String> {
+    let p = std::path::PathBuf::from(path.trim());
+    if !p.is_file() {
+        return Err(format!("文件不存在：{}", p.display()));
+    }
+    let settings = state.snapshot();
+    let prog = Progress::new("准备导入");
+    {
+        let mut slot = state.install.lock().map_err(|e| e.to_string())?;
+        *slot = Some(prog.clone());
+    }
+    let hint = name.unwrap_or_default();
+    let result = modpack::import(&app, &settings, &p, &hint, &prog).await;
+    if let Ok(mut slot) = state.install.lock() {
+        *slot = None;
+    }
+    let done_name = result.as_ref().map(|r| r.name.clone()).unwrap_or_default();
+    let _ = app.emit(
+        "install-done",
+        serde_json::json!({
+            "id": "",
+            "name": done_name,
+            "ok": result.is_ok(),
+            "error": result.as_ref().err(),
+            "modpack": true,
+        }),
+    );
+    result
 }
 
 /// 某个原版可用的加载器版本（Forge / Fabric / Quilt，新的在前）
