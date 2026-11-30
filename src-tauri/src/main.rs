@@ -272,6 +272,10 @@ fn main() {
     paths::set_cache_dir(&loaded.cache_dir);
     paths::set_game_root(&loaded.active_root_path().to_string_lossy());
     let _ = paths::ensure_dirs();
+    let migrated = mc::loader::migrate_inherited_instances();
+    if migrated > 0 {
+        eprintln!("[merge] 已把 {migrated} 个实例的底座 json 内联合并");
+    }
 
     tauri::Builder::default()
         .manage(cmds::AppState {
