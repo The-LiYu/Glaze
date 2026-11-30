@@ -288,8 +288,8 @@ function suggestName(base) {
   return `${base} (${Math.floor(Math.random() * 900) + 100})`;
 }
 
-const LOADER_LABEL = { forge: "Forge", fabric: "Fabric", quilt: "Quilt" };
-const LOADER_ROWS = ["none", "forge", "fabric", "quilt"];
+const LOADER_LABEL = { forge: "Forge", neoforge: "NeoForge", fabric: "Fabric", quilt: "Quilt" };
+const LOADER_ROWS = ["none", "forge", "neoforge", "fabric", "quilt"];
 
 function openInstallPage(v) {
   state.installPage = { v, kind: "none", ver: "", list: [], listKind: "", loading: false, open: null, edited: false, seq: 0 };

@@ -30,10 +30,12 @@ const FORGE_PROMOTIONS: &str =
     "https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json";
 const FABRIC_META: &str = "https://meta.fabricmc.net/v2/versions/loader";
 const QUILT_META: &str = "https://meta.quiltmc.org/v3/versions/loader";
+const NEOFORGE_MAVEN: &str = "https://maven.neoforged.net/releases/net/neoforged";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Forge,
+    NeoForge,
     Fabric,
     Quilt,
 }
@@ -42,6 +44,7 @@ impl Kind {
     pub fn parse(text: &str) -> Option<Self> {
         match text.trim().to_ascii_lowercase().as_str() {
             "forge" => Some(Kind::Forge),
+            "neoforge" | "neo" => Some(Kind::NeoForge),
             "fabric" => Some(Kind::Fabric),
             "quilt" => Some(Kind::Quilt),
             _ => None,
@@ -51,6 +54,7 @@ impl Kind {
     pub fn name(&self) -> &'static str {
         match self {
             Kind::Forge => "forge",
+            Kind::NeoForge => "neoforge",
             Kind::Fabric => "fabric",
             Kind::Quilt => "quilt",
         }
@@ -59,9 +63,15 @@ impl Kind {
     pub fn label(&self) -> &'static str {
         match self {
             Kind::Forge => "Forge",
+            Kind::NeoForge => "NeoForge",
             Kind::Fabric => "Fabric",
             Kind::Quilt => "Quilt",
         }
+    }
+
+    /// Forge / NeoForge 共用 installer 管道
+    pub fn is_forgelike(&self) -> bool {
+        matches!(self, Kind::Forge | Kind::NeoForge)
     }
 }
 
@@ -172,7 +182,7 @@ async fn profile_versions(mirror: &Mirror, kind: Kind, mc: &str) -> Result<Vec<S
     let base = match kind {
         Kind::Fabric => FABRIC_META,
         Kind::Quilt => QUILT_META,
-        Kind::Forge => return Err("Forge 不用 profile 接口".into()),
+        Kind::Forge | Kind::NeoForge => return Err(format!("{} 不用 profile 接口", kind.label())),
     };
     let entries: Vec<LoaderEntry> = net::get_json(mirror, &format!("{base}/{mc}")).await?;
     let mut pairs: Vec<(String, bool)> = entries
@@ -187,6 +197,55 @@ async fn profile_versions(mirror: &Mirror, kind: Kind, mc: &str) -> Result<Vec<S
     Ok(pairs.into_iter().map(|(v, _)| v).collect())
 }
 
+/// NeoForge 的 maven 坐标与版本前缀。
+///
+/// - 1.20.1 走遗留包 `net/neoforged/forge`，版本号形如 `1.20.1-47.1.106`
+/// - 1.20.2 起走 `net/neoforged/neoforge`，版本号直接是 `20.2.88` / `21.1.268` / `26.3.0.118`
+///   （即「原版号去掉开头的 1.」；`1.21` 这种两段原版对应 `21.0.x`）
+fn neoforge_package(mc: &str) -> (&'static str, String) {
+    if mc == "1.20.1" {
+        return ("forge", "1.20.1-".to_string());
+    }
+    let rest = mc.strip_prefix("1.").unwrap_or(mc);
+    if rest.contains('.') {
+        ("neoforge", format!("{rest}."))
+    } else {
+        ("neoforge", format!("{rest}.0."))
+    }
+}
+
+fn parse_neoforge_metadata(xml: &str, prefix: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for chunk in xml.split("<version>").skip(1) {
+        let Some(end) = chunk.find("</version>") else { continue };
+        let full = chunk[..end].trim();
+        let Some(rest) = full.strip_prefix(prefix) else { continue };
+        let starts_digit = rest.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false);
+        if rest.is_empty() || !starts_digit {
+            continue;
+        }
+        // 前缀只是筛选用，存下来的必须是完整版本号：installer 地址里就是它
+        // （现代版 `21.1.268`，遗留版 `1.20.1-47.1.106`）
+        let value = full.to_string();
+        if !out.iter().any(|v| v == &value) {
+            out.push(value);
+        }
+    }
+    out.sort_by(|a, b| cmp_ver_desc(a, b));
+    out
+}
+
+async fn neoforge_versions(mirror: &Mirror, mc: &str) -> Result<Vec<String>, String> {
+    let (package, prefix) = neoforge_package(mc);
+    let url = format!("{NEOFORGE_MAVEN}/{package}/maven-metadata.xml");
+    let xml = get_text_via(mirror, &url).await?;
+    let list = parse_neoforge_metadata(&xml, &prefix);
+    if list.is_empty() {
+        return Err(format!("NeoForge 没有支持 {mc} 的版本"));
+    }
+    Ok(list)
+}
+
 /// 某个原版可用的加载器版本（新 → 旧）
 pub async fn versions(mirror: &Mirror, kind: Kind, mc: &str) -> Result<Vec<String>, String> {
     let mc = mc.trim();
@@ -195,6 +254,7 @@ pub async fn versions(mirror: &Mirror, kind: Kind, mc: &str) -> Result<Vec<Strin
     }
     match kind {
         Kind::Forge => forge_versions(mirror, mc).await,
+        Kind::NeoForge => neoforge_versions(mirror, mc).await,
         _ => profile_versions(mirror, kind, mc).await,
     }
 }
@@ -242,7 +302,9 @@ pub async fn install(
     let fresh_base = ensure_vanilla(app, settings, mc, prog).await?;
 
     match kind {
-        Kind::Forge => install_forge(app, settings, mc, &ver, &name, prog).await?,
+        Kind::Forge | Kind::NeoForge => {
+            install_forgelike(app, settings, kind, mc, &ver, &name, prog).await?
+        }
         _ => install_profile(app, settings, kind, mc, &ver, &name, prog).await?,
     }
     finalize_instance(mc, &name, fresh_base)?;
@@ -347,7 +409,9 @@ async fn install_profile(
     let base = match kind {
         Kind::Fabric => FABRIC_META,
         Kind::Quilt => QUILT_META,
-        Kind::Forge => return Err("Forge 不走 profile 接口".into()),
+        Kind::Forge | Kind::NeoForge => {
+            return Err(format!("{} 不走 profile 接口", kind.label()))
+        }
     };
 
     prog.set_label(&format!("获取 {} 安装信息", kind.label()));
@@ -463,7 +527,13 @@ fn short(text: &str, max: usize) -> String {
     format!("{cut}…")
 }
 
-fn run_installer(java: &Path, installer: &Path, game: &Path, prog: &Progress) -> Result<RunOut, String> {
+fn run_installer(
+    java: &Path,
+    installer: &Path,
+    game: &Path,
+    prog: &Progress,
+    label: &str,
+) -> Result<RunOut, String> {
     let mut cmd = Command::new(java);
     cmd.arg("-jar")
         .arg(installer)
@@ -478,7 +548,7 @@ fn run_installer(java: &Path, installer: &Path, game: &Path, prog: &Progress) ->
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("启动 Forge 安装器失败：{e}"))?;
+    let mut child = cmd.spawn().map_err(|e| format!("启动 {label} 安装器失败：{e}"))?;
 
     let stderr = child.stderr.take();
     let err_thread = stderr.map(|st| {
@@ -498,7 +568,7 @@ fn run_installer(java: &Path, installer: &Path, game: &Path, prog: &Progress) ->
             if text.trim().is_empty() {
                 continue;
             }
-            prog.set_label(&format!("Forge 安装器：{}", short(&text, 48)));
+            prog.set_label(&format!("{label} 安装器：{}", short(&text, 48)));
             tail.push_back(text);
             if tail.len() > 20 {
                 tail.pop_front();
@@ -572,9 +642,15 @@ fn drop_broken_inputs(game: &Path, installer: &Path) -> usize {
     removed
 }
 
-async fn install_forge(
+/// Forge / NeoForge 共用：下载 installer → 在游戏根跑 `--installClient` → 归位成实例。
+///
+/// 两者的产物目录名不一样（Forge 是 `<mc>-forge-<ver>`，NeoForge 是 `neoforge-<ver>`，
+/// 1.20.1 的 NeoForge 又退回 `<mc>-forge-<ver>`），所以不硬猜：跑之前给 `versions/`
+/// 拍个快照，跑完取「新出现的、名字里带 forge 的目录」。
+async fn install_forgelike(
     app: Option<&AppHandle>,
     settings: &Settings,
+    kind: Kind,
     mc: &str,
     ver: &str,
     name: &str,
@@ -582,17 +658,28 @@ async fn install_forge(
 ) -> Result<(), String> {
     let mirror = Mirror::from_settings(settings);
     let game = paths::game_dir();
+    let label = kind.label();
 
     // 1. installer
-    let installer = paths::cache_dir()
-        .join("loaders")
-        .join(format!("forge-{mc}-{ver}-installer.jar"));
+    let (installer_name, url) = match kind {
+        Kind::NeoForge => {
+            let (package, _) = neoforge_package(mc);
+            (
+                format!("{package}-{ver}-installer.jar"),
+                format!("{NEOFORGE_MAVEN}/{package}/{ver}/{package}-{ver}-installer.jar"),
+            )
+        }
+        _ => (
+            format!("forge-{mc}-{ver}-installer.jar"),
+            format!(
+                "https://maven.minecraftforge.net/net/minecraftforge/forge/{mc}-{ver}/forge-{mc}-{ver}-installer.jar"
+            ),
+        ),
+    };
+    let installer = paths::cache_dir().join("loaders").join(&installer_name);
     let usable = std::fs::metadata(&installer).map(|m| m.len() > 1024).unwrap_or(false);
     if !usable {
-        let url = format!(
-            "https://maven.minecraftforge.net/net/minecraftforge/forge/{mc}-{ver}/forge-{mc}-{ver}-installer.jar"
-        );
-        prog.set_label("下载 Forge 安装器");
+        prog.set_label(&format!("下载 {label} 安装器"));
         net::download_all(app.cloned(), vec![DlTask::new(&mirror, &url, installer.clone(), None, 0)], prog, 1)
             .await?;
     }
@@ -608,28 +695,21 @@ async fn install_forge(
     prog.set_label(&format!("准备 Java {required}"));
     let java = crate::java::ensure(app, settings, required, &component, prog).await?;
 
-    // 3. 产物目录不能已经存在（先检查，别覆盖用户已有的实例）
-    let produced = format!("{mc}-forge-{ver}");
-    let produced_dir = paths::versions_dir().join(&produced);
-    if produced_dir.exists() {
-        return Err(format!(
-            "目录 versions/{produced} 已经存在（可能是之前装过的 Forge），换个实例名或先删掉它"
-        ));
-    }
-
-    // 4. 跑 installer：临时占用 launcher_profiles.json，出错也会还原
+    // 3. 跑 installer：临时占用 launcher_profiles.json，出错也会还原
+    let versions_dir = paths::versions_dir();
+    let before = dir_names(&versions_dir);
     let guard = ProfileGuard::new(&game)?;
-    prog.set_label("运行 Forge 安装器");
-    let first = run_installer(&java, &installer, &game, prog);
+    prog.set_label(&format!("运行 {label} 安装器"));
+    let first = run_installer(&java, &installer, &game, prog, label);
     drop(guard);
     let mut run = first?;
     if !run.ok {
         // 安装器只认“文件存在”，下载被截断也会照用；删掉它用到的输入后重来一次
-        prog.set_label("Forge 安装器失败，清理中间文件后重试");
+        prog.set_label(&format!("{label} 安装器失败，清理中间文件后重试"));
         let removed = drop_broken_inputs(&game, &installer);
         if removed > 0 {
             let guard = ProfileGuard::new(&game)?;
-            let retry = run_installer(&java, &installer, &game, prog);
+            let retry = run_installer(&java, &installer, &game, prog, label);
             drop(guard);
             run = retry?;
         }
@@ -637,23 +717,40 @@ async fn install_forge(
     let _ = std::fs::remove_file(installer_log_path(&game, &installer));
     if !run.ok {
         // 本次留下的半成品会挡住下次安装
-        let _ = std::fs::remove_dir_all(&produced_dir);
+        cleanup_new_dirs(&versions_dir, &before);
         let tail = run.tail.join("\n");
-        return Err(format!("Forge 安装器没有成功：\n{tail}"));
-    }
-    if !produced_dir.is_dir() {
-        return Err(format!("安装器说成功了，但没找到 versions/{produced}"));
+        return Err(format!("{label} 安装器没有成功：\n{tail}"));
     }
 
+    // 4. 找产物目录
+    let expected = match kind {
+        Kind::NeoForge => format!("neoforge-{ver}"),
+        _ => format!("{mc}-forge-{ver}"),
+    };
+    let produced = if versions_dir.join(&expected).is_dir() {
+        expected
+    } else {
+        dir_names(&versions_dir)
+            .into_iter()
+            .filter(|d| !before.contains(d))
+            .filter(|d| d.to_lowercase().contains("forge"))
+            .max_by_key(|d| d.len())
+            .ok_or_else(|| format!("{label} 安装器说成功了，但没找到新生成的版本目录"))?
+    };
+    let produced_dir = versions_dir.join(&produced);
+
     // 5. 归位：目录改名 + json 改名 + 改 id
-    let target = paths::versions_dir().join(name);
+    let target = versions_dir.join(name);
+    if target.exists() {
+        return Err(format!("已经有一个叫 {name} 的版本了"));
+    }
     std::fs::rename(&produced_dir, &target).map_err(|e| format!("搬目录失败：{e}"))?;
     let old_json = target.join(format!("{produced}.json"));
     let new_json = target.join(format!("{name}.json"));
     let text = std::fs::read_to_string(&old_json)
-        .map_err(|e| format!("读取 Forge 版本 json 失败：{e}"))?;
+        .map_err(|e| format!("读取 {label} 版本 json 失败：{e}"))?;
     let mut value: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("解析 Forge 版本 json 失败：{e}"))?;
+        serde_json::from_str(&text).map_err(|e| format!("解析 {label} 版本 json 失败：{e}"))?;
     value["id"] = serde_json::Value::String(name.to_string());
     std::fs::write(
         &new_json,
@@ -679,7 +776,29 @@ async fn install_forge(
             size: art.size.unwrap_or(0),
         });
     }
-    write_manifest(name, Kind::Forge, ver, mc, files)
+    write_manifest(name, kind, ver, mc, files)
+}
+
+fn dir_names(dir: &Path) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                out.insert(entry.file_name().to_string_lossy().to_string());
+            }
+        }
+    }
+    out
+}
+
+/// 安装失败时清掉本次新冒出来的版本目录（别把用户已有的版本误删）
+fn cleanup_new_dirs(dir: &Path, before: &std::collections::HashSet<String>) {
+    for name in dir_names(dir) {
+        if before.contains(&name) {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(dir.join(name));
+    }
 }
 
 // ---------------------------------------------------------------- 合并收尾
@@ -975,6 +1094,43 @@ mod tests {
         let game = out["arguments"]["game"].as_array().unwrap();
         assert_eq!(game[0], "--username");
         assert_eq!(game[1], "--fabric");
+    }
+
+    #[test]
+    fn neoforge_maps_mc_to_maven_prefix() {
+        assert_eq!(neoforge_package("1.21.1"), ("neoforge", "21.1.".to_string()));
+        assert_eq!(neoforge_package("26.3"), ("neoforge", "26.3.".to_string()));
+        // 两段原版：1.21 → 21.0.x
+        assert_eq!(neoforge_package("1.21"), ("neoforge", "21.0.".to_string()));
+        // 1.20.1 走遗留包，版本号带完整原版前缀
+        assert_eq!(neoforge_package("1.20.1"), ("forge", "1.20.1-".to_string()));
+    }
+
+    #[test]
+    fn neoforge_metadata_filters_by_prefix() {
+        let xml = r#"<metadata>
+  <versioning>
+    <versions>
+      <version>21.1.266</version>
+      <version>21.1.268</version>
+      <version>21.0.167</version>
+      <version>20.2.88</version>
+    </versions>
+  </versioning>
+</metadata>"#;
+        assert_eq!(
+            parse_neoforge_metadata(xml, "21.1."),
+            vec!["21.1.268", "21.1.266"]
+        );
+        // 遗留包保留完整版本名，下载地址直接能用
+        let legacy = r#"<metadata><versioning><versions>
+  <version>1.20.1-47.1.106</version>
+  <version>1.20.1-47.1.90</version>
+</versions></versioning></metadata>"#;
+        assert_eq!(
+            parse_neoforge_metadata(legacy, "1.20.1-"),
+            vec!["1.20.1-47.1.106", "1.20.1-47.1.90"]
+        );
     }
 
     #[test]
