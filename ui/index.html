@@ -114,8 +114,9 @@
             <input class="search" id="dl-search" placeholder="搜索版本号，例如 1.21 / 1.8.9" />
             <div class="chips" id="dl-chips">
               <button class="chip active" data-filter="release">正式版</button>
+              <button class="chip" data-filter="snapshot">预览版</button>
+              <button class="chip" data-filter="april_fools">愚人节版</button>
               <button class="chip" data-filter="all">全部</button>
-              <button class="chip" data-filter="installed">已安装</button>
             </div>
             <div class="spacer"></div>
             <button class="ghost-btn" id="btn-refresh-manifest">刷新版本列表</button>
@@ -183,10 +184,21 @@
             <h3>启动</h3>
             <div class="field">
               <div>
-                <div class="label">最大内存</div>
-                <div class="desc">单位 MB，建议 4096 以上；模组多再加大。</div>
+                <div class="label">内存分配</div>
+                <div class="desc" id="mem-desc">自动按物理内存分配</div>
               </div>
-              <div class="control"><input class="input small" id="set-memory" type="number" min="512" max="65536" step="512" /></div>
+              <div class="control">
+                <div class="switch" id="set-auto-memory" title="自动分配内存"></div>
+                <input class="input small" id="set-memory" type="number" min="512" max="65536" step="512" />
+                <span style="font-size:11px;color:var(--muted-2)">MB</span>
+              </div>
+            </div>
+            <div class="field">
+              <div>
+                <div class="label">JVM 优化参数</div>
+                <div class="desc">自动附加 G1、GC 停顿目标、字符串去重等参数，按堆大小和 Java 版本适配。</div>
+              </div>
+              <div class="control"><div class="switch" id="set-optimize"></div></div>
             </div>
             <div class="field">
               <div>
@@ -281,6 +293,14 @@
               <div><div class="label">.minecraft</div><div class="desc" id="path-game"></div></div>
               <div class="control"><button class="ghost-btn" data-open="game">打开</button></div>
             </div>
+            <div class="field">
+              <div><div class="label">缓存目录</div><div class="desc" id="path-cache"></div></div>
+              <div class="control">
+                <input class="input wide" id="set-cache-dir" placeholder="留空 = 启动器目录下 cache" />
+                <button class="ghost-btn" id="btn-pick-cache">浏览…</button>
+                <button class="ghost-btn" data-open="cache">打开</button>
+              </div>
+            </div>
           </div>
         </div>
       </section>
@@ -325,6 +345,34 @@
   </div>
 </div>
 
+<!-- 安装版本弹窗 -->
+<div class="overlay" id="modal-install">
+  <div class="modal">
+    <h2 id="install-title">安装版本</h2>
+    <p>可以给这个实例起个名字；同一个版本装多份时用不同名字即可共存。</p>
+    <input class="input" id="install-name" style="width:100%;margin-top:14px" maxlength="64" placeholder="版本名" />
+    <div class="hint" id="install-hint"></div>
+    <div class="actions">
+      <button class="ghost-btn" id="btn-install-cancel">取消</button>
+      <button class="primary-btn" id="btn-install-ok" style="height:32px">开始下载</button>
+    </div>
+  </div>
+</div>
+
+<!-- 重命名弹窗 -->
+<div class="overlay" id="modal-rename">
+  <div class="modal">
+    <h2>重命名版本</h2>
+    <p>会同时改名版本目录、json 与 jar 文件；自定义名字不影响游戏内版本。</p>
+    <input class="input" id="rename-name" style="width:100%;margin-top:14px" maxlength="64" placeholder="新的版本名" />
+    <div class="hint" id="rename-hint"></div>
+    <div class="actions">
+      <button class="ghost-btn" id="btn-rename-cancel">取消</button>
+      <button class="primary-btn" id="btn-rename-ok" style="height:32px">保存</button>
+    </div>
+  </div>
+</div>
+
 <!-- 微软登录弹窗 -->
 <div class="overlay" id="modal-ms">
   <div class="modal">
@@ -358,5 +406,6 @@
 <script src="app.js"></script>
 </body>
 </html>
+
 
 

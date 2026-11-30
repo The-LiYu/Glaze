@@ -27,6 +27,10 @@ pub struct Bootstrap {
     pub java: Vec<JavaInfo>,
     pub root: String,
     pub game_dir: String,
+    pub cache_dir: String,
+    pub default_cache_dir: String,
+    pub total_ram_mb: u64,
+    pub auto_memory_mb: u32,
     pub app_version: String,
 }
 
@@ -34,8 +38,12 @@ pub struct Bootstrap {
 pub struct VersionLite {
     pub id: String,
     pub kind: String,
+    /// release | snapshot | april_fools | old
+    pub category: String,
     pub release_time: String,
     pub installed: bool,
+    pub local_count: usize,
+    pub base_id: String,
 }
 
 #[tauri::command]
@@ -48,6 +56,10 @@ pub fn bootstrap(state: State<'_, AppState>) -> Bootstrap {
         java: java_list,
         root: paths::root().to_string_lossy().to_string(),
         game_dir: paths::game_dir().to_string_lossy().to_string(),
+        cache_dir: paths::cache_dir().to_string_lossy().to_string(),
+        default_cache_dir: paths::default_cache_dir().to_string_lossy().to_string(),
+        total_ram_mb: java::total_ram_mb(),
+        auto_memory_mb: java::auto_memory_mb(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
     }
 }
@@ -64,6 +76,8 @@ pub fn update_settings(state: State<'_, AppState>, patch: serde_json::Value) -> 
     let mut next: Settings = serde_json::from_value(cur).map_err(|e| format!("设置格式错误：{e}"))?;
     next.config_path = guard.config_path.clone();
     next.save()?;
+    paths::set_cache_dir(&next.cache_dir);
+    let _ = paths::ensure_dirs();
     *guard = next.clone();
     Ok(next)
 }
@@ -78,16 +92,26 @@ pub async fn fetch_versions(state: State<'_, AppState>, include_snapshots: bool)
     let s = state.snapshot();
     let mirror = Mirror::from_settings(&s);
     let manifest = install::fetch_manifest(&mirror, false).await?;
-    let installed: Vec<String> = install::scan_installed().into_iter().map(|v| v.id).collect();
+    // 同一个基础版本可能被装成多份（自定义命名），按 base_id 统计
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for v in install::scan_installed() {
+        *counts.entry(v.base_id).or_insert(0) += 1;
+    }
+    let _ = include_snapshots;
     Ok(manifest
         .versions
         .into_iter()
-        .filter(|v| include_snapshots || v.kind == "release")
-        .map(|v| VersionLite {
-            installed: installed.contains(&v.id),
-            id: v.id,
-            kind: v.kind,
-            release_time: v.release_time,
+        .map(|v| {
+            let local_count = counts.get(&v.id).copied().unwrap_or(0);
+            VersionLite {
+                category: install::category(&v.kind, &v.release_time).to_string(),
+                installed: local_count > 0,
+                local_count,
+                base_id: v.id.clone(),
+                id: v.id,
+                kind: v.kind,
+                release_time: v.release_time,
+            }
         })
         .collect())
 }
@@ -101,19 +125,86 @@ pub async fn refresh_manifest(state: State<'_, AppState>) -> Result<usize, Strin
 }
 
 #[tauri::command]
-pub async fn install_version(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
+pub async fn install_version(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    name: Option<String>,
+) -> Result<String, String> {
+    let target = name
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| id.clone());
+    install::validate_name(&target)?;
     let settings = state.snapshot();
     let prog = Progress::new("准备中");
     {
         let mut slot = state.install.lock().map_err(|e| e.to_string())?;
         *slot = Some(prog.clone());
     }
-    let result = install::install(Some(&app), &settings, &id, &prog).await;
+    let result = install::install(Some(&app), &settings, &id, &target, &prog).await;
     if let Ok(mut slot) = state.install.lock() {
         *slot = None;
     }
-    let _ = app.emit("install-done", serde_json::json!({ "id": id, "ok": result.is_ok(), "error": result.clone().err() }));
-    result
+    let _ = app.emit(
+        "install-done",
+        serde_json::json!({ "id": id, "name": target, "ok": result.is_ok(), "error": result.as_ref().err() }),
+    );
+    result.map(|_| target)
+}
+
+/// 重补全 / 修复一个已安装版本（缺什么补什么）
+#[tauri::command]
+pub async fn repair_version(app: AppHandle, state: State<'_, AppState>, name: String) -> Result<String, String> {
+    let target = name.trim().to_string();
+    if !paths::versions_dir().join(&target).join(format!("{target}.json")).exists() {
+        return Err(format!("找不到版本 {target}"));
+    }
+    let settings = state.snapshot();
+    let prog = Progress::new("准备补全");
+    {
+        let mut slot = state.install.lock().map_err(|e| e.to_string())?;
+        *slot = Some(prog.clone());
+    }
+    let result = install::install(Some(&app), &settings, &target, &target, &prog).await;
+    if let Ok(mut slot) = state.install.lock() {
+        *slot = None;
+    }
+    let _ = app.emit(
+        "install-done",
+        serde_json::json!({ "id": target, "name": target, "ok": result.is_ok(), "error": result.as_ref().err() }),
+    );
+    result.map(|_| target)
+}
+
+#[tauri::command]
+pub fn rename_version(state: State<'_, AppState>, name: String, new_name: String) -> Result<String, String> {
+    let new_name = new_name.trim().to_string();
+    install::rename_version(&name, &new_name)?;
+    if let Ok(mut s) = state.settings.lock() {
+        if s.last_version == name {
+            s.last_version = new_name.clone();
+            let _ = s.save();
+        }
+    }
+    Ok(new_name)
+}
+
+/// 选目录（原生文件夹选择器）
+#[tauri::command]
+pub async fn pick_folder(initial: Option<String>) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = rfd::FileDialog::new();
+        if let Some(p) = initial {
+            if !p.trim().is_empty() && std::path::Path::new(&p).exists() {
+                dialog = dialog.set_directory(p);
+            }
+        }
+        dialog.pick_folder().map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[tauri::command]
@@ -315,6 +406,7 @@ pub fn open_path(state: State<'_, AppState>, kind: String, version: Option<Strin
     let target = match kind.as_str() {
         "game" => paths::game_dir(),
         "logs" => paths::logs_dir(),
+        "cache" => paths::cache_dir(),
         "root" => paths::root(),
         "version" => {
             let v = version.unwrap_or_else(|| s.last_version.clone());

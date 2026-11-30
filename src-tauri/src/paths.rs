@@ -1,7 +1,9 @@
 use once_cell::sync::OnceCell;
 use std::path::PathBuf;
+use std::sync::RwLock;
 
 static ROOT: OnceCell<PathBuf> = OnceCell::new();
+static CACHE_OVERRIDE: OnceCell<RwLock<Option<PathBuf>>> = OnceCell::new();
 
 /// 启动器根目录：正式版取 exe 所在目录；开发时（target/debug）回退到工程根。
 pub fn init() -> PathBuf {
@@ -44,8 +46,33 @@ pub fn runtimes_dir() -> PathBuf {
     game_dir().join("runtime")
 }
 
-pub fn cache_dir() -> PathBuf {
+fn cache_override() -> &'static RwLock<Option<PathBuf>> {
+    CACHE_OVERRIDE.get_or_init(|| RwLock::new(None))
+}
+
+/// 按配置切换缓存目录；传空则回到根目录下的 cache
+pub fn set_cache_dir(dir: &str) {
+    let value = if dir.trim().is_empty() {
+        None
+    } else {
+        let p = PathBuf::from(dir.trim());
+        Some(if p.is_absolute() { p } else { root().join(p) })
+    };
+    if let Ok(mut guard) = cache_override().write() {
+        *guard = value;
+    }
+}
+
+pub fn default_cache_dir() -> PathBuf {
     root().join("cache")
+}
+
+pub fn cache_dir() -> PathBuf {
+    cache_override()
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_else(default_cache_dir)
 }
 
 pub fn logs_dir() -> PathBuf {

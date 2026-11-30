@@ -12,6 +12,8 @@ const MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manif
 #[derive(Serialize, Clone)]
 pub struct InstalledVersion {
     pub id: String,
+    /// 版本 JSON 里的原始 id（自定义命名后与 id 不同）
+    pub base_id: String,
     pub kind: String,
     pub loader: String,
     pub java_major: u32,
@@ -109,8 +111,10 @@ pub fn scan_installed() -> Vec<InstalledVersion> {
                 java_major = merged.required_java();
             }
         }
+        let base_id = if json.id.trim().is_empty() { name.clone() } else { json.id.clone() };
         out.push(InstalledVersion {
             id: name.clone(),
+            base_id,
             kind: if json.kind.is_empty() { "release".into() } else { json.kind.clone() },
             loader: detect_loader(&name, &json),
             java_major,
@@ -174,16 +178,23 @@ async fn ensure_asset_index(mirror: &Mirror, index: &AssetIndexRef) -> Result<As
     Ok(data)
 }
 
-/// 安装（或补全）一个版本
-pub async fn install(app: Option<&AppHandle>, settings: &crate::settings::Settings, id: &str, prog: &Progress) -> Result<(), String> {
+/// 安装（或补全）一个版本；target 为本地目录名，可与官方版本号不同
+pub async fn install(
+    app: Option<&AppHandle>,
+    settings: &crate::settings::Settings,
+    id: &str,
+    target: &str,
+    prog: &Progress,
+) -> Result<(), String> {
+    let target = if target.trim().is_empty() { id } else { target.trim() };
     let mirror = Mirror::from_settings(settings);
-    let vdir = paths::versions_dir().join(id);
+    let vdir = paths::versions_dir().join(target);
     std::fs::create_dir_all(&vdir).map_err(|e| e.to_string())?;
 
-    // 1. 版本 JSON
-    let json_path = version_json_path(id);
+    // 1. 版本 JSON（自定义命名时文件名跟目录一致，内容保留原 id）
+    let json_path = vdir.join(format!("{target}.json"));
     let vjson: VersionJson = if json_path.exists() {
-        read_local_version(id).unwrap_or_default()
+        read_local_version(target).unwrap_or_default()
     } else {
         prog.set_label("获取版本信息");
         let manifest = fetch_manifest(&mirror, false).await?;
@@ -200,11 +211,11 @@ pub async fn install(app: Option<&AppHandle>, settings: &crate::settings::Settin
     // 继承版本先装父版本
     if let Some(parent) = vjson.inherits_from.clone() {
         if !parent.is_empty() {
-            Box::pin(install(app, settings, &parent, prog)).await?;
+            Box::pin(install(app, settings, &parent, &parent, prog)).await?;
         }
     }
 
-    let merged = load_merged(id).unwrap_or_else(|_| vjson.clone());
+    let merged = load_merged(target).unwrap_or_else(|_| vjson.clone());
     let features: HashMap<String, bool> = HashMap::new();
 
     let mut tasks: Vec<DlTask> = Vec::new();
@@ -219,7 +230,7 @@ pub async fn install(app: Option<&AppHandle>, settings: &crate::settings::Settin
                     tasks.push(DlTask::new(
                         &mirror,
                         &client.url,
-                        vdir.join(format!("{id}.jar")),
+                        vdir.join(format!("{target}.jar")),
                         client.sha1.clone(),
                         client.size.unwrap_or(0),
                     ));
@@ -252,10 +263,10 @@ pub async fn install(app: Option<&AppHandle>, settings: &crate::settings::Settin
         // 旧版 natives
         if lib.native_classifier().is_some() {
             if let Some(nat) = lib.native_artifact() {
-                let target = paths::cache_dir().join("natives").join(format!("{}.jar", lib.name.replace(':', "_")));
+                let jar_target = paths::cache_dir().join("natives").join(format!("{}.jar", lib.name.replace(':', "_")));
                 let excludes = lib.extract.clone().map(|e| e.exclude).unwrap_or_else(|| vec!["META-INF/".into()]);
-                native_jobs.push((target.clone(), natives_dir(id), excludes));
-                tasks.push(DlTask::new(&mirror, &nat.url, target, nat.sha1.clone(), nat.size.unwrap_or(0)));
+                native_jobs.push((jar_target.clone(), natives_dir(target), excludes));
+                tasks.push(DlTask::new(&mirror, &nat.url, jar_target, nat.sha1.clone(), nat.size.unwrap_or(0)));
             }
         }
     }
@@ -307,7 +318,7 @@ pub async fn install(app: Option<&AppHandle>, settings: &crate::settings::Settin
     // 7. 解压 natives
     if !native_jobs.is_empty() {
         prog.set_label("解压本地库");
-        let dir = natives_dir(id);
+        let dir = natives_dir(target);
         std::fs::create_dir_all(&dir).ok();
         for (jar, dest, excludes) in native_jobs {
             if jar.exists() {
@@ -362,9 +373,74 @@ pub fn delete_version(id: &str) -> Result<(), String> {
     std::fs::remove_dir_all(&dir).map_err(|e| format!("删除失败：{e}"))
 }
 
+/// 版本分类：正式版 / 预览版（快照）/ 愚人节版 / 远古版本
+pub fn category(kind: &str, release_time: &str) -> &'static str {
+    if kind == "release" {
+        "release"
+    } else if release_time.starts_with("04/01/") {
+        // Mojang 清单里的愚人节版本都是 4 月 1 日发布、类型为 snapshot
+        "april_fools"
+    } else if kind == "snapshot" {
+        "snapshot"
+    } else {
+        "old"
+    }
+}
+
+pub fn validate_name(name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("版本名不能为空".into());
+    }
+    if name.chars().count() > 64 {
+        return Err("版本名最长 64 个字符".into());
+    }
+    if name.chars().any(|c| "\\/:*?\"<>|".contains(c) || (c as u32) < 0x20) {
+        return Err("版本名不能包含 \\ / : * ? \" < > | 等字符".into());
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Err("版本名不能以点或空格结尾".into());
+    }
+    if name.starts_with('.') {
+        return Err("版本名不能以点开头".into());
+    }
+    Ok(())
+}
+
+/// 重命名已安装版本（改目录名与同名 json / jar）
+pub fn rename_version(old: &str, new: &str) -> Result<(), String> {
+    let new = new.trim();
+    if old == new {
+        return Ok(());
+    }
+    validate_name(new)?;
+    let src = paths::versions_dir().join(old);
+    if !src.join(format!("{old}.json")).exists() {
+        return Err(format!("找不到版本 {old}"));
+    }
+    let dst = paths::versions_dir().join(new);
+    if dst.exists() {
+        return Err(format!("已经有一个叫 {new} 的版本了"));
+    }
+    if let Some(parent) = dst.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::rename(&src, &dst).map_err(|e| format!("重命名目录失败：{e}"))?;
+    for ext in ["json", "jar"] {
+        let from = dst.join(format!("{old}.{ext}"));
+        if from.exists() {
+            std::fs::rename(&from, dst.join(format!("{new}.{ext}")))
+                .map_err(|e| format!("重命名 {ext} 失败：{e}"))?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Serialize, Clone)]
 pub struct VersionDetail {
     pub id: String,
+    /// 版本 JSON 里的原始版本号
+    pub base_id: String,
     pub kind: String,
     pub main_class: String,
     pub java_major: u32,
@@ -382,6 +458,7 @@ pub fn detail(id: &str) -> Result<VersionDetail, String> {
     let merged = load_merged(id).unwrap_or_else(|_| raw.clone());
     Ok(VersionDetail {
         id: id.to_string(),
+        base_id: if raw.id.trim().is_empty() { id.to_string() } else { raw.id.clone() },
         kind: raw.kind.clone(),
         main_class: merged.main_class.clone(),
         java_major: merged.required_java(),
@@ -394,5 +471,7 @@ pub fn detail(id: &str) -> Result<VersionDetail, String> {
         release_time: raw.release_time.clone(),
     })
 }
+
+
 
 

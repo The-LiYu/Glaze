@@ -368,4 +368,15 @@ select.input { appearance: none; padding-right: 26px; background-image: linear-g
 ::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.22); background-clip: content-box; }
 
 .empty { padding: 26px 10px; text-align: center; color: var(--muted-2); font-size: 12px; line-height: 1.9; }
+/* 安装 / 重命名弹窗与内存设置 */
+.modal .hint {
+  font-size: 11.5px;
+  color: var(--muted-2);
+  margin-top: 10px;
+  line-height: 1.7;
+  min-height: 18px;
+  word-break: break-all;
+}
+.input:disabled { opacity: .45; }
+.switch + .input { margin-left: 2px; }
 

@@ -17,7 +17,10 @@ const state = {
   installing: null,
   logLines: [],
   msOpen: false,
-  paths: { root: "", game: "" },
+  paths: { root: "", game: "", cache: "" },
+  ram: { total: 0, auto: 0 },
+  pendingInstall: null,
+  pendingRename: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -52,7 +55,11 @@ function toast(msg, kind = "") {
 }
 
 function typeLabel(kind) {
-  return kind === "release" ? "正式版" : kind === "snapshot" ? "快照" : kind || "版本";
+  if (kind === "release") return "正式版";
+  if (kind === "snapshot") return "预览版";
+  if (kind === "april_fools") return "愚人节版";
+  if (kind === "old") return "远古版本";
+  return kind || "版本";
 }
 
 /* ---------------- 导航 ---------------- */
@@ -114,7 +121,7 @@ function renderHomeVersions() {
     row.innerHTML = `
       <div class="vrow-main">
         <span class="vrow-name">${escapeHtml(v.id)}</span>
-        <span class="vrow-sub">${escapeHtml(v.loader)} · Java ${v.java_major}</span>
+        <span class="vrow-sub">${escapeHtml(v.loader)}${v.base_id && v.base_id !== v.id ? " · " + escapeHtml(v.base_id) : ""} · Java ${v.java_major}</span>
       </div>
       <span class="tag ${v.kind === "release" ? "release" : v.kind === "snapshot" ? "snapshot" : "old"}">${typeLabel(v.kind)}</span>`;
     row.addEventListener("click", () => selectVersion(v.id));
@@ -173,8 +180,7 @@ async function ensureRemote(force) {
 function renderDownloadList() {
   const q = state.dlSearch.trim().toLowerCase();
   let items = state.remote;
-  if (state.filter === "release") items = items.filter((v) => v.kind === "release");
-  if (state.filter === "installed") items = items.filter((v) => v.installed);
+  if (state.filter !== "all") items = items.filter((v) => (v.category || v.kind) === state.filter);
   if (q) items = items.filter((v) => v.id.toLowerCase().includes(q));
   $("dl-count").textContent = items.length ? `${items.length} 个` : "";
   const mirrorName = { official: "官方", bmclapi: "BMCLAPI 镜像", custom: "自定义镜像" }[state.settings?.mirror] || "官方";
@@ -185,27 +191,21 @@ function renderDownloadList() {
     return;
   }
   const frag = document.createDocumentFragment();
-  items.slice(0, 400).forEach((v) => {
+  items.slice(0, 2000).forEach((v) => {
     const row = document.createElement("div");
     row.className = "dl-row";
     const busy = state.installing === v.id;
+    const local = v.local_count > 0 ? `本地 ${v.local_count} 个` : "";
     row.innerHTML = `
-      <div class="dl-name">${escapeHtml(v.id)}<small>${v.installed ? "已在本地" : ""}</small></div>
-      <div class="dl-type">${typeLabel(v.kind)}</div>
+      <div class="dl-name">${escapeHtml(v.id)}<small>${local}</small></div>
+      <div class="dl-type">${typeLabel(v.category || v.kind)}</div>
       <div class="dl-time">${fmtDate(v.release_time)}</div>
       <div class="dl-action"></div>`;
     const btn = document.createElement("button");
     btn.className = "ghost-btn";
-    if (busy) {
-      btn.textContent = "安装中…";
-      btn.disabled = true;
-    } else if (v.installed) {
-      btn.textContent = "重新补全";
-      btn.addEventListener("click", () => startInstall(v.id));
-    } else {
-      btn.textContent = "安装";
-      btn.addEventListener("click", () => startInstall(v.id));
-    }
+    btn.textContent = busy ? "安装中…" : v.installed ? "再装一份" : "安装";
+    btn.disabled = busy;
+    if (!busy) btn.addEventListener("click", () => openInstallDialog(v));
     row.querySelector(".dl-action").appendChild(btn);
     frag.appendChild(row);
   });
@@ -214,17 +214,47 @@ function renderDownloadList() {
   list.appendChild(frag);
 }
 
-async function startInstall(id) {
+/* ---------------- 安装 / 版本名 ---------------- */
+function nameTaken(name) {
+  return state.versions.some((v) => v.id === name);
+}
+
+function suggestName(base) {
+  if (!nameTaken(base)) return base;
+  for (let i = 2; i < 200; i++) {
+    const n = `${base} (${i})`;
+    if (!nameTaken(n)) return n;
+  }
+  return `${base} (${Math.floor(Math.random() * 900) + 100})`;
+}
+
+function openInstallDialog(v) {
+  state.pendingInstall = v;
+  $("install-title").textContent = `安装 ${v.id}`;
+  $("install-name").value = suggestName(v.id);
+  $("install-hint").innerHTML = v.local_count > 0
+    ? `本地已有 ${v.local_count} 个 ${escapeHtml(v.id)}。换个名字可以再装一份；用相同的名字则是补全那一份。`
+    : `会安装到 .minecraft/versions/&lt;版本名&gt;，名字可以随意改。`;
+  $("modal-install").classList.add("show");
+  setTimeout(() => {
+    const el = $("install-name");
+    el.focus();
+    el.select();
+  }, 60);
+}
+
+async function startInstall(id, name) {
   if (state.installing) {
     toast("已有安装任务在进行", "error");
     return;
   }
+  const target = (name || "").trim() || id;
   state.installing = id;
   renderDownloadList();
-  showTaskbar("准备安装 " + id);
+  showTaskbar(`准备安装 ${target}`);
   try {
-    await invoke("install_version", { id });
-    toast(`${id} 安装完成`, "ok");
+    await invoke("install_version", { id, name: target });
+    toast(`${target} 安装完成`, "ok");
   } catch (e) {
     if (String(e).includes("已取消")) toast("安装已取消");
     else toast("安装失败：" + e, "error");
@@ -233,6 +263,64 @@ async function startInstall(id) {
     hideTaskbar();
     await refreshVersions();
     renderDownloadList();
+  }
+}
+
+/* 版本设置页的「重补全」：缺什么补什么 */
+async function repairVersion(name) {
+  if (state.installing) {
+    toast("已有任务在进行", "error");
+    return;
+  }
+  state.installing = name;
+  showTaskbar(`正在补全 ${name}`);
+  try {
+    await invoke("repair_version", { name });
+    toast(`${name} 已补全`, "ok");
+  } catch (e) {
+    if (String(e).includes("已取消")) toast("已取消");
+    else toast("补全失败：" + e, "error");
+  } finally {
+    state.installing = null;
+    hideTaskbar();
+    await refreshVersions();
+    renderDownloadList();
+  }
+}
+
+function openRenameDialog(name) {
+  state.pendingRename = name;
+  $("rename-name").value = name;
+  $("rename-hint").textContent = '不能包含 \\ / : * ? " < > | 等字符，也不能和已有版本重名。';
+  $("modal-rename").classList.add("show");
+  setTimeout(() => {
+    const el = $("rename-name");
+    el.focus();
+    el.select();
+  }, 60);
+}
+
+async function doRename() {
+  const oldName = state.pendingRename;
+  const next = $("rename-name").value.trim();
+  if (!oldName) return;
+  if (!next) {
+    $("rename-hint").textContent = "版本名不能为空";
+    return;
+  }
+  if (next === oldName) {
+    $("modal-rename").classList.remove("show");
+    return;
+  }
+  try {
+    await invoke("rename_version", { name: oldName, newName: next });
+    $("modal-rename").classList.remove("show");
+    toast(`${oldName} 已重命名为 ${next}`, "ok");
+    if (state.selected === oldName) state.selected = next;
+    await refreshVersions();
+    renderInstanceDetail();
+  } catch (e) {
+    $("rename-hint").textContent = String(e);
   }
 }
 
@@ -253,7 +341,7 @@ function renderInstanceList() {
     row.innerHTML = `
       <div class="vrow-main">
         <span class="vrow-name">${escapeHtml(v.id)}</span>
-        <span class="vrow-sub">${escapeHtml(v.loader)} · Java ${v.java_major}</span>
+        <span class="vrow-sub">${escapeHtml(v.loader)}${v.base_id && v.base_id !== v.id ? " · " + escapeHtml(v.base_id) : ""} · Java ${v.java_major}</span>
       </div>`;
     row.addEventListener("click", () => {
       state.selected = v.id;
@@ -282,17 +370,27 @@ async function renderInstanceDetail() {
     return;
   }
   const iso = state.settings?.version_isolation;
+  const baseTag = d.base_id && d.base_id !== d.id ? ` · 原版 ${escapeHtml(d.base_id)}` : "";
   box.innerHTML = `
     <div class="detail-title">${escapeHtml(d.id)}</div>
-    <div class="detail-sub">${escapeHtml(d.loader)} · ${typeLabel(d.kind)} · 安装于 ${escapeHtml(d.path)}</div>
+    <div class="detail-sub">${escapeHtml(d.loader)} · ${typeLabel(d.kind)}${baseTag} · 安装于 ${escapeHtml(d.path)}</div>
     <dl class="kv">
       <dt>主类</dt><dd>${escapeHtml(d.main_class || "—")}</dd>
       <dt>需要的 Java</dt><dd>Java ${d.java_major}${d.java_component ? "（" + escapeHtml(d.java_component) + "）" : ""}</dd>
       <dt>依赖库</dt><dd>${d.libraries} 个</dd>
-      <dt>客户端 jar</dt><dd>${d.has_jar ? "已存在" : '<span style="color:#ffb86b">缺失（可在下载页重新补全）</span>'}</dd>
+      <dt>客户端 jar</dt><dd>${d.has_jar ? "已存在" : '<span style="color:#ffb86b">缺失，点下方「重补全」修复</span>'}</dd>
       <dt>继承自</dt><dd>${escapeHtml(d.inherits_from || "—")}</dd>
       <dt>发布时间</dt><dd>${fmtDate(d.release_time)}</dd>
     </dl>
+    <div class="section-title">维护</div>
+    <div class="row-line">
+      <div><div class="label">重补全 / 修复</div><div class="desc">按 SHA1 逐个校验库、资源与客户端 jar，已完整的文件自动跳过</div></div>
+      <button class="ghost-btn" id="btn-repair-version">重补全</button>
+    </div>
+    <div class="row-line">
+      <div><div class="label">重命名</div><div class="desc">只改本地目录名，方便同一个版本装多份、各自带不同的 mods</div></div>
+      <button class="ghost-btn" id="btn-rename-version">重命名</button>
+    </div>
     <div class="section-title">实例</div>
     <div class="row-line">
       <div><div class="label">版本隔离</div><div class="desc">当前全局设置：${iso ? "已开启" : "已关闭"}，改动在「设置 → 启动」里</div></div>
@@ -313,6 +411,10 @@ async function renderInstanceDetail() {
   );
   const launchBtn = box.querySelector("#btn-launch-here");
   if (launchBtn) launchBtn.addEventListener("click", () => { switchPage("home"); launch(); });
+  const repairBtn = box.querySelector("#btn-repair-version");
+  if (repairBtn) repairBtn.addEventListener("click", () => repairVersion(d.id));
+  const renameBtn = box.querySelector("#btn-rename-version");
+  if (renameBtn) renameBtn.addEventListener("click", () => openRenameDialog(d.id));
   const delBtn = box.querySelector("#btn-delete-version");
   if (delBtn)
     delBtn.addEventListener("click", async () => {
@@ -340,7 +442,17 @@ function syncSetupForm() {
   $("set-custom-mirror").value = s.custom_mirror || "";
   $("field-custom-mirror").classList.toggle("hidden", s.mirror !== "custom");
   $("set-threads").value = s.download_threads;
-  $("set-memory").value = s.memory_mb;
+  const autoMem = s.auto_memory !== false;
+  $("set-memory").value = autoMem ? state.ram.auto || s.memory_mb : s.memory_mb;
+  $("set-auto-memory").classList.toggle("on", autoMem);
+  $("set-memory").disabled = autoMem;
+  const ramGb = state.ram.total ? (state.ram.total / 1024).toFixed(0) + " GB" : "未知";
+  $("mem-desc").textContent = s.auto_memory !== false
+    ? `自动：物理内存 ${ramGb}，当前分配 ${state.ram.auto || 4096} MB（约为内存的一半，留够系统），关掉左侧开关可手动指定`
+    : `手动指定；物理内存 ${ramGb}`;
+  $("set-optimize").classList.toggle("on", s.optimize_jvm !== false);
+  $("set-cache-dir").value = s.cache_dir || "";
+  $("path-cache").textContent = state.paths.cache || "";
   $("set-width").value = s.width;
   $("set-height").value = s.height;
   $("set-jvm").value = s.jvm_args || "";
@@ -556,11 +668,22 @@ async function refreshVersions() {
   if (state.page === "instance") renderInstanceDetail();
 }
 
+async function refreshPaths() {
+  const b = await invoke("bootstrap");
+  state.settings = b.settings;
+  state.paths = { root: b.root, game: b.game_dir, cache: b.cache_dir };
+  state.ram = { total: b.total_ram_mb, auto: b.auto_memory_mb };
+  $("path-root").textContent = b.root;
+  $("path-game").textContent = b.game_dir;
+  $("path-cache").textContent = b.cache_dir;
+}
+
 async function boot() {
   try {
     const b = await invoke("bootstrap");
     state.settings = b.settings;
-    state.paths = { root: b.root, game: b.game_dir };
+    state.paths = { root: b.root, game: b.game_dir, cache: b.cache_dir };
+    state.ram = { total: b.total_ram_mb, auto: b.auto_memory_mb };
     state.versions = b.versions;
     state.java = b.java;
     state.selected =
@@ -606,6 +729,25 @@ $("btn-ms-copy").addEventListener("click", async (e) => {
   }
 });
 
+/* 安装 / 重命名弹窗 */
+$("btn-install-cancel").addEventListener("click", () => $("modal-install").classList.remove("show"));
+$("btn-install-ok").addEventListener("click", () => {
+  const v = state.pendingInstall;
+  if (!v) return;
+  const name = $("install-name").value.trim();
+  if (!name) {
+    $("install-hint").textContent = "版本名不能为空";
+    return;
+  }
+  $("modal-install").classList.remove("show");
+  state.pendingInstall = null;
+  startInstall(v.id, name);
+});
+$("install-name").addEventListener("keydown", (e) => { if (e.key === "Enter") $("btn-install-ok").click(); });
+$("btn-rename-cancel").addEventListener("click", () => $("modal-rename").classList.remove("show"));
+$("btn-rename-ok").addEventListener("click", doRename);
+$("rename-name").addEventListener("keydown", (e) => { if (e.key === "Enter") doRename(); });
+
 $("btn-to-instance").addEventListener("click", () => switchPage("instance"));
 $("btn-go-download").addEventListener("click", () => switchPage("download"));
 $("btn-scan").addEventListener("click", refreshVersions);
@@ -637,6 +779,7 @@ document.querySelectorAll(".quick-btn").forEach((b) =>
 );
 document.querySelectorAll('[data-open="root"]').forEach((b) => b.addEventListener("click", () => invoke("open_path", { kind: "root", version: null })));
 document.querySelectorAll('[data-open="game"]').forEach((b) => b.addEventListener("click", () => invoke("open_path", { kind: "game", version: null })));
+document.querySelectorAll('[data-open="cache"]').forEach((b) => b.addEventListener("click", () => invoke("open_path", { kind: "cache", version: null })));
 
 $("task-cancel").addEventListener("click", async () => {
   try {
@@ -655,7 +798,31 @@ $("set-mirror").addEventListener("change", async (e) => {
 });
 $("set-custom-mirror").addEventListener("change", (e) => patchSettings({ custom_mirror: e.target.value.trim() }));
 $("set-threads").addEventListener("change", (e) => patchSettings({ download_threads: Math.max(1, Math.min(128, parseInt(e.target.value) || 32)) }));
-$("set-memory").addEventListener("change", (e) => patchSettings({ memory_mb: Math.max(512, parseInt(e.target.value) || 4096) }));
+$("set-memory").addEventListener("change", async (e) => {
+  state.settings = await patchSettings({ memory_mb: Math.max(512, parseInt(e.target.value) || 4096) });
+  syncSetupForm();
+});
+$("set-auto-memory").addEventListener("click", async () => {
+  state.settings = await patchSettings({ auto_memory: !(state.settings.auto_memory !== false) });
+  syncSetupForm();
+});
+$("set-optimize").addEventListener("click", async () => {
+  state.settings = await patchSettings({ optimize_jvm: !(state.settings.optimize_jvm !== false) });
+  syncSetupForm();
+});
+$("set-cache-dir").addEventListener("change", async (e) => {
+  state.settings = await patchSettings({ cache_dir: e.target.value.trim() });
+  await refreshPaths();
+  syncSetupForm();
+});
+$("btn-pick-cache").addEventListener("click", async () => {
+  const picked = await invoke("pick_folder", { initial: state.settings?.cache_dir || "" });
+  if (!picked) return;
+  state.settings = await patchSettings({ cache_dir: picked });
+  await refreshPaths();
+  syncSetupForm();
+  toast("缓存目录已切换", "ok");
+});
 $("set-width").addEventListener("change", (e) => patchSettings({ width: Math.max(0, parseInt(e.target.value) || 0) }));
 $("set-height").addEventListener("change", (e) => patchSettings({ height: Math.max(0, parseInt(e.target.value) || 0) }));
 $("set-jvm").addEventListener("input", (e) => debounceSave({ jvm_args: e.target.value }));
@@ -722,7 +889,8 @@ listen("ms-login", (e) => {
     (async () => {
       const b = await invoke("bootstrap");
       state.settings = b.settings;
-      state.paths = { root: b.root, game: b.game_dir };
+      state.paths = { root: b.root, game: b.game_dir, cache: b.cache_dir };
+      state.ram = { total: b.total_ram_mb, auto: b.auto_memory_mb };
       renderAccount();
       renderSelection();
       renderAccountList();
@@ -735,6 +903,11 @@ listen("ms-login", (e) => {
 
 /* 拖拽区 + 启动 */
 boot();
+
+
+
+
+
 
 
 

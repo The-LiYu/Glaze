@@ -23,7 +23,10 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 return Some(2);
             }
         };
+        let target = args.get(pos + 2).cloned().unwrap_or_else(|| id.clone());
         let settings = settings::Settings::load();
+        paths::set_cache_dir(&settings.cache_dir);
+        let _ = paths::ensure_dirs();
         let prog = net::Progress::new("安装");
         let watching = prog.clone();
         let stop = Arc::new(AtomicBool::new(false));
@@ -51,12 +54,12 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
         });
         let rt = tokio::runtime::Runtime::new().expect("创建 tokio 运行时失败");
-        let result = rt.block_on(mc::install::install(None, &settings, &id, &prog));
+        let result = rt.block_on(mc::install::install(None, &settings, &id, &target, &prog));
         stop.store(true, Ordering::Relaxed);
         std::thread::sleep(Duration::from_millis(900));
         return Some(match result {
             Ok(()) => {
-                println!("安装完成：{id}");
+                println!("安装完成：{target}");
                 0
             }
             Err(e) => {
@@ -75,6 +78,8 @@ fn run_cli(args: &[String]) -> Option<i32> {
         };
         let name = args.get(pos + 2).cloned().unwrap_or_else(|| "TestPlayer".to_string());
         let settings = settings::Settings::load();
+        paths::set_cache_dir(&settings.cache_dir);
+        let _ = paths::ensure_dirs();
         let account = settings::Account::offline(&name);
         let rt = tokio::runtime::Runtime::new().expect("创建 tokio 运行时失败");
         return Some(match rt.block_on(mc::launch::launch(None, &settings, &account, &id)) {
@@ -94,12 +99,13 @@ fn run_cli(args: &[String]) -> Option<i32> {
 
 fn main() {
     paths::init();
-    let _ = paths::ensure_dirs();
     let args: Vec<String> = std::env::args().collect();
     if let Some(code) = run_cli(&args) {
         std::process::exit(code);
     }
     let loaded = settings::Settings::load();
+    paths::set_cache_dir(&loaded.cache_dir);
+    let _ = paths::ensure_dirs();
 
     tauri::Builder::default()
         .manage(cmds::AppState {
@@ -113,6 +119,9 @@ fn main() {
             cmds::fetch_versions,
             cmds::refresh_manifest,
             cmds::install_version,
+            cmds::repair_version,
+            cmds::rename_version,
+            cmds::pick_folder,
             cmds::cancel_install,
             cmds::delete_version,
             cmds::version_detail,
@@ -135,4 +144,5 @@ fn main() {
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
+
 

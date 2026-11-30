@@ -44,6 +44,12 @@ pub struct Settings {
     pub custom_mirror: String,
     pub download_threads: u32,
     pub memory_mb: u32,
+    /// 自动按物理内存分配 Xmx（开启时忽略 memory_mb）
+    pub auto_memory: bool,
+    /// 自动附加 JVM 优化参数
+    pub optimize_jvm: bool,
+    /// 自定义缓存目录；空 = 根目录下 cache
+    pub cache_dir: String,
     pub jvm_args: String,
     pub java_path: String,
     pub version_isolation: bool,
@@ -69,6 +75,9 @@ impl Default for Settings {
             custom_mirror: String::new(),
             download_threads: 32,
             memory_mb: 4096,
+            auto_memory: true,
+            optimize_jvm: true,
+            cache_dir: String::new(),
             jvm_args: String::new(),
             java_path: String::new(),
             version_isolation: true,

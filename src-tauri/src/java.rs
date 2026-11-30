@@ -288,4 +288,50 @@ pub async fn ensure(
     }
 }
 
+/// 物理内存总量（MB）；取不到返回 0
+#[cfg(windows)]
+pub fn total_ram_mb() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    unsafe {
+        let mut st: MEMORYSTATUSEX = std::mem::zeroed();
+        st.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut st) != 0 {
+            return st.ullTotalPhys / 1024 / 1024;
+        }
+    }
+    0
+}
+
+#[cfg(not(windows))]
+pub fn total_ram_mb() -> u64 {
+    0
+}
+
+/// 按物理内存推荐 Xmx（MB）：留够系统与其他程序，最多给到 12G
+pub fn auto_memory_mb() -> u32 {
+    let total = total_ram_mb();
+    let rec: u64 = match total {
+        0 => 4096,
+        t if t < 4000 => 1536,
+        t if t < 8000 => 3072,
+        t if t < 12000 => 4096,
+        t if t < 16000 => 6144,
+        t if t < 24000 => 8192,
+        t if t < 33000 => 10240,
+        _ => 12288,
+    };
+    // 不超过物理内存的 60%，且至少 1G
+    let cap = if total == 0 { rec } else { (total * 3 / 5).max(1024) };
+    rec.min(cap).min(u32::MAX as u64) as u32
+}
+
+/// 实际使用的 Xmx：自动模式取推荐值，手动模式用设置值
+pub fn resolve_memory(settings: &crate::settings::Settings) -> u32 {
+    if settings.auto_memory {
+        auto_memory_mb()
+    } else {
+        settings.memory_mb.max(512)
+    }
+}
+
 

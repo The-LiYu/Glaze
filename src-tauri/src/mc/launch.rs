@@ -162,15 +162,12 @@ pub async fn launch(app: Option<AppHandle>, settings: &Settings, account: &Accou
     map.insert("resolution_width", settings.width.to_string());
     map.insert("resolution_height", settings.height.to_string());
 
-    // JVM 参数
-    let mem = settings.memory_mb.max(512);
-    let xms = (mem / 2).max(512);
+    // 内存：自动模式按物理内存分档，手动模式用设置值
+    let mem = crate::java::resolve_memory(settings);
+    let xms = (mem / 2).clamp(512, mem);
     let mut jvm: Vec<String> = vec![
         format!("-Xmx{mem}M"),
         format!("-Xms{xms}M"),
-        "-XX:+UseG1GC".into(),
-        "-XX:MaxGCPauseMillis=50".into(),
-        "-XX:G1HeapRegionSize=32M".into(),
         "-Dfile.encoding=UTF-8".into(),
         "-Dstdout.encoding=UTF-8".into(),
         "-Dstderr.encoding=UTF-8".into(),
@@ -184,6 +181,28 @@ pub async fn launch(app: Option<AppHandle>, settings: &Settings, account: &Accou
         format!("-Dorg.lwjgl.system.SharedLibraryExtractPath={}", natives.to_string_lossy()),
         format!("-Dio.netty.native.workdir={}", natives.to_string_lossy()),
     ];
+
+    // 自动优化：G1 + 合理停顿目标 + 去重；参数按堆大小与 Java 版本适配，避免被新版 JVM 拒绝
+    if settings.optimize_jvm {
+        jvm.push("-XX:+UseG1GC".into());
+        jvm.push("-XX:+ParallelRefProcEnabled".into());
+        jvm.push("-XX:MaxGCPauseMillis=200".into());
+        jvm.push("-XX:-OmitStackTraceInFastThrow".into());
+        jvm.push("-XX:+DisableExplicitGC".into());
+        let region = if mem >= 8192 {
+            32
+        } else if mem >= 4096 {
+            16
+        } else if mem >= 2048 {
+            8
+        } else {
+            4
+        };
+        jvm.push(format!("-XX:G1HeapRegionSize={region}M"));
+        if required >= 8 {
+            jvm.push("-XX:+UseStringDeduplication".into());
+        }
+    }
 
     // 日志配置
     if let Some(logging) = &merged.logging {
