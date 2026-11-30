@@ -210,8 +210,10 @@ pub async fn pick_folder(initial: Option<String>) -> Option<String> {
 }
 
 #[tauri::command]
-pub fn stop_game() -> Result<(), String> {
-    launch::stop_game()
+pub async fn stop_game() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(launch::stop_game)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -464,6 +466,7 @@ pub fn read_log(lines: usize) -> String {
     }
     out
 }
+
 
 
 

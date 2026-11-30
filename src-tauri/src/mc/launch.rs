@@ -34,22 +34,93 @@ pub fn game_info() -> Option<GameRunInfo> {
     GAME.lock().ok().and_then(|g| g.clone())
 }
 
-/// 结束游戏进程（含子进程树）
+/// 结束游戏进程（含子进程树）。
+/// 直接在进程内调用 Win32，不创建子进程，所以不会弹控制台、也不会阻塞界面线程。
 pub fn stop_game() -> Result<(), String> {
     let Some(info) = game_info() else {
         return Err("当前没有由启动器启动的游戏".to_string());
     };
-    let pid = info.pid.to_string();
-    let out = Command::new("taskkill")
-        .args(["/PID", pid.as_str(), "/T", "/F"])
-        .output()
-        .map_err(|e| format!("结束进程失败：{e}"))?;
-    if !out.status.success() {
-        let raw = if out.stderr.is_empty() { out.stdout } else { out.stderr };
-        let msg = String::from_utf8_lossy(&raw).trim().to_string();
-        return Err(format!("结束进程失败：{msg}"));
+    stop_pid_tree(info.pid)
+}
+
+#[cfg(windows)]
+fn stop_pid_tree(root: u32) -> Result<(), String> {
+    let mut targets = descendant_pids(root);
+    targets.reverse();
+    targets.push(root);
+    let mut last_err: Option<String> = None;
+    let mut killed = 0;
+    for pid in targets {
+        match terminate_pid(pid) {
+            Ok(()) => killed += 1,
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if killed == 0 {
+        return Err(last_err.unwrap_or_else(|| "进程已经退出".to_string()));
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn terminate_pid(pid: u32) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if h.is_null() {
+            return Err(format!("无法结束进程 {pid}（可能已退出或权限不足）"));
+        }
+        let ok = TerminateProcess(h, 1);
+        CloseHandle(h);
+        if ok == 0 {
+            return Err(format!("结束进程 {pid} 失败"));
+        }
+    }
+    Ok(())
+}
+
+/// 取某个进程的所有子孙进程（Minecraft 一般没有子进程，这里只是保证等价于 taskkill /T）
+#[cfg(windows)]
+fn descendant_pids(root: u32) -> Vec<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return Vec::new();
+        }
+        let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut pe) != 0 {
+            loop {
+                pairs.push((pe.th32ProcessID, pe.th32ParentProcessID));
+                if Process32NextW(snap, &mut pe) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    let mut out: Vec<u32> = Vec::new();
+    let mut stack = vec![root];
+    while let Some(p) = stack.pop() {
+        for (pid, ppid) in &pairs {
+            if *ppid == p && *pid != p && !out.contains(pid) {
+                out.push(*pid);
+                stack.push(*pid);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn stop_pid_tree(_pid: u32) -> Result<(), String> {
+    Err("当前平台暂不支持结束游戏进程".to_string())
 }
 
 fn main_jar(version: &str) -> Option<PathBuf> {
@@ -407,3 +478,4 @@ mod tests {
         let _ = child.kill();
     }
 }
+
