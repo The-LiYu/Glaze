@@ -97,8 +97,6 @@ pub struct VersionLite {
     /// release | snapshot | april_fools | old
     pub category: String,
     pub release_time: String,
-    pub installed: bool,
-    pub local_count: usize,
     pub base_id: String,
 }
 
@@ -153,8 +151,18 @@ pub fn rename_game_root(state: State<'_, AppState>, id: String, name: String) ->
     Ok(s.game_roots.clone())
 }
 
+/// 安装任务进行中时，游戏根的全局路径不能动，否则产物会串到另一个目录
+fn reject_if_installing(state: &State<'_, AppState>) -> Result<(), String> {
+    let busy = state.install.lock().map(|g| g.is_some()).unwrap_or(false);
+    if busy {
+        return Err("正在安装，等这次安装结束再改游戏目录".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn remove_game_root(state: State<'_, AppState>, id: String) -> Result<Vec<settings::GameRoot>, String> {
+    reject_if_installing(&state)?;
     let mut s = state.settings.lock().map_err(|e| e.to_string())?;
     if s.game_roots.len() <= 1 {
         return Err("至少要保留一个游戏目录".into());
@@ -172,6 +180,7 @@ pub fn remove_game_root(state: State<'_, AppState>, id: String) -> Result<Vec<se
 
 #[tauri::command]
 pub fn switch_game_root(state: State<'_, AppState>, id: String) -> Result<Bootstrap, String> {
+    reject_if_installing(&state)?;
     {
         let mut s = state.settings.lock().map_err(|e| e.to_string())?;
         let path = s
@@ -214,26 +223,16 @@ pub async fn fetch_versions(state: State<'_, AppState>, include_snapshots: bool)
     let s = state.snapshot();
     let mirror = Mirror::from_settings(&s);
     let manifest = install::fetch_manifest(&mirror, false).await?;
-    // 同一个基础版本可能被装成多份（自定义命名），按 base_id 统计
-    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for v in install::scan_installed() {
-        *counts.entry(v.base_id).or_insert(0) += 1;
-    }
     let _ = include_snapshots;
     Ok(manifest
         .versions
         .into_iter()
-        .map(|v| {
-            let local_count = counts.get(&v.id).copied().unwrap_or(0);
-            VersionLite {
-                category: install::category(&v.id, &v.kind, &v.release_time).to_string(),
-                installed: local_count > 0,
-                local_count,
-                base_id: v.id.clone(),
-                id: v.id,
-                kind: v.kind,
-                release_time: v.release_time,
-            }
+        .map(|v| VersionLite {
+            category: install::category(&v.id, &v.kind, &v.release_time).to_string(),
+            base_id: v.id.clone(),
+            id: v.id,
+            kind: v.kind,
+            release_time: v.release_time,
         })
         .collect())
 }

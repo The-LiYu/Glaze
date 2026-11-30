@@ -255,15 +255,14 @@ function renderDownloadList() {
     const row = document.createElement("div");
     row.className = "dl-row";
     const busy = state.installing === v.id;
-    const local = v.local_count > 0 ? `本地 ${v.local_count} 个` : "";
     row.innerHTML = `
-      <div class="dl-name">${escapeHtml(v.id)}<small>${local}</small></div>
+      <div class="dl-name">${escapeHtml(v.id)}</div>
       <div class="dl-type">${typeLabel(v.category || v.kind)}</div>
       <div class="dl-time">${fmtDate(v.release_time)}</div>
       <div class="dl-action"></div>`;
     const btn = document.createElement("button");
     btn.className = "ghost-btn";
-    btn.textContent = busy ? "安装中…" : v.installed ? "再装一份" : "安装";
+    btn.textContent = busy ? "安装中…" : "安装";
     btn.disabled = busy;
     if (!busy) btn.addEventListener("click", () => openInstallDialog(v));
     row.querySelector(".dl-action").appendChild(btn);
@@ -300,9 +299,7 @@ function openInstallDialog(v) {
   $("install-title").textContent = `安装 ${v.id}`;
   $("install-name").value = suggestName(v.id);
   const rootName = currentRootName() || "默认目录";
-  $("install-hint").innerHTML = (v.local_count > 0
-    ? `当前目录「${escapeHtml(rootName)}」里已有 ${v.local_count} 个 ${escapeHtml(v.id)}。换个名字可以再装一份；用相同的名字则是补全那一份。`
-    : `会安装到「${escapeHtml(rootName)}」的 versions/&lt;版本名&gt;，名字可以随意改。`);
+  $("install-hint").innerHTML = `会安装到「${escapeHtml(rootName)}」的 versions/&lt;版本名&gt;，名字可以随意改。`;
   $("modal-install").classList.add("show");
   setTimeout(() => {
     const el = $("install-name");
@@ -615,7 +612,7 @@ async function renderInstanceDetail() {
       <div class="note-field">
         <div class="label">版本备注</div>
         <div class="desc">显示在主页与版本列表的版本名下方，和 PCL 的实例备注互通</div>
-        <input class="input wide" id="note-input" maxlength="80" placeholder="例如：和朋友联机用的纯净服" value="${escapeHtml((state.versions.find((x) => x.id === d.id) || {}).note || "")}" />
+        <input class="input wide" id="note-input" maxlength="80" value="${escapeHtml((state.versions.find((x) => x.id === d.id) || {}).note || "")}" />
       </div>
       <button class="ghost-btn" id="btn-save-note">保存</button>
     </div>
