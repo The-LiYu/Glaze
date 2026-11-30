@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tauri::AppHandle;
 
+use super::manifest;
 use super::model::*;
 use crate::net::{self, DlTask, Mirror, Progress};
 use crate::paths;
@@ -303,6 +304,8 @@ pub async fn install(
 
     let mut tasks: Vec<DlTask> = Vec::new();
     let mut native_jobs: Vec<(PathBuf, PathBuf, Vec<String>)> = Vec::new();
+    // 安装清单里的文件条目（libraries + 客户端 jar）
+    let mut manifest_files: Vec<manifest::ManifestFile> = Vec::new();
 
     // 2. 客户端 jar（继承版本复用父版本 jar，不重复下载）
     prog.set_label("准备游戏本体");
@@ -310,10 +313,16 @@ pub async fn install(
         if let Some(dl) = &merged.downloads {
             if let Some(client) = &dl.client {
                 if !client.url.is_empty() {
+                    let jar_abs = vdir.join(format!("{target}.jar"));
+                    manifest_files.push(manifest::ManifestFile {
+                        path: manifest::rel_path(&jar_abs),
+                        sha1: client.sha1.clone().unwrap_or_default(),
+                        size: client.size.unwrap_or(0),
+                    });
                     tasks.push(DlTask::new(
                         &mirror,
                         &client.url,
-                        vdir.join(format!("{target}.jar")),
+                        jar_abs,
                         client.sha1.clone(),
                         client.size.unwrap_or(0),
                     ));
@@ -335,10 +344,16 @@ pub async fn install(
                 continue;
             }
             seen.insert(rel.clone(), ());
+            let lib_abs = paths::libraries_dir().join(&rel);
+            manifest_files.push(manifest::ManifestFile {
+                path: manifest::rel_path(&lib_abs),
+                sha1: art.sha1.clone().unwrap_or_default(),
+                size: art.size.unwrap_or(0),
+            });
             tasks.push(DlTask::new(
                 &mirror,
                 &art.url,
-                paths::libraries_dir().join(&rel),
+                lib_abs,
                 art.sha1.clone(),
                 art.size.unwrap_or(0),
             ));
@@ -357,6 +372,7 @@ pub async fn install(
     // 4. 资源索引与资源文件
     prog.set_label("准备资源文件");
     let mut asset_index: Option<AssetIndexFile> = None;
+    let mut asset_count = 0usize;
     if let Some(index) = &merged.asset_index {
         let data = ensure_asset_index(&mirror, index).await?;
         let mut objs: Vec<(&String, &AssetObject)> = data.objects.iter().collect();
@@ -373,6 +389,7 @@ pub async fn install(
             let url = format!("https://resources.download.minecraft.net/{sub}/{}", obj.hash);
             tasks.push(DlTask::new(&mirror, &url, path, Some(obj.hash.clone()), obj.size));
         }
+        asset_count = data.objects.len();
         asset_index = Some(data);
     }
 
@@ -443,6 +460,26 @@ pub async fn install(
                 let _ = std::fs::copy(&src, &dst);
             }
         }
+    }
+
+    let prev = manifest::load(target);
+    let source = prev
+        .as_ref()
+        .map(|m| m.source.clone())
+        .unwrap_or_else(|| if vjson.inherits_from.is_some() { "loader".into() } else { "vanilla".into() });
+    let manifest = manifest::InstallManifest {
+        schema: 1,
+        source,
+        loader: prev.and_then(|m| m.loader),
+        base_id: if vjson.id.trim().is_empty() { id.to_string() } else { vjson.id.clone() },
+        mc_version: merged.client_version.trim().to_string(),
+        installed_at: manifest::now_iso(),
+        asset_index: merged.assets.clone(),
+        asset_count,
+        files: manifest_files,
+    };
+    if let Err(e) = manifest::write(target, &manifest) {
+        eprintln!("写安装清单失败：{e}");
     }
 
     Ok(())
@@ -557,11 +594,17 @@ pub struct VersionDetail {
     pub has_jar: bool,
     pub path: String,
     pub release_time: String,
+    /// 安装清单信息（旧实例没有清单）
+    pub source: String,
+    pub installed_at: String,
+    pub asset_count: usize,
+    pub manifest_files: usize,
 }
 
 pub fn detail(id: &str) -> Result<VersionDetail, String> {
     let raw = read_local_version(id)?;
     let merged = load_merged(id).unwrap_or_else(|_| raw.clone());
+    let man = manifest::load(id);
     Ok(VersionDetail {
         id: id.to_string(),
         base_id: if raw.id.trim().is_empty() { id.to_string() } else { raw.id.clone() },
@@ -575,6 +618,10 @@ pub fn detail(id: &str) -> Result<VersionDetail, String> {
         has_jar: version_json_path(id).with_file_name(format!("{id}.jar")).exists(),
         path: paths::versions_dir().join(id).to_string_lossy().to_string(),
         release_time: raw.release_time.clone(),
+        source: man.as_ref().map(|m| m.source.clone()).unwrap_or_default(),
+        installed_at: man.as_ref().map(|m| m.installed_at.clone()).unwrap_or_default(),
+        asset_count: man.as_ref().map(|m| m.asset_count).unwrap_or(0),
+        manifest_files: man.as_ref().map(|m| m.files.len()).unwrap_or(0),
     })
 }
 #[cfg(test)]
@@ -613,6 +660,10 @@ mod tests {
         assert!(!is_april_first(""));
     }
 }
+
+
+
+
 
 
 
