@@ -74,6 +74,7 @@ function switchPage(page) {
   document.querySelectorAll(".nav-item").forEach((n) => n.classList.toggle("active", n.dataset.page === page));
   document.querySelectorAll(".page").forEach((p) => p.classList.toggle("active", p.id === "page-" + page));
   if (page === "download") ensureRemote(true);
+  if (page === "resource") renderResourcePage();
   if (page === "instance") renderInstanceList();
   if (page === "setup") syncSetupForm();
 }
@@ -525,6 +526,97 @@ async function renderInstanceDetail() {
     });
 }
 
+/* ---------------- 资源下载（只做页面，接口待接入） ---------------- */
+const RES_CATS = {
+  mod: { label: "模组", loader: true, types: ["辅助", "科技", "魔法", "冒险", "装饰", "优化", "库", "世界生成", "服务端"] },
+  modpack: { label: "整合包", loader: true, types: ["科技", "魔法", "冒险", "空岛", "休闲", "硬核", "剧情"] },
+  datapack: { label: "数据包", loader: false, types: ["合成", "结构", "玩法", "工具", "挑战"] },
+  resourcepack: { label: "资源包", loader: false, types: ["写实", "卡通", "简约", "主题", "界面", "音效"] },
+  shader: { label: "光影包", loader: false, types: ["写实", "卡通", "性能", "风格化"] },
+};
+const RES_VERSIONS = ["全部版本", "1.21.4", "1.21.1", "1.20.6", "1.20.1", "1.19.2", "1.18.2", "1.16.5", "1.12.2"];
+const RES_LOADERS = ["全部加载器", "Forge", "NeoForge", "Fabric", "Quilt"];
+const RES_SOURCES = ["全部来源", "Modrinth", "CurseForge"];
+
+function closeAllDropdowns() {
+  document.querySelectorAll(".dd").forEach((d) => {
+    d.classList.remove("open");
+    const m = d.querySelector(".dd-menu");
+    if (m) m.hidden = true;
+  });
+}
+
+function buildResDropdown(hostId, options, current, onPick) {
+  const host = $(hostId);
+  host.classList.remove("open");
+  host.innerHTML = `
+    <button class="dd-btn"><span class="dd-text">${escapeHtml(current)}</span><span class="dd-caret">▾</span></button>
+    <div class="dd-menu" hidden>
+      ${options.map((o) => `<button class="dd-item${o === current ? " active" : ""}" data-v="${escapeHtml(o)}">${escapeHtml(o)}</button>`).join("")}
+    </div>`;
+  const btn = host.querySelector(".dd-btn");
+  const menu = host.querySelector(".dd-menu");
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const wasOpen = !menu.hidden;
+    closeAllDropdowns();
+    if (!wasOpen) {
+      menu.hidden = false;
+      host.classList.add("open");
+    }
+  });
+  host.querySelectorAll(".dd-item").forEach((it) =>
+    it.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeAllDropdowns();
+      onPick(it.dataset.v);
+    })
+  );
+}
+
+function renderResourcePage() {
+  if (!state.res) state.res = { cat: "mod", q: "", version: "全部版本", loader: "全部加载器", source: "全部来源", type: "全部类型" };
+  const r = state.res;
+  const cat = RES_CATS[r.cat] || RES_CATS.mod;
+  if (r.type !== "全部类型" && !cat.types.includes(r.type)) r.type = "全部类型";
+
+  document.querySelectorAll("#res-tabs .res-tab").forEach((t) => t.classList.toggle("active", t.dataset.cat === r.cat));
+  $("res-title").textContent = cat.label;
+  $("dd-loader").style.display = cat.loader ? "" : "none";
+
+  buildResDropdown("dd-version", RES_VERSIONS, r.version, (v) => { r.version = v; renderResourcePage(); });
+  if (cat.loader) buildResDropdown("dd-loader", RES_LOADERS, r.loader, (v) => { r.loader = v; renderResourcePage(); });
+  buildResDropdown("dd-source", RES_SOURCES, r.source, (v) => { r.source = v; renderResourcePage(); });
+  buildResDropdown("dd-type", ["全部类型", ...cat.types], r.type, (v) => { r.type = v; renderResourcePage(); });
+
+  const q = r.q.trim();
+  $("res-count").textContent = "";
+  $("res-body").innerHTML = `
+    <div class="res-ghosts">
+      ${Array.from({ length: 6 }).map(() => `
+        <div class="res-card">
+          <div class="res-ico"></div>
+          <div class="res-lines"><div class="res-l1"></div><div class="res-l2"></div><div class="res-l3"></div></div>
+        </div>`).join("")}
+    </div>
+    <div class="res-tip">
+      接口待接入：这里之后显示「${escapeHtml(cat.label)}」的搜索结果${q ? `，关键词「${escapeHtml(q)}」` : ""}
+      ${r.version !== "全部版本" ? ` · ${escapeHtml(r.version)}` : ""}${cat.loader && r.loader !== "全部加载器" ? ` · ${escapeHtml(r.loader)}` : ""}${r.source !== "全部来源" ? ` · ${escapeHtml(r.source)}` : ""}${r.type !== "全部类型" ? ` · ${escapeHtml(r.type)}` : ""}
+    </div>`;
+}
+
+document.querySelectorAll("#res-tabs .res-tab").forEach((t) =>
+  t.addEventListener("click", () => {
+    if (!state.res) state.res = { cat: "mod", q: "", version: "全部版本", loader: "全部加载器", source: "全部来源", type: "全部类型" };
+    state.res.cat = t.dataset.cat;
+    state.res.type = "全部类型";
+    renderResourcePage();
+  })
+);
+$("res-search").addEventListener("input", (e) => {
+  if (state.res) state.res.q = e.target.value;
+});
+document.addEventListener("click", () => closeAllDropdowns());
 /* ---------------- 设置页 ---------------- */
 function syncSetupForm() {
   const s = state.settings;
@@ -1209,6 +1301,7 @@ listen("ms-login", (e) => {
 
 /* 拖拽区 + 启动 */
 boot();
+
 
 
 
