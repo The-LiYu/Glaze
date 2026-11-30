@@ -156,6 +156,26 @@
         </div>
       </section>
 
+      <!-- ---------- 安装（原版 + 加载器） ---------- -->
+      <section class="page" id="page-install">
+        <div class="install-wrap">
+          <div class="install-head">
+            <button class="ghost-btn" id="btn-install-back" title="返回下载页">←</button>
+            <div class="install-mc">
+              <div class="install-mc-name" id="install-mc-name">1.20.1</div>
+              <div class="install-mc-sub">Minecraft 原版 · 装加载器会先装好它再套上去</div>
+            </div>
+            <input class="input install-name" id="install-instance-name" maxlength="64" placeholder="实例名" />
+          </div>
+          <div class="install-list" id="install-loaders"></div>
+          <div class="install-foot">
+            <span class="install-foot-tip" id="install-foot-tip"></span>
+            <button class="ghost-btn" id="btn-install-cancel">取消</button>
+            <button class="primary-btn" id="btn-install-start">开始安装</button>
+          </div>
+        </div>
+      </section>
+
       <!-- ---------- 资源下载 ---------- -->
       <section class="page" id="page-resource">
         <div class="page-col">
@@ -427,28 +447,6 @@
   </div>
 </div>
 
-<div class="overlay" id="modal-install">
-  <div class="modal">
-    <h2 id="install-title">安装版本</h2>
-    <p>可以给这个实例起个名字；同一个版本装多份时用不同名字即可共存。</p>
-    <input class="input" id="install-name" style="width:100%;margin-top:14px" maxlength="64" placeholder="版本名" />
-    <div class="field-label">加载器</div>
-    <div class="chips" id="install-kinds">
-      <button class="chip active" data-kind="none">无</button>
-      <button class="chip" data-kind="forge">Forge</button>
-      <button class="chip" data-kind="fabric">Fabric</button>
-      <button class="chip" data-kind="quilt">Quilt</button>
-    </div>
-    <select class="input" id="install-loader-ver" style="width:100%;margin-top:8px;display:none"></select>
-    <div class="hint" id="install-hint"></div>
-    <div class="actions">
-      <button class="ghost-btn" id="btn-install-cancel">取消</button>
-      <button class="primary-btn" id="btn-install-ok" style="height:32px">开始安装</button>
-    </div>
-  </div>
-</div>
-
-<!-- 重命名弹窗 -->
 <div class="overlay" id="modal-rename">
   <div class="modal">
     <h2>重命名版本</h2>

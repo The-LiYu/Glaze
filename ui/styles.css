@@ -594,3 +594,68 @@ select.input { appearance: none; padding-right: 26px; background-image: linear-g
 .unit { font-size: 11px; color: var(--muted-2); }
 .row-line .control .input { height: 30px; }
 
+
+/* ---------- 安装页（原版 + 加载器） ---------- */
+.install-wrap { display: flex; flex-direction: column; gap: 12px; height: 100%; min-height: 0; }
+.install-head {
+  display: flex; align-items: center; gap: 14px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 12px 14px; backdrop-filter: blur(12px);
+}
+.install-head #btn-install-back {
+  width: 34px; height: 34px; padding: 0; font-size: 15px; border-radius: 10px; flex: 0 0 auto;
+}
+.install-mc { flex: 0 0 auto; min-width: 0; }
+.install-mc-name { font-size: 15px; font-weight: 700; color: var(--text); letter-spacing: .3px; }
+.install-mc-sub { font-size: 11px; color: var(--muted-2); margin-top: 2px; }
+.install-name {
+  margin-left: auto; width: 320px; height: 34px; text-align: left; padding: 0 12px;
+}
+.install-list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding-right: 2px; }
+.ldr-row {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+  overflow: hidden; transition: border-color .16s, background .16s;
+}
+.ldr-row.sel { border-color: rgba(94, 168, 254, 0.36); background: rgba(94, 168, 254, 0.07); }
+.ldr-row.open { border-color: var(--border-strong); background: rgba(255, 255, 255, 0.06); }
+.ldr-head {
+  display: flex; align-items: center; gap: 12px; height: 46px; padding: 0 16px; cursor: pointer;
+}
+.ldr-head:hover { background: rgba(255, 255, 255, 0.03); }
+.ldr-name { font-size: 13px; color: #dfe9f6; font-weight: 600; width: 96px; flex: 0 0 auto; }
+.ldr-state { font-size: 11.5px; color: var(--muted-2); }
+.ldr-row.sel .ldr-state { color: #9fd6ff; }
+.ldr-chev {
+  margin-left: auto; color: var(--muted-2); font-size: 16px; transition: transform .18s; line-height: 1;
+}
+.ldr-row.open .ldr-chev { transform: rotate(90deg); }
+.ldr-body { padding: 2px 16px 14px; border-top: 1px solid var(--border); }
+.ldr-tip { font-size: 12px; color: var(--muted-2); padding: 12px 0; }
+.ldr-latest {
+  display: flex; align-items: baseline; gap: 10px; width: 100%; margin-top: 12px;
+  padding: 10px 12px; border-radius: 10px; cursor: pointer; font-family: inherit; text-align: left;
+  border: 1px solid var(--border); background: rgba(255, 255, 255, 0.03); color: var(--text);
+  transition: .16s;
+}
+.ldr-latest:hover { border-color: var(--border-strong); background: rgba(255, 255, 255, 0.06); }
+.ldr-latest.sel { border-color: rgba(94, 168, 254, 0.5); background: rgba(94, 168, 254, 0.12); }
+.ldr-v { font-size: 14px; font-weight: 600; }
+.ldr-tag {
+  font-size: 10.5px; color: #9fd6ff; border: 1px solid rgba(94, 168, 254, 0.35);
+  border-radius: 20px; padding: 1px 8px;
+}
+.ldr-sub { font-size: 11px; color: var(--muted-2); margin: 14px 0 6px; }
+.ldr-items { display: flex; flex-direction: column; gap: 2px; max-height: 320px; overflow-y: auto; }
+.ldr-item {
+  display: block; width: 100%; text-align: left; padding: 7px 10px; border-radius: 8px;
+  border: 1px solid transparent; background: transparent; color: #c8d5e6;
+  font-family: inherit; font-size: 12.5px; cursor: pointer; transition: .14s;
+}
+.ldr-item:hover { background: rgba(255, 255, 255, 0.06); color: #eaf3ff; }
+.ldr-item.sel { background: rgba(94, 168, 254, 0.16); border-color: rgba(94, 168, 254, 0.38); color: #cfebff; }
+.install-foot {
+  display: flex; align-items: center; gap: 10px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 10px 14px;
+}
+.install-foot-tip { font-size: 11.5px; color: var(--muted-2); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

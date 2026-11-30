@@ -19,7 +19,7 @@ const state = {
   msOpen: false,
   paths: { root: "", game: "", cache: "" },
   ram: { total: 0, auto: 0 },
-  pendingInstall: null,
+  installPage: null,
   game: null,
   runTimer: null,
   launchAt: 0,
@@ -71,7 +71,8 @@ function typeLabel(kind) {
 /* ---------------- 导航 ---------------- */
 function switchPage(page) {
   state.page = page;
-  document.querySelectorAll(".nav-item").forEach((n) => n.classList.toggle("active", n.dataset.page === page));
+  const navPage = page === "install" ? "download" : page;
+  document.querySelectorAll(".nav-item").forEach((n) => n.classList.toggle("active", n.dataset.page === navPage));
   document.querySelectorAll(".page").forEach((p) => p.classList.toggle("active", p.id === "page-" + page));
   if (page === "download") ensureRemote(true);
   if (page === "resource") renderResourcePage();
@@ -264,7 +265,7 @@ function renderDownloadList() {
     btn.className = "ghost-btn";
     btn.textContent = busy ? "安装中…" : "安装";
     btn.disabled = busy;
-    if (!busy) btn.addEventListener("click", () => openInstallDialog(v));
+    if (!busy) btn.addEventListener("click", () => openInstallPage(v));
     row.querySelector(".dl-action").appendChild(btn);
     frag.appendChild(row);
   });
@@ -288,110 +289,118 @@ function suggestName(base) {
 }
 
 const LOADER_LABEL = { forge: "Forge", fabric: "Fabric", quilt: "Quilt" };
+const LOADER_ROWS = ["none", "forge", "fabric", "quilt"];
 
-function openInstallDialog(v) {
-  state.pendingInstall = { v, kind: "none", ver: "", list: [], edited: false, seq: 0 };
-  $("install-title").textContent = `安装 ${v.id}`;
-  $("install-name").value = suggestName(v.id);
-  document.querySelectorAll("#install-kinds .chip").forEach((c) => c.classList.toggle("active", c.dataset.kind === "none"));
-  $("install-loader-ver").style.display = "none";
-  $("install-loader-ver").innerHTML = "";
-  $("btn-install-ok").disabled = false;
-  $("install-hint").innerHTML = `会安装到「${escapeHtml(currentRootName() || "默认目录")}」的 versions/&lt;版本名&gt;，名字可以随意改。`;
-  $("modal-install").classList.add("show");
-  setTimeout(() => {
-    const el = $("install-name");
-    el.focus();
-    el.select();
-  }, 60);
+function openInstallPage(v) {
+  state.installPage = { v, kind: "none", ver: "", list: [], listKind: "", loading: false, open: null, edited: false, seq: 0 };
+  switchPage("install");
+  $("install-instance-name").value = suggestName(v.id);
+  $("install-mc-name").textContent = v.id;
+  renderInstallPage();
+  setTimeout(() => $("install-instance-name").focus(), 60);
 }
 
-async function setInstallKind(kind) {
-  const p = state.pendingInstall;
-  if (!p || p.kind === kind) return;
-  p.kind = kind;
-  p.ver = "";
-  p.list = [];
-  p.seq++;
-  document.querySelectorAll("#install-kinds .chip").forEach((c) => c.classList.toggle("active", c.dataset.kind === kind));
-  const sel = $("install-loader-ver");
-  $("btn-install-ok").disabled = false;
-  if (kind === "none") {
-    sel.style.display = "none";
-    sel.innerHTML = "";
-    sel.disabled = true;
-    $("install-hint").innerHTML = `会安装到「${escapeHtml(currentRootName() || "默认目录")}」的 versions/&lt;版本名&gt;，名字可以随意改。`;
-    syncInstallName();
-    return;
+function renderInstallPage() {
+  const p = state.installPage;
+  if (!p) return;
+  const box = $("install-loaders");
+  box.innerHTML = LOADER_ROWS.map((kind) => {
+    const sel = p.kind === kind;
+    const open = p.open === kind;
+    const label = kind === "none" ? "原版" : LOADER_LABEL[kind];
+    let stateText;
+    if (kind === "none") stateText = sel ? "只装原版" : "不装加载器";
+    else if (sel) stateText = `已选 ${p.ver}`;
+    else stateText = "可以添加";
+    const body = open ? loaderBody(p, kind) : "";
+    return `<div class="ldr-row${sel ? " sel" : ""}${open ? " open" : ""}">
+      <div class="ldr-head" data-act="head" data-kind="${kind}">
+        <span class="ldr-name">${label}</span>
+        <span class="ldr-state">${escapeHtml(stateText)}</span>
+        ${kind === "none" ? "" : `<span class="ldr-chev">›</span>`}
+      </div>
+      ${body}
+    </div>`;
+  }).join("");
+  const rootName = currentRootName() || "默认目录";
+  $("install-foot-tip").textContent = p.kind === "none"
+    ? `原版 ${p.v.id} → 「${rootName}」`
+    : `${p.v.id} + ${LOADER_LABEL[p.kind]} ${p.ver || "（选个版本）"} → 「${rootName}」`;
+  $("btn-install-start").disabled = p.kind !== "none" && !p.ver;
+}
+
+function loaderBody(p, kind) {
+  if (p.loading && p.listKind === kind) {
+    return `<div class="ldr-body"><div class="ldr-tip">正在获取版本…</div></div>`;
   }
-  sel.style.display = "";
-  sel.disabled = true;
-  sel.innerHTML = `<option value="">正在获取版本…</option>`;
-  $("install-hint").textContent = `会先装好原版 ${p.v.id}，再在它上面套一层 ${LOADER_LABEL[kind]}。`;
-  await loadInstallLoaderVersions();
+  if (!p.list.length) {
+    return `<div class="ldr-body"><div class="ldr-tip">${LOADER_LABEL[kind]} 还没有支持 ${escapeHtml(p.v.id)} 的版本</div></div>`;
+  }
+  const latest = p.list[0];
+  const rest = p.list.slice(1, 400);
+  const item = (ver) => `<button class="ldr-item${p.kind === kind && p.ver === ver ? " sel" : ""}" data-act="pick" data-kind="${kind}" data-ver="${escapeHtml(ver)}">${escapeHtml(ver)}</button>`;
+  return `<div class="ldr-body">
+    <button class="ldr-latest${p.kind === kind && p.ver === latest ? " sel" : ""}" data-act="pick" data-kind="${kind}" data-ver="${escapeHtml(latest)}">
+      <span class="ldr-v">${escapeHtml(latest)}</span><span class="ldr-tag">最新版</span>
+    </button>
+    <div class="ldr-sub">全部版本（${p.list.length}）</div>
+    <div class="ldr-items">${rest.map(item).join("")}</div>
+  </div>`;
 }
 
-async function loadInstallLoaderVersions() {
-  const p = state.pendingInstall;
-  if (!p || p.kind === "none") return;
+async function ensureLoaderList(kind) {
+  const p = state.installPage;
+  if (!p || kind === "none") return;
+  if (p.listKind === kind && p.list.length) return;
+  p.listKind = kind;
+  p.list = [];
+  p.loading = true;
+  p.open = kind;
   const seq = ++p.seq;
-  const kind = p.kind;
+  renderInstallPage();
   try {
     const list = await invoke("loader_versions", { kind, mc: p.v.id });
-    if (!state.pendingInstall || state.pendingInstall !== p || p.seq !== seq) return;
+    if (!state.installPage || state.installPage !== p || p.seq !== seq) return;
     p.list = list || [];
-    p.ver = p.list[0] || "";
-    const sel = $("install-loader-ver");
-    sel.innerHTML = p.list.length
-      ? p.list.slice(0, 300).map((x) => `<option value="${escapeHtml(x)}">${escapeHtml(x)}</option>`).join("")
-      : `<option value="">没有可用版本</option>`;
-    sel.disabled = !p.ver;
-    $("btn-install-ok").disabled = !p.ver;
-    $("install-hint").textContent = p.list.length
-      ? `${LOADER_LABEL[kind]} 在 ${p.v.id} 上共 ${p.list.length} 个版本，默认最新，可以往下翻。`
-      : `${LOADER_LABEL[kind]} 还没有支持 ${p.v.id} 的版本，换个加载器或只装原版。`;
-    syncInstallName();
   } catch (e) {
-    if (!state.pendingInstall || p.seq !== seq) return;
+    if (!state.installPage || p.seq !== seq) return;
     p.list = [];
-    p.ver = "";
-    const sel = $("install-loader-ver");
-    sel.innerHTML = `<option value="">获取失败</option>`;
-    sel.disabled = true;
-    $("btn-install-ok").disabled = true;
-    $("install-hint").textContent = "获取加载器版本失败：" + e;
+    toast("获取加载器版本失败：" + e, "error");
   }
+  p.loading = false;
+  renderInstallPage();
 }
 
 function syncInstallName() {
-  const p = state.pendingInstall;
+  const p = state.installPage;
   if (!p || p.edited) return;
+  if (p.kind !== "none" && !p.ver) return;
   const base = p.kind === "none" ? p.v.id : `${p.v.id}-${LOADER_LABEL[p.kind]}_${p.ver}`;
-  if (!base || !p.ver && p.kind !== "none") return;
-  $("install-name").value = suggestName(base);
+  $("install-instance-name").value = suggestName(base);
 }
 
 async function startInstall() {
-  const p = state.pendingInstall;
+  const p = state.installPage;
   if (!p) return;
   if (state.installing) {
     toast("已有安装任务在进行", "error");
     return;
   }
-  const name = $("install-name").value.trim();
+  const name = $("install-instance-name").value.trim();
   if (!name) {
-    $("install-hint").textContent = "版本名不能为空";
+    toast("实例名不能为空", "error");
+    $("install-instance-name").focus();
     return;
   }
   if (p.kind !== "none" && !p.ver) {
-    $("install-hint").textContent = "先在下面选一个加载器版本";
+    toast("先选一个加载器版本", "error");
     return;
   }
-  $("modal-install").classList.remove("show");
   const id = p.v.id;
   const kind = p.kind;
   const ver = p.ver;
-  state.pendingInstall = null;
+  state.installPage = null;
+  switchPage("download");
   state.installing = id;
   renderDownloadList();
   showTaskbar(kind === "none" ? `准备安装 ${name}` : `准备安装 ${LOADER_LABEL[kind]} ${ver}`);
@@ -1321,26 +1330,51 @@ $("btn-ms-copy").addEventListener("click", async (e) => {
   }
 });
 
-/* 安装 / 重命名弹窗 */
+/* 安装页 / 重命名弹窗 */
+$("btn-install-back").addEventListener("click", () => {
+  state.installPage = null;
+  switchPage("download");
+});
 $("btn-install-cancel").addEventListener("click", () => {
-  state.pendingInstall = null;
-  $("modal-install").classList.remove("show");
+  state.installPage = null;
+  switchPage("download");
 });
-$("btn-install-ok").addEventListener("click", startInstall);
-$("install-name").addEventListener("input", () => {
-  if (state.pendingInstall) state.pendingInstall.edited = true;
+$("btn-install-start").addEventListener("click", startInstall);
+$("install-instance-name").addEventListener("input", () => {
+  if (state.installPage) state.installPage.edited = true;
 });
-$("install-name").addEventListener("keydown", (e) => { if (e.key === "Enter") $("btn-install-ok").click(); });
-$("install-kinds").addEventListener("click", (e) => {
-  const chip = e.target.closest(".chip");
-  if (!chip) return;
-  setInstallKind(chip.dataset.kind);
-});
-$("install-loader-ver").addEventListener("change", (e) => {
-  const p = state.pendingInstall;
-  if (!p) return;
-  p.ver = e.target.value;
-  syncInstallName();
+$("install-instance-name").addEventListener("keydown", (e) => { if (e.key === "Enter") startInstall(); });
+$("install-loaders").addEventListener("click", async (e) => {
+  const el = e.target.closest("[data-act]");
+  const p = state.installPage;
+  if (!el || !p) return;
+  const kind = el.dataset.kind;
+  if (el.dataset.act === "head") {
+    if (kind === "none") {
+      p.kind = "none";
+      p.ver = "";
+      p.open = null;
+      p.list = [];
+      p.listKind = "";
+      syncInstallName();
+      renderInstallPage();
+      return;
+    }
+    if (p.open === kind) {
+      p.open = null;
+      renderInstallPage();
+      return;
+    }
+    await ensureLoaderList(kind);
+    return;
+  }
+  if (el.dataset.act === "pick") {
+    p.kind = kind;
+    p.ver = el.dataset.ver;
+    p.open = null;
+    syncInstallName();
+    renderInstallPage();
+  }
 });
 $("btn-rename-cancel").addEventListener("click", () => $("modal-rename").classList.remove("show"));
 $("btn-rename-ok").addEventListener("click", doRename);
@@ -1524,6 +1558,7 @@ listen("ms-login", (e) => {
 
 /* 拖拽区 + 启动 */
 boot();
+
 
 
 
