@@ -7,6 +7,7 @@ use crate::java::{self, JavaInfo};
 use crate::mc::{install, launch};
 use crate::net::{Mirror, Progress};
 use crate::paths;
+use crate::instance;
 use crate::settings;
 use crate::settings::{Account, Settings};
 
@@ -374,6 +375,16 @@ pub fn set_version_note(id: String, note: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn get_instance_settings(id: String) -> instance::InstanceSettings {
+    instance::load(&id)
+}
+
+#[tauri::command]
+pub fn save_instance_settings(id: String, settings: instance::InstanceSettings) -> Result<(), String> {
+    instance::save(&id, &settings)
+}
+
+#[tauri::command]
 pub fn detect_java(state: State<'_, AppState>) -> Vec<JavaInfo> {
     java::detect(&state.snapshot().java_path)
 }
@@ -516,8 +527,9 @@ async fn ensure_fresh_account(app: &AppHandle, state: &AppState, mut account: Ac
 
 #[tauri::command]
 pub async fn launch_game(app: AppHandle, state: State<'_, AppState>, version: String) -> Result<launch::LaunchResult, String> {
-    let settings = state.snapshot();
-    let account = settings.current_account().cloned().ok_or("请先登录一个账号")?;
+    let global = state.snapshot();
+    let settings = instance::effective(&global, &version);
+    let account = global.current_account().cloned().ok_or("请先登录一个账号")?;
     let account = ensure_fresh_account(&app, state.inner(), account).await?;
     let mut result = launch::launch(Some(app.clone()), &settings, &account, &version).await?;
     result.command = result.command.chars().take(400).collect();
@@ -526,7 +538,7 @@ pub async fn launch_game(app: AppHandle, state: State<'_, AppState>, version: St
         s.last_version = version.clone();
         let _ = s.save();
     }
-    if settings.close_on_launch {
+    if global.close_on_launch {
         let _ = app.emit("close-request", ());
     }
     Ok(result)
@@ -603,6 +615,7 @@ pub fn read_log(lines: usize) -> String {
     }
     out
 }
+
 
 
 
