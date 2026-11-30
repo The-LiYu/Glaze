@@ -421,6 +421,41 @@
   </div>
 </div>
 
+<!-- 皮肤弹窗 -->
+<div class="overlay" id="modal-skin">
+  <div class="modal" style="width:620px">
+    <h2>皮肤</h2>
+    <p id="skin-sub">正在读取…</p>
+    <div class="skin-wrap">
+      <div class="skin-stage">
+        <img class="skin-img" id="skin-img" alt="皮肤预览" />
+        <div class="skin-empty" id="skin-empty">还没有皮肤图</div>
+      </div>
+      <div class="skin-side">
+        <div class="skin-field" id="skin-variant-field">
+          <label>模型</label>
+          <select class="input" id="skin-variant">
+            <option value="classic">classic（Steve 那种宽手臂）</option>
+            <option value="slim">slim（Alex 那种细手臂）</option>
+          </select>
+        </div>
+        <div class="skin-field" id="skin-capes-field" style="display:none">
+          <label>披风</label>
+          <div class="cape-row" id="skin-capes"></div>
+        </div>
+        <button class="ghost-btn" id="btn-skin-pick">选择 PNG…</button>
+        <div class="skin-file" id="skin-file">未选择文件</div>
+        <button class="primary-btn" id="btn-skin-apply" style="height:32px">上传皮肤</button>
+        <button class="ghost-btn" id="btn-skin-clear" style="display:none">清除本地皮肤</button>
+        <p class="skin-tip" id="skin-tip"></p>
+      </div>
+    </div>
+    <div class="actions" style="justify-content:flex-end">
+      <button class="ghost-btn" id="btn-skin-close">关闭</button>
+    </div>
+  </div>
+</div>
+
 <!-- 离线账号弹窗 -->
 <div class="overlay" id="modal-offline">
   <div class="modal">
