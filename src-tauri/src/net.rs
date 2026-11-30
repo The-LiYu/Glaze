@@ -303,7 +303,25 @@ async fn download_one(task: &DlTask, prog: &Progress) -> Result<(), String> {
                 }
             }
         }
-        tokio::fs::rename(&tmp, &task.path).await.map_err(|e| format!("重命名失败：{e}"))?;
+        // Windows 上刚写完的文件偶尔被杀软/索引器占住，rename 会短暂报拒绝访问，重试几次
+        let mut renamed = false;
+        let mut rename_err = String::new();
+        for attempt in 0..3u64 {
+            match tokio::fs::rename(&tmp, &task.path).await {
+                Ok(()) => {
+                    renamed = true;
+                    break;
+                }
+                Err(e) => {
+                    rename_err = e.to_string();
+                    tokio::time::sleep(Duration::from_millis(200 * (attempt + 1))).await;
+                }
+            }
+        }
+        if !renamed {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(format!("重命名 {} 失败：{rename_err}", task.path.display()));
+        }
         prog.add_done_file();
         let _ = got;
         return Ok(());
@@ -315,7 +333,10 @@ async fn download_one(task: &DlTask, prog: &Progress) -> Result<(), String> {
 pub async fn download_all(app: Option<AppHandle>, tasks: Vec<DlTask>, prog: &Progress, concurrency: usize) -> Result<(), String> {
     for t in &tasks {
         prog.add_total_file();
-        prog.add_total_bytes(t.size.max(1));
+        // 大小未知的任务（profile json 里没给 size）不计入字节总量，否则百分比会飙到几千万
+        if t.size > 0 {
+            prog.add_total_bytes(t.size);
+        }
     }
     let stop = prog.spawn_reporter(app.clone(), "install-progress");
     let mut futs = FuturesUnordered::new();
