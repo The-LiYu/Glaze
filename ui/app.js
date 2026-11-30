@@ -464,6 +464,9 @@ async function renderInstanceDetail() {
       <dt>客户端 jar</dt><dd>${d.has_jar ? "已存在" : '<span style="color:#ffb86b">缺失，点下方「重补全」修复</span>'}</dd>
       <dt>继承自</dt><dd>${escapeHtml(d.inherits_from || "—")}</dd>
       <dt>发布时间</dt><dd>${fmtDate(d.release_time)}</dd>
+      ${d.source ? `<dt>来源</dt><dd>${escapeHtml({ vanilla: "原版安装", loader: "加载器安装", modpack: "整合包导入", unknown: "未知" }[d.source] || d.source)}</dd>` : ""}
+      ${d.installed_at ? `<dt>安装于</dt><dd>${escapeHtml(d.installed_at.replace("T", " ").replace("Z", " UTC"))}</dd>` : ""}
+      <dt>安装清单</dt><dd>${d.manifest_files ? `${d.manifest_files} 个文件 · 资源 ${d.asset_count} 个` : '<span style="color:var(--muted-2)">旧实例，暂无清单</span>'}</dd>
     </dl>
     <div class="section-title">启动设置</div>
     <div class="row-line">
@@ -1410,6 +1413,7 @@ listen("ms-login", (e) => {
 
 /* 拖拽区 + 启动 */
 boot();
+
 
 
 
