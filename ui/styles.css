@@ -314,6 +314,13 @@ select.input { appearance: none; padding-right: 26px; background-image: linear-g
 .taskbar .bar { flex: 1; height: 6px; border-radius: 6px; background: rgba(255, 255, 255, 0.08); overflow: hidden; }
 .taskbar .fill { height: 100%; width: 0; background: var(--grad); border-radius: 6px; transition: width .2s; }
 .taskbar .meta { font-size: 11px; color: var(--muted-2); flex: 0 0 auto; min-width: 128px; text-align: right; }
+/* 进度未知时走不确定动画，避免一直显示 0% */
+.taskbar.indeterminate .fill { width: 30% !important; transition: none; animation: task-slide 1.15s ease-in-out infinite; }
+@keyframes task-slide {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(360%); }
+}
+.taskbar.launching .label { color: #d7e6fb; }
 
 /* ---------- 弹窗 ---------- */
 .overlay {

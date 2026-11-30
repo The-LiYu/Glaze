@@ -20,6 +20,7 @@ const state = {
   paths: { root: "", game: "", cache: "" },
   ram: { total: 0, auto: 0 },
   pendingInstall: null,
+  taskMode: null,
   pendingRename: null,
 };
 
@@ -517,8 +518,14 @@ async function launch() {
   btn.disabled = true;
   btn.textContent = "启动中…";
   $("launch-hint").textContent = "正在准备 Java 与启动参数…";
+  // 启动很快时不必闪一下进度条，超过 350ms 才显示
+  const barTimer = setTimeout(() => {
+    if (launching) showTaskbar(`正在启动 ${state.selected}`, "launch");
+  }, 350);
   try {
     const r = await invoke("launch_game", { version: state.selected });
+    clearTimeout(barTimer);
+    hideTaskbar();
     btn.textContent = "游戏已启动";
     $("launch-hint").textContent = `已启动进程 PID ${r.pid}，游戏日志会显示在下方`;
     toast("游戏已启动", "ok");
@@ -528,6 +535,8 @@ async function launch() {
       launching = false;
     }, 4000);
   } catch (e) {
+    clearTimeout(barTimer);
+    hideTaskbar();
     toast("启动失败：" + e, "error");
     $("launch-hint").textContent = String(e);
     btn.textContent = "启动游戏";
@@ -537,25 +546,38 @@ async function launch() {
 }
 
 /* ---------------- 任务条 ---------------- */
-function showTaskbar(label) {
+/* 任务条：mode = install（可取消） / launch（不可取消） */
+function showTaskbar(label, mode = "install") {
+  state.taskMode = mode;
   $("taskbar").classList.add("show");
+  $("taskbar").classList.toggle("launching", mode === "launch");
+  $("task-cancel").style.display = mode === "launch" ? "none" : "";
   $("task-label").textContent = label;
-  $("task-meta").textContent = "";
+  $("task-meta").textContent = mode === "launch" ? "正在准备 Java 与启动参数…" : "";
   $("task-fill").style.width = "0%";
+  $("taskbar").classList.add("indeterminate");
 }
 function hideTaskbar() {
+  state.taskMode = null;
   $("taskbar").classList.remove("show");
+  $("taskbar").classList.remove("indeterminate");
+  $("taskbar").classList.remove("launching");
+  $("task-cancel").style.display = "";
 }
 function updateTaskbar(p) {
-  $("taskbar").classList.add("show");
+  if (!$("taskbar").classList.contains("show")) return;
   if (p.label) $("task-label").textContent = p.label;
+  const hasTotal = p.bytes_total > 0 || p.files_total > 0;
+  $("taskbar").classList.toggle("indeterminate", !hasTotal);
   let pct = 0;
   if (p.bytes_total > 0) pct = (p.bytes_done / p.bytes_total) * 100;
   else if (p.files_total > 0) pct = (p.files_done / p.files_total) * 100;
   pct = Math.max(0, Math.min(100, pct));
   $("task-fill").style.width = pct.toFixed(1) + "%";
   const speed = p.speed ? fmtBytes(p.speed) + "/s" : "";
-  $("task-meta").textContent = `${pct.toFixed(1)}% · ${p.files_done}/${p.files_total} 文件 ${speed}`;
+  $("task-meta").textContent = hasTotal
+    ? `${pct.toFixed(1)}% · ${p.files_done}/${p.files_total} 文件 ${speed}`
+    : "正在准备…";
 }
 
 /* ---------------- 账号 ---------------- */
@@ -859,7 +881,10 @@ $("win-close").addEventListener("click", () => appWindow.close());
 /* 后端事件 */
 listen("install-progress", (e) => updateTaskbar(e.payload));
 listen("launch-progress", (e) => updateTaskbar(e.payload));
-listen("launch-status", (e) => { $("launch-hint").textContent = e.payload; });
+listen("launch-status", (e) => {
+  $("launch-hint").textContent = e.payload;
+  if ($("taskbar").classList.contains("show")) $("task-label").textContent = e.payload;
+});
 listen("install-done", async () => {
   hideTaskbar();
   await refreshVersions();
@@ -874,6 +899,7 @@ listen("game-log", (e) => {
   box.scrollTop = box.scrollHeight;
 });
 listen("game-exit", (e) => {
+  hideTaskbar();
   toast(`游戏已退出（代码 ${e.payload}）`);
   $("btn-launch").textContent = "启动游戏";
   $("btn-launch").disabled = false;
@@ -903,6 +929,7 @@ listen("ms-login", (e) => {
 
 /* 拖拽区 + 启动 */
 boot();
+
 
 
 
