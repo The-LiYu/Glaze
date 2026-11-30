@@ -208,6 +208,9 @@ Glaze.exe --install 1.21.8 "1.21.8 带模组"
 
 # 用离线账号直接启动（15 秒后启动器自己退出，游戏继续跑）
 Glaze.exe --launch 1.7.10 TestPlayer
+
+# 打印官方清单各分类数量与愚人节版列表（排查分类用）
+Glaze.exe --list-versions
 ```
 
 ## 目录结构
@@ -245,7 +248,7 @@ D:\Projects\Launcher
 ## 明确不做的事
 
 - 不做盗版、破解登录、离线认证绕过。
-- 不再分发 Minecraft 客户端 jar、资源文件或其他 Mojang 内容。
+- 不分发 Minecraft 客户端 jar、资源文件或其他 Mojang 内容。
 - 不抓取 Mojang / Microsoft 账号数据，无遥测、无广告、无分析、无第三方崩溃上报。
 - 不使用 Mojang 或 Microsoft 的徽标、图标与品牌元素。
 
@@ -265,3 +268,4 @@ D:\Projects\Launcher
 ## 联系
 
 GitHub Issues — <https://github.com/The-LiYu/Glaze/issues>
+
