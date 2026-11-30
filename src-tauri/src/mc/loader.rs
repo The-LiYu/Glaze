@@ -1105,6 +1105,8 @@ fn write_manifest(
         installed_at: manifest::now_iso(),
         asset_index,
         asset_count,
+        pack_name: String::new(),
+        pack_version: String::new(),
         files,
     };
     manifest::write(name, &m)

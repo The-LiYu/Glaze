@@ -41,6 +41,11 @@ pub struct InstallManifest {
     pub installed_at: String,
     pub asset_index: String,
     pub asset_count: usize,
+    /// source = modpack 时记下包名与包版本
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pack_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pack_version: String,
     pub files: Vec<ManifestFile>,
 }
 

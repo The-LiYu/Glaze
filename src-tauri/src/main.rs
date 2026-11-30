@@ -362,6 +362,8 @@ fn main() {
             cmds::repair_version,
             cmds::loader_versions,
             cmds::install_loader,
+            cmds::pick_modpack,
+            cmds::import_modpack,
             cmds::rename_version,
             cmds::pick_folder,
             cmds::stop_game,
