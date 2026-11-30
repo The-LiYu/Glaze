@@ -32,6 +32,7 @@ pub struct Bootstrap {
     pub total_ram_mb: u64,
     pub auto_memory_mb: u32,
     pub app_version: String,
+    pub game: Option<launch::GameRunInfo>,
 }
 
 #[derive(Serialize, Clone)]
@@ -61,6 +62,7 @@ pub fn bootstrap(state: State<'_, AppState>) -> Bootstrap {
         total_ram_mb: java::total_ram_mb(),
         auto_memory_mb: java::auto_memory_mb(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
+        game: launch::game_info(),
     }
 }
 
@@ -205,6 +207,11 @@ pub async fn pick_folder(initial: Option<String>) -> Option<String> {
     .await
     .ok()
     .flatten()
+}
+
+#[tauri::command]
+pub fn stop_game() -> Result<(), String> {
+    launch::stop_game()
 }
 
 #[tauri::command]
@@ -457,5 +464,6 @@ pub fn read_log(lines: usize) -> String {
     }
     out
 }
+
 
 

@@ -387,3 +387,86 @@ select.input { appearance: none; padding-right: 26px; background-image: linear-g
 .input:disabled { opacity: .45; }
 .switch + .input { margin-left: 2px; }
 
+
+/* ---------- 游戏运行中 ---------- */
+.running-card {
+  display: none; width: min(340px, 92%); align-items: center; gap: 12px;
+  padding: 11px 12px 11px 16px; border-radius: 16px;
+  background: linear-gradient(135deg, rgba(52, 211, 153, 0.10), rgba(94, 132, 255, 0.10));
+  border: 1px solid rgba(72, 214, 160, 0.30);
+  box-shadow: 0 10px 30px rgba(28, 160, 120, 0.10);
+  animation: rc-in .25s ease;
+}
+.running-card.show { display: flex; }
+@keyframes rc-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.rc-dot {
+  width: 9px; height: 9px; border-radius: 50%; flex: 0 0 auto;
+  background: #3ddc97; box-shadow: 0 0 0 0 rgba(61, 220, 151, 0.55);
+  animation: rc-pulse 1.8s infinite;
+}
+@keyframes rc-pulse {
+  0% { box-shadow: 0 0 0 0 rgba(61, 220, 151, 0.5); }
+  70% { box-shadow: 0 0 0 8px rgba(61, 220, 151, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(61, 220, 151, 0); }
+}
+.rc-body { flex: 1; min-width: 0; text-align: left; }
+.rc-title { font-size: 13.5px; font-weight: 700; color: #d9f6e9; letter-spacing: .4px; }
+.rc-sub { font-size: 11px; color: var(--muted-2); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rc-stop {
+  position: relative; width: 42px; height: 42px; flex: 0 0 auto; border: 0; border-radius: 50%;
+  background: linear-gradient(135deg, #a06bff, #6b8bff); color: #fff; cursor: pointer;
+  display: grid; place-items: center; box-shadow: 0 6px 18px rgba(120, 110, 255, 0.35);
+  transition: transform .16s, box-shadow .16s, filter .16s;
+}
+.rc-stop:hover { filter: brightness(1.08); transform: translateY(-1px); box-shadow: 0 9px 24px rgba(120, 110, 255, 0.45); }
+.rc-stop:active { transform: scale(.95); }
+.rc-stop:disabled { opacity: .55; cursor: default; }
+.rc-tip {
+  position: absolute; left: 50%; bottom: -34px; transform: translateX(-50%) translateY(-2px);
+  padding: 5px 10px; border-radius: 8px; font-size: 11px; white-space: nowrap;
+  background: #f3f6fb; color: #2a3444; border: 1px solid rgba(0, 0, 0, 0.08);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35); opacity: 0; pointer-events: none;
+  transition: opacity .15s, transform .15s; z-index: 5;
+}
+.rc-stop:hover .rc-tip { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+/* ---------- 启动动画 ---------- */
+.launch-screen {
+  position: fixed; inset: 0; z-index: 70; display: grid; place-items: center;
+  background: radial-gradient(120% 90% at 50% 40%, rgba(22, 30, 46, 0.96), rgba(6, 9, 14, 0.985) 70%);
+  backdrop-filter: blur(6px); opacity: 0; pointer-events: none;
+  transition: opacity .32s ease;
+}
+.launch-screen.show { opacity: 1; pointer-events: auto; }
+.ls-inner {
+  display: flex; flex-direction: column; align-items: center; gap: 12px;
+  transform: translateY(-6px); transition: transform .4s ease;
+}
+.launch-screen.show .ls-inner { transform: none; }
+.ls-logo { position: relative; width: 88px; height: 88px; display: grid; place-items: center; margin-bottom: 6px; }
+.ls-core {
+  width: 62px; height: 62px; border-radius: 20px; display: grid; place-items: center;
+  background: var(--grad); color: #06121f; font-size: 28px; font-weight: 800; font-family: inherit;
+  box-shadow: 0 0 34px rgba(110, 168, 255, 0.45);
+  animation: ls-breathe 2.4s ease-in-out infinite;
+}
+@keyframes ls-breathe {
+  0%, 100% { transform: scale(1); box-shadow: 0 0 26px rgba(110, 168, 255, 0.36); }
+  50% { transform: scale(1.05); box-shadow: 0 0 42px rgba(150, 120, 255, 0.55); }
+}
+.ls-ring {
+  position: absolute; inset: -4px; border-radius: 50%;
+  background: conic-gradient(from 0deg, rgba(110, 168, 255, 0) 0deg, rgba(110, 168, 255, 0) 200deg, #6ea8ff 300deg, #b07bff 360deg);
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 2.5px), #000 calc(100% - 2.5px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - 2.5px), #000 calc(100% - 2.5px));
+  animation: ls-spin 1.15s linear infinite;
+}
+.ls-ring-2 { inset: 8px; opacity: .55; animation-duration: 1.9s; animation-direction: reverse; }
+@keyframes ls-spin { to { transform: rotate(360deg); } }
+.ls-title { font-size: 15px; font-weight: 700; color: #e7eefb; letter-spacing: 1px; }
+.ls-version { font-size: 11.5px; color: var(--muted-2); margin-top: -4px; }
+.ls-bar { width: 236px; height: 4px; border-radius: 4px; background: rgba(255, 255, 255, 0.08); overflow: hidden; margin-top: 10px; }
+.ls-fill { height: 100%; width: 0; border-radius: 4px; background: var(--grad); transition: width .25s ease; }
+.launch-screen.indeterminate .ls-fill { width: 34% !important; transition: none; animation: ls-flow 1.2s ease-in-out infinite; }
+@keyframes ls-flow { 0% { transform: translateX(-110%); } 100% { transform: translateX(320%); } }
+.ls-status { font-size: 11px; color: #8ea2bb; max-width: 320px; text-align: center; line-height: 1.6; }

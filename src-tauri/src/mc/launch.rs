@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use tauri::{AppHandle, Emitter};
 
 use crate::net::Progress;
@@ -18,6 +19,37 @@ const LAUNCHER_VERSION: &str = "0.1.0";
 #[derive(Serialize, Clone)]
 pub struct GameLog {
     pub line: String,
+}
+
+/// 当前由启动器拉起的游戏进程
+#[derive(Serialize, Clone, Default)]
+pub struct GameRunInfo {
+    pub pid: u32,
+    pub version: String,
+}
+
+static GAME: Mutex<Option<GameRunInfo>> = Mutex::new(None);
+
+pub fn game_info() -> Option<GameRunInfo> {
+    GAME.lock().ok().and_then(|g| g.clone())
+}
+
+/// 结束游戏进程（含子进程树）
+pub fn stop_game() -> Result<(), String> {
+    let Some(info) = game_info() else {
+        return Err("当前没有由启动器启动的游戏".to_string());
+    };
+    let pid = info.pid.to_string();
+    let out = Command::new("taskkill")
+        .args(["/PID", pid.as_str(), "/T", "/F"])
+        .output()
+        .map_err(|e| format!("结束进程失败：{e}"))?;
+    if !out.status.success() {
+        let raw = if out.stderr.is_empty() { out.stdout } else { out.stderr };
+        let msg = String::from_utf8_lossy(&raw).trim().to_string();
+        return Err(format!("结束进程失败：{msg}"));
+    }
+    Ok(())
 }
 
 fn main_jar(version: &str) -> Option<PathBuf> {
@@ -290,6 +322,9 @@ pub async fn launch(app: Option<AppHandle>, settings: &Settings, account: &Accou
 
     let mut child = cmd.spawn().map_err(|e| format!("启动进程失败：{e}"))?;
     let pid = child.id();
+    if let Ok(mut g) = GAME.lock() {
+        *g = Some(GameRunInfo { pid, version: version.to_string() });
+    }
 
     // 输出转发
     let log_path = game_dir.join("logs").join("launcher-output.log");
@@ -331,6 +366,11 @@ pub async fn launch(app: Option<AppHandle>, settings: &Settings, account: &Accou
             Ok(s) => s.code().unwrap_or(-1),
             Err(_) => -1,
         };
+        if let Ok(mut g) = GAME.lock() {
+            if g.as_ref().map(|i| i.pid) == Some(pid) {
+                *g = None;
+            }
+        }
         if let Some(a) = &app3 { let _ = a.emit("game-exit", code); }
     });
 
@@ -343,3 +383,27 @@ fn _unused(_: &Path) {}
 
 
 
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_game_kills_tracked_process() {
+        let mut child = Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 > nul"])
+            .spawn()
+            .expect("spawn dummy");
+        let pid = child.id();
+        if let Ok(mut g) = GAME.lock() {
+            *g = Some(GameRunInfo { pid, version: "test".to_string() });
+        }
+        stop_game().expect("stop ok");
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        let st = child.try_wait().expect("try_wait");
+        assert!(st.is_some(), "进程应已被 taskkill 结束");
+        if let Ok(mut g) = GAME.lock() { *g = None; }
+        let _ = child.kill();
+    }
+}
