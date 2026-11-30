@@ -262,19 +262,24 @@ fn disable_webview_autofill(w: &tauri::WebviewWindow) {
 #[cfg(not(windows))]
 fn disable_webview_autofill(_w: &tauri::WebviewWindow) {}
 
-/// 最小化 / 失焦时把 WebView2 的内存目标降到 LOW，回到前台再恢复 NORMAL。
-/// 启动器启动游戏后基本都在后台，这一步比抠 CSS 省得更多。
+/// 最小化时把 WebView2 的内存目标降到 LOW，恢复窗口再回到 NORMAL。
+/// 只在最小化时降档：失焦时窗口还看得见，降档省不到几 MB，反而可能拖慢动画。
 #[cfg(windows)]
 fn attach_memory_governor(w: &tauri::WebviewWindow) {
     use tauri::WindowEvent;
     let handle = w.clone();
     w.on_window_event(move |event| match event {
-        WindowEvent::Focused(true) => set_webview_low(&handle, false),
-        WindowEvent::Focused(false) => set_webview_low(&handle, true),
+        // 最小化/还原都会来 Resized（最小化时是 0×0），顺带再问一次真实状态
         WindowEvent::Resized(size) => {
-            if size.width == 0 || size.height == 0 {
-                set_webview_low(&handle, true);
-            }
+            let minimized = handle.is_minimized().unwrap_or(false)
+                || size.width == 0
+                || size.height == 0;
+            set_webview_low(&handle, minimized);
+        }
+        // 焦点变化只用来重新对齐状态，不因为失焦就降档
+        WindowEvent::Focused(_) => {
+            let minimized = handle.is_minimized().unwrap_or(false);
+            set_webview_low(&handle, minimized);
         }
         _ => {}
     });
