@@ -104,7 +104,7 @@ pub async fn fetch_versions(state: State<'_, AppState>, include_snapshots: bool)
         .map(|v| {
             let local_count = counts.get(&v.id).copied().unwrap_or(0);
             VersionLite {
-                category: install::category(&v.kind, &v.release_time).to_string(),
+                category: install::category(&v.id, &v.kind, &v.release_time).to_string(),
                 installed: local_count > 0,
                 local_count,
                 base_id: v.id.clone(),
