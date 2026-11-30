@@ -58,13 +58,21 @@
         <div class="home-grid">
           <aside class="panel versions">
             <div class="panel-head">
-              <span>游戏版本<span class="count" id="home-version-count"></span></span>
+              <span>版本列表<span class="count" id="home-version-count"></span></span>
               <div style="display:flex;gap:6px">
+                <button class="icon-btn" id="btn-manage-roots" title="管理游戏目录">⌂</button>
                 <button class="icon-btn" id="btn-scan" title="重新扫描">⟳</button>
                 <button class="icon-btn" id="btn-go-download" title="安装新版本">＋</button>
               </div>
             </div>
             <input class="search" id="home-search" placeholder="搜索已安装版本…" />
+            <div class="root-select" id="root-select">
+              <button class="root-select-btn" id="root-select-btn">
+                <span class="rs-name" id="root-select-name">默认</span>
+                <span class="rs-caret">▾</span>
+              </button>
+              <div class="root-menu" id="root-menu" hidden></div>
+            </div>
             <div class="version-list" id="home-version-list"></div>
             <div class="panel-foot">
               <button class="ghost-btn" id="btn-open-game">游戏文件夹</button>
@@ -304,7 +312,7 @@
               <div class="control"><button class="ghost-btn" data-open="root">打开</button></div>
             </div>
             <div class="field">
-              <div><div class="label">.minecraft</div><div class="desc" id="path-game"></div></div>
+              <div><div class="label">游戏目录（当前）</div><div class="desc" id="path-game"></div></div>
               <div class="control"><button class="ghost-btn" data-open="game">打开</button></div>
             </div>
             <div class="field">
@@ -375,6 +383,18 @@
 </div>
 
 <!-- 安装版本弹窗 -->
+<div class="overlay" id="modal-roots">
+  <div class="modal" style="width:560px">
+    <h2>游戏目录</h2>
+    <p>每个目录是一个独立的 Minecraft 根（各有自己的 versions / assets / libraries）。版本列表与安装目标都跟随当前选中的目录，游戏文件不会被搬动。</p>
+    <div class="root-list" id="root-list"></div>
+    <div class="actions" style="justify-content:space-between">
+      <button class="ghost-btn" id="btn-add-root">添加目录…</button>
+      <button class="primary-btn" id="btn-roots-close" style="height:32px">完成</button>
+    </div>
+  </div>
+</div>
+
 <div class="overlay" id="modal-install">
   <div class="modal">
     <h2 id="install-title">安装版本</h2>
@@ -435,6 +455,10 @@
 <script src="app.js"></script>
 </body>
 </html>
+
+
+
+
 
 
 

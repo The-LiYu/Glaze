@@ -7,6 +7,7 @@ use crate::java::{self, JavaInfo};
 use crate::mc::{install, launch};
 use crate::net::{Mirror, Progress};
 use crate::paths;
+use crate::settings;
 use crate::settings::{Account, Settings};
 
 pub struct AppState {
@@ -33,6 +34,59 @@ pub struct Bootstrap {
     pub auto_memory_mb: u32,
     pub app_version: String,
     pub game: Option<launch::GameRunInfo>,
+    pub roots: Vec<RootView>,
+    pub active_root: String,
+}
+
+fn root_views(s: &Settings) -> Vec<RootView> {
+    s.game_roots
+        .iter()
+        .map(|r| {
+            let count = std::fs::read_dir(std::path::Path::new(&r.path).join("versions"))
+                .map(|it| {
+                    it.flatten()
+                        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                        .filter(|e| {
+                            let n = e.file_name().to_string_lossy().to_string();
+                            e.path().join(format!("{n}.json")).is_file()
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            RootView { id: r.id.clone(), name: r.name.clone(), path: r.path.clone(), count }
+        })
+        .collect()
+}
+
+/// 汇总一次状态快照（bootstrap / 切换目录共用）
+fn snapshot_bootstrap(state: &AppState) -> Bootstrap {
+    let s = state.snapshot();
+    let java_list = java::detect(&s.java_path);
+    let settings = s.clone();
+    Bootstrap {
+        settings: s,
+        versions: install::scan_installed(),
+        java: java_list,
+        root: paths::root().to_string_lossy().to_string(),
+        game_dir: paths::game_dir().to_string_lossy().to_string(),
+        cache_dir: paths::cache_dir().to_string_lossy().to_string(),
+        default_cache_dir: paths::default_cache_dir().to_string_lossy().to_string(),
+        total_ram_mb: java::total_ram_mb(),
+        auto_memory_mb: java::auto_memory_mb(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        game: launch::game_info(),
+        roots: root_views(&settings),
+        active_root: settings.active_root.clone(),
+    }
+}
+
+/// 目录视图：给主页树形列表用，附带版本数量
+#[derive(Serialize, Clone)]
+pub struct RootView {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub count: usize,
 }
 
 #[derive(Serialize, Clone)]
@@ -49,21 +103,86 @@ pub struct VersionLite {
 
 #[tauri::command]
 pub fn bootstrap(state: State<'_, AppState>) -> Bootstrap {
-    let s = state.snapshot();
-    let java_list = java::detect(&s.java_path);
-    Bootstrap {
-        settings: s,
-        versions: install::scan_installed(),
-        java: java_list,
-        root: paths::root().to_string_lossy().to_string(),
-        game_dir: paths::game_dir().to_string_lossy().to_string(),
-        cache_dir: paths::cache_dir().to_string_lossy().to_string(),
-        default_cache_dir: paths::default_cache_dir().to_string_lossy().to_string(),
-        total_ram_mb: java::total_ram_mb(),
-        auto_memory_mb: java::auto_memory_mb(),
-        app_version: env!("CARGO_PKG_VERSION").to_string(),
-        game: launch::game_info(),
+    snapshot_bootstrap(state.inner())
+}
+
+#[tauri::command]
+pub fn add_game_root(state: State<'_, AppState>, path: String, name: String) -> Result<Vec<settings::GameRoot>, String> {
+    let raw = path.trim().to_string();
+    if raw.is_empty() {
+        return Err("目录不能为空".into());
     }
+    let p = std::path::PathBuf::from(&raw);
+    if !p.is_dir() {
+        return Err("这个目录不存在".into());
+    }
+    let mut s = state.settings.lock().map_err(|e| e.to_string())?;
+    if s.game_roots.iter().any(|r| r.path.eq_ignore_ascii_case(&raw)) {
+        return Err("这个目录已经添加过了".into());
+    }
+    let id = format!(
+        "r{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    );
+    let name = if name.trim().is_empty() {
+        p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "游戏目录".into())
+    } else {
+        name.trim().to_string()
+    };
+    s.game_roots.push(settings::GameRoot { id, name, path: raw });
+    s.save()?;
+    Ok(s.game_roots.clone())
+}
+
+#[tauri::command]
+pub fn rename_game_root(state: State<'_, AppState>, id: String, name: String) -> Result<Vec<settings::GameRoot>, String> {
+    let mut s = state.settings.lock().map_err(|e| e.to_string())?;
+    let Some(root) = s.game_roots.iter_mut().find(|r| r.id == id) else {
+        return Err("目录不存在".into());
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("名字不能为空".into());
+    }
+    root.name = name.to_string();
+    s.save()?;
+    Ok(s.game_roots.clone())
+}
+
+#[tauri::command]
+pub fn remove_game_root(state: State<'_, AppState>, id: String) -> Result<Vec<settings::GameRoot>, String> {
+    let mut s = state.settings.lock().map_err(|e| e.to_string())?;
+    if s.game_roots.len() <= 1 {
+        return Err("至少要保留一个游戏目录".into());
+    }
+    s.game_roots.retain(|r| r.id != id);
+    if s.active_root == id {
+        s.active_root = s.game_roots[0].id.clone();
+        let path = s.active_root_path();
+        paths::set_game_root(&path.to_string_lossy());
+        let _ = paths::ensure_dirs();
+    }
+    s.save()?;
+    Ok(s.game_roots.clone())
+}
+
+#[tauri::command]
+pub fn switch_game_root(state: State<'_, AppState>, id: String) -> Result<Bootstrap, String> {
+    {
+        let mut s = state.settings.lock().map_err(|e| e.to_string())?;
+        let path = s
+            .root_by_id(&id)
+            .map(|r| r.path.clone())
+            .ok_or("目录不存在")?;
+        s.active_root = id;
+        s.save()?;
+        paths::set_game_root(&path);
+        let _ = paths::ensure_dirs();
+    }
+    Ok(snapshot_bootstrap(state.inner()))
 }
 
 #[tauri::command]
@@ -207,6 +326,19 @@ pub async fn pick_folder(initial: Option<String>) -> Option<String> {
     .await
     .ok()
     .flatten()
+}
+
+#[tauri::command]
+pub fn open_folder(path: String) -> Result<(), String> {
+    let p = std::path::PathBuf::from(path.trim());
+    if !p.is_dir() {
+        return Err("目录不存在".into());
+    }
+    std::process::Command::new("explorer")
+        .arg(&p)
+        .spawn()
+        .map_err(|e| format!("打开目录失败：{e}"))?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -466,6 +598,12 @@ pub fn read_log(lines: usize) -> String {
     }
     out
 }
+
+
+
+
+
+
 
 
 

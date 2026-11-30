@@ -58,6 +58,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
         let target = args.get(pos + 2).cloned().unwrap_or_else(|| id.clone());
         let settings = settings::Settings::load();
         paths::set_cache_dir(&settings.cache_dir);
+        paths::set_game_root(&settings.active_root_path().to_string_lossy());
         let _ = paths::ensure_dirs();
         let prog = net::Progress::new("安装");
         let watching = prog.clone();
@@ -111,6 +112,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
         let name = args.get(pos + 2).cloned().unwrap_or_else(|| "TestPlayer".to_string());
         let settings = settings::Settings::load();
         paths::set_cache_dir(&settings.cache_dir);
+        paths::set_game_root(&settings.active_root_path().to_string_lossy());
         let _ = paths::ensure_dirs();
         let account = settings::Account::offline(&name);
         let rt = tokio::runtime::Runtime::new().expect("创建 tokio 运行时失败");
@@ -137,6 +139,7 @@ fn main() {
     }
     let loaded = settings::Settings::load();
     paths::set_cache_dir(&loaded.cache_dir);
+    paths::set_game_root(&loaded.active_root_path().to_string_lossy());
     let _ = paths::ensure_dirs();
 
     tauri::Builder::default()
@@ -155,6 +158,11 @@ fn main() {
             cmds::rename_version,
             cmds::pick_folder,
             cmds::stop_game,
+            cmds::open_folder,
+            cmds::add_game_root,
+            cmds::remove_game_root,
+            cmds::rename_game_root,
+            cmds::switch_game_root,
             cmds::cancel_install,
             cmds::delete_version,
             cmds::version_detail,
@@ -177,6 +185,8 @@ fn main() {
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
+
+
 
 
 
