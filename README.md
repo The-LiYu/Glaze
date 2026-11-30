@@ -65,8 +65,9 @@ Minecraft Services restricts third-party applications. A client ID that has not 
 Mojang's *Java Edition Game Service API Review or Application Process* (allow-list).
 
 For this client ID, Microsoft sign-in, Xbox Live authentication and XSTS authorization succeed;
-only the final Minecraft Services step requires the allow-list entry. The project information
-prepared for the review request is in [docs/application.md](docs/application.md).
+only the final Minecraft Services step requires the allow-list entry. An application for this client
+ID was submitted on 2026-11-30 and is pending review; the submitted project information is in
+[docs/application.md](docs/application.md).
 
 ## Build
 
@@ -183,10 +184,10 @@ HTML/CSS/JS（无构建链），后端是 Rust，打包后是单个 `Glaze.exe`�
 ## 当前状态：Minecraft Services 白名单
 
 Minecraft Services 对第三方应用采取白名单制。未经审核的 client ID 调用 `login_with_xbox` 会
-收到 `403 Invalid app registration`。本 client ID 需按 Mojang 的
-*Java Edition Game Service API Review or Application Process* 申请白名单，申请材料已备好，见
-[docs/application.md](docs/application.md)。目前微软登录、Xbox Live、XSTS 三步均通过，
-仅差 Minecraft Services 放行。
+收到 `403 Invalid app registration`。本 client ID 已按 Mojang 的
+*Java Edition Game Service API Review or Application Process* 于 2026-11-30 提交白名单申请，
+等待审核中，申请材料见 [docs/application.md](docs/application.md)。目前微软登录、Xbox Live、
+XSTS 三步均通过，仅差 Minecraft Services 放行。
 
 ## 构建
 

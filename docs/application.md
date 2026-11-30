@@ -1,8 +1,8 @@
 # Java Edition Game Service API — application notes
 
 Information for Mojang's *Java Edition Game Service API Review or Application Process*
-(to be submitted through <https://aka.ms/mce-reviewappid>). This file exists so reviewers can map
-the form answers to the public source code.
+(submitted on 2026-11-30 through <https://aka.ms/mce-reviewappid>). This file exists so reviewers
+can map the form answers to the public source code.
 
 ## Application
 
@@ -115,4 +115,5 @@ is made directly from the user's machine with the user's own token.
 - **发布页 / 下载地址**：目前没有，只发布源码，仓库也没有 Release。如果审核方要求提供下载入口，
   可以临时打一个 Release 上传 `Glaze.exe`，或者直接回复"源码构建"。
 
-材料齐了就可以去 <https://aka.ms/mce-reviewappid> 提交。
+已按上表内容于 2026-11-30 通过 <https://aka.ms/mce-reviewappid> 提交，等待审核结果
+（官方说明为每周批量审核，重复提交不会加速）。
