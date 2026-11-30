@@ -178,7 +178,7 @@ function renderHomeVersions() {
     row.innerHTML = `
       <div class="vrow-main">
         <span class="vrow-name">${escapeHtml(v.id)}</span>
-        <span class="vrow-sub">${escapeHtml(v.loader)}${v.base_id && v.base_id !== v.id ? " · " + escapeHtml(v.base_id) : ""} · Java ${v.java_major}</span>
+        <span class="vrow-sub">${escapeHtml(v.loader)}${v.mc_version ? " · " + escapeHtml(v.mc_version) : ""} · Java ${v.java_major}${v.base_id && v.base_id !== v.id ? " · 原名 " + escapeHtml(v.base_id) : ""}</span>
         ${v.note ? `<span class="vrow-note" title="${escapeHtml(v.note)}">${escapeHtml(v.note)}</span>` : ""}
       </div>
       <span class="tag ${v.kind === "release" ? "release" : v.kind === "snapshot" ? "snapshot" : "old"}">${typeLabel(v.kind)}</span>`;
@@ -211,6 +211,7 @@ function renderSelection() {
   $("sel-badges").innerHTML = `
     <span class="badge">${escapeHtml(v.loader)}</span>
     <span class="badge plain">${typeLabel(v.kind)}</span>
+    ${v.mc_version ? `<span class="badge plain">${escapeHtml(v.mc_version)}</span>` : ""}
     <span class="badge plain">Java ${v.java_major}</span>
     <span class="badge plain">${state.settings?.version_isolation ? "版本隔离" : "共用目录"}</span>`;
   $("btn-launch").disabled = false;
@@ -400,7 +401,7 @@ function renderInstanceList() {
     row.innerHTML = `
       <div class="vrow-main">
         <span class="vrow-name">${escapeHtml(v.id)}</span>
-        <span class="vrow-sub">${escapeHtml(v.loader)}${v.base_id && v.base_id !== v.id ? " · " + escapeHtml(v.base_id) : ""} · Java ${v.java_major}</span>
+        <span class="vrow-sub">${escapeHtml(v.loader)}${v.mc_version ? " · " + escapeHtml(v.mc_version) : ""} · Java ${v.java_major}${v.base_id && v.base_id !== v.id ? " · 原名 " + escapeHtml(v.base_id) : ""}</span>
         ${v.note ? `<span class="vrow-note" title="${escapeHtml(v.note)}">${escapeHtml(v.note)}</span>` : ""}
       </div>`;
     row.addEventListener("click", () => {
@@ -1208,6 +1209,7 @@ listen("ms-login", (e) => {
 
 /* 拖拽区 + 启动 */
 boot();
+
 
 
 
