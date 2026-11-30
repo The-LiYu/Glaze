@@ -194,6 +194,8 @@ body::before {
   flex: 0 0 auto; box-shadow: 0 4px 14px rgba(94, 168, 254, 0.25);
 }
 .avatar.offline { background: linear-gradient(135deg, #64748b, #94a3b8); color: #0b1220; }
+/* 皮肤头像：内联 background-image / size / position 由 paintHead 给 */
+.avatar.skin-head { background-color: #26303f; image-rendering: pixelated; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35); }
 .account-meta { flex: 1; min-width: 0; }
 .account-name { font-size: 13.5px; color: #e7f0fb; font-weight: 600; }
 .account-sub { font-size: 11px; color: var(--muted-2); margin-top: 2px; }

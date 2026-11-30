@@ -22,6 +22,9 @@ pub struct Account {
     /// 离线账号的本地皮肤 PNG 路径（正版账号用服务端皮肤，这里是空）
     #[serde(default)]
     pub skin_path: String,
+    /// 正版账号当前皮肤图的地址（登录/刷新时顺手记下，用来画头像）
+    #[serde(default)]
+    pub skin_url: String,
 }
 
 impl Account {
@@ -36,6 +39,7 @@ impl Account {
             expires_at: u64::MAX,
             xuid: String::new(),
             skin_path: String::new(),
+            skin_url: String::new(),
         }
     }
 }
