@@ -373,11 +373,34 @@ pub fn delete_version(id: &str) -> Result<(), String> {
     std::fs::remove_dir_all(&dir).map_err(|e| format!("删除失败：{e}"))
 }
 
+/// 已知的愚人节版本（清单里的 releaseTime 也都在 4 月 1 日，这里是兜底）
+const APRIL_FOOLS: [&str; 9] = [
+    "2.0",
+    "15w14a",
+    "1.rv-pre1",
+    "3d shareware v1.34",
+    "20w14infinite",
+    "22w13oneblockatatime",
+    "23w13a_or_b",
+    "24w14potato",
+    "25w14craftmine",
+];
+
+/// 发布时间是否落在 4 月 1 日；兼容 ISO（2025-04-01T15:50:09+00:00）与 MM/DD/YYYY
+fn is_april_first(release_time: &str) -> bool {
+    let rt = release_time.trim();
+    if rt.starts_with("04/01/") {
+        return true;
+    }
+    // ISO：前 10 位是 YYYY-MM-DD
+    rt.len() >= 10 && rt.get(4..10) == Some("-04-01")
+}
+
 /// 版本分类：正式版 / 预览版（快照）/ 愚人节版 / 远古版本
-pub fn category(kind: &str, release_time: &str) -> &'static str {
+pub fn category(id: &str, kind: &str, release_time: &str) -> &'static str {
     if kind == "release" {
         "release"
-    } else if release_time.starts_with("04/01/") {
+    } else if is_april_first(release_time) || APRIL_FOOLS.contains(&id.to_lowercase().as_str()) {
         // Mojang 清单里的愚人节版本都是 4 月 1 日发布、类型为 snapshot
         "april_fools"
     } else if kind == "snapshot" {
@@ -471,7 +494,39 @@ pub fn detail(id: &str) -> Result<VersionDetail, String> {
         release_time: raw.release_time.clone(),
     })
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
+    #[test]
+    fn iso_release_time_april_fools() {
+        assert_eq!(category("25w14craftmine", "snapshot", "2025-04-01T15:50:09+00:00"), "april_fools");
+        assert_eq!(category("24w14potato", "snapshot", "2024-04-01T19:07:19+00:00"), "april_fools");
+        assert_eq!(category("1.RV-Pre1", "snapshot", "2016-04-01T00:18:53+00:00"), "april_fools");
+        assert_eq!(category("15w14a", "snapshot", "2015-04-01T15:08:00+00:00"), "april_fools");
+    }
 
+    #[test]
+    fn slash_release_time_april_fools() {
+        assert_eq!(category("x", "snapshot", "04/01/2025 23:50:09"), "april_fools");
+    }
 
+    #[test]
+    fn id_fallback_hits_even_without_date() {
+        assert_eq!(category("23w13a_or_b", "snapshot", ""), "april_fools");
+    }
 
+    #[test]
+    fn other_buckets() {
+        assert_eq!(category("26.3", "release", "2026-09-15T10:00:00+00:00"), "release");
+        assert_eq!(category("26.4-pre-2", "snapshot", "2026-11-27T10:00:38+00:00"), "snapshot");
+        assert_eq!(category("a1.2.6", "old_alpha", "2010-12-03T00:00:00+00:00"), "old");
+    }
+
+    #[test]
+    fn april_first_is_strict() {
+        assert!(!is_april_first("2026-04-11T10:00:00+00:00"));
+        assert!(!is_april_first("2026-03-01T10:00:00+00:00"));
+        assert!(!is_april_first(""));
+    }
+}

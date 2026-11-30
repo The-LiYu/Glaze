@@ -15,6 +15,38 @@ use tauri::Manager;
 
 /// 无界面模式：Glaze.exe --install <版本>，便于脚本化安装与自检
 fn run_cli(args: &[String]) -> Option<i32> {
+    if args.iter().any(|a| a == "--list-versions") {
+        let settings = settings::Settings::load();
+        paths::set_cache_dir(&settings.cache_dir);
+        let _ = paths::ensure_dirs();
+        let mirror = net::Mirror::from_settings(&settings);
+        let rt = tokio::runtime::Runtime::new().expect("创建 tokio 运行时失败");
+        return Some(match rt.block_on(mc::install::fetch_manifest(&mirror, true)) {
+            Ok(m) => {
+                let mut counts = std::collections::BTreeMap::new();
+                for v in &m.versions {
+                    *counts
+                        .entry(mc::install::category(&v.id, &v.kind, &v.release_time))
+                        .or_insert(0usize) += 1;
+                }
+                println!("清单共 {} 个版本", m.versions.len());
+                for (k, n) in &counts {
+                    println!("  {k}: {n}");
+                }
+                println!("愚人节版：");
+                for v in &m.versions {
+                    if mc::install::category(&v.id, &v.kind, &v.release_time) == "april_fools" {
+                        println!("  {} | {} | {}", v.id, v.kind, v.release_time);
+                    }
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("拉取清单失败：{e}");
+                1
+            }
+        });
+    }
     if let Some(pos) = args.iter().position(|a| a == "--install") {
         let id = match args.get(pos + 1) {
             Some(v) => v.clone(),
