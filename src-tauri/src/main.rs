@@ -256,6 +256,8 @@ fn main() {
             cmds::refresh_manifest,
             cmds::install_version,
             cmds::repair_version,
+            cmds::loader_versions,
+            cmds::install_loader,
             cmds::rename_version,
             cmds::pick_folder,
             cmds::stop_game,

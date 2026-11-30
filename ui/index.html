@@ -440,6 +440,26 @@
   </div>
 </div>
 
+<!-- 装加载器弹窗 -->
+<div class="overlay" id="modal-loader">
+  <div class="modal">
+    <h2 id="loader-title">装加载器</h2>
+    <p>加载器会按你选的名字装成一个独立实例；同版本的原版按原 id 装在同一目录里共用，资源不会重复下。</p>
+    <div class="chips" id="loader-kinds" style="margin-top:14px">
+      <button class="chip active" data-kind="forge">Forge</button>
+      <button class="chip" data-kind="fabric">Fabric</button>
+      <button class="chip" data-kind="quilt">Quilt</button>
+    </div>
+    <select class="input" id="loader-ver" style="width:100%;margin-top:10px"></select>
+    <input class="input" id="loader-name" style="width:100%;margin-top:10px" maxlength="64" placeholder="实例名" />
+    <div class="hint" id="loader-hint"></div>
+    <div class="actions">
+      <button class="ghost-btn" id="btn-loader-cancel">取消</button>
+      <button class="primary-btn" id="btn-loader-ok" style="height:32px">开始安装</button>
+    </div>
+  </div>
+</div>
+
 <!-- 重命名弹窗 -->
 <div class="overlay" id="modal-rename">
   <div class="modal">

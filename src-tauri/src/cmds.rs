@@ -4,7 +4,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::auth;
 use crate::java::{self, JavaInfo};
-use crate::mc::{install, launch};
+use crate::mc::{install, launch, loader};
 use crate::net::{Mirror, Progress};
 use crate::paths;
 use crate::instance;
@@ -299,9 +299,54 @@ pub async fn repair_version(app: AppHandle, state: State<'_, AppState>, name: St
     result.map(|_| target)
 }
 
+/// 某个原版可用的加载器版本（Forge / Fabric / Quilt，新的在前）
 #[tauri::command]
-pub fn rename_version(state: State<'_, AppState>, name: String, new_name: String) -> Result<String, String> {
-    let new_name = new_name.trim().to_string();
+pub async fn loader_versions(state: State<'_, AppState>, kind: String, mc: String) -> Result<Vec<String>, String> {
+    let k = loader::Kind::parse(&kind).ok_or_else(|| format!("不认识的加载器：{kind}"))?;
+    let mirror = Mirror::from_settings(&state.snapshot());
+    loader::versions(&mirror, k, &mc).await
+}
+
+/// 装一个加载器实例（会自动先确保原版就位）
+#[tauri::command]
+pub async fn install_loader(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    kind: String,
+    mc: String,
+    ver: String,
+    name: String,
+) -> Result<loader::LoaderReport, String> {
+    let k = loader::Kind::parse(&kind).ok_or_else(|| format!("不认识的加载器：{kind}"))?;
+    let target = name.trim().to_string();
+    install::validate_name(&target)?;
+    let settings = state.snapshot();
+    let prog = Progress::new("准备中");
+    {
+        let mut slot = state.install.lock().map_err(|e| e.to_string())?;
+        *slot = Some(prog.clone());
+    }
+    // 加载器这一段大半是 installer 自己在跑，没有下载计数，靠 label 让界面知道还在动
+    let stop = prog.spawn_reporter(Some(app.clone()), "install-progress");
+    let result = loader::install(Some(&app), &settings, k, &mc, &ver, &target, &prog).await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut slot) = state.install.lock() {
+        *slot = None;
+    }
+    let _ = app.emit(
+        "install-done",
+        serde_json::json!({
+            "id": mc,
+            "name": target,
+            "ok": result.is_ok(),
+            "error": result.as_ref().err(),
+        }),
+    );
+    result
+}
+
+#[tauri::command]
+pub fn rename_version(state: State<'_, AppState>, name: String, new_name: String) -> Result<String, String> {    let new_name = new_name.trim().to_string();
     install::rename_version(&name, &new_name)?;
     if let Ok(mut s) = state.settings.lock() {
         if s.last_version == name {
