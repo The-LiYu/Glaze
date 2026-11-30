@@ -14,8 +14,48 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::Manager;
 
+/// CLI 的进度行打印（每 800ms 一行），返回停止句柄
+fn spawn_printer(prog: &net::Progress) -> Arc<AtomicBool> {
+    let watching = prog.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
+    std::thread::spawn(move || {
+        while !stop2.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(800));
+            let s = watching.snapshot(0);
+            let pct = if s.bytes_total > 0 {
+                s.bytes_done as f64 / s.bytes_total as f64 * 100.0
+            } else if s.files_total > 0 {
+                s.files_done as f64 / s.files_total as f64 * 100.0
+            } else {
+                0.0
+            };
+            println!(
+                "[{:>5.1}%] {} {}/{} 文件 {} / {}",
+                pct,
+                s.label,
+                s.files_done,
+                s.files_total,
+                s.bytes_done / 1048576,
+                s.bytes_total / 1048576
+            );
+        }
+    });
+    stop
+}
+
 /// 无界面模式：Glaze.exe --install <版本>，便于脚本化安装与自检
 fn run_cli(args: &[String]) -> Option<i32> {
+    // 自检用：临时指定游戏根，不写进配置
+    let root_override = args
+        .iter()
+        .position(|a| a == "--game-root")
+        .and_then(|p| args.get(p + 1))
+        .cloned();
+    let apply_root = |s: &settings::Settings| match &root_override {
+        Some(dir) => paths::set_game_root(dir),
+        None => paths::set_game_root(&s.active_root_path().to_string_lossy()),
+    };
     if args.iter().any(|a| a == "--list-versions") {
         let settings = settings::Settings::load();
         paths::set_cache_dir(&settings.cache_dir);
@@ -59,34 +99,10 @@ fn run_cli(args: &[String]) -> Option<i32> {
         let target = args.get(pos + 2).cloned().unwrap_or_else(|| id.clone());
         let settings = settings::Settings::load();
         paths::set_cache_dir(&settings.cache_dir);
-        paths::set_game_root(&settings.active_root_path().to_string_lossy());
+        apply_root(&settings);
         let _ = paths::ensure_dirs();
         let prog = net::Progress::new("安装");
-        let watching = prog.clone();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop2 = stop.clone();
-        std::thread::spawn(move || {
-            while !stop2.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(800));
-                let s = watching.snapshot(0);
-                let pct = if s.bytes_total > 0 {
-                    s.bytes_done as f64 / s.bytes_total as f64 * 100.0
-                } else if s.files_total > 0 {
-                    s.files_done as f64 / s.files_total as f64 * 100.0
-                } else {
-                    0.0
-                };
-                println!(
-                    "[{:>5.1}%] {} {}/{} 文件 {} / {}",
-                    pct,
-                    s.label,
-                    s.files_done,
-                    s.files_total,
-                    s.bytes_done / 1048576,
-                    s.bytes_total / 1048576
-                );
-            }
-        });
+        let stop = spawn_printer(&prog);
         let rt = tokio::runtime::Runtime::new().expect("创建 tokio 运行时失败");
         let result = rt.block_on(mc::install::install(None, &settings, &id, &target, &prog));
         stop.store(true, Ordering::Relaxed);
@@ -98,6 +114,88 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             Err(e) => {
                 eprintln!("安装失败：{e}");
+                1
+            }
+        });
+    }
+    // 列某个原版可用的加载器版本：--loader-versions <forge|fabric|quilt> <原版版本>
+    if let Some(pos) = args.iter().position(|a| a == "--loader-versions") {
+        let usage = "用法：Glaze.exe --loader-versions <forge|fabric|quilt> <原版版本> [--game-root <目录>]";
+        let Some(kind_s) = args.get(pos + 1) else {
+            eprintln!("{usage}");
+            return Some(2);
+        };
+        let Some(mc) = args.get(pos + 2) else {
+            eprintln!("{usage}");
+            return Some(2);
+        };
+        let Some(kind) = mc::loader::Kind::parse(kind_s) else {
+            eprintln!("不认识的加载器：{kind_s}（支持 forge / fabric / quilt）");
+            return Some(2);
+        };
+        let settings = settings::Settings::load();
+        paths::set_cache_dir(&settings.cache_dir);
+        apply_root(&settings);
+        let _ = paths::ensure_dirs();
+        let mirror = net::Mirror::from_settings(&settings);
+        let rt = tokio::runtime::Runtime::new().expect("创建 tokio 运行时失败");
+        return Some(match rt.block_on(mc::loader::versions(&mirror, kind, mc)) {
+            Ok(list) => {
+                println!("{} {}：{} 个可用版本（新的在前）", kind.label(), mc, list.len());
+                for v in list.iter().take(40) {
+                    println!("  {v}");
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("拉取加载器版本失败：{e}");
+                1
+            }
+        });
+    }
+    // 装加载器：--install-loader <forge|fabric|quilt> <原版版本> [加载器版本] [实例名]
+    if let Some(pos) = args.iter().position(|a| a == "--install-loader") {
+        let usage =
+            "用法：Glaze.exe --install-loader <forge|fabric|quilt> <原版版本> [加载器版本] [实例名] [--game-root <目录>]";
+        let Some(kind_s) = args.get(pos + 1) else {
+            eprintln!("{usage}");
+            return Some(2);
+        };
+        let Some(mc) = args.get(pos + 2) else {
+            eprintln!("{usage}");
+            return Some(2);
+        };
+        let Some(kind) = mc::loader::Kind::parse(kind_s) else {
+            eprintln!("不认识的加载器：{kind_s}（支持 forge / fabric / quilt）");
+            return Some(2);
+        };
+        let ver = args.get(pos + 3).cloned().unwrap_or_default();
+        let name = args.get(pos + 4).cloned().unwrap_or_default();
+        let settings = settings::Settings::load();
+        paths::set_cache_dir(&settings.cache_dir);
+        apply_root(&settings);
+        let _ = paths::ensure_dirs();
+        let prog = net::Progress::new("准备中");
+        let stop = spawn_printer(&prog);
+        let rt = tokio::runtime::Runtime::new().expect("创建 tokio 运行时失败");
+        let started = std::time::Instant::now();
+        let result = rt.block_on(mc::loader::install(None, &settings, kind, mc, &ver, &name, &prog));
+        stop.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(900));
+        return Some(match result {
+            Ok(r) => {
+                println!(
+                    "安装完成：{}（{} {}，原版 {}，用时 {}s）",
+                    r.name,
+                    r.loader,
+                    r.version,
+                    r.mc,
+                    started.elapsed().as_secs()
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("安装加载器失败：{e}");
                 1
             }
         });
@@ -114,7 +212,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
         let base = settings::Settings::load();
         // 先切到正确的游戏根，实例配置才找得到
         paths::set_cache_dir(&base.cache_dir);
-        paths::set_game_root(&base.active_root_path().to_string_lossy());
+        apply_root(&base);
         let _ = paths::ensure_dirs();
         let settings = instance::effective(&base, &id);
         let account = settings::Account::offline(&name);

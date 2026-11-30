@@ -1,0 +1,740 @@
+//! 加载器安装（阶段 2）
+//!
+//! 两条完全不同的管道：
+//! - Fabric / Quilt：从 meta 服务取 `profile/json`，把 `id` 改成实例名、`inheritsFrom` 指向原版，
+//!   落盘为 `versions/<实例>/<实例>.json`，再按 library 列表把库下到共享 `libraries/`。
+//! - Forge：按 0.3 方案 B（根目录装再搬）。installer 期望一个“像 .minecraft”的目录，产物直接落在
+//!   游戏根的 `versions/` 与 `libraries/`；装完把 `versions/<mc>-forge-<ver>` 搬成实例名、改 json 的 `id`，
+//!   期间临时改动的 `launcher_profiles.json` 由 `ProfileGuard` 还原。
+
+use serde::Deserialize;
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use tauri::AppHandle;
+
+use super::install;
+use super::manifest;
+use super::model::{rules_allow, Library, VersionJson};
+use crate::net::{self, DlTask, Mirror, Progress};
+use crate::paths;
+use crate::settings::Settings;
+
+const FORGE_METADATA: &str = "https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml";
+const FORGE_PROMOTIONS: &str =
+    "https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json";
+const FABRIC_META: &str = "https://meta.fabricmc.net/v2/versions/loader";
+const QUILT_META: &str = "https://meta.quiltmc.org/v3/versions/loader";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Forge,
+    Fabric,
+    Quilt,
+}
+
+impl Kind {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "forge" => Some(Kind::Forge),
+            "fabric" => Some(Kind::Fabric),
+            "quilt" => Some(Kind::Quilt),
+            _ => None,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Kind::Forge => "forge",
+            Kind::Fabric => "fabric",
+            Kind::Quilt => "quilt",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Kind::Forge => "Forge",
+            Kind::Fabric => "Fabric",
+            Kind::Quilt => "Quilt",
+        }
+    }
+}
+
+/// 默认实例名：`1.20.1-Forge_47.4.29`
+pub fn default_name(mc: &str, kind: Kind, ver: &str) -> String {
+    format!("{mc}-{}_{ver}", kind.label())
+}
+
+#[derive(serde::Serialize, Clone)]
+pub struct LoaderReport {
+    pub name: String,
+    pub loader: String,
+    pub version: String,
+    pub mc: String,
+}
+
+// ---------------------------------------------------------------- 版本列表
+
+#[derive(Deserialize)]
+struct LoaderEntry {
+    loader: LoaderVersion,
+}
+
+#[derive(Deserialize)]
+struct LoaderVersion {
+    version: String,
+    #[serde(default)]
+    stable: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct Promotions {
+    #[serde(default)]
+    promos: HashMap<String, String>,
+}
+
+/// 「数字段」比较，`47.10.1` > `47.4.29`
+fn ver_key(s: &str) -> Vec<u64> {
+    s.split(|c: char| !c.is_ascii_digit())
+        .filter(|p| !p.is_empty())
+        .map(|p| p.parse().unwrap_or(0))
+        .collect()
+}
+
+fn cmp_ver_desc(a: &str, b: &str) -> std::cmp::Ordering {
+    ver_key(b).cmp(&ver_key(a))
+}
+
+/// 从 Forge 的 maven-metadata.xml 里挑出属于某个原版的加载器版本（新的在前）
+fn parse_forge_metadata(xml: &str, mc: &str) -> Vec<String> {
+    let prefix = format!("{mc}-");
+    let mut out: Vec<String> = Vec::new();
+    for chunk in xml.split("<version>").skip(1) {
+        let Some(end) = chunk.find("</version>") else { continue };
+        let full = chunk[..end].trim();
+        let Some(rest) = full.strip_prefix(&prefix) else { continue };
+        let starts_digit = rest.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false);
+        if rest.is_empty() || !starts_digit {
+            continue;
+        }
+        if !out.iter().any(|v| v == rest) {
+            out.push(rest.to_string());
+        }
+    }
+    out.sort_by(|a, b| cmp_ver_desc(a, b));
+    out
+}
+
+async fn get_text_via(mirror: &Mirror, url: &str) -> Result<String, String> {
+    let mut last = String::new();
+    for candidate in mirror.candidates(url) {
+        match net::client().get(&candidate).send().await {
+            Ok(resp) if resp.status().is_success() => match resp.text().await {
+                Ok(text) => return Ok(text),
+                Err(e) => last = e.to_string(),
+            },
+            Ok(resp) => last = format!("HTTP {}", resp.status()),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(format!("请求失败 {url}：{last}"))
+}
+
+async fn forge_versions(mirror: &Mirror, mc: &str) -> Result<Vec<String>, String> {
+    if let Ok(xml) = get_text_via(mirror, FORGE_METADATA).await {
+        let list = parse_forge_metadata(&xml, mc);
+        if !list.is_empty() {
+            return Ok(list);
+        }
+    }
+    // 兜底：promotions 只有 latest / recommended 两条
+    let promos: Promotions = net::get_json(mirror, FORGE_PROMOTIONS).await?;
+    let mut out = Vec::new();
+    for key in ["latest", "recommended"] {
+        if let Some(v) = promos.promos.get(&format!("{mc}-{key}")) {
+            if !out.iter().any(|x: &String| x == v) {
+                out.push(v.clone());
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(format!("Forge 没有支持 {mc} 的版本"));
+    }
+    Ok(out)
+}
+
+async fn profile_versions(mirror: &Mirror, kind: Kind, mc: &str) -> Result<Vec<String>, String> {
+    let base = match kind {
+        Kind::Fabric => FABRIC_META,
+        Kind::Quilt => QUILT_META,
+        Kind::Forge => return Err("Forge 不用 profile 接口".into()),
+    };
+    let entries: Vec<LoaderEntry> = net::get_json(mirror, &format!("{base}/{mc}")).await?;
+    let mut pairs: Vec<(String, bool)> = entries
+        .into_iter()
+        .map(|e| (e.loader.version, e.loader.stable.unwrap_or(false)))
+        .collect();
+    if pairs.is_empty() {
+        return Err(format!("{} 没有支持 {mc} 的版本", kind.label()));
+    }
+    // 稳定版在前，同组内新版本在前
+    pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| cmp_ver_desc(&a.0, &b.0)));
+    Ok(pairs.into_iter().map(|(v, _)| v).collect())
+}
+
+/// 某个原版可用的加载器版本（新 → 旧）
+pub async fn versions(mirror: &Mirror, kind: Kind, mc: &str) -> Result<Vec<String>, String> {
+    let mc = mc.trim();
+    if mc.is_empty() {
+        return Err("缺少原版版本号".into());
+    }
+    match kind {
+        Kind::Forge => forge_versions(mirror, mc).await,
+        _ => profile_versions(mirror, kind, mc).await,
+    }
+}
+
+pub async fn latest(mirror: &Mirror, kind: Kind, mc: &str) -> Result<String, String> {
+    versions(mirror, kind, mc)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("{} 没有支持 {mc} 的版本", kind.label()))
+}
+
+// ---------------------------------------------------------------- 入口
+
+/// 装一个加载器实例。`ver` 为空取最新；`name` 为空用默认名。
+pub async fn install(
+    app: Option<&AppHandle>,
+    settings: &Settings,
+    kind: Kind,
+    mc: &str,
+    ver: &str,
+    name: &str,
+    prog: &Progress,
+) -> Result<LoaderReport, String> {
+    let mc = mc.trim();
+    if mc.is_empty() {
+        return Err("缺少原版版本号".into());
+    }
+    let mirror = Mirror::from_settings(settings);
+    let ver = if ver.trim().is_empty() || ver.trim() == "latest" {
+        latest(&mirror, kind, mc).await?
+    } else {
+        ver.trim().to_string()
+    };
+    let name = if name.trim().is_empty() {
+        default_name(mc, kind, &ver)
+    } else {
+        name.trim().to_string()
+    };
+    install::validate_name(&name)?;
+    if paths::versions_dir().join(&name).exists() {
+        return Err(format!("已经有一个叫 {name} 的版本了"));
+    }
+
+    ensure_vanilla(app, settings, mc, prog).await?;
+
+    match kind {
+        Kind::Forge => install_forge(app, settings, mc, &ver, &name, prog).await?,
+        _ => install_profile(app, settings, kind, mc, &ver, &name, prog).await?,
+    }
+
+    Ok(LoaderReport {
+        name,
+        loader: kind.label().to_string(),
+        version: ver,
+        mc: mc.to_string(),
+    })
+}
+
+/// 原版 json 是 installer / 合并的前提；缺了就先按原 id 装一份原版
+async fn ensure_vanilla(
+    app: Option<&AppHandle>,
+    settings: &Settings,
+    mc: &str,
+    prog: &Progress,
+) -> Result<(), String> {
+    let json = install::version_json_path(mc);
+    let jar = paths::versions_dir().join(mc).join(format!("{mc}.jar"));
+    if !json.exists() || !jar.exists() {
+        prog.set_label(&format!("先安装原版 {mc}"));
+        install::install(app, settings, mc, mc, prog).await?;
+    }
+    if !json.exists() {
+        return Err(format!("原版 {mc} 的 json 仍不存在，加载器无法安装"));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- 客户端 jar
+
+/// 把原版客户端 jar 复制进实例目录，命名成 `<实例名>.jar`。
+///
+/// Forge 1.20.1 的 bootstrap 用 `ignoreList` 里的 `${version_name}.jar` 把游戏本体排除在
+/// 自动生成的模块之外；如果 classpath 里还是 `1.20.1.jar`，同一个包会以 `_1._20._1` 和
+/// `minecraft` 两个模块出现，启动直接撞 `module.ResolutionException`。PCL 的实例也是这个结构。
+fn copy_client_jar(name: &str, mc: &str) -> Result<manifest::ManifestFile, String> {
+    let src = paths::versions_dir().join(mc).join(format!("{mc}.jar"));
+    let dst = paths::versions_dir().join(name).join(format!("{name}.jar"));
+    if !src.exists() {
+        return Err(format!("原版客户端 jar 不存在：{}", src.display()));
+    }
+    if !dst.exists() {
+        std::fs::copy(&src, &dst).map_err(|e| format!("复制客户端 jar 失败：{e}"))?;
+    }
+    let size = std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+    Ok(manifest::ManifestFile {
+        path: manifest::rel_path(&dst),
+        sha1: String::new(),
+        size,
+    })
+}
+
+// ---------------------------------------------------------------- Fabric / Quilt
+async fn install_profile(
+    app: Option<&AppHandle>,
+    settings: &Settings,
+    kind: Kind,
+    mc: &str,
+    ver: &str,
+    name: &str,
+    prog: &Progress,
+) -> Result<(), String> {
+    let mirror = Mirror::from_settings(settings);
+    let base = match kind {
+        Kind::Fabric => FABRIC_META,
+        Kind::Quilt => QUILT_META,
+        Kind::Forge => return Err("Forge 不走 profile 接口".into()),
+    };
+
+    prog.set_label(&format!("获取 {} 安装信息", kind.label()));
+    let url = format!("{base}/{mc}/{ver}/profile/json");
+    let mut json: VersionJson = net::get_json(&mirror, &url).await?;
+    json.id = name.to_string();
+    json.inherits_from = Some(mc.to_string());
+
+    let dir = paths::versions_dir().join(name);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建实例目录失败：{e}"))?;
+    let json_path = dir.join(format!("{name}.json"));
+    std::fs::write(&json_path, serde_json::to_string_pretty(&json).unwrap_or_default())
+        .map_err(|e| format!("写入版本 json 失败：{e}"))?;
+
+    // 加载器自己的库（原版的库由 ensure_vanilla 负责）
+    let features: HashMap<String, bool> = HashMap::new();
+    let mut tasks: Vec<DlTask> = Vec::new();
+    let mut files: Vec<manifest::ManifestFile> = vec![copy_client_jar(name, mc)?];
+    for lib in &json.libraries {
+        if !rules_allow(&lib.rules, &features) {
+            continue;
+        }
+        let Some(art) = lib.artifact() else { continue };
+        let rel = art.path.clone().unwrap_or_else(|| Library::maven_path(&lib.name));
+        let abs = paths::libraries_dir().join(&rel);
+        files.push(manifest::ManifestFile {
+            path: manifest::rel_path(&abs),
+            sha1: art.sha1.clone().unwrap_or_default(),
+            size: art.size.unwrap_or(0),
+        });
+        tasks.push(DlTask::new(
+            &mirror,
+            &art.url,
+            abs,
+            art.sha1.clone(),
+            art.size.unwrap_or(0),
+        ));
+    }
+    prog.set_label(&format!("下载 {} 依赖库", kind.label()));
+    let threads = settings.download_threads.max(1) as usize;
+    net::download_all(app.cloned(), tasks, prog, threads).await?;
+
+    write_manifest(name, kind, ver, mc, files)
+}
+
+// ---------------------------------------------------------------- Forge（方案 B）
+
+/// 安装期间临时占用 `launcher_profiles.json`，离开作用域时还原成原样
+/// （原来没有就删掉，原来有就写回原字节）。installer 会往里塞自己的 profile 条目。
+struct ProfileGuard {
+    path: PathBuf,
+    original: Option<Vec<u8>>,
+}
+
+impl ProfileGuard {
+    fn new(game: &Path) -> Result<Self, String> {
+        let path = game.join("launcher_profiles.json");
+        let original = std::fs::read(&path).ok();
+        if original.is_none() {
+            let stub = r#"{"profiles":{},"settings":{},"version":3}"#;
+            std::fs::write(&path, stub).map_err(|e| format!("写 launcher_profiles.json 失败：{e}"))?;
+        }
+        Ok(Self { path, original })
+    }
+}
+
+impl Drop for ProfileGuard {
+    fn drop(&mut self) {
+        match &self.original {
+            Some(bytes) => {
+                let _ = std::fs::write(&self.path, bytes);
+            }
+            None => {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+struct RunOut {
+    ok: bool,
+    tail: Vec<String>,
+}
+
+/// 去掉 installer 输出里的 ANSI 颜色码
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // ESC [ ... 字母
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for n in chars.by_ref() {
+                    if n.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn short(text: &str, max: usize) -> String {
+    let t = text.trim();
+    if t.chars().count() <= max {
+        return t.to_string();
+    }
+    let cut: String = t.chars().take(max).collect();
+    format!("{cut}…")
+}
+
+fn run_installer(java: &Path, installer: &Path, game: &Path, prog: &Progress) -> Result<RunOut, String> {
+    let mut cmd = Command::new(java);
+    cmd.arg("-jar")
+        .arg(installer)
+        .arg("--installClient")
+        .arg(game)
+        .current_dir(game)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("启动 Forge 安装器失败：{e}"))?;
+
+    let stderr = child.stderr.take();
+    let err_thread = stderr.map(|st| {
+        std::thread::spawn(move || {
+            let mut lines: Vec<String> = Vec::new();
+            for line in BufReader::new(st).lines().map_while(Result::ok) {
+                lines.push(strip_ansi(&line));
+            }
+            lines
+        })
+    });
+
+    let mut tail: VecDeque<String> = VecDeque::new();
+    if let Some(out) = child.stdout.take() {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            let text = strip_ansi(&line);
+            if text.trim().is_empty() {
+                continue;
+            }
+            prog.set_label(&format!("Forge 安装器：{}", short(&text, 48)));
+            tail.push_back(text);
+            if tail.len() > 20 {
+                tail.pop_front();
+            }
+        }
+    }
+
+    let status = child.wait().map_err(|e| format!("等待安装器结束失败：{e}"))?;
+    let mut errs = err_thread
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    for line in errs.drain(..) {
+        if !line.trim().is_empty() {
+            tail.push_back(line);
+            if tail.len() > 20 {
+                tail.pop_front();
+            }
+        }
+    }
+
+    let success_line = tail
+        .iter()
+        .any(|l| l.contains("Successfully installed"));
+    Ok(RunOut {
+        ok: status.success() && success_line,
+        tail: tail.into_iter().collect(),
+    })
+}
+
+fn installer_log_path(game: &Path, installer: &Path) -> PathBuf {
+    let name = installer
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    game.join(format!("{name}.log"))
+}
+
+/// 从安装器日志里抠出处理器用到的输入路径（`Left:` / `Right:` 行）
+fn inputs_from_log(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_start();
+        let Some(rest) = line
+            .strip_prefix("Left:")
+            .or_else(|| line.strip_prefix("Right:"))
+        else {
+            continue;
+        };
+        let path = rest.trim();
+        if !path.is_empty() && !out.iter().any(|p| p == path) {
+            out.push(path.to_string());
+        }
+    }
+    out
+}
+
+/// 安装器自己只检查“文件存在”就跳过下载，网络断一下就会留下截断的 mappings / 中间产物，
+/// 后面 processor 直接崩。这里从它自己的日志里把处理器用到的输入文件捞出来删掉，让它重下。
+fn drop_broken_inputs(game: &Path, installer: &Path) -> usize {
+    let Ok(text) = std::fs::read_to_string(installer_log_path(game, installer)) else {
+        return 0;
+    };
+    let libs = paths::libraries_dir();
+    let mut removed = 0;
+    for path in inputs_from_log(&text) {
+        let p = Path::new(&path);
+        if p.is_file() && p.starts_with(&libs) && std::fs::remove_file(p).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+async fn install_forge(
+    app: Option<&AppHandle>,
+    settings: &Settings,
+    mc: &str,
+    ver: &str,
+    name: &str,
+    prog: &Progress,
+) -> Result<(), String> {
+    let mirror = Mirror::from_settings(settings);
+    let game = paths::game_dir();
+
+    // 1. installer
+    let installer = paths::cache_dir()
+        .join("loaders")
+        .join(format!("forge-{mc}-{ver}-installer.jar"));
+    let usable = std::fs::metadata(&installer).map(|m| m.len() > 1024).unwrap_or(false);
+    if !usable {
+        let url = format!(
+            "https://maven.minecraftforge.net/net/minecraftforge/forge/{mc}-{ver}/forge-{mc}-{ver}-installer.jar"
+        );
+        prog.set_label("下载 Forge 安装器");
+        net::download_all(app.cloned(), vec![DlTask::new(&mirror, &url, installer.clone(), None, 0)], prog, 1)
+            .await?;
+    }
+
+    // 2. Java（installer 与里面跑的 processor 用同一份）
+    let merged = install::load_merged(mc)?;
+    let required = merged.required_java();
+    let component = merged
+        .java_version
+        .as_ref()
+        .map(|j| j.component.clone())
+        .unwrap_or_default();
+    prog.set_label(&format!("准备 Java {required}"));
+    let java = crate::java::ensure(app, settings, required, &component, prog).await?;
+
+    // 3. 产物目录不能已经存在（先检查，别覆盖用户已有的实例）
+    let produced = format!("{mc}-forge-{ver}");
+    let produced_dir = paths::versions_dir().join(&produced);
+    if produced_dir.exists() {
+        return Err(format!(
+            "目录 versions/{produced} 已经存在（可能是之前装过的 Forge），换个实例名或先删掉它"
+        ));
+    }
+
+    // 4. 跑 installer：临时占用 launcher_profiles.json，出错也会还原
+    let guard = ProfileGuard::new(&game)?;
+    prog.set_label("运行 Forge 安装器");
+    let first = run_installer(&java, &installer, &game, prog);
+    drop(guard);
+    let mut run = first?;
+    if !run.ok {
+        // 安装器只认“文件存在”，下载被截断也会照用；删掉它用到的输入后重来一次
+        prog.set_label("Forge 安装器失败，清理中间文件后重试");
+        let removed = drop_broken_inputs(&game, &installer);
+        if removed > 0 {
+            let guard = ProfileGuard::new(&game)?;
+            let retry = run_installer(&java, &installer, &game, prog);
+            drop(guard);
+            run = retry?;
+        }
+    }
+    let _ = std::fs::remove_file(installer_log_path(&game, &installer));
+    if !run.ok {
+        // 本次留下的半成品会挡住下次安装
+        let _ = std::fs::remove_dir_all(&produced_dir);
+        let tail = run.tail.join("\n");
+        return Err(format!("Forge 安装器没有成功：\n{tail}"));
+    }
+    if !produced_dir.is_dir() {
+        return Err(format!("安装器说成功了，但没找到 versions/{produced}"));
+    }
+
+    // 5. 归位：目录改名 + json 改名 + 改 id
+    let target = paths::versions_dir().join(name);
+    std::fs::rename(&produced_dir, &target).map_err(|e| format!("搬目录失败：{e}"))?;
+    let old_json = target.join(format!("{produced}.json"));
+    let new_json = target.join(format!("{name}.json"));
+    let text = std::fs::read_to_string(&old_json)
+        .map_err(|e| format!("读取 Forge 版本 json 失败：{e}"))?;
+    let mut value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("解析 Forge 版本 json 失败：{e}"))?;
+    value["id"] = serde_json::Value::String(name.to_string());
+    std::fs::write(
+        &new_json,
+        serde_json::to_string_pretty(&value).unwrap_or_default(),
+    )
+    .map_err(|e| format!("写入版本 json 失败：{e}"))?;
+    if old_json != new_json {
+        let _ = std::fs::remove_file(&old_json);
+    }
+
+    // 6. 客户端 jar 也搬进实例（名字必须是 <实例>.jar，见 copy_client_jar 的说明）
+    let mut files: Vec<manifest::ManifestFile> = vec![copy_client_jar(name, mc)?];
+
+    // 7. 清单：记加载器自己的库（原版的库已记在原版清单里）
+    let parsed: VersionJson = serde_json::from_str(&text).unwrap_or_default();
+    for lib in &parsed.libraries {
+        let Some(art) = lib.artifact() else { continue };
+        let rel = art.path.clone().unwrap_or_else(|| Library::maven_path(&lib.name));
+        let abs = paths::libraries_dir().join(&rel);
+        files.push(manifest::ManifestFile {
+            path: manifest::rel_path(&abs),
+            sha1: art.sha1.unwrap_or_default(),
+            size: art.size.unwrap_or(0),
+        });
+    }
+    write_manifest(name, Kind::Forge, ver, mc, files)
+}
+
+// ---------------------------------------------------------------- 清单
+
+fn write_manifest(
+    name: &str,
+    kind: Kind,
+    ver: &str,
+    mc: &str,
+    files: Vec<manifest::ManifestFile>,
+) -> Result<(), String> {
+    let (asset_index, asset_count) = match manifest::load(mc) {
+        Some(m) => (m.asset_index, m.asset_count),
+        None => (
+            install::load_merged(mc).map(|m| m.assets).unwrap_or_default(),
+            0,
+        ),
+    };
+    let m = manifest::InstallManifest {
+        schema: 1,
+        source: "loader".into(),
+        loader: Some(manifest::LoaderInfo {
+            kind: kind.name().to_string(),
+            version: ver.to_string(),
+        }),
+        base_id: name.to_string(),
+        mc_version: mc.to_string(),
+        installed_at: manifest::now_iso(),
+        asset_index,
+        asset_count,
+        files,
+    };
+    manifest::write(name, &m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forge_metadata_filters_by_mc() {
+        let xml = r#"<metadata>
+  <versioning>
+    <versions>
+      <version>1.20.1-47.3.0</version>
+      <version>1.20.1-47.4.29</version>
+      <version>1.20.1-47.4.9</version>
+      <version>1.20.10-52.0.1</version>
+      <version>1.21.1-52.0.1</version>
+    </versions>
+  </versioning>
+</metadata>"#;
+        let list = parse_forge_metadata(xml, "1.20.1");
+        assert_eq!(list, vec!["47.4.29", "47.4.9", "47.3.0"]);
+    }
+
+    #[test]
+    fn forge_metadata_ignores_unknown() {
+        assert!(parse_forge_metadata("<version>1.21.1-52.0.1</version>", "1.20.1").is_empty());
+    }
+
+    #[test]
+    fn version_compare_is_numeric() {
+        let mut v = vec!["47.4.29", "47.10.1", "47.9.0"];
+        v.sort_by(|a, b| cmp_ver_desc(a, b));
+        assert_eq!(v, vec!["47.10.1", "47.9.0", "47.4.29"]);
+    }
+
+    #[test]
+    fn default_instance_name() {
+        assert_eq!(default_name("1.20.1", Kind::Forge, "47.4.29"), "1.20.1-Forge_47.4.29");
+        assert_eq!(default_name("1.21.1", Kind::Fabric, "0.16.9"), "1.21.1-Fabric_0.16.9");
+    }
+
+    #[test]
+    fn strip_ansi_removes_color_codes() {
+        assert_eq!(strip_ansi("\u{1b}[32mDone\u{1b}[0m ok"), "Done ok");
+        assert_eq!(strip_ansi("plain"), "plain");
+    }
+
+    #[test]
+    fn log_inputs_are_extracted() {
+        let log = "Args: --task, MERGE_MAPPING\n\
+Task: MERGE_MAPPING\n\
+Left:    D:\\game\\libraries\\a\\mappings.txt\n\
+         Reversed=false\n\
+Right:   D:\\game\\libraries\\b\\mappings.txt\n\
+Left:    D:\\game\\libraries\\a\\mappings.txt\n";
+        assert_eq!(
+            inputs_from_log(log),
+            vec![
+                r"D:\game\libraries\a\mappings.txt".to_string(),
+                r"D:\game\libraries\b\mappings.txt".to_string()
+            ]
+        );
+        assert!(inputs_from_log("no paths here").is_empty());
+    }
+}

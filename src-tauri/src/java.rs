@@ -131,13 +131,22 @@ pub fn detect(manual: &str) -> Vec<JavaInfo> {
         }
     }
 
-    // 启动器自己下载的运行时
+    // 启动器自己下载的运行时（必须真能跑起来，缺文件的半成品不算）
     if let Ok(entries) = std::fs::read_dir(paths::runtimes_dir()) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.join("bin").join("java.exe").exists() {
-                if let Some(info) = info_from_home(&p, "启动器下载") {
-                    push_unique(&mut list, info);
+            let exe = p.join("bin").join("java.exe");
+            if exe.exists() {
+                if let Some((major, vendor)) = probe(&exe) {
+                    push_unique(
+                        &mut list,
+                        JavaInfo {
+                            path: exe.to_string_lossy().to_string(),
+                            major,
+                            vendor: if vendor.is_empty() { "未知".into() } else { vendor },
+                            source: "启动器下载".into(),
+                        },
+                    );
                 }
             }
         }
@@ -234,7 +243,8 @@ pub async fn ensure(
     let mirror = Mirror::from_settings(settings);
     let comp = if component.is_empty() { component_for(required) } else { component };
     let target = paths::runtimes_dir().join(comp);
-    if target.join("bin").join("java.exe").exists() {
+    // 目录里可能留着上次中断的半成品（有 java.exe 但缺 dll），要探一次再决定是否重下
+    if target.join("bin").join("java.exe").exists() && probe(&target.join("bin").join("java.exe")).is_some() {
         return Ok(target.join("bin").join("java.exe"));
     }
 
@@ -280,11 +290,11 @@ pub async fn ensure(
     net::download_all(app.cloned(), tasks, prog, 16).await?;
 
     let exe = target.join("bin").join("java.exe");
-    if exe.exists() {
+    if exe.exists() && probe(&exe).is_some() {
         let _ = std::fs::write(target.join(".installed"), comp);
         Ok(exe)
     } else {
-        Err("运行时下载完成但找不到 bin/java.exe".into())
+        Err("运行时下载完成但 Java 无法启动（可能缺文件）".into())
     }
 }
 
