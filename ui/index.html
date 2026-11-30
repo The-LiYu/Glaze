@@ -432,30 +432,18 @@
     <h2 id="install-title">安装版本</h2>
     <p>可以给这个实例起个名字；同一个版本装多份时用不同名字即可共存。</p>
     <input class="input" id="install-name" style="width:100%;margin-top:14px" maxlength="64" placeholder="版本名" />
-    <div class="hint" id="install-hint"></div>
-    <div class="actions">
-      <button class="ghost-btn" id="btn-install-cancel">取消</button>
-      <button class="primary-btn" id="btn-install-ok" style="height:32px">开始下载</button>
-    </div>
-  </div>
-</div>
-
-<!-- 装加载器弹窗 -->
-<div class="overlay" id="modal-loader">
-  <div class="modal">
-    <h2 id="loader-title">装加载器</h2>
-    <p>加载器会按你选的名字装成一个独立实例；同版本的原版按原 id 装在同一目录里共用，资源不会重复下。</p>
-    <div class="chips" id="loader-kinds" style="margin-top:14px">
-      <button class="chip active" data-kind="forge">Forge</button>
+    <div class="field-label">加载器</div>
+    <div class="chips" id="install-kinds">
+      <button class="chip active" data-kind="none">不装</button>
+      <button class="chip" data-kind="forge">Forge</button>
       <button class="chip" data-kind="fabric">Fabric</button>
       <button class="chip" data-kind="quilt">Quilt</button>
     </div>
-    <select class="input" id="loader-ver" style="width:100%;margin-top:10px"></select>
-    <input class="input" id="loader-name" style="width:100%;margin-top:10px" maxlength="64" placeholder="实例名" />
-    <div class="hint" id="loader-hint"></div>
+    <select class="input" id="install-loader-ver" style="width:100%;margin-top:8px;display:none"></select>
+    <div class="hint" id="install-hint"></div>
     <div class="actions">
-      <button class="ghost-btn" id="btn-loader-cancel">取消</button>
-      <button class="primary-btn" id="btn-loader-ok" style="height:32px">开始安装</button>
+      <button class="ghost-btn" id="btn-install-cancel">取消</button>
+      <button class="primary-btn" id="btn-install-ok" style="height:32px">开始安装</button>
     </div>
   </div>
 </div>
