@@ -103,11 +103,15 @@ pub struct ProgressPayload {
     pub bytes_done: u64,
     pub bytes_total: u64,
     pub speed: u64,
+    /// 手动指定的百分比（0~100）。`None` 表示靠 files / bytes 计数算，界面走不确定态。
+    /// 给 Forge / NeoForge installer 这种「只有一个 java 进程、没有下载计数」的阶段用。
+    pub percent: Option<f64>,
 }
 
 #[derive(Clone, Default)]
 pub struct Progress {
     label: Arc<Mutex<String>>,
+    percent: Arc<Mutex<Option<f64>>>,
     pub files_total: Arc<AtomicU64>,
     pub files_done: Arc<AtomicU64>,
     pub bytes_total: Arc<AtomicU64>,
@@ -127,6 +131,17 @@ impl Progress {
         if let Ok(mut l) = self.label.lock() {
             *l = text.to_string();
         }
+    }
+
+    /// 直接给一个百分比（installer 阶段用）；`None` 交回计数驱动的进度
+    pub fn set_percent(&self, value: Option<f64>) {
+        if let Ok(mut p) = self.percent.lock() {
+            *p = value.map(|v| v.clamp(0.0, 100.0));
+        }
+    }
+
+    pub fn percent(&self) -> Option<f64> {
+        self.percent.lock().ok().and_then(|p| *p)
     }
 
     pub fn add_total_file(&self) {
@@ -157,6 +172,7 @@ impl Progress {
             bytes_done: self.bytes_done.load(Ordering::Relaxed),
             bytes_total: self.bytes_total.load(Ordering::Relaxed),
             speed,
+            percent: self.percent(),
         }
     }
 
