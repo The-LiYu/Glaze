@@ -254,6 +254,37 @@ async fn minecraft_login(xsts: &str, uhs: &str) -> Result<(String, u64), String>
 pub struct McProfileInfo {
     pub id: String,
     pub name: String,
+    /// profile 接口自带皮肤与披风，不用另开接口
+    #[serde(default)]
+    pub skins: Vec<SkinEntry>,
+    #[serde(default)]
+    pub capes: Vec<CapeEntry>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct SkinEntry {
+    #[serde(default)]
+    pub id: String,
+    /// ACTIVE 表示当前在用
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub url: String,
+    /// CLASSIC / SLIM
+    #[serde(default)]
+    pub variant: String,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct CapeEntry {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub alias: String,
 }
 
 pub async fn fetch_profile(mc_token: &str) -> Result<McProfileInfo, String> {
@@ -266,7 +297,58 @@ pub async fn fetch_profile(mc_token: &str) -> Result<McProfileInfo, String> {
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Err("这个账号没有购买 Minecraft Java 版".into());
     }
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("登录已过期，请重新登录微软账号".into());
+    }
     resp.json::<McProfileInfo>().await.map_err(|e| format!("档案解析失败：{e}"))
+}
+
+/// 上传皮肤：PUT /minecraft/profile/skins，multipart（variant + file）
+///
+/// reqwest 没开 multipart feature，就手搓一个两段 body，够用且少一个依赖。
+pub async fn upload_skin(mc_token: &str, png: Vec<u8>, variant: &str) -> Result<(), String> {
+    const BOUNDARY: &str = "----GlazeSkin7MA4YWxkTrZu0gW";
+    let variant = if variant.eq_ignore_ascii_case("slim") { "slim" } else { "classic" };
+    let mut body: Vec<u8> = Vec::with_capacity(png.len() + 512);
+    body.extend_from_slice(
+        format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"variant\"\r\n\r\n{variant}\r\n")
+            .as_bytes(),
+    );
+    body.extend_from_slice(
+        format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"skin.png\"\r\nContent-Type: image/png\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(&png);
+    body.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
+
+    let resp = net::client()
+        .put("https://api.minecraftservices.com/minecraft/profile/skins")
+        .bearer_auth(mc_token)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={BOUNDARY}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("上传皮肤失败：{e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if status.is_success() {
+        return Ok(());
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("登录已过期，请重新登录微软账号".into());
+    }
+    // 400 时体里通常是 {"errorMessage":"..."}，例如图片尺寸不对
+    let msg = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| v.get("errorMessage").and_then(|m| m.as_str()).map(str::to_string))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+    Err(format!("上传皮肤失败：{msg}"))
 }
 
 /// 完整登录链路：微软 token -> Xbox -> XSTS -> Minecraft

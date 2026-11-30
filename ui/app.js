@@ -1065,12 +1065,17 @@ function renderAccountList() {
     item.innerHTML = `
       <div class="avatar ${a.kind === "microsoft" ? "" : "offline"}" style="width:30px;height:30px;border-radius:9px;font-size:13px">${escapeHtml((a.name || "?")[0].toUpperCase())}</div>
       <div class="n">${escapeHtml(a.name)}<div class="k">${a.kind === "microsoft" ? "微软正版" : "离线"}</div></div>
+      <div class="skin" title="皮肤">皮肤</div>
       <div class="del" title="删除">✕</div>`;
     item.addEventListener("click", async () => {
       state.settings = await invoke("select_account", { index: i });
       renderAccountList();
       renderAccount();
       renderSelection();
+    });
+    item.querySelector(".skin").addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      openSkinModal(i);
     });
     item.querySelector(".del").addEventListener("click", async (ev) => {
       ev.stopPropagation();
@@ -1083,6 +1088,119 @@ function renderAccountList() {
     });
     box.appendChild(item);
   });
+}
+
+/* ---------------- 皮肤 ---------------- */
+const skinState = { index: -1, kind: "", file: "" };
+
+async function openSkinModal(i) {
+  const a = state.settings.accounts[i];
+  if (!a) return;
+  const isMs = a.kind === "microsoft";
+  skinState.index = i;
+  skinState.kind = a.kind;
+  skinState.file = "";
+  $("skin-sub").textContent = isMs
+    ? `${a.name} · 正版皮肤，改完会同步到 Mojang`
+    : `${a.name} · 离线账号，皮肤只在本机`;
+  $("skin-variant-field").style.display = isMs ? "" : "none";
+  $("skin-capes-field").style.display = "none";
+  $("btn-skin-apply").textContent = isMs ? "上传皮肤" : "保存本地皮肤";
+  $("btn-skin-clear").style.display = isMs ? "none" : "";
+  $("skin-tip").textContent = isMs
+    ? "PNG 必须是 64×64（或旧版 64×32）。上传后游戏里立刻生效。"
+    : "离线账号的皮肤不会上传到服务器：要进游戏看到它，得装皮肤模组（如 CustomSkinLoader、SkinPort），让它用这张图。";
+  $("skin-img").removeAttribute("src");
+  $("skin-empty").style.display = "";
+  $("skin-file").textContent = "未选择文件";
+  $("modal-skin").classList.add("show");
+  try {
+    renderSkinState(await invoke("skin_info", { index: i }));
+  } catch (e) {
+    $("skin-sub").textContent = `${a.name} · 读取失败`;
+    toast(String(e), "error");
+  }
+}
+
+function renderSkinState(s) {
+  const src = s.skin_url || s.local_image || "";
+  if (src) {
+    $("skin-img").src = src;
+    $("skin-empty").style.display = "none";
+  } else {
+    $("skin-img").removeAttribute("src");
+    $("skin-empty").style.display = "";
+    $("skin-empty").textContent = s.kind === "microsoft" ? "这个账号还没有皮肤" : "还没有皮肤图";
+  }
+  if (s.variant) $("skin-variant").value = String(s.variant).toLowerCase();
+  const capes = s.capes || [];
+  const box = $("skin-capes");
+  box.innerHTML = "";
+  if (capes.length) {
+    $("skin-capes-field").style.display = "";
+    capes.forEach((u) => {
+      const img = document.createElement("img");
+      img.className = "cape-img";
+      img.src = u;
+      img.title = "披风";
+      box.appendChild(img);
+    });
+  } else {
+    $("skin-capes-field").style.display = "none";
+  }
+  if (s.local_path) $("skin-file").textContent = s.local_path;
+}
+
+async function skinPick() {
+  try {
+    const p = await invoke("pick_image");
+    if (!p) return;
+    skinState.file = p;
+    $("skin-file").textContent = p;
+    $("skin-img").src = await invoke("skin_preview", { path: p });
+    $("skin-empty").style.display = "none";
+  } catch (e) {
+    toast(String(e), "error");
+  }
+}
+
+async function skinApply() {
+  if (!skinState.file) {
+    toast("先选一张 PNG", "error");
+    return;
+  }
+  const variant = $("skin-variant").value;
+  $("btn-skin-apply").disabled = true;
+  try {
+    if (skinState.kind === "microsoft") {
+      renderSkinState(
+        await invoke("skin_upload", { index: skinState.index, path: skinState.file, variant })
+      );
+      toast("皮肤已上传", "ok");
+    } else {
+      state.settings = await invoke("skin_set_local", { index: skinState.index, path: skinState.file });
+      renderSkinState(await invoke("skin_info", { index: skinState.index }));
+      renderAccountList();
+      toast("本地皮肤已保存", "ok");
+    }
+  } catch (e) {
+    toast(String(e), "error");
+  } finally {
+    $("btn-skin-apply").disabled = false;
+  }
+}
+
+async function skinClear() {
+  try {
+    state.settings = await invoke("skin_set_local", { index: skinState.index, path: "" });
+    skinState.file = "";
+    $("skin-file").textContent = "未选择文件";
+    renderSkinState(await invoke("skin_info", { index: skinState.index }));
+    renderAccountList();
+    toast("已清除本地皮肤", "ok");
+  } catch (e) {
+    toast(String(e), "error");
+  }
 }
 
 async function addOffline() {
@@ -1319,6 +1437,10 @@ $("btn-offline-cancel").addEventListener("click", () => $("modal-offline").class
 $("btn-offline-ok").addEventListener("click", addOffline);
 $("offline-name").addEventListener("keydown", (e) => { if (e.key === "Enter") addOffline(); });
 $("btn-ms-login").addEventListener("click", startMsLogin);
+$("btn-skin-close").addEventListener("click", () => $("modal-skin").classList.remove("show"));
+$("btn-skin-pick").addEventListener("click", skinPick);
+$("btn-skin-apply").addEventListener("click", skinApply);
+$("btn-skin-clear").addEventListener("click", skinClear);
 $("btn-ms-close").addEventListener("click", () => { $("modal-ms").classList.remove("show"); state.msOpen = false; });
 $("btn-ms-open").addEventListener("click", (e) => {
   const uri = e.target.dataset.uri || "https://microsoft.com/link";

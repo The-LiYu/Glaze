@@ -464,6 +464,7 @@ pub async fn ms_login_start(app: AppHandle, state: State<'_, AppState>) -> Resul
                     refresh_token: profile.refresh_token.clone(),
                     expires_at: profile.expires_at,
                     xuid: profile.xuid.clone(),
+                    skin_path: String::new(),
                 };
                 if let Some(st) = app2.try_state::<AppState>() {
                     if let Ok(mut s) = st.settings.lock() {
@@ -541,6 +542,174 @@ pub fn remove_account(state: State<'_, AppState>, index: i64) -> Result<Settings
     }
     guard.save()?;
     Ok(guard.clone())
+}
+
+/* ---------------- 皮肤 ---------------- */
+
+#[derive(Serialize)]
+pub struct SkinState {
+    pub kind: String,
+    pub name: String,
+    /// 正版：服务端皮肤图 URL；离线为空
+    pub skin_url: String,
+    /// CLASSIC / SLIM
+    pub variant: String,
+    /// 披风图 URL（正版才有）
+    pub capes: Vec<String>,
+    /// 离线本地皮肤图的 data URL（正版为空）
+    pub local_image: String,
+    /// 离线本地皮肤的文件路径（给界面显示用）
+    pub local_path: String,
+}
+
+fn b64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len() / 3 * 4 + 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+fn account_at(state: &AppState, index: i64) -> Result<Account, String> {
+    let s = state.settings.lock().map_err(|e| e.to_string())?;
+    if index < 0 || index as usize >= s.accounts.len() {
+        return Err("账号不存在".into());
+    }
+    Ok(s.accounts[index as usize].clone())
+}
+
+/// 只认 64×64 / 64×32 的 PNG——Mojang 的接口也只吃这个
+fn read_skin_png(path: &str) -> Result<Vec<u8>, String> {
+    let data = std::fs::read(path).map_err(|e| format!("读不到这张图：{e}"))?;
+    if data.len() > 1024 * 1024 {
+        return Err("图片太大了，皮肤 PNG 一般只有几 KB".into());
+    }
+    if data.len() < 24 || &data[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return Err("这不是 PNG 文件".into());
+    }
+    let w = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+    let h = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+    if !((w == 64 && h == 64) || (w == 64 && h == 32)) {
+        return Err(format!("皮肤图应该是 64×64 或 64×32，这张是 {w}×{h}"));
+    }
+    Ok(data)
+}
+
+fn local_image(path: &str) -> String {
+    if path.trim().is_empty() {
+        return String::new();
+    }
+    match std::fs::read(path) {
+        Ok(data) if data.len() <= 4 * 1024 * 1024 => format!("data:image/png;base64,{}", b64(&data)),
+        _ => String::new(),
+    }
+}
+
+async fn read_skin_state(app: &AppHandle, state: &AppState, index: i64) -> Result<SkinState, String> {
+    let account = account_at(state, index)?;
+    if account.kind != "microsoft" {
+        return Ok(SkinState {
+            kind: "offline".into(),
+            name: account.name.clone(),
+            skin_url: String::new(),
+            variant: "CLASSIC".into(),
+            capes: Vec::new(),
+            local_image: local_image(&account.skin_path),
+            local_path: account.skin_path.clone(),
+        });
+    }
+    let account = ensure_fresh_account(app, state, account).await?;
+    let p = auth::fetch_profile(&account.access_token).await?;
+    let active = p
+        .skins
+        .iter()
+        .find(|s| s.state.eq_ignore_ascii_case("active"))
+        .or_else(|| p.skins.first());
+    Ok(SkinState {
+        kind: "microsoft".into(),
+        name: p.name,
+        skin_url: active.map(|s| s.url.clone()).unwrap_or_default(),
+        variant: active
+            .map(|s| {
+                if s.variant.eq_ignore_ascii_case("slim") { "SLIM".to_string() } else { "CLASSIC".to_string() }
+            })
+            .unwrap_or_else(|| "CLASSIC".into()),
+        capes: p.capes.iter().map(|c| c.url.clone()).collect(),
+        local_image: String::new(),
+        local_path: String::new(),
+    })
+}
+
+/// 看某个账号现在的皮肤（正版走官方接口，离线读本地图）
+#[tauri::command]
+pub async fn skin_info(app: AppHandle, state: State<'_, AppState>, index: i64) -> Result<SkinState, String> {
+    read_skin_state(&app, state.inner(), index).await
+}
+
+/// 正版：把本地 PNG 传到 Mojang
+#[tauri::command]
+pub async fn skin_upload(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    index: i64,
+    path: String,
+    variant: String,
+) -> Result<SkinState, String> {
+    let account = account_at(state.inner(), index)?;
+    if account.kind != "microsoft" {
+        return Err("离线账号没有服务端皮肤，用下面的“本地皮肤”".into());
+    }
+    let png = read_skin_png(&path)?;
+    let account = ensure_fresh_account(&app, state.inner(), account).await?;
+    auth::upload_skin(&account.access_token, png, &variant).await?;
+    read_skin_state(&app, state.inner(), index).await
+}
+
+/// 离线：皮肤只存在本地，进游戏要靠皮肤模组
+#[tauri::command]
+pub fn skin_set_local(state: State<'_, AppState>, index: i64, path: String) -> Result<Settings, String> {
+    let path = path.trim().to_string();
+    if !path.is_empty() {
+        read_skin_png(&path)?;
+    }
+    let mut guard = state.settings.lock().map_err(|e| e.to_string())?;
+    if index < 0 || index as usize >= guard.accounts.len() {
+        return Err("账号不存在".into());
+    }
+    if guard.accounts[index as usize].kind == "microsoft" {
+        return Err("正版账号请直接上传皮肤".into());
+    }
+    guard.accounts[index as usize].skin_path = path;
+    guard.save()?;
+    Ok(guard.clone())
+}
+
+/// 选完文件先在界面上看一眼（不上传、不落盘）
+#[tauri::command]
+pub fn skin_preview(path: String) -> Result<String, String> {
+    let data = read_skin_png(&path)?;
+    Ok(format!("data:image/png;base64,{}", b64(&data)))
+}
+
+#[tauri::command]
+pub async fn pick_image() -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .add_filter("皮肤图片", &["png"])
+            .pick_file()
+            .map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 async fn ensure_fresh_account(app: &AppHandle, state: &AppState, mut account: Account) -> Result<Account, String> {
