@@ -433,6 +433,27 @@ async function renderInstanceDetail() {
   }
   const iso = state.settings?.version_isolation;
   const baseTag = d.base_id && d.base_id !== d.id ? ` · 原版 ${escapeHtml(d.base_id)}` : "";
+
+  const ins = await invoke("get_instance_settings", { id });
+  if (!state.javaList) {
+    try { state.javaList = await invoke("detect_java"); } catch { state.javaList = []; }
+  }
+  const g = state.settings || {};
+  const memEff = ins.memory_mb ?? (g.auto_memory !== false ? (state.ram?.auto || g.memory_mb || 4096) : (g.memory_mb || 4096));
+  const autoEff = ins.auto_memory ?? (g.auto_memory !== false);
+  const jvmEff = ins.jvm_args ?? g.jvm_args ?? "";
+  const javaEff = ins.java_path ?? "";
+  const wEff = ins.width ?? g.width ?? 1280;
+  const hEff = ins.height ?? g.height ?? 720;
+  const fsEff = ins.fullscreen ?? !!g.fullscreen;
+  const ovMem = ins.memory_mb != null || ins.auto_memory != null;
+  const ovJava = ins.java_path != null;
+  const ovJvm = ins.jvm_args != null;
+  const ovWin = ins.width != null || ins.height != null || ins.fullscreen != null;
+  const globalMemText = g.auto_memory !== false ? `自动 · ${state.ram?.auto || g.memory_mb || 4096} MB` : `${g.memory_mb || 4096} MB`;
+  const javaOptions = `<option value="">自动检测</option>` + (state.javaList || [])
+    .map((j) => `<option value="${escapeHtml(j.path)}" ${j.path === javaEff ? "selected" : ""}>Java ${j.major}${j.vendor ? " · " + escapeHtml(j.vendor) : ""} · ${escapeHtml(j.path)}</option>`)
+    .join("");
   box.innerHTML = `
     <div class="detail-title">${escapeHtml(d.id)}</div>
     <div class="detail-sub">${escapeHtml(d.loader)} · ${typeLabel(d.kind)}${baseTag} · 安装于 ${escapeHtml(d.path)}</div>
@@ -444,6 +465,52 @@ async function renderInstanceDetail() {
       <dt>继承自</dt><dd>${escapeHtml(d.inherits_from || "—")}</dd>
       <dt>发布时间</dt><dd>${fmtDate(d.release_time)}</dd>
     </dl>
+    <div class="section-title">启动设置</div>
+    <div class="row-line">
+      <div>
+        <div class="label">内存${ovMem ? '<span class="ov-tag">本实例</span>' : ""}</div>
+        <div class="desc">${ovMem ? (autoEff ? "自动分配" : `固定 ${memEff} MB`) : `跟随全局：${globalMemText}`}</div>
+      </div>
+      <div class="control">
+        <div class="switch ${ovMem ? "on" : ""}" id="i-mem-ov" title="单独设置内存"></div>
+        <div class="switch ${autoEff ? "on" : ""}" id="i-mem-auto" title="自动分配"></div>
+        <input class="input small" id="i-mem" type="number" min="512" max="65536" step="512" value="${memEff}" ${autoEff || !ovMem ? "disabled" : ""} />
+        <span class="unit">MB</span>
+      </div>
+    </div>
+    <div class="row-line">
+      <div>
+        <div class="label">Java${ovJava ? '<span class="ov-tag">本实例</span>' : ""}</div>
+        <div class="desc">${ovJava ? `固定使用：${escapeHtml(javaEff || "自动检测")}` : "跟随全局：自动按版本挑选"}</div>
+      </div>
+      <div class="control">
+        <div class="switch ${ovJava ? "on" : ""}" id="i-java-ov" title="单独指定 Java"></div>
+        <select class="input" id="i-java" ${ovJava ? "" : "disabled"}>${javaOptions}</select>
+      </div>
+    </div>
+    <div class="row-line">
+      <div>
+        <div class="label">JVM 参数${ovJvm ? '<span class="ov-tag">本实例</span>' : ""}</div>
+        <div class="desc">${ovJvm ? (jvmEff ? escapeHtml(jvmEff) : "不加额外参数") : "跟随全局"}</div>
+      </div>
+      <div class="control">
+        <div class="switch ${ovJvm ? "on" : ""}" id="i-jvm-ov" title="单独设置 JVM 参数"></div>
+        <input class="input wide" id="i-jvm" placeholder="例如 -XX:+UseZGC" value="${escapeHtml(jvmEff)}" ${ovJvm ? "" : "disabled"} />
+      </div>
+    </div>
+    <div class="row-line">
+      <div>
+        <div class="label">窗口${ovWin ? '<span class="ov-tag">本实例</span>' : ""}</div>
+        <div class="desc">${ovWin ? `${wEff} × ${hEff} · ${fsEff ? "全屏" : "窗口"}` : `跟随全局：${g.width || 1280} × ${g.height || 720} · ${g.fullscreen ? "全屏" : "窗口"}`}</div>
+      </div>
+      <div class="control">
+        <div class="switch ${ovWin ? "on" : ""}" id="i-win-ov" title="单独设置窗口"></div>
+        <input class="input small" id="i-w" type="number" min="640" value="${wEff}" ${ovWin ? "" : "disabled"} />
+        <span class="unit">×</span>
+        <input class="input small" id="i-h" type="number" min="360" value="${hEff}" ${ovWin ? "" : "disabled"} />
+        <div class="switch ${fsEff ? "on" : ""}" id="i-full" title="全屏" ${ovWin ? "" : 'style="opacity:.4"' }></div>
+      </div>
+    </div>
     <div class="section-title">描述</div>
     <div class="row-line note-line">
       <div class="note-field">
@@ -503,6 +570,48 @@ async function renderInstanceDetail() {
     noteInput.addEventListener("keydown", (e) => {
       if (e.key === "Enter") { e.preventDefault(); saveNote(); }
     });
+  const collectIns = () => ({
+    schema: 1,
+    memory_mb: box.querySelector("#i-mem-ov").classList.contains("on") ? Number(box.querySelector("#i-mem").value || 0) : null,
+    auto_memory: box.querySelector("#i-mem-ov").classList.contains("on") ? box.querySelector("#i-mem-auto").classList.contains("on") : null,
+    java_path: box.querySelector("#i-java-ov").classList.contains("on") ? box.querySelector("#i-java").value : null,
+    jvm_args: box.querySelector("#i-jvm-ov").classList.contains("on") ? box.querySelector("#i-jvm").value : null,
+    width: box.querySelector("#i-win-ov").classList.contains("on") ? Number(box.querySelector("#i-w").value || 0) : null,
+    height: box.querySelector("#i-win-ov").classList.contains("on") ? Number(box.querySelector("#i-h").value || 0) : null,
+    fullscreen: box.querySelector("#i-win-ov").classList.contains("on") ? box.querySelector("#i-full").classList.contains("on") : null,
+  });
+  const saveIns = async () => {
+    const payload = collectIns();
+    if (payload.width != null && (!payload.width || !payload.height)) {
+      toast("窗口尺寸两个都要填", "error");
+      return;
+    }
+    try {
+      await invoke("save_instance_settings", { id: d.id, settings: payload });
+      toast("实例设置已保存", "ok");
+      await renderInstanceDetail();
+    } catch (e) {
+      toast("保存失败：" + e, "error");
+    }
+  };
+  ["#i-mem-ov", "#i-mem-auto", "#i-java-ov", "#i-jvm-ov", "#i-win-ov", "#i-full"].forEach((sel) => {
+    const el = box.querySelector(sel);
+    if (!el) return;
+    el.addEventListener("click", () => {
+      // 关闭状态下的子开关点一下，等于顺手把这一组打开
+      if (sel === "#i-mem-auto" || sel === "#i-full") {
+        const host = box.querySelector(sel === "#i-mem-auto" ? "#i-mem-ov" : "#i-win-ov");
+        if (host && !host.classList.contains("on")) host.classList.add("on");
+      }
+      el.classList.toggle("on");
+      saveIns();
+    });
+  });
+  ["#i-mem", "#i-java", "#i-jvm", "#i-w", "#i-h"].forEach((sel) => {
+    const el = box.querySelector(sel);
+    if (!el) return;
+    el.addEventListener("change", saveIns);
+  });
   const repairBtn = box.querySelector("#btn-repair-version");
   if (repairBtn) repairBtn.addEventListener("click", () => repairVersion(d.id));
   const renameBtn = box.querySelector("#btn-rename-version");
@@ -1301,6 +1410,8 @@ listen("ms-login", (e) => {
 
 /* 拖拽区 + 启动 */
 boot();
+
+
 
 
 

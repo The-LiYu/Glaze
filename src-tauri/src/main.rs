@@ -2,6 +2,7 @@
 
 mod auth;
 mod cmds;
+mod instance;
 mod java;
 mod mc;
 mod net;
@@ -110,10 +111,12 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
         };
         let name = args.get(pos + 2).cloned().unwrap_or_else(|| "TestPlayer".to_string());
-        let settings = settings::Settings::load();
-        paths::set_cache_dir(&settings.cache_dir);
-        paths::set_game_root(&settings.active_root_path().to_string_lossy());
+        let base = settings::Settings::load();
+        // 先切到正确的游戏根，实例配置才找得到
+        paths::set_cache_dir(&base.cache_dir);
+        paths::set_game_root(&base.active_root_path().to_string_lossy());
         let _ = paths::ensure_dirs();
+        let settings = instance::effective(&base, &id);
         let account = settings::Account::offline(&name);
         let rt = tokio::runtime::Runtime::new().expect("创建 tokio 运行时失败");
         return Some(match rt.block_on(mc::launch::launch(None, &settings, &account, &id)) {
@@ -166,6 +169,8 @@ fn main() {
             cmds::cancel_install,
             cmds::delete_version,
             cmds::set_version_note,
+            cmds::get_instance_settings,
+            cmds::save_instance_settings,
             cmds::version_detail,
             cmds::detect_java,
             cmds::ms_login_start,
@@ -186,6 +191,9 @@ fn main() {
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
+
+
+
 
 
 

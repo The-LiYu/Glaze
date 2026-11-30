@@ -1,0 +1,156 @@
+//! 实例级配置：每个版本可以覆盖全局的启动设置，未覆盖的项一律跟随全局
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+use crate::paths;
+use crate::settings::Settings;
+
+/// 只记录“被覆盖”的字段；字段为 None 表示跟随全局
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct InstanceSettings {
+    pub schema: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_memory: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub optimize_jvm: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jvm_args: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub java_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fullscreen: Option<bool>,
+}
+
+impl InstanceSettings {
+    fn is_empty(&self) -> bool {
+        self.memory_mb.is_none()
+            && self.auto_memory.is_none()
+            && self.optimize_jvm.is_none()
+            && self.jvm_args.is_none()
+            && self.java_path.is_none()
+            && self.width.is_none()
+            && self.height.is_none()
+            && self.fullscreen.is_none()
+    }
+}
+
+pub fn config_path(id: &str) -> PathBuf {
+    paths::versions_dir().join(id).join("glaze").join("config.json")
+}
+
+pub fn load(id: &str) -> InstanceSettings {
+    let path = config_path(id);
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<InstanceSettings>(&t).ok())
+        .unwrap_or_default()
+}
+
+/// 保存覆盖项；全部清空时删掉配置文件，回到“完全跟随全局”
+pub fn save(id: &str, s: &InstanceSettings) -> Result<(), String> {
+    let dir = paths::versions_dir().join(id);
+    if !dir.is_dir() {
+        return Err(format!("找不到版本目录：{id}"));
+    }
+    let mut s = s.clone();
+    s.schema = 1;
+    if s.is_empty() {
+        let p = config_path(id);
+        if p.exists() {
+            std::fs::remove_file(&p).map_err(|e| e.to_string())?;
+        }
+        let _ = std::fs::remove_dir(dir.join("glaze"));
+        return Ok(());
+    }
+    let dir = dir.join("glaze");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string_pretty(&s).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("config.json"), text).map_err(|e| e.to_string())
+}
+
+/// 全局设置 + 实例覆盖 = 这次启动真正使用的设置
+pub fn effective(base: &Settings, id: &str) -> Settings {
+    merge(base, &load(id))
+}
+
+/// 纯合并逻辑，便于测试
+pub fn merge(base: &Settings, ins: &InstanceSettings) -> Settings {
+    let mut s = base.clone();
+    if let Some(v) = ins.memory_mb {
+        if v > 0 {
+            s.memory_mb = v;
+        }
+    }
+    if let Some(v) = ins.auto_memory {
+        s.auto_memory = v;
+    }
+    if let Some(v) = ins.optimize_jvm {
+        s.optimize_jvm = v;
+    }
+    if let Some(v) = &ins.jvm_args {
+        s.jvm_args = v.clone();
+    }
+    if let Some(v) = &ins.java_path {
+        s.java_path = v.clone();
+    }
+    if let Some(v) = ins.width {
+        s.width = v;
+    }
+    if let Some(v) = ins.height {
+        s.height = v;
+    }
+    if let Some(v) = ins.fullscreen {
+        s.fullscreen = v;
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_when_all_none() {
+        assert!(InstanceSettings::default().is_empty());
+    }
+
+    #[test]
+    fn merge_keeps_global_for_missing_fields() {
+        let mut base = Settings::default();
+        base.memory_mb = 4096;
+        base.auto_memory = true;
+        base.width = 1280;
+        base.height = 720;
+
+        let mut ins = InstanceSettings::default();
+        ins.memory_mb = Some(8192);
+        ins.auto_memory = Some(false);
+
+        let merged = merge(&base, &ins);
+        assert_eq!(merged.memory_mb, 8192);
+        assert!(!merged.auto_memory);
+        // 没覆盖的仍跟随全局
+        assert_eq!(merged.width, 1280);
+        assert_eq!(merged.height, 720);
+    }
+
+    #[test]
+    fn empty_override_changes_nothing() {
+        let mut base = Settings::default();
+        base.width = 1600;
+        base.fullscreen = true;
+        let merged = merge(&base, &InstanceSettings::default());
+        assert_eq!(merged.width, 1600);
+        assert!(merged.fullscreen);
+    }
+}
+
+
