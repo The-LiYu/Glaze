@@ -1,8 +1,8 @@
 # Java Edition Game Service API — application notes
 
 Information for Mojang's *Java Edition Game Service API Review or Application Process*
-(submitted through <https://aka.ms/mce-reviewappid>). This file exists so reviewers can map the
-form answers to the public source code.
+(to be submitted through <https://aka.ms/mce-reviewappid>). This file exists so reviewers can map
+the form answers to the public source code.
 
 ## Application
 
@@ -14,10 +14,10 @@ form answers to the public source code.
 | Account type of the app registration | Personal Microsoft accounts only ("consumers" authority) |
 | Client type | Public client, device code flow, no client secret, no redirect URI |
 | Platform | Windows 10/11 x64 desktop (Rust + Tauri 2, system WebView2) |
-| Distribution | Source code public on GitHub. No paid distribution, no bundling of game files. |
+| Distribution | Source code public on GitHub. No binary releases published, no paid distribution, no bundling of game files. |
 | Commercial | No — non-commercial personal project |
 | Source | <https://github.com/The-LiYu/Glaze> |
-| Contact | GitHub Issues — <https://github.com/The-LiYu/Glaze/issues> |
+| Contact | 3348068793@qq.com · GitHub Issues — <https://github.com/The-LiYu/Glaze/issues> |
 | License | MIT (code only; no rights to Minecraft assets or trademarks) |
 
 ## Purpose
@@ -110,9 +110,9 @@ is made directly from the user's machine with the user's own token.
 # 中文备注
 
 `docs/application.md` 是提交给 Mojang 审核的项目说明稿，正文用英文写，方便审核方对照代码。
-需要你补充的两处（我不清楚，不能替你填）：
 
-- **联系邮箱**：目前只写了 GitHub Issues。如果表单要求邮箱，建议填一个你常用的地址。
-- **是否有发布页 / 下载地址**：目前只写了源码仓库。
+- **联系邮箱**：3348068793@qq.com（已填入上方表格）。
+- **发布页 / 下载地址**：目前没有，只发布源码，仓库也没有 Release。如果审核方要求提供下载入口，
+  可以临时打一个 Release 上传 `Glaze.exe`，或者直接回复"源码构建"。
 
-填好后再去 <https://aka.ms/mce-reviewappid> 提交即可。
+材料齐了就可以去 <https://aka.ms/mce-reviewappid> 提交。
