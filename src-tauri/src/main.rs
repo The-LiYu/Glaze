@@ -232,6 +232,36 @@ fn run_cli(args: &[String]) -> Option<i32> {
     None
 }
 
+/// 关掉 WebView2 自带的表单记忆：填备注时不再弹出以前输过的值
+#[cfg(windows)]
+fn disable_webview_autofill(w: &tauri::WebviewWindow) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings4;
+    use windows_core::Interface;
+    let _ = w.with_webview(|webview| unsafe {
+        let step = || -> Result<(), String> {
+            let core = webview
+                .controller()
+                .CoreWebView2()
+                .map_err(|e| format!("CoreWebView2: {e}"))?;
+            let settings = core.Settings().map_err(|e| format!("Settings: {e}"))?;
+            let s4 = settings
+                .cast::<ICoreWebView2Settings4>()
+                .map_err(|e| format!("cast Settings4: {e}"))?;
+            s4.SetIsGeneralAutofillEnabled(false)
+                .map_err(|e| format!("SetIsGeneralAutofillEnabled: {e}"))?;
+            let _ = s4.SetIsPasswordAutosaveEnabled(false);
+            Ok(())
+        };
+        match step() {
+            Ok(()) => eprintln!("[autofill] 已关闭表单记忆"),
+            Err(e) => eprintln!("[autofill] 关闭失败：{e}"),
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn disable_webview_autofill(_w: &tauri::WebviewWindow) {}
+
 fn main() {
     paths::init();
     let args: Vec<String> = std::env::args().collect();
@@ -285,6 +315,7 @@ fn main() {
         .setup(|app| {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.set_focus();
+                disable_webview_autofill(&w);
             }
             Ok(())
         })

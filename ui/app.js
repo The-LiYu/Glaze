@@ -1432,6 +1432,24 @@ $("set-close").addEventListener("click", async () => {
   state.settings = await patchSettings({ close_on_launch: !state.settings.close_on_launch });
   syncSetupForm();
 });
+/* 关掉浏览器自带的输入记忆（WebView2 侧 IsGeneralAutofillEnabled 也已关闭，这里再补一层） */
+function killAutofill() {
+  document.querySelectorAll("input, textarea").forEach((el) => el.setAttribute("autocomplete", "off"));
+}
+killAutofill();
+new MutationObserver((muts) => {
+  for (const m of muts) {
+    for (const n of m.addedNodes) {
+      if (n.nodeType !== 1) continue;
+      if (n.tagName === "INPUT" || n.tagName === "TEXTAREA") {
+        n.setAttribute("autocomplete", "off");
+      } else if (n.querySelectorAll) {
+        n.querySelectorAll("input, textarea").forEach((el) => el.setAttribute("autocomplete", "off"));
+      }
+    }
+  }
+}).observe(document.body, { childList: true, subtree: true });
+
 $("set-java-path").addEventListener("change", async (e) => {
   state.settings = await patchSettings({ java_path: e.target.value.trim() });
   state.java = await invoke("detect_java");
