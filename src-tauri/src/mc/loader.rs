@@ -527,6 +527,65 @@ fn short(text: &str, max: usize) -> String {
     format!("{cut}…")
 }
 
+/// installer 输出的一行 → 这一阶段该显示的百分比。
+///
+/// 数值照 PCL 的 `ForgelikeInjectorLine` 抄（同一个 installer，阶段名一样），但我们的
+/// 判定是「包含」而不是「完全相等」，因为同一阶段在不同版本里会带路径 / 进度后缀。
+/// 没匹配上的行只更新 label，不倒退百分比。
+fn advance_installer_percent(line: &str, current: f64) -> Option<f64> {
+    let text = line.trim();
+    // installer 会为每个已存在的库打一行校验通过，靠它让下载阶段也有细微推进
+    if text.contains("File exists: Checksum validated") {
+        return Some((current + 0.3).min(99.0));
+    }
+    // 每个库下载一行，在 28%~37% 之间慢慢挪，别让长安装卡死在 28%
+    if text.contains("Downloading library from") {
+        return Some((current + 0.15).min(37.0));
+    }
+    const STEPS: [(&str, f64); 14] = [
+        ("Extracting json", 27.0),
+        ("Downloading libraries", 28.0),
+        ("Building Processors", 38.0),
+        ("Task: DOWNLOAD_MOJMAPS", 40.0),
+        ("Task: MERGE_MAPPING", 50.0),
+        ("Splitting: ", 55.0),
+        ("Parameter Annotations", 60.0),
+        ("Processing Complete", 67.0),
+        ("log: null", 67.0),
+        ("Sorting", 80.0),
+        ("Remapping final jar", 85.0),
+        // 100% 那条要排在 50% 前面判断，别被误匹配
+        ("Remapping jar... 100%", 95.0),
+        ("Remapping jar... 50%", 90.0),
+        ("Injecting profile", 98.0),
+    ];
+    for (needle, pct) in STEPS {
+        if text.contains(needle) {
+            return Some(pct.max(current));
+        }
+    }
+    None
+}
+
+/// 把跑 installer（同步阻塞、狂读 stdout）挪到阻塞线程池，
+/// 否则会把 tokio 的异步 worker 占死，进度上报任务排不上队，界面就卡住不动。
+async fn run_installer_async(
+    java: &Path,
+    installer: &Path,
+    game: &Path,
+    prog: &Progress,
+    label: &str,
+) -> Result<RunOut, String> {
+    let java = java.to_path_buf();
+    let installer = installer.to_path_buf();
+    let game = game.to_path_buf();
+    let prog = prog.clone();
+    let label = label.to_string();
+    tokio::task::spawn_blocking(move || run_installer(&java, &installer, &game, &prog, &label))
+        .await
+        .map_err(|e| format!("安装器线程异常退出：{e}"))?
+}
+
 fn run_installer(
     java: &Path,
     installer: &Path,
@@ -562,6 +621,7 @@ fn run_installer(
     });
 
     let mut tail: VecDeque<String> = VecDeque::new();
+    let mut pct = prog.percent().unwrap_or(0.0);
     if let Some(out) = child.stdout.take() {
         for line in BufReader::new(out).lines().map_while(Result::ok) {
             let text = strip_ansi(&line);
@@ -569,6 +629,12 @@ fn run_installer(
                 continue;
             }
             prog.set_label(&format!("{label} 安装器：{}", short(&text, 48)));
+            if let Some(next) = advance_installer_percent(&text, pct) {
+                if next > pct {
+                    pct = next;
+                    prog.set_percent(Some(pct));
+                }
+            }
             tail.push_back(text);
             if tail.len() > 20 {
                 tail.pop_front();
@@ -698,9 +764,11 @@ async fn install_forgelike(
     // 3. 跑 installer：临时占用 launcher_profiles.json，出错也会还原
     let versions_dir = paths::versions_dir();
     let before = dir_names(&versions_dir);
+    // 这一段没有下载计数，进度条交给 installer 的输出行驱动
+    prog.set_percent(Some(0.0));
     let guard = ProfileGuard::new(&game)?;
     prog.set_label(&format!("运行 {label} 安装器"));
-    let first = run_installer(&java, &installer, &game, prog, label);
+    let first = run_installer_async(&java, &installer, &game, prog, label).await;
     drop(guard);
     let mut run = first?;
     if !run.ok {
@@ -709,7 +777,7 @@ async fn install_forgelike(
         let removed = drop_broken_inputs(&game, &installer);
         if removed > 0 {
             let guard = ProfileGuard::new(&game)?;
-            let retry = run_installer(&java, &installer, &game, prog, label);
+            let retry = run_installer_async(&java, &installer, &game, prog, label).await;
             drop(guard);
             run = retry?;
         }
@@ -776,6 +844,7 @@ async fn install_forgelike(
             size: art.size.unwrap_or(0),
         });
     }
+    prog.set_percent(Some(100.0));
     write_manifest(name, kind, ver, mc, files)
 }
 
@@ -1094,6 +1163,43 @@ mod tests {
         let game = out["arguments"]["game"].as_array().unwrap();
         assert_eq!(game[0], "--username");
         assert_eq!(game[1], "--fabric");
+    }
+
+    #[test]
+    fn installer_progress_mapping() {
+        assert_eq!(advance_installer_percent("Extracting json", 0.0), Some(27.0));
+        assert_eq!(
+            advance_installer_percent("Downloading libraries", 27.0),
+            Some(28.0)
+        );
+        // 每个已存在的库校验通过 → 挪一点点
+        assert_eq!(
+            advance_installer_percent("    File exists: Checksum validated.", 28.0),
+            Some(28.3)
+        );
+        // 每个库下载一行，最多挪到 37%
+        assert_eq!(
+            advance_installer_percent("Downloading library from https://x/a.jar", 30.0),
+            Some(30.15)
+        );
+        assert_eq!(
+            advance_installer_percent("Downloading library from https://x/a.jar", 37.0),
+            Some(37.0)
+        );
+        // 不能倒退
+        assert_eq!(advance_installer_percent("Extracting json", 50.0), Some(50.0));
+        // 100% 那条不能被 50% 规则吃掉
+        assert_eq!(
+            advance_installer_percent("Remapping jar... 100%", 85.0),
+            Some(95.0)
+        );
+        assert_eq!(
+            advance_installer_percent("Remapping jar... 50%", 85.0),
+            Some(90.0)
+        );
+        assert_eq!(advance_installer_percent("Injecting profile", 95.0), Some(98.0));
+        // 认不出来的行不动百分比
+        assert_eq!(advance_installer_percent("Some random noise", 95.0), None);
     }
 
     #[test]

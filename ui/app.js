@@ -1027,17 +1027,22 @@ function hideTaskbar() {
 function updateTaskbar(p) {
   if (!$("taskbar").classList.contains("show")) return;
   if (p.label) $("task-label").textContent = p.label;
+  // installer 阶段由后端直接给百分比（没有下载计数），其他阶段照旧按 files / bytes 算
+  const hasPercent = typeof p.percent === "number";
   const hasTotal = p.bytes_total > 0 || p.files_total > 0;
-  $("taskbar").classList.toggle("indeterminate", !hasTotal);
+  $("taskbar").classList.toggle("indeterminate", !hasPercent && !hasTotal);
   let pct = 0;
-  if (p.bytes_total > 0) pct = (p.bytes_done / p.bytes_total) * 100;
+  if (hasPercent) pct = p.percent;
+  else if (p.bytes_total > 0) pct = (p.bytes_done / p.bytes_total) * 100;
   else if (p.files_total > 0) pct = (p.files_done / p.files_total) * 100;
   pct = Math.max(0, Math.min(100, pct));
   $("task-fill").style.width = pct.toFixed(1) + "%";
   const speed = p.speed ? fmtBytes(p.speed) + "/s" : "";
-  $("task-meta").textContent = hasTotal
-    ? `${pct.toFixed(1)}% · ${p.files_done}/${p.files_total} 文件 ${speed}`
-    : "正在准备…";
+  $("task-meta").textContent = hasPercent
+    ? `${pct.toFixed(1)}%`
+    : hasTotal
+      ? `${pct.toFixed(1)}% · ${p.files_done}/${p.files_total} 文件 ${speed}`
+      : "正在准备…";
 }
 
 /* ---------------- 账号 ---------------- */
