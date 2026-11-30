@@ -118,9 +118,9 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
         });
     }
-    // 列某个原版可用的加载器版本：--loader-versions <forge|fabric|quilt> <原版版本>
+    // 列某个原版可用的加载器版本：--loader-versions <forge|neoforge|fabric|quilt> <原版版本>
     if let Some(pos) = args.iter().position(|a| a == "--loader-versions") {
-        let usage = "用法：Glaze.exe --loader-versions <forge|fabric|quilt> <原版版本> [--game-root <目录>]";
+        let usage = "用法：Glaze.exe --loader-versions <forge|neoforge|fabric|quilt> <原版版本> [--game-root <目录>]";
         let Some(kind_s) = args.get(pos + 1) else {
             eprintln!("{usage}");
             return Some(2);
@@ -130,7 +130,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
             return Some(2);
         };
         let Some(kind) = mc::loader::Kind::parse(kind_s) else {
-            eprintln!("不认识的加载器：{kind_s}（支持 forge / fabric / quilt）");
+            eprintln!("不认识的加载器：{kind_s}（支持 forge / neoforge / fabric / quilt）");
             return Some(2);
         };
         let settings = settings::Settings::load();
@@ -153,10 +153,10 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
         });
     }
-    // 装加载器：--install-loader <forge|fabric|quilt> <原版版本> [加载器版本] [实例名]
+    // 装加载器：--install-loader <forge|neoforge|fabric|quilt> <原版版本> [加载器版本] [实例名]
     if let Some(pos) = args.iter().position(|a| a == "--install-loader") {
         let usage =
-            "用法：Glaze.exe --install-loader <forge|fabric|quilt> <原版版本> [加载器版本] [实例名] [--game-root <目录>]";
+            "用法：Glaze.exe --install-loader <forge|neoforge|fabric|quilt> <原版版本> [加载器版本] [实例名] [--game-root <目录>]";
         let Some(kind_s) = args.get(pos + 1) else {
             eprintln!("{usage}");
             return Some(2);
@@ -166,7 +166,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
             return Some(2);
         };
         let Some(kind) = mc::loader::Kind::parse(kind_s) else {
-            eprintln!("不认识的加载器：{kind_s}（支持 forge / fabric / quilt）");
+            eprintln!("不认识的加载器：{kind_s}（支持 forge / neoforge / fabric / quilt）");
             return Some(2);
         };
         let ver = args.get(pos + 3).cloned().unwrap_or_default();
