@@ -20,6 +20,9 @@ const state = {
   paths: { root: "", game: "", cache: "" },
   ram: { total: 0, auto: 0 },
   pendingInstall: null,
+  game: null,
+  runTimer: null,
+  launchAt: 0,
   taskMode: null,
   pendingRename: null,
 };
@@ -502,8 +505,84 @@ function debounceSave(patch) {
 
 /* ---------------- 启动 ---------------- */
 let launching = false;
+
+function fmtDuration(sec) {
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+function showLaunchScreen(version) {
+  state.launchAt = Date.now();
+  $("ls-version").textContent = version || "";
+  $("ls-status").textContent = "正在准备 Java 与启动参数…";
+  $("ls-fill").style.width = "0%";
+  $("launch-screen").classList.add("show", "indeterminate");
+}
+function hideLaunchScreen() {
+  $("launch-screen").classList.remove("show", "indeterminate");
+}
+function updateLaunchScreen(p) {
+  if (!$("launch-screen").classList.contains("show")) return;
+  if (p.label) $("ls-status").textContent = p.label;
+  const total = p.bytes_total || p.files_total;
+  if (!total) {
+    $("launch-screen").classList.add("indeterminate");
+    return;
+  }
+  $("launch-screen").classList.remove("indeterminate");
+  const done = p.bytes_total ? p.bytes_done : p.files_done;
+  const pct = Math.max(0, Math.min(100, (done / total) * 100));
+  $("ls-fill").style.width = pct.toFixed(1) + "%";
+}
+
+/* 运行中状态 */
+function setRunning(pid, version) {
+  state.game = { pid, version, t0: Date.now() };
+  $("btn-launch").style.display = "none";
+  $("launch-hint").style.display = "none";
+  $("running-card").classList.add("show");
+  const tick = () => {
+    if (!state.game) return;
+    const sec = Math.floor((Date.now() - state.game.t0) / 1000);
+    $("running-sub").textContent = `${state.game.version} · 已运行 ${fmtDuration(sec)} · PID ${state.game.pid}`;
+  };
+  tick();
+  clearInterval(state.runTimer);
+  state.runTimer = setInterval(tick, 1000);
+}
+function clearRunning() {
+  state.game = null;
+  clearInterval(state.runTimer);
+  state.runTimer = null;
+  $("running-card").classList.remove("show");
+  $("btn-launch").style.display = "";
+  $("launch-hint").style.display = "";
+}
+
+async function stopGame() {
+  if (!state.game) return;
+  const b = $("btn-stop");
+  b.disabled = true;
+  try {
+    await invoke("stop_game");
+    $("running-sub").textContent = `${state.game.version} · 正在关闭…`;
+    toast("正在关闭 Minecraft…");
+  } catch (e) {
+    toast("关闭失败：" + e, "error");
+  } finally {
+    setTimeout(() => { b.disabled = false; }, 2000);
+  }
+}
+
 async function launch() {
   if (launching) return;
+  if (state.game) {
+    toast("游戏已经在运行了", "error");
+    return;
+  }
   if (!state.selected) {
     toast("先选择一个版本", "error");
     return;
@@ -514,33 +593,27 @@ async function launch() {
     return;
   }
   launching = true;
-  const btn = $("btn-launch");
-  btn.disabled = true;
-  btn.textContent = "启动中…";
-  $("launch-hint").textContent = "正在准备 Java 与启动参数…";
-  // 启动很快时不必闪一下进度条，超过 350ms 才显示
-  const barTimer = setTimeout(() => {
-    if (launching) showTaskbar(`正在启动 ${state.selected}`, "launch");
-  }, 350);
+  switchPage("home");
+  showLaunchScreen(state.selected);
   try {
     const r = await invoke("launch_game", { version: state.selected });
-    clearTimeout(barTimer);
-    hideTaskbar();
-    btn.textContent = "游戏已启动";
-    $("launch-hint").textContent = `已启动进程 PID ${r.pid}，游戏日志会显示在下方`;
-    toast("游戏已启动", "ok");
+    $("ls-status").textContent = "启动完成，正在进入游戏…";
+    $("launch-screen").classList.remove("indeterminate");
+    $("ls-fill").style.width = "100%";
+    // 动画至少停留一小会儿，避免一闪而过
+    const held = Date.now() - (state.launchAt || 0);
+    const wait = Math.max(0, 1500 - held);
     setTimeout(() => {
-      btn.textContent = "启动游戏";
-      btn.disabled = false;
-      launching = false;
-    }, 4000);
+      hideLaunchScreen();
+      setRunning(r.pid, state.selected);
+      toast("游戏已启动", "ok");
+      $("log-box").textContent = `已启动 ${state.selected}（PID ${r.pid}），游戏日志会显示在这里…`;
+    }, wait);
   } catch (e) {
-    clearTimeout(barTimer);
-    hideTaskbar();
+    hideLaunchScreen();
     toast("启动失败：" + e, "error");
     $("launch-hint").textContent = String(e);
-    btn.textContent = "启动游戏";
-    btn.disabled = false;
+  } finally {
     launching = false;
   }
 }
@@ -718,6 +791,7 @@ async function boot() {
     renderSelection();
     renderInstanceList();
     syncSetupForm();
+    if (b.game) setRunning(b.game.pid, b.game.version);
   } catch (e) {
     toast("初始化失败：" + e, "error");
   }
@@ -725,6 +799,7 @@ async function boot() {
 
 /* ---------------- 事件绑定 ---------------- */
 $("btn-launch").addEventListener("click", launch);
+$("btn-stop").addEventListener("click", stopGame);
 $("btn-account").addEventListener("click", openAccountModal);
 $("btn-account-close").addEventListener("click", () => $("modal-account").classList.remove("show"));
 $("btn-add-offline").addEventListener("click", () => {
@@ -880,10 +955,10 @@ $("win-close").addEventListener("click", () => appWindow.close());
 
 /* 后端事件 */
 listen("install-progress", (e) => updateTaskbar(e.payload));
-listen("launch-progress", (e) => updateTaskbar(e.payload));
+listen("launch-progress", (e) => updateLaunchScreen(e.payload));
 listen("launch-status", (e) => {
   $("launch-hint").textContent = e.payload;
-  if ($("taskbar").classList.contains("show")) $("task-label").textContent = e.payload;
+  if ($("launch-screen").classList.contains("show")) $("ls-status").textContent = e.payload;
 });
 listen("install-done", async () => {
   hideTaskbar();
@@ -900,6 +975,7 @@ listen("game-log", (e) => {
 });
 listen("game-exit", (e) => {
   hideTaskbar();
+  clearRunning();
   toast(`游戏已退出（代码 ${e.payload}）`);
   $("btn-launch").textContent = "启动游戏";
   $("btn-launch").disabled = false;
@@ -929,6 +1005,8 @@ listen("ms-login", (e) => {
 
 /* 拖拽区 + 启动 */
 boot();
+
+
 
 
 

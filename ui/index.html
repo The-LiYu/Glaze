@@ -93,6 +93,20 @@
             <div class="launch-area">
               <button class="launch-btn" id="btn-launch">启动游戏</button>
               <div class="launch-hint" id="launch-hint">选择左侧版本后点击启动</div>
+              <div class="running-card" id="running-card">
+                <span class="rc-dot"></span>
+                <div class="rc-body">
+                  <div class="rc-title">游戏运行中</div>
+                  <div class="rc-sub" id="running-sub">Minecraft</div>
+                </div>
+                <button class="rc-stop" id="btn-stop" aria-label="关闭 Minecraft">
+                  <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                    <path d="M12 3.5v7.2" />
+                    <path d="M6.7 6.5a7.6 7.6 0 1 0 10.6 0" />
+                  </svg>
+                  <span class="rc-tip">关闭 Minecraft</span>
+                </button>
+              </div>
             </div>
 
             <div class="quick-grid">
@@ -307,6 +321,21 @@
     </main>
   </div>
 
+  <!-- 启动动画 -->
+  <div class="launch-screen" id="launch-screen">
+    <div class="ls-inner">
+      <div class="ls-logo">
+        <div class="ls-ring"></div>
+        <div class="ls-ring ls-ring-2"></div>
+        <div class="ls-core">G</div>
+      </div>
+      <div class="ls-title">正在启动 Minecraft</div>
+      <div class="ls-version" id="ls-version"></div>
+      <div class="ls-bar"><div class="ls-fill" id="ls-fill"></div></div>
+      <div class="ls-status" id="ls-status">正在准备 Java 与启动参数…</div>
+    </div>
+  </div>
+
   <!-- 任务条 -->
   <div class="taskbar" id="taskbar">
     <div class="label" id="task-label">准备中</div>
@@ -406,6 +435,7 @@
 <script src="app.js"></script>
 </body>
 </html>
+
 
 
 

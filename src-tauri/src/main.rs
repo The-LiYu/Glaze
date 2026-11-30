@@ -154,6 +154,7 @@ fn main() {
             cmds::repair_version,
             cmds::rename_version,
             cmds::pick_folder,
+            cmds::stop_game,
             cmds::cancel_install,
             cmds::delete_version,
             cmds::version_detail,
@@ -176,5 +177,6 @@ fn main() {
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
+
 
 
