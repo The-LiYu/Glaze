@@ -30,6 +30,144 @@ export struct JavaItem {
 
 // ---------- 基础控件 ----------
 
+// 图标：全部用 Path 在 16×16 的 viewbox 里画，绕开字体缺字形的问题
+component Ico inherits Rectangle {
+    in property <int> kind: 0;
+    in property <color> tint: #8996aa;
+    in property <length> size: 16px;
+    width: root.size;
+    height: root.size;
+    background: transparent;
+
+    // 0 主页：房子
+    if root.kind == 0 : Path {
+        width: 100%; height: 100%;
+        viewbox-width: 16; viewbox-height: 16;
+        commands: "M 8 1.6 L 14.6 7.2 L 13 7.2 L 13 14.4 L 9.6 14.4 L 9.6 9.8 L 6.4 9.8 L 6.4 14.4 L 3 14.4 L 3 7.2 L 1.4 7.2 Z";
+        fill: root.tint;
+    }
+    // 1 下载：下箭头 + 托盘
+    if root.kind == 1 : Path {
+        width: 100%; height: 100%;
+        viewbox-width: 16; viewbox-height: 16;
+        commands: "M 7 1.6 L 9 1.6 L 9 7.6 L 11.8 7.6 L 8 12 L 4.2 7.6 L 7 7.6 Z M 2.6 13.2 L 13.4 13.2 L 13.4 14.6 L 2.6 14.6 Z";
+        fill: root.tint;
+    }
+    // 2 资源：立方体（描边）
+    if root.kind == 2 : Path {
+        width: 100%; height: 100%;
+        viewbox-width: 16; viewbox-height: 16;
+        commands: "M 8 1.6 L 14.2 4.9 L 14.2 11.1 L 8 14.4 L 1.8 11.1 L 1.8 4.9 Z M 1.8 4.9 L 8 8.2 L 14.2 4.9 M 8 8.2 L 8 14.4";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.2px;
+    }
+    // 3 版本设置：两条滑杆（线用描边，滑块用填充）
+    if root.kind == 3 : Path {
+        width: 100%; height: 100%;
+        viewbox-width: 16; viewbox-height: 16;
+        commands: "M 1.8 4.6 L 14.2 4.6 M 1.8 11.4 L 14.2 11.4";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.3px;
+    }
+    if root.kind == 3 : Path {
+        width: 100%; height: 100%;
+        viewbox-width: 16; viewbox-height: 16;
+        commands: "M 8.8 2 L 11.4 2 L 11.4 7.2 L 8.8 7.2 Z M 3.4 8.8 L 6 8.8 L 6 14 L 3.4 14 Z";
+        fill: root.tint;
+    }
+    // 4 设置：齿轮（圆环 + 四个齿）
+    if root.kind == 4 : Path {
+        width: 100%; height: 100%;
+        viewbox-width: 16; viewbox-height: 16;
+        commands: "M 8 1.9 L 12.3 3.7 L 14.1 8 L 12.3 12.3 L 8 14.1 L 3.7 12.3 L 1.9 8 L 3.7 3.7 Z M 8 5.4 L 10.6 8 L 8 10.6 L 5.4 8 Z";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.3px;
+    }
+    if root.kind == 4 : Path {
+        width: 100%; height: 100%;
+        viewbox-width: 16; viewbox-height: 16;
+        commands: "M 6.9 0.6 L 9.1 0.6 L 9.1 2.6 L 6.9 2.6 Z M 6.9 13.4 L 9.1 13.4 L 9.1 15.4 L 6.9 15.4 Z M 0.6 6.9 L 2.6 6.9 L 2.6 9.1 L 0.6 9.1 Z M 13.4 6.9 L 15.4 6.9 L 15.4 9.1 L 13.4 9.1 Z";
+        fill: root.tint;
+    }
+    // 5 打开目录：上箭头
+    if root.kind == 5 : Path {
+        width: 100%; height: 100%;
+        viewbox-width: 16; viewbox-height: 16;
+        commands: "M 8 13.6 L 8 3 M 4.2 6.8 L 8 3 L 11.8 6.8";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.4px;
+    }
+    // 6 刷新：圆弧 + 箭头
+    if root.kind == 6 : Path {
+        width: 100%; height: 100%;
+        viewbox-width: 16; viewbox-height: 16;
+        commands: "M 12.6 8 A 4.6 4.6 0 1 1 8 3.4";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.4px;
+    }
+    if root.kind == 6 : Path {
+        width: 100%; height: 100%;
+        viewbox-width: 16; viewbox-height: 16;
+        commands: "M 8 1 L 11.8 3.4 L 8 5.8 Z";
+        fill: root.tint;
+    }
+    // 7 安装：加号
+    if root.kind == 7 : Path {
+        width: 100%; height: 100%;
+        viewbox-width: 16; viewbox-height: 16;
+        commands: "M 7.2 2.4 L 8.8 2.4 L 8.8 13.6 L 7.2 13.6 Z M 2.4 7.2 L 13.6 7.2 L 13.6 8.8 L 2.4 8.8 Z";
+        fill: root.tint;
+    }
+    // 8 文件夹
+    if root.kind == 8 : Path {
+        width: 100%; height: 100%;
+        viewbox-width: 16; viewbox-height: 16;
+        commands: "M 1.6 4 L 6.2 4 L 7.4 5.6 L 14.4 5.6 L 14.4 12.6 L 1.6 12.6 Z";
+        fill: root.tint;
+    }
+    // 9 四宫格
+    if root.kind == 9 : Path {
+        width: 100%; height: 100%;
+        viewbox-width: 16; viewbox-height: 16;
+        commands: "M 1.8 1.8 L 7.2 1.8 L 7.2 7.2 L 1.8 7.2 Z M 8.8 1.8 L 14.2 1.8 L 14.2 7.2 L 8.8 7.2 Z M 1.8 8.8 L 7.2 8.8 L 7.2 14.2 L 1.8 14.2 Z M 8.8 8.8 L 14.2 8.8 L 14.2 14.2 L 8.8 14.2 Z";
+        fill: root.tint;
+    }
+    // 10 文档
+    if root.kind == 10 : Path {
+        width: 100%; height: 100%;
+        viewbox-width: 16; viewbox-height: 16;
+        commands: "M 3.4 1.8 L 10 1.8 L 12.6 4.4 L 12.6 14.2 L 3.4 14.2 Z M 5.4 6.6 L 10.4 6.6 M 5.4 9.2 L 10.4 9.2 M 5.4 11.8 L 8.8 11.8";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.2px;
+    }
+}
+
+component IconButton inherits Rectangle {
+    in property <int> kind: 5;
+    callback clicked();
+    width: 26px;
+    height: 26px;
+    border-radius: 13px;
+    background: ib.has-hover ? #ffffff18 : #ffffff0a;
+    border-width: 1px;
+    border-color: #ffffff14;
+    animate background { duration: 120ms; }
+    Ico {
+        kind: root.kind;
+        size: 14px;
+        tint: ib.has-hover ? #dbe6f5 : #93a6bf;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+    }
+    ib := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
 component GhostButton inherits Rectangle {
     in property <string> text: "";
     callback clicked();
@@ -88,25 +226,38 @@ component PrimaryButton inherits Rectangle {
     }
 }
 
-component IconButton inherits Rectangle {
-    in property <string> glyph: "";
+component QuickCard inherits Rectangle {
+    in property <string> label: "";
+    in property <int> kind: 8;
     callback clicked();
-    width: 26px;
-    height: 26px;
-    border-radius: 8px;
-    background: ta.has-hover ? #ffffff1c : transparent;
+    height: 62px;
+    border-radius: 10px;
+    background: qc.has-hover ? #ffffff12 : #ffffff09;
+    border-width: 1px;
+    border-color: #ffffff10;
+    animate background { duration: 120ms; }
 
-    Text {
-        text: root.glyph;
-        color: #9fb0c6;
-        font-size: 14px;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    VerticalLayout {
+        alignment: center;
+        spacing: 5px;
+        HorizontalLayout {
+            width: 100%;
+            alignment: center;
+            Ico {
+                kind: root.kind;
+                size: 17px;
+                tint: qc.has-hover ? #dbe6f5 : #8fa1b8;
+            }
+        }
+        Text {
+            text: root.label;
+            color: #a8b7cb;
+            font-size: 11px;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
     }
-    ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
+    qc := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
 
 component Panel inherits Rectangle {
@@ -118,6 +269,7 @@ component Panel inherits Rectangle {
 
 component NavItem inherits Rectangle {
     in property <string> label: "";
+    in property <int> icon: 0;
     in property <bool> active: false;
     callback clicked();
     height: 38px;
@@ -139,13 +291,11 @@ component NavItem inherits Rectangle {
         padding-left: 14px;
         padding-right: 12px;
         spacing: 10px;
-        // 图标位：原 SVG 线稿简化成渐变方块
-        Rectangle {
-            width: 16px;
-            height: 16px;
-            border-radius: 5px;
-            background: root.active ? @linear-gradient(135deg, #4de1ff 0%, #8b5cf6 100%) : #ffffff1f;
-            opacity: root.active ? 0.95 : 0.75;
+        // 图标位：与原 SVG 线稿对应的手绘图标
+        Ico {
+            kind: root.icon;
+            size: 16px;
+            tint: root.active ? #cfeeff : #7f8ea6;
         }
         Text {
             text: root.label;
@@ -289,7 +439,7 @@ component VersionRow inherits Rectangle {
     in property <string> badge: "";
     in property <bool> active: false;
     callback clicked();
-    height: 46px;
+    height: 56px;
     border-radius: 10px;
     background: root.active ? #5ea8fe1f : (ta.has-hover ? #ffffff0d : transparent);
     animate background { duration: 120ms; }
@@ -608,11 +758,11 @@ export component AppWindow inherits Window {
                     padding-left: 10px;
                     padding-right: 10px;
                     spacing: 4px;
-                    NavItem { label: "主页"; active: root.page == 0; clicked => { root.nav(0); } }
-                    NavItem { label: "游戏下载"; active: root.page == 1; clicked => { root.nav(1); } }
-                    NavItem { label: "资源下载"; active: root.page == 2; clicked => { root.nav(2); } }
-                    NavItem { label: "版本设置"; active: root.page == 3; clicked => { root.nav(3); } }
-                    NavItem { label: "设置"; active: root.page == 4; clicked => { root.nav(4); } }
+                    NavItem { icon: 0; label: "主页"; active: root.page == 0; clicked => { root.nav(0); } }
+                    NavItem { icon: 1; label: "游戏下载"; active: root.page == 1; clicked => { root.nav(1); } }
+                    NavItem { icon: 2; label: "资源下载"; active: root.page == 2; clicked => { root.nav(2); } }
+                    NavItem { icon: 3; label: "版本设置"; active: root.page == 3; clicked => { root.nav(3); } }
+                    NavItem { icon: 4; label: "设置"; active: root.page == 4; clicked => { root.nav(4); } }
                     Rectangle { }
                     Text {
                         text: root.ver-count + " 个版本已安装";
@@ -670,9 +820,9 @@ export component AppWindow inherits Window {
                                     vertical-alignment: center;
                                 }
                                 Rectangle { }
-                                GhostButton { text: "目录"; clicked => { root.toast-text = "游戏目录管理：原型阶段未接"; root.show-toast = true; } }
-                                GhostButton { text: "刷新"; clicked => { root.version-search(""); } }
-                                GhostButton { text: "安装"; clicked => { root.nav(1); } }
+                                IconButton { kind: 5; clicked => { root.toast-text = "游戏目录管理：原型阶段未接"; root.show-toast = true; } }
+                                IconButton { kind: 6; clicked => { root.version-search(""); } }
+                                IconButton { kind: 7; clicked => { root.nav(1); } }
                             }
                             SearchBox {
                                 placeholder: "搜索已安装版本…";
@@ -795,55 +945,51 @@ export component AppWindow inherits Window {
                                 }
                             }
                             // 启动区
+                                    Rectangle { height: 74px; }
                             VerticalLayout {
                                 spacing: 10px;
-                                Rectangle {
-                                    height: 62px;
+                                HorizontalLayout {
                                     width: 100%;
-                                    border-radius: 14px;
-                                    background: lbtn.has-hover ? @linear-gradient(135deg, #63e8ff 0%, #7fb4ff 45%, #9d74ff 100%)
-                                                               : @linear-gradient(135deg, #4de1ff 0%, #6ea8fe 45%, #8b5cf6 100%);
-                                    Text {
-                                        text: "启动游戏";
-                                        color: #061018;
-                                        font-size: 17px;
-                                        font-weight: 700;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
+                                    Rectangle { horizontal-stretch: 1; }
+                                    Rectangle {
+                                        height: 56px;
+                                        width: 300px;
+                                        border-radius: 14px;
+                                        background: lbtn.has-hover ? @linear-gradient(135deg, #63e8ff 0%, #7fb4ff 45%, #9d74ff 100%)
+                                                                   : @linear-gradient(135deg, #4de1ff 0%, #6ea8fe 45%, #8b5cf6 100%);
+                                        Text {
+                                            text: "启动游戏";
+                                            color: #061018;
+                                            font-size: 17px;
+                                            font-weight: 700;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                        lbtn := TouchArea { mouse-cursor: pointer; clicked => { root.launch(); } }
                                     }
-                                    lbtn := TouchArea { mouse-cursor: pointer; clicked => { root.launch(); } }
+                                    Rectangle { horizontal-stretch: 1; }
                                 }
                                 Text {
                                     text: "以 " + root.acc-name + " 的身份启动 · 目录 " + root.sel-dir;
                                     color: #61708a;
                                     font-size: 11px;
                                     horizontal-alignment: center;
+                                    overflow: elide;
                                 }
                             }
+                            Rectangle { vertical-stretch: 1; }
                             // 快捷入口
                             HorizontalLayout {
                                 width: 100%;
                                 spacing: 8px;
-                                for q in ["版本目录", "游戏根目录", "启动器日志", "配置文件"] : Rectangle {
-                                    height: 40px;
-                                    border-radius: 10px;
-                                    background: qt.has-hover ? #ffffff12 : #ffffff09;
-                                    border-width: 1px;
-                                    border-color: #ffffff10;
-                                    Text {
-                                        text: q;
-                                        color: #a8b7cb;
-                                        font-size: 11.5px;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                    }
-                                    qt := TouchArea { mouse-cursor: pointer; clicked => { root.toast-text = q + "：原型阶段未接"; root.show-toast = true; } }
-                                }
+                                QuickCard { label: "版本目录"; kind: 8; clicked => { root.toast-text = "版本目录：原型阶段未接"; root.show-toast = true; } }
+                                QuickCard { label: "游戏根目录"; kind: 9; clicked => { root.toast-text = "游戏根目录：原型阶段未接"; root.show-toast = true; } }
+                                QuickCard { label: "启动器日志"; kind: 10; clicked => { root.toast-text = "启动器日志：原型阶段未接"; root.show-toast = true; } }
+                                QuickCard { label: "配置文件"; kind: 4; clicked => { root.toast-text = "配置文件：原型阶段未接"; root.show-toast = true; } }
                             }
                             // 日志
                             Rectangle {
-                                vertical-stretch: 1;
+                                height: 104px;
                                 border-radius: 10px;
                                 background: #05080dcc;
                                 border-width: 1px;
@@ -1315,6 +1461,8 @@ export component AppWindow inherits Window {
 
     property <string> res-cat-name: root.res-cat == 0 ? "模组" : (root.res-cat == 1 ? "整合包" : (root.res-cat == 2 ? "数据包" : (root.res-cat == 3 ? "资源包" : "光影包")));
 }
+
+
 
 
 
