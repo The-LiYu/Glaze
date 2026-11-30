@@ -518,3 +518,12 @@ select.input { appearance: none; padding-right: 26px; background-image: linear-g
 .root-flag { font-size: 10px; color: #7fd1ff; border: 1px solid rgba(94, 168, 254, 0.35); border-radius: 6px; padding: 1px 7px; }
 
 
+
+/* ---------- 版本备注 ---------- */
+.vrow-note {
+  display: block; margin-top: 2px; font-size: 11px; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.note-line { align-items: flex-end; }
+.note-field { flex: 1; min-width: 0; }
+.note-field .input { margin-top: 6px; }

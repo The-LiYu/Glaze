@@ -21,6 +21,47 @@ pub struct InstalledVersion {
     pub has_jar: bool,
     pub isolation: bool,
     pub release_time: String,
+    /// 玩家自己写的备注（存在 PCL/Setup.ini 的 CustomInfo 里，和 PCL 互通）
+    pub note: String,
+}
+
+/// 读实例备注：只认 PCL 的 CustomInfo（用户手写的那条），Info 是 PCL 自动生成的描述，不用
+pub fn read_note(instance_dir: &std::path::Path) -> String {
+    let ini = instance_dir.join("PCL").join("Setup.ini");
+    let Ok(text) = std::fs::read_to_string(&ini) else { return String::new() };
+    for line in text.lines() {
+        if line.starts_with("CustomInfo:") {
+            return line["CustomInfo:".len()..].trim().to_string();
+        }
+    }
+    String::new()
+}
+
+/// 写实例备注，格式与 PCL 一致（CustomInfo + Info 同步）
+pub fn set_note(id: &str, note: &str) -> Result<(), String> {
+    let dir = paths::versions_dir().join(id);
+    if !dir.is_dir() {
+        return Err(format!("找不到版本目录：{id}"));
+    }
+    let pcl = dir.join("PCL");
+    std::fs::create_dir_all(&pcl).map_err(|e| e.to_string())?;
+    let ini = pcl.join("Setup.ini");
+    let text = std::fs::read_to_string(&ini).unwrap_or_default();
+    let note = note.trim();
+    let mut lines: Vec<String> = text.lines().map(|s| s.to_string()).collect();
+    let mut has_custom = false;
+    for line in lines.iter_mut() {
+        if line.starts_with("CustomInfo:") {
+            *line = format!("CustomInfo:{note}");
+            has_custom = true;
+        }
+    }
+    if !has_custom {
+        lines.push(format!("CustomInfo:{note}"));
+    }
+    let crlf = text.contains("\r\n");
+    let eol = if crlf { "\r\n" } else { "\n" };
+    std::fs::write(&ini, lines.join(eol) + eol).map_err(|e| e.to_string())
 }
 
 pub fn manifest_cache_path() -> PathBuf {
@@ -138,6 +179,7 @@ pub fn scan_installed() -> Vec<InstalledVersion> {
             has_jar,
             isolation: true,
             release_time: json.release_time.clone(),
+            note: read_note(&entry.path()),
         });
     }
     out.sort_by(|a, b| b.release_time.cmp(&a.release_time));
@@ -546,4 +588,7 @@ mod tests {
         assert!(!is_april_first(""));
     }
 }
+
+
+
 

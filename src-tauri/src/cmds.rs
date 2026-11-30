@@ -369,6 +369,11 @@ pub fn version_detail(id: String) -> Result<install::VersionDetail, String> {
 }
 
 #[tauri::command]
+pub fn set_version_note(id: String, note: String) -> Result<(), String> {
+    install::set_note(&id, &note)
+}
+
+#[tauri::command]
 pub fn detect_java(state: State<'_, AppState>) -> Vec<JavaInfo> {
     java::detect(&state.snapshot().java_path)
 }
@@ -598,6 +603,7 @@ pub fn read_log(lines: usize) -> String {
     }
     out
 }
+
 
 
 

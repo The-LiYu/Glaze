@@ -179,6 +179,7 @@ function renderHomeVersions() {
       <div class="vrow-main">
         <span class="vrow-name">${escapeHtml(v.id)}</span>
         <span class="vrow-sub">${escapeHtml(v.loader)}${v.base_id && v.base_id !== v.id ? " · " + escapeHtml(v.base_id) : ""} · Java ${v.java_major}</span>
+        ${v.note ? `<span class="vrow-note" title="${escapeHtml(v.note)}">${escapeHtml(v.note)}</span>` : ""}
       </div>
       <span class="tag ${v.kind === "release" ? "release" : v.kind === "snapshot" ? "snapshot" : "old"}">${typeLabel(v.kind)}</span>`;
     row.addEventListener("click", () => selectVersion(v.id));
@@ -400,6 +401,7 @@ function renderInstanceList() {
       <div class="vrow-main">
         <span class="vrow-name">${escapeHtml(v.id)}</span>
         <span class="vrow-sub">${escapeHtml(v.loader)}${v.base_id && v.base_id !== v.id ? " · " + escapeHtml(v.base_id) : ""} · Java ${v.java_major}</span>
+        ${v.note ? `<span class="vrow-note" title="${escapeHtml(v.note)}">${escapeHtml(v.note)}</span>` : ""}
       </div>`;
     row.addEventListener("click", () => {
       state.selected = v.id;
@@ -440,6 +442,15 @@ async function renderInstanceDetail() {
       <dt>继承自</dt><dd>${escapeHtml(d.inherits_from || "—")}</dd>
       <dt>发布时间</dt><dd>${fmtDate(d.release_time)}</dd>
     </dl>
+    <div class="section-title">描述</div>
+    <div class="row-line note-line">
+      <div class="note-field">
+        <div class="label">版本备注</div>
+        <div class="desc">显示在主页与版本列表的版本名下方，和 PCL 的实例备注互通</div>
+        <input class="input wide" id="note-input" maxlength="80" placeholder="例如：和朋友联机用的纯净服" value="${escapeHtml((state.versions.find((x) => x.id === d.id) || {}).note || "")}" />
+      </div>
+      <button class="ghost-btn" id="btn-save-note">保存</button>
+    </div>
     <div class="section-title">维护</div>
     <div class="row-line">
       <div><div class="label">重补全 / 修复</div><div class="desc">按 SHA1 逐个校验库、资源与客户端 jar，已完整的文件自动跳过</div></div>
@@ -469,6 +480,27 @@ async function renderInstanceDetail() {
   );
   const launchBtn = box.querySelector("#btn-launch-here");
   if (launchBtn) launchBtn.addEventListener("click", () => { switchPage("home"); launch(); });
+  const noteInput = box.querySelector("#note-input");
+  const noteBtn = box.querySelector("#btn-save-note");
+  const saveNote = async () => {
+    const val = noteInput.value.trim();
+    const cur = state.versions.find((x) => x.id === d.id);
+    if (cur && (cur.note || "") === val) { toast("备注没有变化", "ok"); return; }
+    try {
+      await invoke("set_version_note", { id: d.id, note: val });
+      if (cur) cur.note = val;
+      renderHomeVersions();
+      renderInstanceList();
+      toast("备注已保存", "ok");
+    } catch (e) {
+      toast("保存失败：" + e, "error");
+    }
+  };
+  if (noteBtn) noteBtn.addEventListener("click", saveNote);
+  if (noteInput)
+    noteInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); saveNote(); }
+    });
   const repairBtn = box.querySelector("#btn-repair-version");
   if (repairBtn) repairBtn.addEventListener("click", () => repairVersion(d.id));
   const renameBtn = box.querySelector("#btn-rename-version");
@@ -1176,6 +1208,7 @@ listen("ms-login", (e) => {
 
 /* 拖拽区 + 启动 */
 boot();
+
 
 
 
