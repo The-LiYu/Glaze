@@ -165,6 +165,7 @@ fn main() {
             cmds::switch_game_root,
             cmds::cancel_install,
             cmds::delete_version,
+            cmds::set_version_note,
             cmds::version_detail,
             cmds::detect_java,
             cmds::ms_login_start,
@@ -185,6 +186,7 @@ fn main() {
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
+
 
 
 
