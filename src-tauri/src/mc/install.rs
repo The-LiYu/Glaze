@@ -17,6 +17,8 @@ pub struct InstalledVersion {
     pub kind: String,
     pub loader: String,
     pub java_major: u32,
+    /// 游戏版本号，例如 1.20.1
+    pub mc_version: String,
     pub path: String,
     pub has_jar: bool,
     pub isolation: bool,
@@ -35,6 +37,21 @@ pub fn read_note(instance_dir: &std::path::Path) -> String {
         }
     }
     String::new()
+}
+
+/// 兜底：从 PCL 的 Setup.ini 读原版版本号
+pub fn read_vanilla_name(instance_dir: &std::path::Path) -> Option<String> {
+    let ini = instance_dir.join("PCL").join("Setup.ini");
+    let text = std::fs::read_to_string(&ini).ok()?;
+    for line in text.lines() {
+        if line.starts_with("VersionVanillaName:") {
+            let v = line["VersionVanillaName:".len()..].trim();
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// 写实例备注，格式与 PCL 一致（CustomInfo + Info 同步）
@@ -163,10 +180,17 @@ pub fn scan_installed() -> Vec<InstalledVersion> {
         let Ok(json) = serde_json::from_str::<VersionJson>(&text) else { continue };
         let has_jar = entry.path().join(format!("{name}.jar")).exists();
         let mut java_major = json.required_java();
+        let mut mc_version = json.client_version.trim().to_string();
         if json.inherits_from.is_some() {
             if let Ok(merged) = load_merged(&name) {
                 java_major = merged.required_java();
+                if mc_version.is_empty() {
+                    mc_version = merged.client_version.trim().to_string();
+                }
             }
+        }
+        if mc_version.is_empty() {
+            mc_version = read_vanilla_name(&entry.path()).unwrap_or_default();
         }
         let base_id = if json.id.trim().is_empty() { name.clone() } else { json.id.clone() };
         out.push(InstalledVersion {
@@ -175,6 +199,7 @@ pub fn scan_installed() -> Vec<InstalledVersion> {
             kind: if json.kind.is_empty() { "release".into() } else { json.kind.clone() },
             loader: detect_loader(&name, &json),
             java_major,
+            mc_version,
             path: entry.path().to_string_lossy().to_string(),
             has_jar,
             isolation: true,
@@ -588,6 +613,7 @@ mod tests {
         assert!(!is_april_first(""));
     }
 }
+
 
 
 

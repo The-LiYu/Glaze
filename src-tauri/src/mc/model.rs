@@ -21,6 +21,9 @@ pub struct VersionSummary {
     pub url: String,
     #[serde(rename = "releaseTime", default)]
     pub release_time: String,
+    /// 客户端对应的 Minecraft 版本号（Forge/Fabric 实例里就是它所基于的原版）
+    #[serde(rename = "clientVersion", default)]
+    pub client_version: String,
     #[serde(default)]
     pub sha1: Option<String>,
 }
@@ -308,6 +311,9 @@ pub struct VersionJson {
     pub inherits_from: Option<String>,
     #[serde(rename = "releaseTime", default)]
     pub release_time: String,
+    /// 客户端对应的 Minecraft 版本号（Forge/Fabric 实例里就是它所基于的原版）
+    #[serde(rename = "clientVersion", default)]
+    pub client_version: String,
     #[serde(rename = "time", default)]
     pub time: String,
 }
@@ -419,4 +425,5 @@ impl VersionJson {
         out
     }
 }
+
 
