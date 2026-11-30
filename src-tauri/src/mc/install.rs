@@ -167,6 +167,37 @@ fn detect_loader(id: &str, json: &VersionJson) -> String {
     }
 }
 
+/// 实例对应的原版版本号：先看 json 自带，再顺着 `inheritsFrom` 追底座，
+/// 底座 json 不在了就直接把 `inheritsFrom` 当原版号，最后才退回自己的 id。
+fn resolve_mc_version(name: &str, json: &VersionJson, depth: u8) -> String {
+    let cv = json.client_version.trim();
+    if !cv.is_empty() {
+        return cv.to_string();
+    }
+    if depth < 4 {
+        if let Some(base) = json
+            .inherits_from
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+        {
+            if let Ok(raw) = read_local_version(base) {
+                let nested = resolve_mc_version(base, &raw, depth + 1);
+                if !nested.is_empty() {
+                    return nested;
+                }
+            }
+            // 底座没装或已被删，inheritsFrom 本身就是原版号
+            return base.to_string();
+        }
+    }
+    let own = json.id.trim();
+    if !own.is_empty() && own != name {
+        return own.to_string();
+    }
+    String::new()
+}
+
 pub fn scan_installed() -> Vec<InstalledVersion> {
     let mut out = Vec::new();
     let dir = paths::versions_dir();
@@ -181,15 +212,12 @@ pub fn scan_installed() -> Vec<InstalledVersion> {
         let Ok(json) = serde_json::from_str::<VersionJson>(&text) else { continue };
         let has_jar = entry.path().join(format!("{name}.jar")).exists();
         let mut java_major = json.required_java();
-        let mut mc_version = json.client_version.trim().to_string();
         if json.inherits_from.is_some() {
             if let Ok(merged) = load_merged(&name) {
                 java_major = merged.required_java();
-                if mc_version.is_empty() {
-                    mc_version = merged.client_version.trim().to_string();
-                }
             }
         }
+        let mut mc_version = resolve_mc_version(&name, &json, 0);
         if mc_version.is_empty() {
             mc_version = read_vanilla_name(&entry.path()).unwrap_or_default();
         }
