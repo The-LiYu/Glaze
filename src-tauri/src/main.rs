@@ -262,6 +262,71 @@ fn disable_webview_autofill(w: &tauri::WebviewWindow) {
 #[cfg(not(windows))]
 fn disable_webview_autofill(_w: &tauri::WebviewWindow) {}
 
+/// 最小化 / 失焦时把 WebView2 的内存目标降到 LOW，回到前台再恢复 NORMAL。
+/// 启动器启动游戏后基本都在后台，这一步比抠 CSS 省得更多。
+#[cfg(windows)]
+fn attach_memory_governor(w: &tauri::WebviewWindow) {
+    use tauri::WindowEvent;
+    let handle = w.clone();
+    w.on_window_event(move |event| match event {
+        WindowEvent::Focused(true) => set_webview_low(&handle, false),
+        WindowEvent::Focused(false) => set_webview_low(&handle, true),
+        WindowEvent::Resized(size) => {
+            if size.width == 0 || size.height == 0 {
+                set_webview_low(&handle, true);
+            }
+        }
+        _ => {}
+    });
+}
+
+#[cfg(not(windows))]
+fn attach_memory_governor(_w: &tauri::WebviewWindow) {}
+
+/// 255 = 还没设置过
+#[cfg(windows)]
+static MEM_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(255);
+
+#[cfg(windows)]
+fn set_webview_low(w: &tauri::WebviewWindow, low: bool) {
+    use std::sync::atomic::Ordering;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    };
+    use windows_core::Interface;
+
+    let want = u8::from(low);
+    if MEM_STATE.load(Ordering::Relaxed) == want {
+        return;
+    }
+    MEM_STATE.store(want, Ordering::Relaxed);
+    let level = if low {
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+    } else {
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+    };
+    let r = w.with_webview(move |webview| unsafe {
+        let core = match webview.controller().CoreWebView2() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[mem] CoreWebView2 取不到：{e}");
+                return;
+            }
+        };
+        match core.cast::<ICoreWebView2_19>() {
+            Ok(v19) => match v19.SetMemoryUsageTargetLevel(level) {
+                Ok(()) => eprintln!("[mem] 内存目标 -> {}", if low { "LOW" } else { "NORMAL" }),
+                Err(e) => eprintln!("[mem] SetMemoryUsageTargetLevel 失败：{e}"),
+            },
+            Err(_) => eprintln!("[mem] 当前 WebView2 运行时不支持释放接口，跳过"),
+        }
+    });
+    if let Err(e) = r {
+        eprintln!("[mem] with_webview 失败：{e}");
+    }
+}
+
 fn main() {
     paths::init();
     let args: Vec<String> = std::env::args().collect();
@@ -326,6 +391,7 @@ fn main() {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.set_focus();
                 disable_webview_autofill(&w);
+                attach_memory_governor(&w);
             }
             Ok(())
         })

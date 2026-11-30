@@ -101,11 +101,12 @@ body::before {
 @keyframes fade { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 
 /* ---------- 通用面板 ---------- */
+/* 面板不再用 backdrop-filter：底图是平滑渐变，模糊与不模糊肉眼无差，
+   但每个模糊面板都要一张全尺寸背景快照纹理，内存与合成开销很大 */
 .panel {
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  backdrop-filter: blur(12px);
 }
 .panel-head {
   display: flex; align-items: center; justify-content: space-between;
@@ -328,7 +329,7 @@ select.input { appearance: none; padding-right: 26px; background-image: linear-g
 /* ---------- 弹窗 ---------- */
 .overlay {
   position: fixed; inset: 0; z-index: 60; display: none; place-items: center;
-  background: rgba(4, 7, 12, 0.62); backdrop-filter: blur(4px);
+  background: rgba(4, 7, 12, 0.74);
 }
 .overlay.show { display: grid; }
 .modal {
@@ -460,10 +461,10 @@ select.input { appearance: none; padding-right: 26px; background-image: linear-g
 .launch-screen {
   position: fixed; inset: 0; z-index: 70; display: grid; place-items: center;
   background: radial-gradient(120% 90% at 50% 40%, rgba(22, 30, 46, 0.96), rgba(6, 9, 14, 0.985) 70%);
-  backdrop-filter: blur(6px); opacity: 0; pointer-events: none;
-  transition: opacity .32s ease;
+  opacity: 0; pointer-events: none; visibility: hidden;
+  transition: opacity .32s ease, visibility .32s ease;
 }
-.launch-screen.show { opacity: 1; pointer-events: auto; }
+.launch-screen.show { opacity: 1; pointer-events: auto; visibility: visible; }
 .ls-inner {
   display: flex; flex-direction: column; align-items: center; gap: 12px;
   transform: translateY(-6px); transition: transform .4s ease;
@@ -625,7 +626,7 @@ select.input { appearance: none; padding-right: 26px; background-image: linear-g
 .install-head {
   display: flex; align-items: center; gap: 14px;
   background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
-  padding: 12px 14px; backdrop-filter: blur(12px);
+  padding: 12px 14px;
 }
 .install-head #btn-install-back {
   width: 34px; height: 34px; padding: 0; font-size: 15px; border-radius: 10px; flex: 0 0 auto;
@@ -684,3 +685,13 @@ select.input { appearance: none; padding-right: 26px; background-image: linear-g
   padding: 10px 14px;
 }
 .install-foot-tip { font-size: 11.5px; color: var(--muted-2); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---------- 动画降耗 ----------
+   无限循环的呼吸/旋转/脉冲只在对应浮层展开时运行；
+   平时挂起，避免后台持续重绘与图层常驻。 */
+.launch-screen .ls-core,
+.launch-screen .ls-ring,
+.running-card .rc-dot { animation-play-state: paused; }
+.launch-screen.show .ls-core,
+.launch-screen.show .ls-ring,
+.running-card.show .rc-dot { animation-play-state: running; }
