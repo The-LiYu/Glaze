@@ -76,16 +76,32 @@ pub fn load_merged(id: &str) -> Result<VersionJson, String> {
 fn detect_loader(id: &str, json: &VersionJson) -> String {
     let lower = id.to_lowercase();
     if lower.contains("neoforge") {
-        "NeoForge".into()
-    } else if lower.contains("fabric") {
-        "Fabric".into()
-    } else if lower.contains("quilt") {
-        "Quilt".into()
-    } else if lower.contains("forge") {
-        "Forge".into()
-    } else if lower.contains("optifine") {
-        "OptiFine".into()
-    } else if json.inherits_from.is_some() {
+        return "NeoForge".into();
+    }
+    if lower.contains("fabric") {
+        return "Fabric".into();
+    }
+    if lower.contains("quilt") {
+        return "Quilt".into();
+    }
+    if lower.contains("forge") {
+        return "Forge".into();
+    }
+    if lower.contains("optifine") {
+        return "OptiFine".into();
+    }
+    // 实例名可能是中文（PCL 整合包），靠 mainClass 判断加载器
+    let mc = json.main_class.to_lowercase();
+    if mc.contains("knot") || mc.contains("fabricmc") {
+        return "Fabric".into();
+    }
+    if mc.contains("quiltmc") {
+        return "Quilt".into();
+    }
+    if mc.contains("bootstraplauncher") || mc.contains("modlauncher") || mc.contains("launchwrapper") {
+        return "Forge".into();
+    }
+    if json.inherits_from.is_some() {
         "Modded".into()
     } else {
         "原版".into()
@@ -530,3 +546,4 @@ mod tests {
         assert!(!is_april_first(""));
     }
 }
+

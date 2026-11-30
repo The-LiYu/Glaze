@@ -470,3 +470,51 @@ select.input { appearance: none; padding-right: 26px; background-image: linear-g
 .launch-screen.indeterminate .ls-fill { width: 34% !important; transition: none; animation: ls-flow 1.2s ease-in-out infinite; }
 @keyframes ls-flow { 0% { transform: translateX(-110%); } 100% { transform: translateX(320%); } }
 .ls-status { font-size: 11px; color: #8ea2bb; max-width: 320px; text-align: center; line-height: 1.6; }
+
+/* ---------- 游戏目录下拉 ---------- */
+.root-select { position: relative; margin: 2px 12px 8px; }
+.root-select-btn {
+  display: flex; align-items: center; gap: 8px; width: 100%; height: 32px; padding: 0 10px;
+  border-radius: 8px; cursor: pointer; font-family: inherit; font-size: 12.5px;
+  border: 1px solid var(--border); background: rgba(255, 255, 255, 0.03); color: #dbe7f6; transition: .15s;
+}
+.root-select-btn:hover { border-color: var(--border-strong); background: rgba(255, 255, 255, 0.06); }
+.root-select.open .root-select-btn { border-color: rgba(94, 168, 254, 0.45); }
+.rs-name { flex: 1; min-width: 0; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rs-caret { flex: 0 0 auto; font-size: 10px; color: var(--muted-2); }
+.root-select.open .rs-caret { transform: rotate(180deg); }
+.root-menu {
+  position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 30;
+  padding: 4px; border-radius: 10px; border: 1px solid var(--border-strong);
+  background: #171b24; box-shadow: 0 14px 32px rgba(0, 0, 0, 0.55);
+  max-height: 260px; overflow-y: auto;
+}
+.root-menu[hidden] { display: none; }
+.root-item {
+  display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 8px;
+  border: 0; border-radius: 7px; background: transparent; cursor: pointer;
+  font-family: inherit; font-size: 12.5px; color: #cfdcec; text-align: left;
+}
+.root-item:hover { background: rgba(255, 255, 255, 0.07); }
+.root-item.active { background: rgba(94, 168, 254, 0.14); color: #d9ecff; }
+.ri-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ri-count { flex: 0 0 auto; font-size: 10.5px; color: var(--muted-2); }
+.root-item.manage { margin-top: 4px; border-top: 1px solid var(--border); border-radius: 0 0 7px 7px; color: var(--muted); font-size: 12px; }
+
+/* ---------- 目录管理弹窗 ---------- */
+.root-list { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; max-height: 320px; overflow-y: auto; }
+.root-row {
+  display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border);
+}
+.root-row.active { border-color: rgba(94, 168, 254, 0.35); background: rgba(94, 168, 254, 0.07); }
+.root-info { flex: 1; min-width: 0; }
+.root-name-input {
+  width: 100%; background: transparent; border: 0; border-bottom: 1px solid transparent; outline: none;
+  color: #e8f0fb; font-size: 13px; font-family: inherit; padding: 2px 0;
+}
+.root-name-input:focus { border-bottom-color: rgba(94, 168, 254, 0.5); }
+.root-path { font-size: 10.5px; color: var(--muted-2); margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.root-flag { font-size: 10px; color: #7fd1ff; border: 1px solid rgba(94, 168, 254, 0.35); border-radius: 6px; padding: 1px 7px; }
+
+

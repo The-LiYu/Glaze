@@ -25,6 +25,8 @@ const state = {
   launchAt: 0,
   taskMode: null,
   pendingRename: null,
+  roots: [],
+  activeRoot: "",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -107,6 +109,57 @@ function renderAccount() {
   if (cfgDesc) cfgDesc.textContent = `${acc.name}（${kind}）`;
 }
 
+/* ---------------- 游戏目录下拉 ---------------- */
+function renderRootSelect() {
+  const nameEl = $("root-select-name");
+  const cur = state.roots.find((r) => r.id === state.activeRoot);
+  nameEl.textContent = cur ? (cur.name || cur.path) : "默认";
+  nameEl.title = cur ? cur.path : "";
+
+  const menu = $("root-menu");
+  menu.innerHTML = "";
+  state.roots.forEach((r) => {
+    const item = document.createElement("button");
+    item.className = "root-item" + (r.id === state.activeRoot ? " active" : "");
+    item.title = r.path;
+    item.innerHTML = `
+      <span class="ri-name">${escapeHtml(r.name || r.path)}</span>
+      <span class="ri-count">${r.count ?? 0}</span>`;
+    item.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      closeRootMenu();
+      if (r.id !== state.activeRoot) await switchRoot(r.id);
+    });
+    menu.appendChild(item);
+  });
+  const manage = document.createElement("button");
+  manage.className = "root-item manage";
+  manage.textContent = "管理游戏目录…";
+  manage.addEventListener("click", (e) => {
+    e.stopPropagation();
+    closeRootMenu();
+    openRootsModal();
+  });
+  menu.appendChild(manage);
+}
+
+function toggleRootMenu() {
+  const menu = $("root-menu");
+  if (menu.hidden) {
+    renderRootSelect();
+    menu.hidden = false;
+    menu.scrollTop = 0;
+    $("root-select").classList.add("open");
+  } else {
+    closeRootMenu();
+  }
+}
+
+function closeRootMenu() {
+  $("root-menu").hidden = true;
+  $("root-select").classList.remove("open");
+}
+
 /* ---------------- 主页版本列表 ---------------- */
 function renderHomeVersions() {
   const list = $("home-version-list");
@@ -115,7 +168,7 @@ function renderHomeVersions() {
   $("home-version-count").textContent = state.versions.length ? `${state.versions.length}` : "";
   $("foot-versions").textContent = state.versions.length;
   if (!items.length) {
-    list.innerHTML = `<div class="empty">还没有安装任何版本<br/>去「下载」页装一个吧</div>`;
+    list.innerHTML = `<div class="empty">${state.versions.length ? "没有匹配的版本" : "这个目录还没有安装版本<br/>去「下载」页装一个吧"}</div>`;
     return;
   }
   list.innerHTML = "";
@@ -236,9 +289,10 @@ function openInstallDialog(v) {
   state.pendingInstall = v;
   $("install-title").textContent = `安装 ${v.id}`;
   $("install-name").value = suggestName(v.id);
-  $("install-hint").innerHTML = v.local_count > 0
-    ? `本地已有 ${v.local_count} 个 ${escapeHtml(v.id)}。换个名字可以再装一份；用相同的名字则是补全那一份。`
-    : `会安装到 .minecraft/versions/&lt;版本名&gt;，名字可以随意改。`;
+  const rootName = currentRootName() || "默认目录";
+  $("install-hint").innerHTML = (v.local_count > 0
+    ? `当前目录「${escapeHtml(rootName)}」里已有 ${v.local_count} 个 ${escapeHtml(v.id)}。换个名字可以再装一份；用相同的名字则是补全那一份。`
+    : `会安装到「${escapeHtml(rootName)}」的 versions/&lt;版本名&gt;，名字可以随意改。`);
   $("modal-install").classList.add("show");
   setTimeout(() => {
     const el = $("install-name");
@@ -763,35 +817,139 @@ async function refreshVersions() {
   if (state.page === "instance") renderInstanceDetail();
 }
 
-async function refreshPaths() {
-  const b = await invoke("bootstrap");
+/* ---------------- 游戏目录（多根目录） ---------------- */
+function currentRootName() {
+  const r = state.roots.find((x) => x.id === state.activeRoot);
+  return r ? r.name || r.path : "";
+}
+
+function applyBootstrap(b, keepSelected = true) {
   state.settings = b.settings;
   state.paths = { root: b.root, game: b.game_dir, cache: b.cache_dir };
   state.ram = { total: b.total_ram_mb, auto: b.auto_memory_mb };
+  state.versions = b.versions || [];
+  state.java = b.java || [];
+  state.roots = b.roots || [];
+  state.activeRoot = b.active_root || "";
+  const kept = keepSelected && state.selected && state.versions.some((v) => v.id === state.selected);
+  if (!kept) {
+    state.selected =
+      (b.settings.last_version && state.versions.find((v) => v.id === b.settings.last_version)?.id) ||
+      state.versions[0]?.id ||
+      null;
+  }
   $("path-root").textContent = b.root;
   $("path-game").textContent = b.game_dir;
   $("path-cache").textContent = b.cache_dir;
+  $("foot-path").textContent = b.game_dir;
+  renderAccount();
+  renderRootSelect();
+  renderHomeVersions();
+  renderSelection();
+  renderInstanceList();
+  if (state.page === "instance") renderInstanceDetail();
+  syncSetupForm();
+  if (b.game) setRunning(b.game.pid, b.game.version);
+}
+
+
+async function switchRoot(id) {
+  if (!id || id === state.activeRoot) return;
+  if ($("taskbar").classList.contains("show")) {
+    toast("正在安装，等装完再切换目录", "error");
+    return;
+  }
+  if (state.game) {
+    toast("游戏还在运行，先关掉再切换目录", "error");
+    return;
+  }
+  try {
+    const b = await invoke("switch_game_root", { id });
+    applyBootstrap(b, false);
+    toast(`已切换到「${currentRootName()}」`);
+  } catch (e) {
+    toast("切换失败：" + e, "error");
+  }
+}
+
+function openRootsModal() {
+  renderRootList();
+  $("modal-roots").classList.add("show");
+}
+
+function renderRootList() {
+  const box = $("root-list");
+  box.innerHTML = "";
+  state.roots.forEach((r) => {
+    const row = document.createElement("div");
+    row.className = "root-row" + (r.id === state.activeRoot ? " active" : "");
+    row.innerHTML = `
+      <div class="root-info">
+        <input class="root-name-input" maxlength="40" value="${escapeHtml(r.name)}" />
+        <div class="root-path">${escapeHtml(r.path)}</div>
+      </div>
+      ${r.id === state.activeRoot ? '<span class="root-flag">当前</span>' : '<button class="ghost-btn" data-act="use">切换</button>'}
+      <button class="ghost-btn" data-act="open">打开</button>
+      <button class="ghost-btn" data-act="del" style="color:#ff8f9e">移除</button>`;
+
+    const nameInput = row.querySelector(".root-name-input");
+    nameInput.addEventListener("change", async () => {
+      try {
+        await invoke("rename_game_root", { id: r.id, name: nameInput.value });
+        applyBootstrap(await invoke("bootstrap"), true);
+        renderRootList();
+      } catch (e) {
+        toast("改名失败：" + e, "error");
+        nameInput.value = r.name;
+      }
+    });
+
+    row.querySelector('[data-act="open"]').addEventListener("click", () => {
+      invoke("open_folder", { path: r.path }).catch((e) => toast("打开失败：" + e, "error"));
+    });
+    const useBtn = row.querySelector('[data-act="use"]');
+    if (useBtn) {
+      useBtn.addEventListener("click", async () => {
+        await switchRoot(r.id);
+        renderRootList();
+      });
+    }
+    row.querySelector('[data-act="del"]').addEventListener("click", async () => {
+      try {
+        await invoke("remove_game_root", { id: r.id });
+        applyBootstrap(await invoke("bootstrap"), false);
+        renderRootList();
+        toast("已移除（只是从列表去掉，文件没删）");
+      } catch (e) {
+        toast("移除失败：" + e, "error");
+      }
+    });
+    box.appendChild(row);
+  });
+}
+
+async function addRoot() {
+  const path = await invoke("pick_folder", { initial: state.paths.game });
+  if (!path) return;
+  try {
+    await invoke("add_game_root", { path, name: "" });
+    applyBootstrap(await invoke("bootstrap"), true);
+    renderRootList();
+    toast("已添加目录");
+  } catch (e) {
+    toast("添加失败：" + e, "error");
+  }
+}
+
+async function refreshPaths() {
+  const b = await invoke("bootstrap");
+  applyBootstrap(b);
 }
 
 async function boot() {
   try {
     const b = await invoke("bootstrap");
-    state.settings = b.settings;
-    state.paths = { root: b.root, game: b.game_dir, cache: b.cache_dir };
-    state.ram = { total: b.total_ram_mb, auto: b.auto_memory_mb };
-    state.versions = b.versions;
-    state.java = b.java;
-    state.selected =
-      (b.settings.last_version && b.versions.find((v) => v.id === b.settings.last_version)?.id) ||
-      b.versions[0]?.id ||
-      null;
-    $("foot-path").textContent = b.game_dir;
-    renderAccount();
-    renderHomeVersions();
-    renderSelection();
-    renderInstanceList();
-    syncSetupForm();
-    if (b.game) setRunning(b.game.pid, b.game.version);
+    applyBootstrap(b, false);
   } catch (e) {
     toast("初始化失败：" + e, "error");
   }
@@ -799,6 +957,19 @@ async function boot() {
 
 /* ---------------- 事件绑定 ---------------- */
 $("btn-launch").addEventListener("click", launch);
+$("btn-manage-roots").addEventListener("click", openRootsModal);
+$("root-select-btn").addEventListener("click", (e) => {
+  e.stopPropagation();
+  toggleRootMenu();
+});
+document.addEventListener("click", (e) => {
+  if (!e.target.closest("#root-select")) closeRootMenu();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeRootMenu();
+});
+$("btn-add-root").addEventListener("click", addRoot);
+$("btn-roots-close").addEventListener("click", () => $("modal-roots").classList.remove("show"));
 $("btn-stop").addEventListener("click", stopGame);
 $("btn-account").addEventListener("click", openAccountModal);
 $("btn-account-close").addEventListener("click", () => $("modal-account").classList.remove("show"));
@@ -1005,6 +1176,11 @@ listen("ms-login", (e) => {
 
 /* 拖拽区 + 启动 */
 boot();
+
+
+
+
+
 
 
 

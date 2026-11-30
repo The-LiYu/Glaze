@@ -36,6 +36,21 @@ impl Account {
     }
 }
 
+/// 一个独立的 Minecraft 游戏根目录（各自有自己的 versions/assets/libraries）
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct GameRoot {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+}
+
+impl Default for GameRoot {
+    fn default() -> Self {
+        Self { id: "default".into(), name: "启动器目录".into(), path: String::new() }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Settings {
@@ -64,6 +79,10 @@ pub struct Settings {
     pub show_snapshots: bool,
     pub accounts: Vec<Account>,
     pub selected_account: i64,
+    /// 已登记的游戏根目录
+    pub game_roots: Vec<GameRoot>,
+    /// 当前选中的根目录 id
+    pub active_root: String,
     #[serde(skip)]
     pub config_path: PathBuf,
 }
@@ -92,6 +111,8 @@ impl Default for Settings {
             show_snapshots: false,
             accounts: Vec::new(),
             selected_account: -1,
+            game_roots: Vec::new(),
+            active_root: String::new(),
             config_path: PathBuf::new(),
         }
     }
@@ -108,7 +129,34 @@ impl Settings {
         if s.download_threads == 0 {
             s.download_threads = 32;
         }
+        s.ensure_roots();
         s
+    }
+
+    /// 保证至少有一个根目录，且 active_root 指向一个存在的条目
+    pub fn ensure_roots(&mut self) {
+        if self.game_roots.is_empty() {
+            self.game_roots.push(GameRoot {
+                id: "default".into(),
+                name: "启动器目录".into(),
+                path: paths::default_game_root().to_string_lossy().to_string(),
+            });
+        }
+        if self.active_root.is_empty() || !self.game_roots.iter().any(|r| r.id == self.active_root) {
+            self.active_root = self.game_roots[0].id.clone();
+        }
+    }
+
+    pub fn root_by_id(&self, id: &str) -> Option<&GameRoot> {
+        self.game_roots.iter().find(|r| r.id == id)
+    }
+
+    /// 当前生效的游戏根目录路径
+    pub fn active_root_path(&self) -> std::path::PathBuf {
+        self.root_by_id(&self.active_root)
+            .map(|r| std::path::PathBuf::from(&r.path))
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(paths::default_game_root)
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -128,3 +176,4 @@ impl Settings {
         self.accounts.get(self.selected_account as usize)
     }
 }
+

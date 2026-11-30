@@ -4,6 +4,7 @@ use std::sync::RwLock;
 
 static ROOT: OnceCell<PathBuf> = OnceCell::new();
 static CACHE_OVERRIDE: OnceCell<RwLock<Option<PathBuf>>> = OnceCell::new();
+static GAME_ROOT: OnceCell<RwLock<Option<PathBuf>>> = OnceCell::new();
 
 /// 启动器根目录：正式版取 exe 所在目录；开发时（target/debug）回退到工程根。
 pub fn init() -> PathBuf {
@@ -26,8 +27,33 @@ pub fn root() -> PathBuf {
     ROOT.get().cloned().unwrap_or_else(|| PathBuf::from("."))
 }
 
-pub fn game_dir() -> PathBuf {
+pub fn default_game_root() -> PathBuf {
     root().join(".minecraft")
+}
+
+fn game_root_override() -> &'static RwLock<Option<PathBuf>> {
+    GAME_ROOT.get_or_init(|| RwLock::new(None))
+}
+
+/// 切换当前生效的游戏根目录；传空则回到启动器目录下的 `.minecraft`
+pub fn set_game_root(dir: &str) {
+    let value = if dir.trim().is_empty() {
+        None
+    } else {
+        let p = PathBuf::from(dir.trim());
+        Some(if p.is_absolute() { p } else { root().join(p) })
+    };
+    if let Ok(mut guard) = game_root_override().write() {
+        *guard = value;
+    }
+}
+
+pub fn game_dir() -> PathBuf {
+    game_root_override()
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_else(default_game_root)
 }
 
 pub fn versions_dir() -> PathBuf {
@@ -107,3 +133,4 @@ pub fn instance_dir(version: &str, isolated: bool) -> PathBuf {
         game_dir()
     }
 }
+
