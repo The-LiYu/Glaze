@@ -1,0 +1,137 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod auth;
+mod cmds;
+mod java;
+mod mc;
+mod net;
+mod paths;
+mod settings;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::Manager;
+
+/// 无界面模式：Launcher.exe --install <版本>，便于脚本化安装与自检
+fn run_cli(args: &[String]) -> Option<i32> {
+    if let Some(pos) = args.iter().position(|a| a == "--install") {
+        let id = match args.get(pos + 1) {
+            Some(v) => v.clone(),
+            None => {
+                eprintln!("用法：Launcher.exe --install <版本号>");
+                return Some(2);
+            }
+        };
+        let settings = settings::Settings::load();
+        let prog = net::Progress::new("安装");
+        let watching = prog.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        std::thread::spawn(move || {
+            while !stop2.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(800));
+                let s = watching.snapshot(0);
+                let pct = if s.bytes_total > 0 {
+                    s.bytes_done as f64 / s.bytes_total as f64 * 100.0
+                } else if s.files_total > 0 {
+                    s.files_done as f64 / s.files_total as f64 * 100.0
+                } else {
+                    0.0
+                };
+                println!(
+                    "[{:>5.1}%] {} {}/{} 文件 {} / {}",
+                    pct,
+                    s.label,
+                    s.files_done,
+                    s.files_total,
+                    s.bytes_done / 1048576,
+                    s.bytes_total / 1048576
+                );
+            }
+        });
+        let rt = tokio::runtime::Runtime::new().expect("创建 tokio 运行时失败");
+        let result = rt.block_on(mc::install::install(None, &settings, &id, &prog));
+        stop.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(900));
+        return Some(match result {
+            Ok(()) => {
+                println!("安装完成：{id}");
+                0
+            }
+            Err(e) => {
+                eprintln!("安装失败：{e}");
+                1
+            }
+        });
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--launch") {
+        let id = match args.get(pos + 1) {
+            Some(v) => v.clone(),
+            None => {
+                eprintln!("用法：Launcher.exe --launch <版本号> [离线用户名]");
+                return Some(2);
+            }
+        };
+        let name = args.get(pos + 2).cloned().unwrap_or_else(|| "TestPlayer".to_string());
+        let settings = settings::Settings::load();
+        let account = settings::Account::offline(&name);
+        let rt = tokio::runtime::Runtime::new().expect("创建 tokio 运行时失败");
+        return Some(match rt.block_on(mc::launch::launch(None, &settings, &account, &id)) {
+            Ok(r) => {
+                println!("已启动 PID {}（{}）", r.pid, r.command.chars().take(160).collect::<String>());
+                std::thread::sleep(Duration::from_secs(15));
+                0
+            }
+            Err(e) => {
+                eprintln!("启动失败：{e}");
+                1
+            }
+        });
+    }
+    None
+}
+
+fn main() {
+    paths::init();
+    let _ = paths::ensure_dirs();
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(code) = run_cli(&args) {
+        std::process::exit(code);
+    }
+    let loaded = settings::Settings::load();
+
+    tauri::Builder::default()
+        .manage(cmds::AppState {
+            settings: Mutex::new(loaded),
+            install: Mutex::new(None),
+        })
+        .invoke_handler(tauri::generate_handler![
+            cmds::bootstrap,
+            cmds::update_settings,
+            cmds::list_versions,
+            cmds::fetch_versions,
+            cmds::refresh_manifest,
+            cmds::install_version,
+            cmds::cancel_install,
+            cmds::delete_version,
+            cmds::version_detail,
+            cmds::detect_java,
+            cmds::ms_login_start,
+            cmds::add_offline_account,
+            cmds::select_account,
+            cmds::remove_account,
+            cmds::launch_game,
+            cmds::open_path,
+            cmds::open_url,
+            cmds::read_log
+        ])
+        .setup(|app| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.set_focus();
+            }
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

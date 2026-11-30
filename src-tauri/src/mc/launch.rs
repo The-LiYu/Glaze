@@ -1,0 +1,325 @@
+use serde::Serialize;
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use tauri::{AppHandle, Emitter};
+
+use crate::net::Progress;
+use crate::paths;
+use crate::settings::{Account, Settings};
+
+use super::install;
+use super::model::*;
+
+const LAUNCHER_NAME: &str = "PCLX-R";
+const LAUNCHER_VERSION: &str = "0.1.0";
+
+#[derive(Serialize, Clone)]
+pub struct GameLog {
+    pub line: String,
+}
+
+fn main_jar(version: &str) -> Option<PathBuf> {
+    let mut cur = version.to_string();
+    let mut guard = 0;
+    loop {
+        guard += 1;
+        if guard > 8 {
+            return None;
+        }
+        let jar = paths::versions_dir().join(&cur).join(format!("{cur}.jar"));
+        if jar.exists() {
+            return Some(jar);
+        }
+        match install::read_local_version(&cur).ok().and_then(|j| j.inherits_from) {
+            Some(p) if !p.is_empty() => cur = p,
+            _ => return None,
+        }
+    }
+}
+
+fn substitute(arg: &str, map: &HashMap<&str, String>) -> String {
+    let mut out = arg.to_string();
+    for (k, v) in map {
+        if out.contains("${") {
+            out = out.replace(&format!("${{{k}}}"), v);
+        }
+    }
+    out
+}
+
+fn split_args(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in raw.chars() {
+        match ch {
+            '"' | '\'' if quote.is_none() => quote = Some(ch),
+            c if Some(c) == quote => quote = None,
+            ' ' | '\t' if quote.is_none() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn asset_root(assets_id: &str) -> PathBuf {
+    let index = paths::assets_dir().join("indexes").join(format!("{assets_id}.json"));
+    if let Ok(text) = std::fs::read_to_string(&index) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            if v.get("virtual").and_then(|x| x.as_bool()).unwrap_or(false) {
+                return paths::assets_dir().join("virtual").join(assets_id);
+            }
+        }
+    }
+    paths::assets_dir()
+}
+
+#[derive(Serialize, Clone)]
+pub struct LaunchResult {
+    pub pid: u32,
+    pub command: String,
+}
+
+pub async fn launch(app: Option<AppHandle>, settings: &Settings, account: &Account, version: &str) -> Result<LaunchResult, String> {
+    let merged = install::load_merged(version)?;
+    let required = merged.required_java();
+    let component = merged.java_version.as_ref().map(|j| j.component.clone()).unwrap_or_default();
+
+    let prog = Progress::new("准备启动环境");
+    let stop = prog.spawn_reporter(app.clone(), "launch-progress");
+    let java_exe = crate::java::ensure(app.as_ref(), settings, required, &component, &prog).await?;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+
+    // 目录准备
+    let isolated = settings.version_isolation;
+    let game_dir = paths::instance_dir(version, isolated);
+    for sub in ["mods", "saves", "resourcepacks", "shaderpacks", "config", "logs", "screenshots"] {
+        let _ = std::fs::create_dir_all(game_dir.join(sub));
+    }
+    let natives = paths::versions_dir().join(version).join("natives");
+    let _ = std::fs::create_dir_all(&natives);
+
+    // 依赖与 classpath
+    let features: HashMap<String, bool> = {
+        let mut m = HashMap::new();
+        m.insert("has_custom_resolution".to_string(), settings.width > 0 && settings.height > 0);
+        m.insert("is_demo_user".to_string(), false);
+        m.insert("has_quick_plays_support".to_string(), false);
+        m.insert("is_quick_play_singleplayer".to_string(), false);
+        m.insert("is_quick_play_multiplayer".to_string(), false);
+        m.insert("is_quick_play_realms".to_string(), false);
+        m
+    };
+
+    let mut classpath_entries: Vec<String> = Vec::new();
+    for lib in &merged.libraries {
+        if !rules_allow(&lib.rules, &features) {
+            continue;
+        }
+        if let Some(art) = lib.artifact() {
+            let path = paths::libraries_dir().join(art.path.clone().unwrap_or_else(|| Library::maven_path(&lib.name)));
+            classpath_entries.push(path.to_string_lossy().to_string());
+        }
+    }
+    let jar = main_jar(version).ok_or_else(|| format!("找不到 {version} 的客户端 jar，可能安装不完整"))?;
+    classpath_entries.push(jar.to_string_lossy().to_string());
+    let classpath = classpath_entries.join(";");
+
+    let assets_id = if merged.assets.is_empty() { "legacy".to_string() } else { merged.assets.clone() };
+    let assets_root = asset_root(&assets_id);
+
+    let mut map: HashMap<&str, String> = HashMap::new();
+    map.insert("auth_player_name", account.name.clone());
+    map.insert("version_name", version.to_string());
+    map.insert("game_directory", game_dir.to_string_lossy().to_string());
+    map.insert("assets_root", assets_root.to_string_lossy().to_string());
+    map.insert("game_assets", assets_root.to_string_lossy().to_string());
+    map.insert("assets_index_name", assets_id.clone());
+    map.insert("auth_uuid", account.uuid.replace('-', ""));
+    map.insert("auth_access_token", account.access_token.clone());
+    map.insert("auth_session", format!("token:{}:{}", account.access_token, account.uuid.replace('-', "")));
+    map.insert("auth_xuid", account.xuid.clone());
+    map.insert("clientid", String::new());
+    map.insert("user_type", if account.kind == "microsoft" { "msa".into() } else { "legacy".into() });
+    map.insert("user_properties", "{}".into());
+    map.insert("user_properties_json", "{}".into());
+    map.insert("version_type", if merged.kind.is_empty() { "release".into() } else { merged.kind.clone() });
+    map.insert("natives_directory", natives.to_string_lossy().to_string());
+    map.insert("launcher_name", LAUNCHER_NAME.to_string());
+    map.insert("launcher_version", LAUNCHER_VERSION.to_string());
+    map.insert("classpath", classpath.clone());
+    map.insert("classpath_separator", ";".to_string());
+    map.insert("library_directory", paths::libraries_dir().to_string_lossy().to_string());
+    map.insert("resolution_width", settings.width.to_string());
+    map.insert("resolution_height", settings.height.to_string());
+
+    // JVM 参数
+    let mem = settings.memory_mb.max(512);
+    let xms = (mem / 2).max(512);
+    let mut jvm: Vec<String> = vec![
+        format!("-Xmx{mem}M"),
+        format!("-Xms{xms}M"),
+        "-XX:+UseG1GC".into(),
+        "-XX:MaxGCPauseMillis=50".into(),
+        "-XX:G1HeapRegionSize=32M".into(),
+        "-Dfile.encoding=UTF-8".into(),
+        "-Dstdout.encoding=UTF-8".into(),
+        "-Dstderr.encoding=UTF-8".into(),
+        format!("-Dminecraft.launcher.brand={LAUNCHER_NAME}"),
+        format!("-Dminecraft.launcher.version={LAUNCHER_VERSION}"),
+        "-Dlog4j2.formatMsgNoLookups=true".into(),
+        "-Dfml.ignoreInvalidMinecraftCertificates=true".into(),
+        "-Dfml.ignorePatchDiscrepancies=true".into(),
+        format!("-Djava.library.path={}", natives.to_string_lossy()),
+        format!("-Djna.tmpdir={}", natives.to_string_lossy()),
+        format!("-Dorg.lwjgl.system.SharedLibraryExtractPath={}", natives.to_string_lossy()),
+        format!("-Dio.netty.native.workdir={}", natives.to_string_lossy()),
+    ];
+
+    // 日志配置
+    if let Some(logging) = &merged.logging {
+        if let Some(client) = &logging.client {
+            let name = client.file.path.clone().unwrap_or_default();
+            let cfg = paths::assets_dir().join("log_configs").join(&name);
+            if cfg.exists() {
+                jvm.push(format!("-Dlog4j.configurationFile={}", cfg.to_string_lossy()));
+            }
+        }
+    }
+
+    let mut game: Vec<String> = Vec::new();
+    match (&merged.arguments, &merged.minecraft_arguments) {
+        (Some(args), _) => {
+            let jvm_args = VersionJson::flatten_args(&args.jvm, &features);
+            for a in jvm_args {
+                jvm.push(substitute(&a, &map));
+            }
+            let game_args = VersionJson::flatten_args(&args.game, &features);
+            for a in game_args {
+                game.push(substitute(&a, &map));
+            }
+        }
+        (None, Some(raw)) => {
+            jvm.push("-cp".into());
+            jvm.push(classpath.clone());
+            for a in split_args(raw) {
+                game.push(substitute(&a, &map));
+            }
+        }
+        _ => {
+            jvm.push("-cp".into());
+            jvm.push(classpath.clone());
+        }
+    }
+
+    // 分辨率（现代版本参数里没有 --width/--height 时补上）
+    if settings.width > 0 && settings.height > 0 && !game.iter().any(|a| a == "--width") {
+        if merged.arguments.is_some() {
+            game.push("--width".into());
+            game.push(settings.width.to_string());
+            game.push("--height".into());
+            game.push(settings.height.to_string());
+        }
+    }
+
+    // 用户自定义 JVM 参数
+    for a in split_args(&settings.jvm_args) {
+        jvm.push(a);
+    }
+
+    let main_class = if merged.main_class.is_empty() {
+        "net.minecraft.client.main.Main".to_string()
+    } else {
+        merged.main_class.clone()
+    };
+
+    let mut cmd = Command::new(&java_exe);
+    cmd.current_dir(&game_dir);
+    for a in &jvm {
+        cmd.arg(a);
+    }
+    cmd.arg(&main_class);
+    for a in &game {
+        cmd.arg(a);
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+
+    let display: Vec<String> = jvm
+        .iter()
+        .take(6)
+        .cloned()
+        .chain(std::iter::once(main_class.clone()))
+        .collect();
+    let _ = std::fs::write(
+        paths::logs_dir().join("latest-command.txt"),
+        format!("{}\n{}\n{}", java_exe.display(), display.join(" "), game.join(" ")),
+    );
+
+    let mut child = cmd.spawn().map_err(|e| format!("启动进程失败：{e}"))?;
+    let pid = child.id();
+
+    // 输出转发
+    let log_path = game_dir.join("logs").join("launcher-output.log");
+    if let Some(out) = child.stdout.take() {
+        let app2 = app.clone();
+        let lp = log_path.clone();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&lp).ok();
+            let reader = BufReader::new(out);
+            for line in reader.lines().map_while(Result::ok) {
+                    if let Some(a) = &app2 { let _ = a.emit("game-log", GameLog { line: line.clone() }); }
+                if let Some(f) = file.as_mut() {
+                    let _ = writeln!(f, "{line}");
+                }
+            }
+        });
+    }
+    if let Some(err) = child.stderr.take() {
+        let app2 = app.clone();
+        let lp = log_path.clone();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&lp).ok();
+            let reader = BufReader::new(err);
+            for line in reader.lines().map_while(Result::ok) {
+                    if let Some(a) = &app2 { let _ = a.emit("game-log", GameLog { line: line.clone() }); }
+                if let Some(f) = file.as_mut() {
+                    let _ = writeln!(f, "{line}");
+                }
+            }
+        });
+    }
+
+    let app3 = app.clone();
+    std::thread::spawn(move || {
+        let status = child.wait();
+        let code = match status {
+            Ok(s) => s.code().unwrap_or(-1),
+            Err(_) => -1,
+        };
+        if let Some(a) = &app3 { let _ = a.emit("game-exit", code); }
+    });
+
+    Ok(LaunchResult { pid, command: display.join(" ") })
+}
+
+#[allow(dead_code)]
+fn _unused(_: &Path) {}
+
+
+

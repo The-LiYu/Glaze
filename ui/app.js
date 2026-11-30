@@ -1,0 +1,738 @@
+/* Launcher 前端逻辑：纯原生 JS，无构建步骤 */
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+const appWindow = window.__TAURI__.window.getCurrentWindow();
+
+const state = {
+  settings: null,
+  versions: [],
+  remote: [],
+  java: [],
+  selected: null,
+  page: "home",
+  filter: "release",
+  dlSearch: "",
+  homeSearch: "",
+  instSearch: "",
+  installing: null,
+  logLines: [],
+  msOpen: false,
+  paths: { root: "", game: "" },
+};
+
+const $ = (id) => document.getElementById(id);
+
+function fmtBytes(n) {
+  if (!n || n < 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  let v = n;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v.toFixed(v >= 100 || i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+function fmtDate(s) {
+  if (!s) return "—";
+  const d = new Date(s);
+  if (isNaN(d.getTime())) return s.slice(0, 10);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function toast(msg, kind = "") {
+  const box = document.createElement("div");
+  box.className = "toast " + kind;
+  box.textContent = msg;
+  $("toast").appendChild(box);
+  setTimeout(() => {
+    box.style.transition = "opacity .25s, transform .25s";
+    box.style.opacity = "0";
+    box.style.transform = "translateX(10px)";
+    setTimeout(() => box.remove(), 260);
+  }, kind === "error" ? 5200 : 3200);
+}
+
+function typeLabel(kind) {
+  return kind === "release" ? "正式版" : kind === "snapshot" ? "快照" : kind || "版本";
+}
+
+/* ---------------- 导航 ---------------- */
+function switchPage(page) {
+  state.page = page;
+  document.querySelectorAll(".nav-item").forEach((n) => n.classList.toggle("active", n.dataset.page === page));
+  document.querySelectorAll(".page").forEach((p) => p.classList.toggle("active", p.id === "page-" + page));
+  if (page === "download") ensureRemote(true);
+  if (page === "instance") renderInstanceList();
+  if (page === "setup") syncSetupForm();
+}
+
+document.querySelectorAll(".nav-item").forEach((n) => n.addEventListener("click", () => switchPage(n.dataset.page)));
+
+/* ---------------- 账号展示 ---------------- */
+function currentAccount() {
+  if (!state.settings) return null;
+  const i = state.settings.selected_account;
+  if (i < 0) return null;
+  return state.settings.accounts[i] || null;
+}
+
+function renderAccount() {
+  const acc = currentAccount();
+  const avatar = $("acc-avatar");
+  if (!acc) {
+    avatar.textContent = "?";
+    avatar.classList.remove("offline");
+    $("acc-name").textContent = "未登录";
+    $("acc-sub").textContent = "登录后才能启动游戏";
+    return;
+  }
+  avatar.textContent = (acc.name || "?").slice(0, 1).toUpperCase();
+  avatar.classList.toggle("offline", acc.kind !== "microsoft");
+  $("acc-name").textContent = acc.name;
+  const kind = acc.kind === "microsoft" ? "微软正版" : "离线登录";
+  const uuidShort = (acc.uuid || "").replace(/-/g, "").slice(0, 8);
+  $("acc-sub").textContent = `${kind} · ${uuidShort}`;
+}
+
+/* ---------------- 主页版本列表 ---------------- */
+function renderHomeVersions() {
+  const list = $("home-version-list");
+  const q = state.homeSearch.trim().toLowerCase();
+  const items = state.versions.filter((v) => !q || v.id.toLowerCase().includes(q));
+  $("home-version-count").textContent = state.versions.length ? `${state.versions.length}` : "";
+  $("foot-versions").textContent = state.versions.length;
+  if (!items.length) {
+    list.innerHTML = `<div class="empty">还没有安装任何版本<br/>去「下载」页装一个吧</div>`;
+    return;
+  }
+  list.innerHTML = "";
+  items.forEach((v) => {
+    const row = document.createElement("div");
+    row.className = "vrow" + (state.selected === v.id ? " active" : "");
+    row.innerHTML = `
+      <div class="vrow-main">
+        <span class="vrow-name">${escapeHtml(v.id)}</span>
+        <span class="vrow-sub">${escapeHtml(v.loader)} · Java ${v.java_major}</span>
+      </div>
+      <span class="tag ${v.kind === "release" ? "release" : v.kind === "snapshot" ? "snapshot" : "old"}">${typeLabel(v.kind)}</span>`;
+    row.addEventListener("click", () => selectVersion(v.id));
+    list.appendChild(row);
+  });
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function selectVersion(id) {
+  state.selected = id;
+  renderHomeVersions();
+  renderSelection();
+  renderInstanceDetail();
+}
+
+function renderSelection() {
+  const v = state.versions.find((x) => x.id === state.selected);
+  if (!v) {
+    $("sel-title").textContent = "未选择版本";
+    $("sel-badges").innerHTML = "";
+    $("btn-launch").disabled = true;
+    $("launch-hint").textContent = state.versions.length ? "选择左侧版本后点击启动" : "先去「下载」页安装一个 Minecraft 版本";
+    return;
+  }
+  $("sel-title").textContent = v.id;
+  $("sel-badges").innerHTML = `
+    <span class="badge">${escapeHtml(v.loader)}</span>
+    <span class="badge plain">${typeLabel(v.kind)}</span>
+    <span class="badge plain">Java ${v.java_major}</span>
+    <span class="badge plain">${state.settings?.version_isolation ? "版本隔离" : "共用目录"}</span>`;
+  $("btn-launch").disabled = false;
+  const acc = currentAccount();
+  $("launch-hint").textContent = acc
+    ? `以 ${acc.name} 的身份启动 · 目录 ${v.path}`
+    : "还没有登录账号，点「切换账号」添加一个";
+}
+
+/* ---------------- 下载页 ---------------- */
+async function ensureRemote(force) {
+  if (state.remote.length && !force) {
+    renderDownloadList();
+    return;
+  }
+  $("dl-list").innerHTML = `<div class="empty">正在获取版本列表…</div>`;
+  try {
+    state.remote = await invoke("fetch_versions", { includeSnapshots: true });
+    renderDownloadList();
+  } catch (e) {
+    $("dl-list").innerHTML = `<div class="empty">获取失败：${escapeHtml(String(e))}</div>`;
+  }
+}
+
+function renderDownloadList() {
+  const q = state.dlSearch.trim().toLowerCase();
+  let items = state.remote;
+  if (state.filter === "release") items = items.filter((v) => v.kind === "release");
+  if (state.filter === "installed") items = items.filter((v) => v.installed);
+  if (q) items = items.filter((v) => v.id.toLowerCase().includes(q));
+  $("dl-count").textContent = items.length ? `${items.length} 个` : "";
+  const mirrorName = { official: "官方", bmclapi: "BMCLAPI 镜像", custom: "自定义镜像" }[state.settings?.mirror] || "官方";
+  $("dl-mirror-tip").textContent = `下载源：${mirrorName}`;
+
+  if (!items.length) {
+    $("dl-list").innerHTML = `<div class="empty">没有匹配的版本</div>`;
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  items.slice(0, 400).forEach((v) => {
+    const row = document.createElement("div");
+    row.className = "dl-row";
+    const busy = state.installing === v.id;
+    row.innerHTML = `
+      <div class="dl-name">${escapeHtml(v.id)}<small>${v.installed ? "已在本地" : ""}</small></div>
+      <div class="dl-type">${typeLabel(v.kind)}</div>
+      <div class="dl-time">${fmtDate(v.release_time)}</div>
+      <div class="dl-action"></div>`;
+    const btn = document.createElement("button");
+    btn.className = "ghost-btn";
+    if (busy) {
+      btn.textContent = "安装中…";
+      btn.disabled = true;
+    } else if (v.installed) {
+      btn.textContent = "重新补全";
+      btn.addEventListener("click", () => startInstall(v.id));
+    } else {
+      btn.textContent = "安装";
+      btn.addEventListener("click", () => startInstall(v.id));
+    }
+    row.querySelector(".dl-action").appendChild(btn);
+    frag.appendChild(row);
+  });
+  const list = $("dl-list");
+  list.innerHTML = "";
+  list.appendChild(frag);
+}
+
+async function startInstall(id) {
+  if (state.installing) {
+    toast("已有安装任务在进行", "error");
+    return;
+  }
+  state.installing = id;
+  renderDownloadList();
+  showTaskbar("准备安装 " + id);
+  try {
+    await invoke("install_version", { id });
+    toast(`${id} 安装完成`, "ok");
+  } catch (e) {
+    if (String(e).includes("已取消")) toast("安装已取消");
+    else toast("安装失败：" + e, "error");
+  } finally {
+    state.installing = null;
+    hideTaskbar();
+    await refreshVersions();
+    renderDownloadList();
+  }
+}
+
+/* ---------------- 版本设置 ---------------- */
+function renderInstanceList() {
+  const list = $("inst-version-list");
+  const q = state.instSearch.trim().toLowerCase();
+  const items = state.versions.filter((v) => !q || v.id.toLowerCase().includes(q));
+  $("inst-count").textContent = state.versions.length ? `${state.versions.length}` : "";
+  if (!items.length) {
+    list.innerHTML = `<div class="empty">没有已安装版本</div>`;
+    return;
+  }
+  list.innerHTML = "";
+  items.forEach((v) => {
+    const row = document.createElement("div");
+    row.className = "vrow" + (state.selected === v.id ? " active" : "");
+    row.innerHTML = `
+      <div class="vrow-main">
+        <span class="vrow-name">${escapeHtml(v.id)}</span>
+        <span class="vrow-sub">${escapeHtml(v.loader)} · Java ${v.java_major}</span>
+      </div>`;
+    row.addEventListener("click", () => {
+      state.selected = v.id;
+      renderInstanceList();
+      renderHomeVersions();
+      renderSelection();
+      renderInstanceDetail();
+    });
+    list.appendChild(row);
+  });
+}
+
+async function renderInstanceDetail() {
+  const box = $("inst-detail");
+  const id = state.selected;
+  if (!id) {
+    box.innerHTML = `<div class="empty">先在左侧选择一个版本</div>`;
+    return;
+  }
+  if (state.page !== "instance" && state.page !== "home") return;
+  let d;
+  try {
+    d = await invoke("version_detail", { id });
+  } catch (e) {
+    box.innerHTML = `<div class="empty">读取失败：${escapeHtml(String(e))}</div>`;
+    return;
+  }
+  const iso = state.settings?.version_isolation;
+  box.innerHTML = `
+    <div class="detail-title">${escapeHtml(d.id)}</div>
+    <div class="detail-sub">${escapeHtml(d.loader)} · ${typeLabel(d.kind)} · 安装于 ${escapeHtml(d.path)}</div>
+    <dl class="kv">
+      <dt>主类</dt><dd>${escapeHtml(d.main_class || "—")}</dd>
+      <dt>需要的 Java</dt><dd>Java ${d.java_major}${d.java_component ? "（" + escapeHtml(d.java_component) + "）" : ""}</dd>
+      <dt>依赖库</dt><dd>${d.libraries} 个</dd>
+      <dt>客户端 jar</dt><dd>${d.has_jar ? "已存在" : '<span style="color:#ffb86b">缺失（可在下载页重新补全）</span>'}</dd>
+      <dt>继承自</dt><dd>${escapeHtml(d.inherits_from || "—")}</dd>
+      <dt>发布时间</dt><dd>${fmtDate(d.release_time)}</dd>
+    </dl>
+    <div class="section-title">实例</div>
+    <div class="row-line">
+      <div><div class="label">版本隔离</div><div class="desc">当前全局设置：${iso ? "已开启" : "已关闭"}，改动在「设置 → 启动」里</div></div>
+      <button class="ghost-btn" data-open="version" data-version="${escapeHtml(d.id)}">打开版本目录</button>
+    </div>
+    <div class="row-line">
+      <div><div class="label">启动此版本</div><div class="desc">返回主页启动，或直接点右侧按钮</div></div>
+      <button class="primary-btn" id="btn-launch-here" style="height:32px">启动</button>
+    </div>
+    <div class="section-title">危险操作</div>
+    <div class="row-line">
+      <div><div class="label">删除版本</div><div class="desc">会删除 versions/${escapeHtml(d.id)} 整个目录</div></div>
+      <button class="ghost-btn" id="btn-delete-version" style="color:#ff8f9e">删除</button>
+    </div>`;
+
+  box.querySelectorAll("[data-open]").forEach((b) =>
+    b.addEventListener("click", () => invoke("open_path", { kind: b.dataset.open, version: b.dataset.version || null }))
+  );
+  const launchBtn = box.querySelector("#btn-launch-here");
+  if (launchBtn) launchBtn.addEventListener("click", () => { switchPage("home"); launch(); });
+  const delBtn = box.querySelector("#btn-delete-version");
+  if (delBtn)
+    delBtn.addEventListener("click", async () => {
+      const ok = await confirmDialog("删除版本", `确定删除 ${d.id}？该操作不可撤销。`);
+      if (!ok) return;
+      try {
+        await invoke("delete_version", { id: d.id });
+        toast("已删除 " + d.id, "ok");
+        await refreshVersions();
+        renderInstanceList();
+        renderInstanceDetail();
+        renderSelection();
+        renderHomeVersions();
+      } catch (e) {
+        toast("删除失败：" + e, "error");
+      }
+    });
+}
+
+/* ---------------- 设置页 ---------------- */
+function syncSetupForm() {
+  const s = state.settings;
+  if (!s) return;
+  $("set-mirror").value = s.mirror;
+  $("set-custom-mirror").value = s.custom_mirror || "";
+  $("field-custom-mirror").classList.toggle("hidden", s.mirror !== "custom");
+  $("set-threads").value = s.download_threads;
+  $("set-memory").value = s.memory_mb;
+  $("set-width").value = s.width;
+  $("set-height").value = s.height;
+  $("set-jvm").value = s.jvm_args || "";
+  $("set-isolation").classList.toggle("on", !!s.version_isolation);
+  $("set-close").classList.toggle("on", !!s.close_on_launch);
+  $("set-java-path").value = s.java_path || "";
+  $("set-client-id").value = s.ms_client_id || "";
+  $("set-curseforge").value = s.curseforge_key || "";
+  $("set-modrinth-ua").value = s.modrinth_ua || "";
+  $("path-root").textContent = state.paths.root || "";
+  $("path-game").textContent = state.paths.game || "";
+  renderJavaList();
+}
+
+function renderJavaList() {
+  const box = $("java-list");
+  if (!state.java.length) {
+    box.innerHTML = `<div class="empty" style="padding:12px">没有检测到 Java。启动时会按版本自动下载。</div>`;
+    return;
+  }
+  box.innerHTML = "";
+  state.java.forEach((j) => {
+    const d = document.createElement("div");
+    d.className = "java-item";
+    d.innerHTML = `<span class="v">Java ${j.major}</span><span class="p" title="${escapeHtml(j.path)}">${escapeHtml(j.path)}</span><span class="s">${escapeHtml(j.source)}</span>`;
+    box.appendChild(d);
+  });
+}
+
+let saveTimer = null;
+async function patchSettings(patch, silent = true) {
+  try {
+    state.settings = await invoke("update_settings", { patch });
+    if (!silent) toast("已保存", "ok");
+    renderSelection();
+    renderDownloadList();
+    return state.settings;
+  } catch (e) {
+    toast("保存失败：" + e, "error");
+  }
+}
+
+function debounceSave(patch) {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => patchSettings(patch), 420);
+}
+
+/* ---------------- 启动 ---------------- */
+let launching = false;
+async function launch() {
+  if (launching) return;
+  if (!state.selected) {
+    toast("先选择一个版本", "error");
+    return;
+  }
+  if (!currentAccount()) {
+    openAccountModal();
+    toast("请先添加一个账号", "error");
+    return;
+  }
+  launching = true;
+  const btn = $("btn-launch");
+  btn.disabled = true;
+  btn.textContent = "启动中…";
+  $("launch-hint").textContent = "正在准备 Java 与启动参数…";
+  try {
+    const r = await invoke("launch_game", { version: state.selected });
+    btn.textContent = "游戏已启动";
+    $("launch-hint").textContent = `已启动进程 PID ${r.pid}，游戏日志会显示在下方`;
+    toast("游戏已启动", "ok");
+    setTimeout(() => {
+      btn.textContent = "启动游戏";
+      btn.disabled = false;
+      launching = false;
+    }, 4000);
+  } catch (e) {
+    toast("启动失败：" + e, "error");
+    $("launch-hint").textContent = String(e);
+    btn.textContent = "启动游戏";
+    btn.disabled = false;
+    launching = false;
+  }
+}
+
+/* ---------------- 任务条 ---------------- */
+function showTaskbar(label) {
+  $("taskbar").classList.add("show");
+  $("task-label").textContent = label;
+  $("task-meta").textContent = "";
+  $("task-fill").style.width = "0%";
+}
+function hideTaskbar() {
+  $("taskbar").classList.remove("show");
+}
+function updateTaskbar(p) {
+  $("taskbar").classList.add("show");
+  if (p.label) $("task-label").textContent = p.label;
+  let pct = 0;
+  if (p.bytes_total > 0) pct = (p.bytes_done / p.bytes_total) * 100;
+  else if (p.files_total > 0) pct = (p.files_done / p.files_total) * 100;
+  pct = Math.max(0, Math.min(100, pct));
+  $("task-fill").style.width = pct.toFixed(1) + "%";
+  const speed = p.speed ? fmtBytes(p.speed) + "/s" : "";
+  $("task-meta").textContent = `${pct.toFixed(1)}% · ${p.files_done}/${p.files_total} 文件 ${speed}`;
+}
+
+/* ---------------- 账号 ---------------- */
+function openAccountModal() {
+  renderAccountList();
+  $("modal-account").classList.add("show");
+}
+
+function renderAccountList() {
+  const box = $("account-list");
+  const s = state.settings;
+  box.innerHTML = "";
+  if (!s.accounts.length) {
+    box.innerHTML = `<div class="empty" style="padding:14px">还没有账号，先添加一个离线或正版账号</div>`;
+    return;
+  }
+  s.accounts.forEach((a, i) => {
+    const item = document.createElement("div");
+    item.className = "acc-item" + (i === s.selected_account ? " active" : "");
+    item.innerHTML = `
+      <div class="avatar ${a.kind === "microsoft" ? "" : "offline"}" style="width:30px;height:30px;border-radius:9px;font-size:13px">${escapeHtml((a.name || "?")[0].toUpperCase())}</div>
+      <div class="n">${escapeHtml(a.name)}<div class="k">${a.kind === "microsoft" ? "微软正版" : "离线"}</div></div>
+      <div class="del" title="删除">✕</div>`;
+    item.addEventListener("click", async () => {
+      state.settings = await invoke("select_account", { index: i });
+      renderAccountList();
+      renderAccount();
+      renderSelection();
+    });
+    item.querySelector(".del").addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const ok = await confirmDialog("删除账号", `从列表里移除 ${a.name}？（不会影响微软账号本身）`);
+      if (!ok) return;
+      state.settings = await invoke("remove_account", { index: i });
+      renderAccountList();
+      renderAccount();
+      renderSelection();
+    });
+    box.appendChild(item);
+  });
+}
+
+async function addOffline() {
+  const name = $("offline-name").value.trim();
+  if (!name) {
+    toast("用户名不能为空", "error");
+    return;
+  }
+  try {
+    state.settings = await invoke("add_offline_account", { name });
+    $("modal-offline").classList.remove("show");
+    $("offline-name").value = "";
+    renderAccount();
+    renderAccountList();
+    renderSelection();
+    toast("已添加离线账号 " + name, "ok");
+  } catch (e) {
+    toast(String(e), "error");
+  }
+}
+
+async function startMsLogin() {
+  $("modal-account").classList.remove("show");
+  $("modal-ms").classList.add("show");
+  $("ms-code").textContent = "--------";
+  $("ms-status").textContent = "正在向微软申请设备码…";
+  state.msOpen = true;
+  try {
+    const code = await invoke("ms_login_start");
+    $("ms-code").textContent = code.user_code;
+    $("ms-status").textContent = "等待你在浏览器中完成登录…（代码已显示在上方）";
+    $("btn-ms-copy").dataset.code = code.user_code;
+    $("btn-ms-open").dataset.uri = code.verification_uri;
+  } catch (e) {
+    $("ms-status").textContent = String(e);
+    toast(String(e), "error");
+  }
+}
+
+/* ---------------- 通用确认 ---------------- */
+let confirmResolve = null;
+function confirmDialog(title, text) {
+  $("confirm-title").textContent = title;
+  $("confirm-text").textContent = text;
+  $("modal-confirm").classList.add("show");
+  return new Promise((resolve) => (confirmResolve = resolve));
+}
+$("btn-confirm-ok").addEventListener("click", () => {
+  $("modal-confirm").classList.remove("show");
+  confirmResolve?.(true);
+  confirmResolve = null;
+});
+$("btn-confirm-cancel").addEventListener("click", () => {
+  $("modal-confirm").classList.remove("show");
+  confirmResolve?.(false);
+  confirmResolve = null;
+});
+
+/* ---------------- 初始化 ---------------- */
+async function refreshVersions() {
+  state.versions = await invoke("list_versions");
+  if (!state.versions.find((v) => v.id === state.selected)) {
+    state.selected = state.settings?.last_version && state.versions.find((v) => v.id === state.settings.last_version)
+      ? state.settings.last_version
+      : state.versions[0]?.id || null;
+  }
+  renderHomeVersions();
+  renderInstanceList();
+  renderSelection();
+  if (state.page === "instance") renderInstanceDetail();
+}
+
+async function boot() {
+  try {
+    const b = await invoke("bootstrap");
+    state.settings = b.settings;
+    state.paths = { root: b.root, game: b.game_dir };
+    state.versions = b.versions;
+    state.java = b.java;
+    state.selected =
+      (b.settings.last_version && b.versions.find((v) => v.id === b.settings.last_version)?.id) ||
+      b.versions[0]?.id ||
+      null;
+    $("foot-path").textContent = b.game_dir;
+    renderAccount();
+    renderHomeVersions();
+    renderSelection();
+    renderInstanceList();
+    syncSetupForm();
+  } catch (e) {
+    toast("初始化失败：" + e, "error");
+  }
+}
+
+/* ---------------- 事件绑定 ---------------- */
+$("btn-launch").addEventListener("click", launch);
+$("btn-account").addEventListener("click", openAccountModal);
+$("btn-account-close").addEventListener("click", () => $("modal-account").classList.remove("show"));
+$("btn-add-offline").addEventListener("click", () => {
+  $("modal-offline").classList.add("show");
+  setTimeout(() => $("offline-name").focus(), 60);
+});
+$("btn-offline-cancel").addEventListener("click", () => $("modal-offline").classList.remove("show"));
+$("btn-offline-ok").addEventListener("click", addOffline);
+$("offline-name").addEventListener("keydown", (e) => { if (e.key === "Enter") addOffline(); });
+$("btn-ms-login").addEventListener("click", startMsLogin);
+$("btn-ms-close").addEventListener("click", () => { $("modal-ms").classList.remove("show"); state.msOpen = false; });
+$("btn-ms-open").addEventListener("click", (e) => {
+  const uri = e.target.dataset.uri || "https://microsoft.com/link";
+  invoke("open_url", { url: uri });
+});
+$("btn-ms-copy").addEventListener("click", async (e) => {
+  const code = e.target.dataset.code || "";
+  if (!code) return;
+  try {
+    await navigator.clipboard.writeText(code);
+    toast("已复制设备码", "ok");
+  } catch {
+    toast("复制失败，请手动选择文本", "error");
+  }
+});
+
+$("btn-to-instance").addEventListener("click", () => switchPage("instance"));
+$("btn-go-download").addEventListener("click", () => switchPage("download"));
+$("btn-scan").addEventListener("click", refreshVersions);
+$("btn-scan-2").addEventListener("click", refreshVersions);
+$("home-search").addEventListener("input", (e) => { state.homeSearch = e.target.value; renderHomeVersions(); });
+$("inst-search").addEventListener("input", (e) => { state.instSearch = e.target.value; renderInstanceList(); });
+$("dl-search").addEventListener("input", (e) => { state.dlSearch = e.target.value; renderDownloadList(); });
+$("dl-chips").addEventListener("click", (e) => {
+  const btn = e.target.closest(".chip");
+  if (!btn) return;
+  state.filter = btn.dataset.filter;
+  document.querySelectorAll("#dl-chips .chip").forEach((c) => c.classList.toggle("active", c === btn));
+  renderDownloadList();
+});
+$("btn-refresh-manifest").addEventListener("click", async () => {
+  try {
+    await invoke("refresh_manifest");
+    await ensureRemote(true);
+    toast("版本列表已刷新", "ok");
+  } catch (e) {
+    toast("刷新失败：" + e, "error");
+  }
+});
+
+$("btn-open-game").addEventListener("click", () => invoke("open_path", { kind: "game", version: null }));
+$("btn-open-logs").addEventListener("click", () => invoke("open_path", { kind: "logs", version: null }));
+document.querySelectorAll(".quick-btn").forEach((b) =>
+  b.addEventListener("click", () => invoke("open_path", { kind: b.dataset.open, version: state.selected }))
+);
+document.querySelectorAll('[data-open="root"]').forEach((b) => b.addEventListener("click", () => invoke("open_path", { kind: "root", version: null })));
+document.querySelectorAll('[data-open="game"]').forEach((b) => b.addEventListener("click", () => invoke("open_path", { kind: "game", version: null })));
+
+$("task-cancel").addEventListener("click", async () => {
+  try {
+    await invoke("cancel_install");
+    toast("正在取消…");
+  } catch (e) {
+    toast(String(e), "error");
+  }
+});
+
+/* 设置项 */
+$("set-mirror").addEventListener("change", async (e) => {
+  state.settings = await patchSettings({ mirror: e.target.value });
+  $("field-custom-mirror").classList.toggle("hidden", e.target.value !== "custom");
+  renderDownloadList();
+});
+$("set-custom-mirror").addEventListener("change", (e) => patchSettings({ custom_mirror: e.target.value.trim() }));
+$("set-threads").addEventListener("change", (e) => patchSettings({ download_threads: Math.max(1, Math.min(128, parseInt(e.target.value) || 32)) }));
+$("set-memory").addEventListener("change", (e) => patchSettings({ memory_mb: Math.max(512, parseInt(e.target.value) || 4096) }));
+$("set-width").addEventListener("change", (e) => patchSettings({ width: Math.max(0, parseInt(e.target.value) || 0) }));
+$("set-height").addEventListener("change", (e) => patchSettings({ height: Math.max(0, parseInt(e.target.value) || 0) }));
+$("set-jvm").addEventListener("input", (e) => debounceSave({ jvm_args: e.target.value }));
+$("set-isolation").addEventListener("click", async () => {
+  state.settings = await patchSettings({ version_isolation: !state.settings.version_isolation });
+  syncSetupForm();
+});
+$("set-close").addEventListener("click", async () => {
+  state.settings = await patchSettings({ close_on_launch: !state.settings.close_on_launch });
+  syncSetupForm();
+});
+$("set-java-path").addEventListener("change", async (e) => {
+  state.settings = await patchSettings({ java_path: e.target.value.trim() });
+  state.java = await invoke("detect_java");
+  renderJavaList();
+});
+$("btn-detect-java").addEventListener("click", async () => {
+  state.java = await invoke("detect_java");
+  renderJavaList();
+  toast("已重新检测 Java", "ok");
+});
+$("set-client-id").addEventListener("change", (e) => patchSettings({ ms_client_id: e.target.value.trim() }));
+$("set-curseforge").addEventListener("change", (e) => patchSettings({ curseforge_key: e.target.value.trim() }));
+$("set-modrinth-ua").addEventListener("change", (e) => patchSettings({ modrinth_ua: e.target.value.trim() }));
+$("btn-open-azure").addEventListener("click", () => invoke("open_url", { url: "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade" }));
+
+/* 窗口控制 */
+$("win-min").addEventListener("click", () => appWindow.minimize());
+$("win-max").addEventListener("click", async () => {
+  const maxed = await appWindow.isMaximized();
+  maxed ? appWindow.unmaximize() : appWindow.maximize();
+});
+$("win-close").addEventListener("click", () => appWindow.close());
+
+/* 后端事件 */
+listen("install-progress", (e) => updateTaskbar(e.payload));
+listen("launch-progress", (e) => updateTaskbar(e.payload));
+listen("launch-status", (e) => { $("launch-hint").textContent = e.payload; });
+listen("install-done", async () => {
+  hideTaskbar();
+  await refreshVersions();
+  renderDownloadList();
+});
+listen("game-log", (e) => {
+  const line = e.payload.line;
+  state.logLines.push(line);
+  if (state.logLines.length > 300) state.logLines.shift();
+  const box = $("log-box");
+  box.textContent = state.logLines.join("\n");
+  box.scrollTop = box.scrollHeight;
+});
+listen("game-exit", (e) => {
+  toast(`游戏已退出（代码 ${e.payload}）`);
+  $("btn-launch").textContent = "启动游戏";
+  $("btn-launch").disabled = false;
+  launching = false;
+});
+listen("close-request", () => appWindow.close());
+listen("ms-login", (e) => {
+  const p = e.payload;
+  if (p.status === "success") {
+    $("ms-status").textContent = p.message;
+    $("modal-ms").classList.remove("show");
+    toast(p.message, "ok");
+    (async () => {
+      const b = await invoke("bootstrap");
+      state.settings = b.settings;
+      state.paths = { root: b.root, game: b.game_dir };
+      renderAccount();
+      renderSelection();
+      renderAccountList();
+    })();
+  } else {
+    $("ms-status").textContent = p.message;
+    toast(p.message, "error");
+  }
+});
+
+/* 拖拽区 + 启动 */
+boot();
+
+

@@ -1,0 +1,398 @@
+use serde::Serialize;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use tauri::AppHandle;
+
+use super::model::*;
+use crate::net::{self, DlTask, Mirror, Progress};
+use crate::paths;
+
+const MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+
+#[derive(Serialize, Clone)]
+pub struct InstalledVersion {
+    pub id: String,
+    pub kind: String,
+    pub loader: String,
+    pub java_major: u32,
+    pub path: String,
+    pub has_jar: bool,
+    pub isolation: bool,
+    pub release_time: String,
+}
+
+pub fn manifest_cache_path() -> PathBuf {
+    paths::cache_dir().join("version_manifest_v2.json")
+}
+
+pub async fn fetch_manifest(mirror: &Mirror, force: bool) -> Result<VersionManifest, String> {
+    let cache = manifest_cache_path();
+    if !force {
+        if let Ok(meta) = std::fs::metadata(&cache) {
+            if let Ok(modified) = meta.modified() {
+                if let Ok(age) = modified.elapsed() {
+                    if age.as_secs() < 1800 {
+                        if let Ok(text) = std::fs::read_to_string(&cache) {
+                            if let Ok(m) = serde_json::from_str::<VersionManifest>(&text) {
+                                return Ok(m);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let manifest: VersionManifest = net::get_json(mirror, MANIFEST_URL).await?;
+    if let Ok(text) = serde_json::to_string(&manifest) {
+        let _ = std::fs::write(&cache, text);
+    }
+    Ok(manifest)
+}
+
+pub fn version_json_path(id: &str) -> PathBuf {
+    paths::versions_dir().join(id).join(format!("{id}.json"))
+}
+
+pub fn read_local_version(id: &str) -> Result<VersionJson, String> {
+    let path = version_json_path(id);
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("读取版本 JSON 失败：{e}"))?;
+    serde_json::from_str::<VersionJson>(&text).map_err(|e| format!("解析版本 JSON 失败：{e}"))
+}
+
+/// 沿 inheritsFrom 链向上合并
+pub fn load_merged(id: &str) -> Result<VersionJson, String> {
+    let child = read_local_version(id)?;
+    match child.inherits_from.clone() {
+        Some(parent_id) if !parent_id.is_empty() => {
+            let parent = load_merged(&parent_id)?;
+            Ok(VersionJson::merge(child, parent))
+        }
+        _ => Ok(child),
+    }
+}
+
+fn detect_loader(id: &str, json: &VersionJson) -> String {
+    let lower = id.to_lowercase();
+    if lower.contains("neoforge") {
+        "NeoForge".into()
+    } else if lower.contains("fabric") {
+        "Fabric".into()
+    } else if lower.contains("quilt") {
+        "Quilt".into()
+    } else if lower.contains("forge") {
+        "Forge".into()
+    } else if lower.contains("optifine") {
+        "OptiFine".into()
+    } else if json.inherits_from.is_some() {
+        "Modded".into()
+    } else {
+        "原版".into()
+    }
+}
+
+pub fn scan_installed() -> Vec<InstalledVersion> {
+    let mut out = Vec::new();
+    let dir = paths::versions_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else { return out };
+    for entry in entries.flatten() {
+        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let json_path = entry.path().join(format!("{name}.json"));
+        let Ok(text) = std::fs::read_to_string(&json_path) else { continue };
+        let Ok(json) = serde_json::from_str::<VersionJson>(&text) else { continue };
+        let has_jar = entry.path().join(format!("{name}.jar")).exists();
+        let mut java_major = json.required_java();
+        if json.inherits_from.is_some() {
+            if let Ok(merged) = load_merged(&name) {
+                java_major = merged.required_java();
+            }
+        }
+        out.push(InstalledVersion {
+            id: name.clone(),
+            kind: if json.kind.is_empty() { "release".into() } else { json.kind.clone() },
+            loader: detect_loader(&name, &json),
+            java_major,
+            path: entry.path().to_string_lossy().to_string(),
+            has_jar,
+            isolation: true,
+            release_time: json.release_time.clone(),
+        });
+    }
+    out.sort_by(|a, b| b.release_time.cmp(&a.release_time));
+    out
+}
+
+fn natives_dir(id: &str) -> PathBuf {
+    paths::versions_dir().join(id).join("natives")
+}
+
+fn extract_natives(jar: &Path, dest: &Path, excludes: &[String]) -> Result<(), String> {
+    let file = std::fs::File::open(jar).map_err(|e| format!("打开 natives 失败：{e}"))?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("解析 natives 失败：{e}"))?;
+    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    for i in 0..zip.len() {
+        let mut entry = match zip.by_index(i) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let raw = entry.name().to_string();
+        if excludes.iter().any(|ex| raw.starts_with(ex.as_str())) {
+            continue;
+        }
+        // 只取文件名，平铺到 natives 目录
+        let Some(fname) = Path::new(&raw).file_name() else { continue };
+        let target = dest.join(fname);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        let mut out = match std::fs::File::create(&target) {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+async fn ensure_asset_index(mirror: &Mirror, index: &AssetIndexRef) -> Result<AssetIndexFile, String> {
+    let path = paths::assets_dir().join("indexes").join(format!("{}.json", index.id));
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Ok(f) = serde_json::from_str::<AssetIndexFile>(&text) {
+            return Ok(f);
+        }
+    }
+    let data: AssetIndexFile = net::get_json(mirror, &index.url).await?;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, serde_json::to_string(&data).unwrap_or_default());
+    Ok(data)
+}
+
+/// 安装（或补全）一个版本
+pub async fn install(app: Option<&AppHandle>, settings: &crate::settings::Settings, id: &str, prog: &Progress) -> Result<(), String> {
+    let mirror = Mirror::from_settings(settings);
+    let vdir = paths::versions_dir().join(id);
+    std::fs::create_dir_all(&vdir).map_err(|e| e.to_string())?;
+
+    // 1. 版本 JSON
+    let json_path = version_json_path(id);
+    let vjson: VersionJson = if json_path.exists() {
+        read_local_version(id).unwrap_or_default()
+    } else {
+        prog.set_label("获取版本信息");
+        let manifest = fetch_manifest(&mirror, false).await?;
+        let summary = manifest
+            .versions
+            .iter()
+            .find(|v| v.id == id)
+            .ok_or_else(|| format!("版本列表中找不到 {id}"))?;
+        let json: VersionJson = net::get_json(&mirror, &summary.url).await?;
+        let _ = std::fs::write(&json_path, serde_json::to_string_pretty(&json).unwrap_or_default());
+        json
+    };
+
+    // 继承版本先装父版本
+    if let Some(parent) = vjson.inherits_from.clone() {
+        if !parent.is_empty() {
+            Box::pin(install(app, settings, &parent, prog)).await?;
+        }
+    }
+
+    let merged = load_merged(id).unwrap_or_else(|_| vjson.clone());
+    let features: HashMap<String, bool> = HashMap::new();
+
+    let mut tasks: Vec<DlTask> = Vec::new();
+    let mut native_jobs: Vec<(PathBuf, PathBuf, Vec<String>)> = Vec::new();
+
+    // 2. 客户端 jar（继承版本复用父版本 jar，不重复下载）
+    prog.set_label("准备游戏本体");
+    if vjson.inherits_from.as_deref().unwrap_or("").is_empty() {
+        if let Some(dl) = &merged.downloads {
+            if let Some(client) = &dl.client {
+                if !client.url.is_empty() {
+                    tasks.push(DlTask::new(
+                        &mirror,
+                        &client.url,
+                        vdir.join(format!("{id}.jar")),
+                        client.sha1.clone(),
+                        client.size.unwrap_or(0),
+                    ));
+                }
+            }
+        }
+    }
+
+    // 3. 依赖库
+    prog.set_label("准备依赖库");
+    let mut seen: HashMap<String, ()> = HashMap::new();
+    for lib in &merged.libraries {
+        if !rules_allow(&lib.rules, &features) {
+            continue;
+        }
+        if let Some(art) = lib.artifact() {
+            let rel = art.path.clone().unwrap_or_else(|| Library::maven_path(&lib.name));
+            if seen.contains_key(&rel) {
+                continue;
+            }
+            seen.insert(rel.clone(), ());
+            tasks.push(DlTask::new(
+                &mirror,
+                &art.url,
+                paths::libraries_dir().join(&rel),
+                art.sha1.clone(),
+                art.size.unwrap_or(0),
+            ));
+        }
+        // 旧版 natives
+        if lib.native_classifier().is_some() {
+            if let Some(nat) = lib.native_artifact() {
+                let target = paths::cache_dir().join("natives").join(format!("{}.jar", lib.name.replace(':', "_")));
+                let excludes = lib.extract.clone().map(|e| e.exclude).unwrap_or_else(|| vec!["META-INF/".into()]);
+                native_jobs.push((target.clone(), natives_dir(id), excludes));
+                tasks.push(DlTask::new(&mirror, &nat.url, target, nat.sha1.clone(), nat.size.unwrap_or(0)));
+            }
+        }
+    }
+
+    // 4. 资源索引与资源文件
+    prog.set_label("准备资源文件");
+    let mut asset_index: Option<AssetIndexFile> = None;
+    if let Some(index) = &merged.asset_index {
+        let data = ensure_asset_index(&mirror, index).await?;
+        let mut objs: Vec<(&String, &AssetObject)> = data.objects.iter().collect();
+        objs.sort_by(|a, b| a.1.hash.cmp(&b.1.hash));
+        for (_, obj) in objs {
+            if obj.hash.len() < 2 {
+                continue;
+            }
+            let sub = &obj.hash[0..2];
+            let path = paths::assets_dir().join("objects").join(sub).join(&obj.hash);
+            if path.exists() {
+                continue;
+            }
+            let url = format!("https://resources.download.minecraft.net/{sub}/{}", obj.hash);
+            tasks.push(DlTask::new(&mirror, &url, path, Some(obj.hash.clone()), obj.size));
+        }
+        asset_index = Some(data);
+    }
+
+    // 5. log4j 配置
+    if let Some(logging) = &merged.logging {
+        if let Some(client) = &logging.client {
+            if !client.file.url.is_empty() {
+                let name = client.file.path.clone().unwrap_or_else(|| format!("{}.xml", id));
+                tasks.push(DlTask::new(
+                    &mirror,
+                    &client.file.url,
+                    paths::assets_dir().join("log_configs").join(name),
+                    client.file.sha1.clone(),
+                    client.file.size.unwrap_or(0),
+                ));
+            }
+        }
+    }
+
+    // 6. 下载
+    prog.set_label("下载游戏文件");
+    let tasks_len = tasks.len();
+    net::download_all(app.cloned(), tasks, prog, settings.download_threads as usize).await?;
+    let _ = tasks_len;
+
+    // 7. 解压 natives
+    if !native_jobs.is_empty() {
+        prog.set_label("解压本地库");
+        let dir = natives_dir(id);
+        std::fs::create_dir_all(&dir).ok();
+        for (jar, dest, excludes) in native_jobs {
+            if jar.exists() {
+                extract_natives(&jar, &dest, &excludes)?;
+            }
+        }
+    }
+
+    // 8. 旧版虚拟资源目录
+    if let Some(data) = asset_index {
+        if data.r#virtual.unwrap_or(false) {
+            prog.set_label("生成虚拟资源目录");
+            let virt = paths::assets_dir().join("virtual").join(&merged.assets);
+            std::fs::create_dir_all(&virt).ok();
+            for (name, obj) in &data.objects {
+                let src = paths::assets_dir().join("objects").join(&obj.hash[0..2]).join(&obj.hash);
+                let dst = virt.join(name);
+                if dst.exists() {
+                    continue;
+                }
+                if let Some(p) = dst.parent() {
+                    let _ = std::fs::create_dir_all(p);
+                }
+                let _ = std::fs::copy(&src, &dst);
+            }
+        }
+        if data.map_to_resources.unwrap_or(false) {
+            let res = paths::game_dir().join("resources");
+            std::fs::create_dir_all(&res).ok();
+            for (name, obj) in &data.objects {
+                let src = paths::assets_dir().join("objects").join(&obj.hash[0..2]).join(&obj.hash);
+                let dst = res.join(name);
+                if dst.exists() {
+                    continue;
+                }
+                if let Some(p) = dst.parent() {
+                    let _ = std::fs::create_dir_all(p);
+                }
+                let _ = std::fs::copy(&src, &dst);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub fn delete_version(id: &str) -> Result<(), String> {
+    let dir = paths::versions_dir().join(id);
+    if !dir.exists() {
+        return Ok(());
+    }
+    std::fs::remove_dir_all(&dir).map_err(|e| format!("删除失败：{e}"))
+}
+
+#[derive(Serialize, Clone)]
+pub struct VersionDetail {
+    pub id: String,
+    pub kind: String,
+    pub main_class: String,
+    pub java_major: u32,
+    pub java_component: String,
+    pub loader: String,
+    pub inherits_from: String,
+    pub libraries: usize,
+    pub has_jar: bool,
+    pub path: String,
+    pub release_time: String,
+}
+
+pub fn detail(id: &str) -> Result<VersionDetail, String> {
+    let raw = read_local_version(id)?;
+    let merged = load_merged(id).unwrap_or_else(|_| raw.clone());
+    Ok(VersionDetail {
+        id: id.to_string(),
+        kind: raw.kind.clone(),
+        main_class: merged.main_class.clone(),
+        java_major: merged.required_java(),
+        java_component: merged.java_version.as_ref().map(|j| j.component.clone()).unwrap_or_default(),
+        loader: detect_loader(id, &raw),
+        inherits_from: raw.inherits_from.clone().unwrap_or_default(),
+        libraries: merged.libraries.len(),
+        has_jar: version_json_path(id).with_file_name(format!("{id}.jar")).exists(),
+        path: paths::versions_dir().join(id).to_string_lossy().to_string(),
+        release_time: raw.release_time.clone(),
+    })
+}
+
+

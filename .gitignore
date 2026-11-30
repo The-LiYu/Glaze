@@ -1,0 +1,14 @@
+.minecraft/
+Temp/
+./losg/
+
+# Rust / Tauri
+/src-tauri/target/
+/src-tauri/gen/
+
+# 运行产物
+/cache/
+/logs/
+/config.json
+/*.exe
+/dist/

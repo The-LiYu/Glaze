@@ -1,0 +1,363 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Launcher</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+<div class="app">
+  <header class="titlebar" data-tauri-drag-region>
+    <div class="brand" data-tauri-drag-region>
+      <div class="mark" data-tauri-drag-region></div>
+      <span class="name" data-tauri-drag-region>Launcher</span>
+      <span class="ver" data-tauri-drag-region>v0.1.0</span>
+    </div>
+    <div class="win-btns">
+      <button class="win-btn" id="win-min" title="最小化">
+        <svg viewBox="0 0 12 12"><rect x="2" y="5.4" width="8" height="1.2" fill="currentColor"/></svg>
+      </button>
+      <button class="win-btn" id="win-max" title="最大化">
+        <svg viewBox="0 0 12 12"><rect x="2.4" y="2.4" width="7.2" height="7.2" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>
+      </button>
+      <button class="win-btn close" id="win-close" title="关闭">
+        <svg viewBox="0 0 12 12"><path d="M3 3l6 6M9 3l-6 6" stroke="currentColor" stroke-width="1.2" fill="none"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="body">
+    <nav class="sidebar">
+      <div class="nav-item active" data-page="home">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 9.5L10 3l7 6.5V17H3z"/><path d="M8 17v-5h4v5"/></svg>
+        主页
+      </div>
+      <div class="nav-item" data-page="download">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M10 3v9"/><path d="M6 9l4 4 4-4"/><path d="M3.5 16.5h13"/></svg>
+        下载
+      </div>
+      <div class="nav-item" data-page="instance">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="3" width="14" height="14" rx="3"/><path d="M7 8h6M7 12h4"/></svg>
+        版本设置
+      </div>
+      <div class="nav-item" data-page="setup">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="10" cy="10" r="2.6"/><path d="M10 2.6v2M10 15.4v2M17.4 10h-2M4.6 10h-2M15.2 4.8l-1.4 1.4M6.2 13.8l-1.4 1.4M15.2 15.2l-1.4-1.4M6.2 6.2L4.8 4.8"/></svg>
+        设置
+      </div>
+      <div class="spacer"></div>
+      <div class="sidebar-footer">
+        <div><b id="foot-versions">0</b> 个版本已安装</div>
+        <div id="foot-path" style="word-break:break-all"></div>
+      </div>
+    </nav>
+
+    <main class="content">
+      <!-- ---------- 主页 ---------- -->
+      <section class="page active" id="page-home">
+        <div class="home-grid">
+          <aside class="panel versions">
+            <div class="panel-head">
+              <span>游戏版本<span class="count" id="home-version-count"></span></span>
+              <div style="display:flex;gap:6px">
+                <button class="icon-btn" id="btn-scan" title="重新扫描">⟳</button>
+                <button class="icon-btn" id="btn-go-download" title="安装新版本">＋</button>
+              </div>
+            </div>
+            <input class="search" id="home-search" placeholder="搜索已安装版本…" />
+            <div class="version-list" id="home-version-list"></div>
+            <div class="panel-foot">
+              <button class="ghost-btn" id="btn-open-game">游戏文件夹</button>
+              <button class="ghost-btn" id="btn-open-logs">日志</button>
+            </div>
+          </aside>
+
+          <section class="panel launch-panel">
+            <div class="launch-head">
+              <div style="min-width:0">
+                <div class="launch-title" id="sel-title">未选择版本</div>
+                <div class="badges" id="sel-badges"></div>
+              </div>
+              <button class="ghost-btn" id="btn-to-instance">版本设置</button>
+            </div>
+
+            <div class="account-row">
+              <div class="avatar" id="acc-avatar">?</div>
+              <div class="account-meta">
+                <div class="account-name" id="acc-name">未登录</div>
+                <div class="account-sub" id="acc-sub">登录后才能启动游戏</div>
+              </div>
+              <button class="ghost-btn" id="btn-account">切换账号</button>
+            </div>
+
+            <div class="launch-area">
+              <button class="launch-btn" id="btn-launch">启动游戏</button>
+              <div class="launch-hint" id="launch-hint">选择左侧版本后点击启动</div>
+            </div>
+
+            <div class="quick-grid">
+              <button class="quick-btn" data-open="version"><span>📁</span>版本目录</button>
+              <button class="quick-btn" data-open="game"><span>🎮</span>游戏根目录</button>
+              <button class="quick-btn" data-open="logs"><span>🧾</span>启动器日志</button>
+              <button class="quick-btn" data-open="config"><span>⚙</span>配置文件</button>
+            </div>
+
+            <div class="log-box" id="log-box">等待启动游戏…</div>
+          </section>
+        </div>
+      </section>
+
+      <!-- ---------- 下载 ---------- -->
+      <section class="page" id="page-download">
+        <div class="page-col">
+          <div class="toolbar">
+            <input class="search" id="dl-search" placeholder="搜索版本号，例如 1.21 / 1.8.9" />
+            <div class="chips" id="dl-chips">
+              <button class="chip active" data-filter="release">正式版</button>
+              <button class="chip" data-filter="all">全部</button>
+              <button class="chip" data-filter="installed">已安装</button>
+            </div>
+            <div class="spacer"></div>
+            <button class="ghost-btn" id="btn-refresh-manifest">刷新版本列表</button>
+          </div>
+          <div class="panel" style="flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden">
+            <div class="panel-head"><span>Minecraft 原版<span class="count" id="dl-count"></span></span>
+              <span style="font-size:11px;color:var(--muted-2)" id="dl-mirror-tip">下载源：官方</span>
+            </div>
+            <div class="dl-list" id="dl-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ---------- 版本设置 ---------- -->
+      <section class="page" id="page-instance">
+        <div class="settings-grid">
+          <aside class="panel versions">
+            <div class="panel-head"><span>已安装版本<span class="count" id="inst-count"></span></span>
+              <button class="icon-btn" id="btn-scan-2" title="重新扫描">⟳</button>
+            </div>
+            <input class="search" id="inst-search" placeholder="搜索…" />
+            <div class="version-list" id="inst-version-list"></div>
+          </aside>
+          <section class="panel detail-panel" id="inst-detail">
+            <div class="empty">先在左侧选择一个版本</div>
+          </section>
+        </div>
+      </section>
+
+      <!-- ---------- 设置 ---------- -->
+      <section class="page" id="page-setup">
+        <div class="setup-scroll">
+          <div class="panel setup-section">
+            <h3>下载与网络</h3>
+            <div class="field">
+              <div>
+                <div class="label">下载源</div>
+                <div class="desc">官方源偶尔较慢；BMCLAPI 是国内镜像，路径与官方一致，可随时切回。</div>
+              </div>
+              <div class="control">
+                <select class="input" id="set-mirror">
+                  <option value="official">官方源（Mojang）</option>
+                  <option value="bmclapi">BMCLAPI 镜像</option>
+                  <option value="custom">自定义镜像</option>
+                </select>
+              </div>
+            </div>
+            <div class="field hidden" id="field-custom-mirror">
+              <div>
+                <div class="label">自定义镜像地址</div>
+                <div class="desc">需兼容 BMCLAPI 的路径规则，例如 https://bmclapi2.bangbang93.com</div>
+              </div>
+              <div class="control"><input class="input wide" id="set-custom-mirror" placeholder="https://..." /></div>
+            </div>
+            <div class="field">
+              <div>
+                <div class="label">下载并发线程</div>
+                <div class="desc">默认 32。网络不稳定时降到 8~16。</div>
+              </div>
+              <div class="control"><input class="input small" id="set-threads" type="number" min="1" max="128" /></div>
+            </div>
+          </div>
+
+          <div class="panel setup-section">
+            <h3>启动</h3>
+            <div class="field">
+              <div>
+                <div class="label">最大内存</div>
+                <div class="desc">单位 MB，建议 4096 以上；模组多再加大。</div>
+              </div>
+              <div class="control"><input class="input small" id="set-memory" type="number" min="512" max="65536" step="512" /></div>
+            </div>
+            <div class="field">
+              <div>
+                <div class="label">游戏窗口分辨率</div>
+                <div class="desc">留空则使用游戏默认。0 × 0 表示不传分辨率参数。</div>
+              </div>
+              <div class="control">
+                <input class="input small" id="set-width" type="number" min="0" max="7680" />
+                <span style="color:var(--muted-2)">×</span>
+                <input class="input small" id="set-height" type="number" min="0" max="4320" />
+              </div>
+            </div>
+            <div class="field">
+              <div>
+                <div class="label">版本隔离</div>
+                <div class="desc">开启后每个版本使用自己的 mods / saves / 资源包目录，互不污染。</div>
+              </div>
+              <div class="control"><div class="switch" id="set-isolation"></div></div>
+            </div>
+            <div class="field">
+              <div>
+                <div class="label">启动后关闭启动器</div>
+                <div class="desc">游戏进程起来后自动退出，省内存。</div>
+              </div>
+              <div class="control"><div class="switch" id="set-close"></div></div>
+            </div>
+            <div class="field">
+              <div>
+                <div class="label">自定义 JVM 参数</div>
+                <div class="desc">额外的 java 参数，空格分隔，例如 -XX:+UseZGC</div>
+              </div>
+              <div class="control"><input class="input wide" id="set-jvm" placeholder="可留空" /></div>
+            </div>
+          </div>
+
+          <div class="panel setup-section">
+            <h3>Java 运行时</h3>
+            <div class="hint">启动器会自动匹配版本需要的 Java；找不到时会从官方清单下载对应运行时到 .minecraft/runtime。</div>
+            <div class="field">
+              <div>
+                <div class="label">手动指定 Java</div>
+                <div class="desc">填 java.exe 路径或 JDK 根目录；留空则自动检测。</div>
+              </div>
+              <div class="control">
+                <input class="input wide" id="set-java-path" placeholder="留空自动检测" />
+                <button class="ghost-btn" id="btn-detect-java">重新检测</button>
+              </div>
+            </div>
+            <div class="java-list" id="java-list"></div>
+          </div>
+
+          <div class="panel setup-section">
+            <h3>正版登录（Microsoft）</h3>
+            <div class="hint">
+              需要你自己在 Azure 门户注册一个应用：<b>应用注册 → 新注册 → 受支持的账户类型选「仅个人 Microsoft 账户」→ 认证 → 允许公共客户端流 = 是</b>，
+              然后把「应用程序(客户端) ID」填到下面。设备码登录会在这个窗口里显示 8 位代码，你到 microsoft.com/link 输入即可。
+            </div>
+            <div class="field">
+              <div>
+                <div class="label">Azure client_id</div>
+                <div class="desc">形如 00000000-0000-0000-0000-000000000000</div>
+              </div>
+              <div class="control">
+                <input class="input wide" id="set-client-id" placeholder="粘贴你的 client_id" />
+                <button class="ghost-btn" id="btn-open-azure">打开 Azure</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel setup-section">
+            <h3>社区资源 API（阶段 3 用）</h3>
+            <div class="field">
+              <div>
+                <div class="label">CurseForge API Key</div>
+                <div class="desc">先占位保存；申请到 key 后填这里即可启用 CurseForge 搜索与下载。</div>
+              </div>
+              <div class="control"><input class="input wide" id="set-curseforge" placeholder="$2a$10$..." /></div>
+            </div>
+            <div class="field">
+              <div>
+                <div class="label">Modrinth User-Agent</div>
+                <div class="desc">Modrinth 要求请求带可识别的 UA，可写启动器名 + 联系方式。</div>
+              </div>
+              <div class="control"><input class="input wide" id="set-modrinth-ua" /></div>
+            </div>
+          </div>
+
+          <div class="panel setup-section">
+            <h3>目录</h3>
+            <div class="field">
+              <div><div class="label">启动器根目录</div><div class="desc" id="path-root"></div></div>
+              <div class="control"><button class="ghost-btn" data-open="root">打开</button></div>
+            </div>
+            <div class="field">
+              <div><div class="label">.minecraft</div><div class="desc" id="path-game"></div></div>
+              <div class="control"><button class="ghost-btn" data-open="game">打开</button></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 任务条 -->
+  <div class="taskbar" id="taskbar">
+    <div class="label" id="task-label">准备中</div>
+    <div class="bar"><div class="fill" id="task-fill"></div></div>
+    <div class="meta" id="task-meta"></div>
+    <button class="ghost-btn" id="task-cancel">取消</button>
+  </div>
+</div>
+
+<!-- 账号弹窗 -->
+<div class="overlay" id="modal-account">
+  <div class="modal">
+    <h2>账号</h2>
+    <p>选择要使用的账号，或添加新的离线 / 正版账号。</p>
+    <div class="account-list" id="account-list"></div>
+    <div class="actions" style="justify-content:space-between">
+      <div style="display:flex;gap:8px">
+        <button class="ghost-btn" id="btn-add-offline">添加离线账号</button>
+        <button class="ghost-btn" id="btn-ms-login">微软正版登录</button>
+      </div>
+      <button class="primary-btn" id="btn-account-close" style="height:32px">完成</button>
+    </div>
+  </div>
+</div>
+
+<!-- 离线账号弹窗 -->
+<div class="overlay" id="modal-offline">
+  <div class="modal">
+    <h2>添加离线账号</h2>
+    <p>离线模式不需要密码，用户名会决定游戏内显示的名字和 UUID。</p>
+    <input class="input" id="offline-name" style="width:100%;margin-top:14px" maxlength="16" placeholder="输入用户名（≤16 字符）" />
+    <div class="actions">
+      <button class="ghost-btn" id="btn-offline-cancel">取消</button>
+      <button class="primary-btn" id="btn-offline-ok" style="height:32px">添加</button>
+    </div>
+  </div>
+</div>
+
+<!-- 微软登录弹窗 -->
+<div class="overlay" id="modal-ms">
+  <div class="modal">
+    <h2>微软正版登录</h2>
+    <p>在浏览器打开下面的地址，输入这串代码并完成登录：</p>
+    <div class="code" id="ms-code">--------</div>
+    <div style="display:flex;gap:8px">
+      <button class="ghost-btn" id="btn-ms-open" style="flex:1">打开 microsoft.com/link</button>
+      <button class="ghost-btn" id="btn-ms-copy" style="flex:0 0 92px">复制代码</button>
+    </div>
+    <div class="status" id="ms-status">等待浏览器完成登录…</div>
+    <div class="actions">
+      <button class="ghost-btn" id="btn-ms-close">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- 通用确认弹窗 -->
+<div class="overlay" id="modal-confirm">
+  <div class="modal">
+    <h2 id="confirm-title">确认</h2>
+    <p id="confirm-text"></p>
+    <div class="actions">
+      <button class="ghost-btn" id="btn-confirm-cancel">取消</button>
+      <button class="primary-btn" id="btn-confirm-ok" style="height:32px">确定</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+<script src="app.js"></script>
+</body>
+</html>

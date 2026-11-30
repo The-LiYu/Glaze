@@ -1,0 +1,273 @@
+use md5::{Digest as Md5Digest, Md5};
+use serde::{Deserialize, Serialize};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::net;
+
+pub fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+pub fn offline_uuid(name: &str) -> String {
+    let mut hasher = Md5::new();
+    hasher.update(format!("OfflinePlayer:{name}").as_bytes());
+    let d = hasher.finalize();
+    let hex: String = d.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct DeviceCode {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub expires_in: u64,
+    pub interval: u64,
+    pub message: String,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+struct TokenResponse {
+    #[serde(default)]
+    access_token: String,
+    #[serde(default)]
+    refresh_token: String,
+    #[serde(default)]
+    expires_in: u64,
+    #[serde(default)]
+    error: String,
+    #[serde(default)]
+    error_description: String,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct MsProfile {
+    pub name: String,
+    pub uuid: String,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_at: u64,
+    pub xuid: String,
+}
+
+fn auth_err(resp: &TokenResponse) -> String {
+    let desc = resp.error_description.replace('\n', " ");
+    match resp.error.as_str() {
+        "authorization_pending" => "等待用户在浏览器中完成登录…".into(),
+        "slow_down" => "轮询过快，稍后重试".into(),
+        "expired_token" => "设备码已过期，请重新登录".into(),
+        "authorization_declined" => "用户拒绝了授权".into(),
+        "invalid_client" => "client_id 无效：请检查 Azure 应用注册里的应用程序(客户端) ID".into(),
+        _ => format!("登录失败：{} {}", resp.error, desc),
+    }
+}
+
+pub async fn start_device_code(client_id: &str) -> Result<DeviceCode, String> {
+    if client_id.trim().is_empty() {
+        return Err("还没有配置微软 client_id，请先到「设置 → 正版登录」填写".into());
+    }
+    let resp = net::client()
+        .post("https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode")
+        .form(&[("client_id", client_id.trim()), ("scope", "XboxLive.signin offline_access")])
+        .send()
+        .await
+        .map_err(|e| format!("请求设备码失败：{e}"))?;
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|_| format!("设备码响应异常：{text}"))?;
+    if v.get("error").is_some() {
+        let d = v.get("error_description").and_then(|x| x.as_str()).unwrap_or("");
+        let e = v.get("error").and_then(|x| x.as_str()).unwrap_or("");
+        return Err(format!("请求设备码失败：{e} {d}"));
+    }
+    Ok(DeviceCode {
+        device_code: v["device_code"].as_str().unwrap_or_default().to_string(),
+        user_code: v["user_code"].as_str().unwrap_or_default().to_string(),
+        verification_uri: v["verification_uri"].as_str().unwrap_or("https://microsoft.com/link").to_string(),
+        expires_in: v["expires_in"].as_u64().unwrap_or(900),
+        interval: v["interval"].as_u64().unwrap_or(5),
+        message: v["message"].as_str().unwrap_or_default().to_string(),
+    })
+}
+
+pub async fn poll_device_token(client_id: &str, device_code: &str, interval: u64, expires_in: u64) -> Result<(String, String, u64), String> {
+    let deadline = now_secs() + expires_in;
+    let mut wait = interval.max(2);
+    loop {
+        if now_secs() > deadline {
+            return Err("设备码已过期，请重新登录".into());
+        }
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        let resp = net::client()
+            .post("https://login.microsoftonline.com/consumers/oauth2/v2.0/token")
+            .form(&[
+                ("client_id", client_id.trim()),
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                ("device_code", device_code),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("轮询登录状态失败：{e}"))?;
+        let text = resp.text().await.map_err(|e| e.to_string())?;
+        let t: TokenResponse = serde_json::from_str(&text).unwrap_or(TokenResponse {
+            access_token: String::new(),
+            refresh_token: String::new(),
+            expires_in: 0,
+            error: "parse".into(),
+            error_description: text.clone(),
+        });
+        if !t.access_token.is_empty() {
+            return Ok((t.access_token, t.refresh_token, t.expires_in));
+        }
+        match t.error.as_str() {
+            "authorization_pending" => continue,
+            "slow_down" => {
+                wait += 5;
+                continue;
+            }
+            _ => return Err(auth_err(&t)),
+        }
+    }
+}
+
+pub async fn refresh_ms(client_id: &str, refresh_token: &str) -> Result<(String, String, u64), String> {
+    let resp = net::client()
+        .post("https://login.microsoftonline.com/consumers/oauth2/v2.0/token")
+        .form(&[
+            ("client_id", client_id.trim()),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("scope", "XboxLive.signin offline_access"),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("刷新令牌失败：{e}"))?;
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    let t: TokenResponse = serde_json::from_str(&text).map_err(|_| format!("刷新响应异常：{text}"))?;
+    if t.access_token.is_empty() {
+        return Err(format!("刷新令牌失败：{} {}", t.error, t.error_description));
+    }
+    Ok((t.access_token, t.refresh_token, t.expires_in))
+}
+
+async fn xbox_authenticate(ms_token: &str) -> Result<String, String> {
+    let body = serde_json::json!({
+        "Properties": {
+            "AuthMethod": "RPS",
+            "SiteName": "user.auth.xboxlive.com",
+            "RpsTicket": format!("d={ms_token}")
+        },
+        "RelyingParty": "http://auth.xboxlive.com",
+        "TokenType": "JWT"
+    });
+    let resp = net::client()
+        .post("https://user.auth.xboxlive.com/user/authenticate")
+        .header("Accept", "application/json")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("Xbox Live 认证失败：{e}"))?;
+    let v: serde_json::Value = resp.json().await.map_err(|e| format!("Xbox 响应异常：{e}"))?;
+    v.get("Token")
+        .and_then(|t| t.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| format!("Xbox 认证失败：{v}"))
+}
+
+async fn xsts_authorize(xbl_token: &str) -> Result<(String, String), String> {
+    let body = serde_json::json!({
+        "Properties": {
+            "SandboxId": "RETAIL",
+            "UserTokens": [xbl_token]
+        },
+        "RelyingParty": "rp://api.minecraftservices.com/",
+        "TokenType": "JWT"
+    });
+    let resp = net::client()
+        .post("https://xsts.auth.xboxlive.com/xsts/authorize")
+        .header("Accept", "application/json")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("XSTS 授权失败：{e}"))?;
+    let status = resp.status();
+    let v: serde_json::Value = resp.json().await.map_err(|e| format!("XSTS 响应异常：{e}"))?;
+    if !status.is_success() {
+        let code = v.get("XErr").and_then(|c| c.as_u64()).unwrap_or(0);
+        let hint = match code {
+            2148916233 => "这个微软账号还没有 Xbox 账户，请先访问 xbox.com 创建档案后重试",
+            2148916235 => "账号所在地区不支持 Xbox Live",
+            2148916238 => "未成年账号需要家长在 Microsoft 家庭组中同意",
+            _ => "Xbox 授权被拒绝",
+        };
+        return Err(format!("{hint}（XErr={code}）"));
+    }
+    let token = v.get("Token").and_then(|t| t.as_str()).unwrap_or_default().to_string();
+    let uhs = v
+        .get("DisplayClaims")
+        .and_then(|d| d.get("xui"))
+        .and_then(|x| x.as_array())
+        .and_then(|a| a.first())
+        .and_then(|f| f.get("uhs"))
+        .and_then(|u| u.as_str())
+        .unwrap_or_default()
+        .to_string();
+    if token.is_empty() || uhs.is_empty() {
+        return Err("XSTS 响应缺少 Token/uhs".into());
+    }
+    Ok((token, uhs))
+}
+
+async fn minecraft_login(xsts: &str, uhs: &str) -> Result<(String, u64), String> {
+    let body = serde_json::json!({ "identityToken": format!("XBL3.0 x={uhs};{xsts}") });
+    let resp = net::client()
+        .post("https://api.minecraftservices.com/authentication/login_with_xbox")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("Minecraft 登录失败：{e}"))?;
+    let status = resp.status();
+    let v: serde_json::Value = resp.json().await.map_err(|e| format!("Minecraft 响应异常：{e}"))?;
+    if !status.is_success() {
+        return Err(format!("Minecraft 登录失败：{v}"));
+    }
+    let token = v.get("access_token").and_then(|t| t.as_str()).unwrap_or_default().to_string();
+    if token.is_empty() {
+        return Err("Minecraft 登录没有返回 access_token".into());
+    }
+    Ok((token, v.get("expires_in").and_then(|e| e.as_u64()).unwrap_or(86400)))
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct McProfileInfo {
+    pub id: String,
+    pub name: String,
+}
+
+pub async fn fetch_profile(mc_token: &str) -> Result<McProfileInfo, String> {
+    let resp = net::client()
+        .get("https://api.minecraftservices.com/minecraft/profile")
+        .bearer_auth(mc_token)
+        .send()
+        .await
+        .map_err(|e| format!("获取档案失败：{e}"))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err("这个账号没有购买 Minecraft Java 版".into());
+    }
+    resp.json::<McProfileInfo>().await.map_err(|e| format!("档案解析失败：{e}"))
+}
+
+/// 完整登录链路：微软 token -> Xbox -> XSTS -> Minecraft
+pub async fn login_with_ms(ms_access: &str, ms_refresh: &str, _expires_in: u64) -> Result<MsProfile, String> {
+    let xbl = xbox_authenticate(ms_access).await?;
+    let (xsts, uhs) = xsts_authorize(&xbl).await?;
+    let (mc_token, mc_expires) = minecraft_login(&xsts, &uhs).await?;
+    let profile = fetch_profile(&mc_token).await?;
+    Ok(MsProfile {
+        name: profile.name,
+        uuid: profile.id,
+        access_token: mc_token,
+        refresh_token: ms_refresh.to_string(),
+        expires_at: now_secs() + if mc_expires == 0 { 3600 } else { mc_expires },
+        xuid: uhs,
+    })
+}
