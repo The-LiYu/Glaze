@@ -651,7 +651,8 @@ component DlRow inherits Rectangle {
     }
 }
 
-// PCL 风格的皮肤头像：方角小圆边 + 1px 描边，8x8 脸层叠 8x8 帽子层，像素化放大不糊
+// PCL 风格的皮肤头像：脸层 + 帽子层两层叠出来，帽子层比脸层大一圈（0.5 格外扩），
+// 帽子层透明的地方露出脸层，轮廓就不是一个死板的方块了
 component HeadAvatar inherits Rectangle {
     in property <image> src;
     in property <bool> has-head: false;
@@ -666,11 +667,12 @@ component HeadAvatar inherits Rectangle {
     background: has-head ? #0d141f : @linear-gradient(135deg, #4de1ff 0%, #8b5cf6 100%);
     clip: true;
 
+    // 脸层：缩到 84%，居中，外面留给帽子层
     if has-head : Image {
-        x: 0px;
-        y: 0px;
-        width: sz;
-        height: sz;
+        x: sz * 0.08;
+        y: sz * 0.08;
+        width: sz * 0.84;
+        height: sz * 0.84;
         image-rendering: pixelated;
         source: src;
         source-clip-x: 8;
@@ -678,6 +680,7 @@ component HeadAvatar inherits Rectangle {
         source-clip-width: 8;
         source-clip-height: 8;
     }
+    // 帽子层：铺满，比脸层外扩 0.76 格，头发丝会露到脸外面
     if has-head : Image {
         x: 0px;
         y: 0px;

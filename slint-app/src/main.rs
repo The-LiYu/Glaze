@@ -2100,18 +2100,82 @@ fn main() -> Result<(), slint::PlatformError> {
                 u.set_show_toast(true);
                 return;
             }
-            let token = acc.access_token.clone();
+            // 尺寸/模型先校验，别等服务器打回来
+            let variant = match auth::skin_variant(&bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    u.set_toast_text(SharedString::from(e));
+                    u.set_show_toast(true);
+                    return;
+                }
+            };
+            u.set_toast_text(SharedString::from("正在上传皮肤…"));
+            u.set_show_toast(true);
+
+            let client_id = auth::resolve_client_id(&cfg.ms_client_id);
+            let idx = cfg.selected_account;
+            let mut acc = acc.clone();
             let weak = u.as_weak();
             std::thread::spawn(move || {
                 let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
                     Ok(rt) => rt,
                     Err(_) => return,
                 };
-                let res = rt.block_on(auth::upload_skin(&token, bytes, "classic"));
+                let res = rt.block_on(async {
+                    let mut token = acc.access_token.clone();
+                    let mut refreshed: Option<auth::MsProfile> = None;
+                    let mut r = auth::upload_skin(&token, bytes.clone(), variant).await;
+                    // access_token 过期就刷新一遍再重试
+                    if let Err(e) = &r {
+                        if e.contains("过期") && !acc.refresh_token.is_empty() {
+                            match auth::refresh_ms(&client_id, &acc.refresh_token).await {
+                                Ok((ms_at, ms_rt, exp)) => match auth::login_with_ms(&ms_at, &ms_rt, exp).await {
+                                    Ok(p) => {
+                                        token = p.access_token.clone();
+                                        refreshed = Some(p);
+                                        r = auth::upload_skin(&token, bytes.clone(), variant).await;
+                                    }
+                                    Err(e2) => r = Err(format!("刷新登录失败：{e2}")),
+                                },
+                                Err(e2) => r = Err(format!("刷新登录失败：{e2}")),
+                            }
+                        }
+                    }
+                    r?;
+                    // 传完重新拉一次档案，拿到新的皮肤地址
+                    let skin_url = match auth::fetch_profile(&token).await {
+                        Ok(p) => auth::active_skin_url(&p),
+                        Err(_) => String::new(),
+                    };
+                    Ok::<(Option<auth::MsProfile>, String), String>((refreshed, skin_url))
+                });
+
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(u) = weak.upgrade() else { return };
                     match res {
-                        Ok(_) => u.set_toast_text(SharedString::from("皮肤已上传到 Mojang")),
+                        Ok((refreshed, skin_url)) => {
+                            if let Some(p) = refreshed {
+                                let mut cfg = settings::Settings::load();
+                                if idx >= 0 && (idx as usize) < cfg.accounts.len() {
+                                    let a = &mut cfg.accounts[idx as usize];
+                                    a.access_token = p.access_token;
+                                    a.refresh_token = p.refresh_token;
+                                    a.expires_at = p.expires_at;
+                                    a.xuid = p.xuid;
+                                }
+                                let _ = cfg.save();
+                            }
+                            if !skin_url.is_empty() {
+                                let mut cfg = settings::Settings::load();
+                                if idx >= 0 && (idx as usize) < cfg.accounts.len() {
+                                    cfg.accounts[idx as usize].skin_url = skin_url;
+                                }
+                                let _ = cfg.save();
+                                refresh_skin(&u, &cfg);
+                            }
+                            let name = if variant == "slim" { "纤细" } else { "经典" };
+                            u.set_toast_text(SharedString::from(format!("皮肤已上传到 Mojang（{name}模型），重进游戏生效")));
+                        }
                         Err(e) => u.set_toast_text(SharedString::from(format!("上传失败：{e}"))),
                     }
                     u.set_show_toast(true);
@@ -2876,7 +2940,15 @@ fn refresh_skin(ui: &AppWindow, cfg: &settings::Settings) {
         ui.set_skin_can_upload(!a.access_token.is_empty());
         if local.exists() {
             ui.set_skin_image(slint::Image::load_from_path(&local).unwrap_or_default()); ui.set_skin_has(true);
-            ui.set_skin_note(SharedString::from("正版账号 · 这是本地预览图，上传后全服生效"));
+            // 顺便标一下是经典还是纤细模型，省得传错了自己不知道
+            let model = std::fs::read(&local)
+                .ok()
+                .and_then(|b| auth::skin_variant(&b).ok())
+                .map(|v| if v == "slim" { "纤细模型" } else { "经典模型" })
+                .unwrap_or("模型未知");
+            ui.set_skin_note(SharedString::from(format!(
+                "正版账号 · {model} · 这是本地预览图，上传后全服生效"
+            )));
         } else {
             ui.set_skin_image(slint::Image::default()); ui.set_skin_has(false);
             ui.set_skin_note(SharedString::from(if a.skin_url.is_empty() {

@@ -305,8 +305,54 @@ pub async fn fetch_profile(mc_token: &str) -> Result<McProfileInfo, String> {
     resp.json::<McProfileInfo>().await.map_err(|e| format!("档案解析失败：{e}"))
 }
 
-/// 上传皮肤：PUT /minecraft/profile/skins，multipart（variant + file）
+/// 判断皮肤模型：手臂贴图最外一列（x=47）是透明的就是纤细(slim)，否则经典(classic)
 ///
+/// 顺手校验一下尺寸，Mojang 只收 64×64（老皮肤 64×32 也算经典）。
+pub fn skin_variant(png: &[u8]) -> Result<&'static str, String> {
+    let dec = png::Decoder::new(std::io::Cursor::new(png));
+    let mut reader = dec.read_info().map_err(|_| "这个文件不是有效的 PNG".to_string())?;
+    let (w, h) = {
+        let info = reader.info();
+        (info.width, info.height)
+    };
+    if !(w == 64 && (h == 64 || h == 32)) {
+        return Err(format!("皮肤必须是 64×64 的 PNG（当前 {w}×{h}）"));
+    }
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let frame = reader.next_frame(&mut buf).map_err(|e| format!("读取皮肤像素失败：{e}"))?;
+    let data = &buf[..frame.buffer_size()];
+    let channels = match frame.color_type {
+        png::ColorType::Rgba => 4,
+        png::ColorType::Rgb => 3,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Grayscale => 1,
+        png::ColorType::Indexed => return Ok("classic"),
+    };
+    // 老 64×32 皮肤没有第二层，也没有 slim 版本
+    if h == 32 {
+        return Ok("classic");
+    }
+    let stride = w as usize * channels;
+    let mut transparent = 0;
+    for y in 20..32usize {
+        let i = y * stride + 47 * channels;
+        let a = if channels == 4 {
+            data[i + 3]
+        } else if channels == 2 {
+            data[i + 1]
+        } else {
+            255
+        };
+        if a == 0 {
+            transparent += 1;
+        }
+    }
+    Ok(if transparent >= 10 { "slim" } else { "classic" })
+}
+
+/// 上传皮肤：POST /minecraft/profile/skins，multipart（variant + file）
+///
+/// 注意：文档里写的 PUT 现在会返回 405，实际只吃 POST 的 multipart。
 /// reqwest 没开 multipart feature，就手搓一个两段 body，够用且少一个依赖。
 pub async fn upload_skin(mc_token: &str, png: Vec<u8>, variant: &str) -> Result<(), String> {
     const BOUNDARY: &str = "----GlazeSkin7MA4YWxkTrZu0gW";
@@ -326,7 +372,7 @@ pub async fn upload_skin(mc_token: &str, png: Vec<u8>, variant: &str) -> Result<
     body.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
 
     let resp = net::client()
-        .put("https://api.minecraftservices.com/minecraft/profile/skins")
+        .post("https://api.minecraftservices.com/minecraft/profile/skins")
         .bearer_auth(mc_token)
         .header(
             reqwest::header::CONTENT_TYPE,
