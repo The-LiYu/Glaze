@@ -1,0 +1,67 @@
+name: build-windows
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - '.github/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: slint-app
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: slint-app
+
+      - name: Build (release)
+        run: cargo build --release --locked
+
+      - name: Stage binary
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\glaze-slint.exe dist\Glaze.exe
+          (Get-Item dist\Glaze.exe).Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Glaze-windows-x64
+          path: slint-app/dist/Glaze.exe
+          if-no-files-found: error
+
+      # 公开可下载的滚动预发布：不登录 GitHub 也能直接拉 exe
+      - name: Publish rolling pre-release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ci-latest
+          name: CI build (latest main)
+          body: |
+            自动构建产物，跟随 main 分支。
+
+            commit: ${{ github.sha }}
+          prerelease: true
+          files: slint-app/dist/Glaze.exe
+          fail_on_unmatched_files: true
