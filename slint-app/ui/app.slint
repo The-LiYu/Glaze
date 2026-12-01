@@ -603,8 +603,10 @@ component PlaceholderCard inherits Rectangle {
 // ---------- 主窗口 ----------
 
 export component AppWindow inherits Window {
-    width: 1280px;
-    height: 720px;
+    preferred-width: 1280px;
+    preferred-height: 720px;
+    min-width: 1024px;
+    min-height: 640px;
     title: "Glaze";
     no-frame: true;
     resize-border-width: 4px;
@@ -785,8 +787,8 @@ export component AppWindow inherits Window {
 
         // ---------- 主体 ----------
         toolbar := HorizontalLayout {
-            width: 1280px;
-            height: 682px;
+            width: 100%;
+            height: parent.height - 38px;
             // 侧栏
             Rectangle {
                 width: 196px;
@@ -826,8 +828,8 @@ export component AppWindow inherits Window {
             // 内容区
             content-rect := Rectangle {
                 clip: true;
-                width: 1084px;
-                height: 682px;
+                width: parent.width - 196px;
+                height: parent.height;
                 background: transparent;
 
                 // ===== 主页 =====
@@ -835,8 +837,8 @@ export component AppWindow inherits Window {
                     visible: root.page == 0;
                     x: 0px;
                     y: 0px;
-                    width: 1084px;
-                    height: 682px;
+                    width: parent.width;
+                    height: parent.height;
                     padding: 14px;
                     spacing: 14px;
 
@@ -941,7 +943,7 @@ export component AppWindow inherits Window {
                     }
 
                     Panel {
-                        width: 750px;
+                        width: parent.width - 292px - 42px;
                         VerticalLayout {
                             padding: 14px;
                             spacing: 14px;
@@ -1009,6 +1011,8 @@ export component AppWindow inherits Window {
                                                 color: #04121a;
                                                 font-size: 14px;
                                                 font-weight: 700;
+                                                width: 100%;
+                                                height: 100%;
                                                 horizontal-alignment: center;
                                                 vertical-alignment: center;
                                             }
@@ -1118,22 +1122,28 @@ export component AppWindow inherits Window {
                                 QuickCard { label: "启动器日志"; kind: 10; clicked => { root.open-dir(2); } }
                                 QuickCard { label: "配置文件"; kind: 4; clicked => { root.open-dir(3); } }
                             }
-                            // 日志
+                            // 日志（超长可滚动，不再溢出面板）
                             Rectangle {
                                 height: 104px;
                                 border-radius: 10px;
                                 background: #05080dcc;
                                 border-width: 1px;
                                 border-color: #ffffff0d;
-                                VerticalLayout {
-                                    padding: 10px;
-                                    Text {
+                                clip: true;
+                                ScrollView {
+                                    width: 100%;
+                                    height: 100%;
+                                    viewport-width: self.width - 8px;
+                                    viewport-height: log-txt.preferred-height + 20px;
+                                    log-txt := Text {
+                                        width: parent.width;
+                                        x: 10px;
+                                        y: 10px;
                                         text: root.log-text;
                                         color: #7f8ea6;
                                         font-size: 11px;
                                         wrap: word-wrap;
                                         vertical-alignment: top;
-                                        overflow: elide;
                                     }
                                 }
                             }
@@ -1146,8 +1156,8 @@ export component AppWindow inherits Window {
                     visible: root.page == 1;
                     x: 0px;
                     y: 0px;
-                    width: 1084px;
-                    height: 682px;
+                    width: parent.width;
+                    height: parent.height;
                     padding: 14px;
                     spacing: 12px;
                     HorizontalLayout {
@@ -1212,8 +1222,8 @@ export component AppWindow inherits Window {
                     visible: root.page == 2;
                     x: 0px;
                     y: 0px;
-                    width: 1084px;
-                    height: 682px;
+                    width: parent.width;
+                    height: parent.height;
                     padding: 14px;
                     spacing: 12px;
                     HorizontalLayout {
@@ -1306,8 +1316,8 @@ export component AppWindow inherits Window {
                     visible: root.page == 3;
                     x: 0px;
                     y: 0px;
-                    width: 1084px;
-                    height: 682px;
+                    width: parent.width;
+                    height: parent.height;
                     padding: 14px;
                     spacing: 14px;
                     Panel {
@@ -1338,7 +1348,7 @@ export component AppWindow inherits Window {
                         }
                     }
                     Panel {
-                        width: 750px;
+                        width: parent.width - 292px - 42px;
                         VerticalLayout {
                             padding: 18px;
                             spacing: 14px;
@@ -1372,8 +1382,8 @@ export component AppWindow inherits Window {
                     visible: root.page == 4;
                     x: 0px;
                     y: 0px;
-                    width: 1084px;
-                    height: 682px;
+                    width: parent.width;
+                    height: parent.height;
                     VerticalLayout {
                         padding: 14px;
                         spacing: 14px;
@@ -1498,6 +1508,8 @@ export component AppWindow inherits Window {
                                         color: #04121a;
                                         font-size: 12px;
                                         font-weight: 700;
+                                        width: 100%;
+                                        height: 100%;
                                         horizontal-alignment: center;
                                         vertical-alignment: center;
                                     }
@@ -1513,7 +1525,8 @@ export component AppWindow inherits Window {
                             }
                         }
                         Rectangle {
-                            height: 88px;
+                            height: 20px + 32px * (1 + (root.skin-has ? 1 : 0) + (root.skin-can-upload ? 1 : 0))
+                                      + 6px * ((root.skin-has ? 1 : 0) + (root.skin-can-upload ? 1 : 0));
                             border-radius: 10px;
                             background: #ffffff08;
                             border-width: 1px;
@@ -1527,11 +1540,21 @@ export component AppWindow inherits Window {
                                     border-radius: 10px;
                                     background: #0b1220;
                                     clip: true;
+                                    // 皮肤是 64×64 双层的：底层脸在 (8,8)，帽子/外层在 (40,8)，两层叠起来才是完整头像
                                     if root.skin-has : Image {
                                         width: 64px;
                                         height: 64px;
                                         source: root.skin-image;
                                         source-clip-x: 8;
+                                        source-clip-y: 8;
+                                        source-clip-width: 8;
+                                        source-clip-height: 8;
+                                    }
+                                    if root.skin-has : Image {
+                                        width: 64px;
+                                        height: 64px;
+                                        source: root.skin-image;
+                                        source-clip-x: 40;
                                         source-clip-y: 8;
                                         source-clip-width: 8;
                                         source-clip-height: 8;

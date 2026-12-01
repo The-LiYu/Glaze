@@ -1,5 +1,8 @@
 //! Glaze · Slint 原型：UI + 真实数据读取，已接上真正的启动流程。
 
+// release 版不要弹黑色控制台窗口（调试版保留，方便看 eprintln）
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 slint::include_modules!();
 
 mod auth;
