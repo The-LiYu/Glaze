@@ -220,6 +220,15 @@ fn version_kind(json: &serde_json::Value, mc: &str, manifest: &[(String, String,
     "release".into()
 }
 
+/// 下载页右上角显示的下载源文案
+fn mirror_tip_text(m: &str) -> &'static str {
+    match m {
+        "bmclapi" => "下载源：BMCLAPI 镜像",
+        "custom" => "下载源：自定义镜像",
+        _ => "下载源：官方",
+    }
+}
+
 fn type_label(kind: &str) -> &'static str {
     match kind {
         "snapshot" => "预览版",
@@ -454,11 +463,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_cfg_memory(settings.memory_mb as i32);
     ui.set_cfg_optimize(settings.optimize_jvm);
     ui.set_cfg_isolation(settings.version_isolation);
-    ui.set_mirror_tip(SharedString::from(match settings.mirror.as_str() {
-        "bmclapi" => "下载源：BMCLAPI 镜像",
-        "custom" => "下载源：自定义镜像",
-        _ => "下载源：官方",
-    }));
+    ui.set_mirror_tip(SharedString::from(mirror_tip_text(&settings.mirror)));
     ui.set_java_items(ModelRc::new(VecModel::from(
         javas
             .iter()
@@ -2263,6 +2268,8 @@ fn main() -> Result<(), slint::PlatformError> {
             cfg.mirror = u.get_cfg_mirror().to_string();
             match cfg.save() {
                 Ok(_) => {
+                    // 下载页右上角的“下载源：…”要跟着立刻变，不用重启
+                    u.set_mirror_tip(SharedString::from(mirror_tip_text(&cfg.mirror)));
                     u.set_toast_text(SharedString::from("设置已保存"));
                 }
                 Err(e) => {
@@ -2279,6 +2286,17 @@ fn main() -> Result<(), slint::PlatformError> {
     if let Ok(state) = std::env::var("GLAZE_UI") {
         match state.as_str() {
             "roots" => ui.set_show_roots(true),
+            "april" => {
+                // 调试用：直接看愚人节筛选下的标识
+                ui.set_page(1);
+                ui.invoke_dl_filter_set(SharedString::from("april_fools"));
+            }
+            "dlf" => {
+                // 调试用：GLAZE_FILTER 指定下载页筛选（all/snapshot/april_fools/release）
+                ui.set_page(1);
+                let f = std::env::var("GLAZE_FILTER").unwrap_or_else(|_| "all".into());
+                ui.invoke_dl_filter_set(SharedString::from(f));
+            }
             "account" => ui.set_show_account(true),
             "edit" => {
                 ui.set_edit_mode(0);
@@ -2394,11 +2412,15 @@ fn dl_items(s: &AppState, filter: &str, q: &str) -> Vec<DlItem> {
             _ => true,
         })
         .filter(|(id, _, _)| q.is_empty() || id.to_lowercase().contains(q))
-        .map(|(id, kind, date)| DlItem {
-            ver_id: SharedString::from(id.as_str()),
-            kind: SharedString::from(kind.as_str()),
-            date: SharedString::from(date.as_str()),
-            state: SharedString::default(),
+        .map(|(id, kind, date)| {
+            // 愚人节版本单独标一下，别和普通预览版混在一起
+            let label = if is_april_fools(id) { "愚人节" } else { kind.as_str() };
+            DlItem {
+                ver_id: SharedString::from(id.as_str()),
+                kind: SharedString::from(label),
+                date: SharedString::from(date.as_str()),
+                state: SharedString::default(),
+            }
         })
         .collect()
 }
