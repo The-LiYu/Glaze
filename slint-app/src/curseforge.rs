@@ -262,6 +262,8 @@ async fn fetch<T: DeserializeOwned>(path: &str, params: Vec<(String, String)>) -
             .unwrap_or_default();
         return Err(match code {
             401 => "转发服务鉴权失败".to_string(),
+            429 => "请求太频繁了，等十几秒再点一次".to_string(),
+            502 => "转发服务取不到上游内容，稍后再试".to_string(),
             503 => "转发服务还没配置 CurseForge API Key".to_string(),
             _ if detail.is_empty() => format!("CurseForge 返回 HTTP {code}"),
             _ => detail,
