@@ -843,7 +843,10 @@ export component AppWindow inherits Window {
                                     spacing: 6px;
                                     Text { text: root.root-name; color: #cfdaea; font-size: 12px; vertical-alignment: center; overflow: elide; }
                                     Rectangle { }
-                                    Path { width: 8px; height: 5px; commands: "M 0 0 L 8 0 L 4 5 Z"; fill: #61708a; }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Path { width: 8px; height: 5px; commands: "M 0 0 L 8 0 L 4 5 Z"; fill: #61708a; }
+                                    }
                                 }
                             }
                             VerticalLayout {
