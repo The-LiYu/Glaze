@@ -783,8 +783,7 @@ export component AppWindow inherits Window {
     // 皮肤页：正面全身预览（64×64 皮肤现场拼出来的，不是原图）
     in-out property <image> skin-full;
     in-out property <bool> skin-full-has: false;
-    in-out property <string> skin-model: "未选择皮肤";
-    in-out property <string> skin-src-note: "";
+    in-out property <string> skin-model: "未知";
     in-out property <string> new-acc-name: "";
     in-out property <int> dl-count: 0;
     in-out property <string> dl-filter: "release";
@@ -1865,9 +1864,8 @@ export component AppWindow inherits Window {
                                     vertical-stretch: 1;
                                     spacing: 8px;
                                     Text { text: "模型"; color: #61708a; font-size: 10.5px; }
-                                    Text { text: root.skin-model; color: #dbe6f5; font-size: 13px; font-weight: 600; }
-                                    Text { text: root.skin-src-note; color: #7f8ea6; font-size: 11px; wrap: word-wrap; }
-                                    Text { text: root.skin-note; color: #7f8ea6; font-size: 11px; wrap: word-wrap; }
+                                    Text { text: root.skin-model; color: #dbe6f5; font-size: 14px; font-weight: 600; }
+                                    Text { text: root.skin-note; color: #7f8ea6; font-size: 11.5px; wrap: word-wrap; }
                                     Rectangle { vertical-stretch: 1; }
                                     HorizontalLayout {
                                         width: 100%;
@@ -1875,12 +1873,6 @@ export component AppWindow inherits Window {
                                         GhostButton { text: "选择 PNG"; clicked => { root.pick-skin(); } }
                                         if root.skin-has : GhostButton { text: "清除"; clicked => { root.clear-skin(); } }
                                         Rectangle { }
-                                    }
-                                    Text {
-                                        text: "选完会自动上传到 Mojang（正版账号），重进游戏生效；离线账号只在本机生效。";
-                                        color: #61708a;
-                                        font-size: 10.5px;
-                                        wrap: word-wrap;
                                     }
                                 }
                             }
