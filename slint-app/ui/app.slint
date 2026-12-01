@@ -772,7 +772,6 @@ export component AppWindow inherits Window {
     in-out property <image> skin-image;
     in-out property <bool> skin-has: false;
     in-out property <string> skin-note: "还没有皮肤图";
-    in-out property <bool> skin-can-upload: false;
     in-out property <string> new-acc-name: "";
     in-out property <int> dl-count: 0;
     in-out property <string> dl-filter: "release";
@@ -877,7 +876,6 @@ export component AppWindow inherits Window {
     callback select-account(int);
     callback install-version(string);
     callback pick-skin();
-    callback upload-skin();
     callback clear-skin();
     callback add-offline();
     callback edit-confirm();
@@ -1943,8 +1941,8 @@ export component AppWindow inherits Window {
                             }
                         }
                         Rectangle {
-                            height: 20px + 32px * (1 + (root.skin-has ? 1 : 0) + (root.skin-can-upload ? 1 : 0))
-                                      + 6px * ((root.skin-has ? 1 : 0) + (root.skin-can-upload ? 1 : 0));
+                            height: 20px + 32px * (1 + (root.skin-has ? 1 : 0))
+                                      + 6px * (root.skin-has ? 1 : 0);
                             border-radius: 10px;
                             background: #ffffff08;
                             border-width: 1px;
@@ -1972,7 +1970,6 @@ export component AppWindow inherits Window {
                                     spacing: 6px;
                                     alignment: center;
                                     GhostButton { text: "选择 PNG"; clicked => { root.pick-skin(); } }
-                                    if root.skin-can-upload : GhostButton { text: "上传到 Mojang"; clicked => { root.upload-skin(); } }
                                     if root.skin-has : GhostButton { text: "清除"; clicked => { root.clear-skin(); } }
                                 }
                             }
