@@ -2412,6 +2412,8 @@ fn main() -> Result<(), slint::PlatformError> {
         Box::leak(Box::new(t));
     }
 
+    ui.show()?;
+    apply_window_icon();
     ui.run()
 }
 
@@ -2595,6 +2597,74 @@ static INSTALL_PROG: std::sync::OnceLock<std::sync::Mutex<Option<net::Progress>>
 fn install_slot() -> &'static std::sync::Mutex<Option<net::Progress>> {
     INSTALL_PROG.get_or_init(|| std::sync::Mutex::new(None))
 }
+
+/// 把 exe 内嵌的图标挂到窗口上（任务栏/标题栏图标），winit 自己不带图标
+#[cfg(windows)]
+fn apply_window_icon() {
+    use std::sync::Mutex;
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::Shell::ExtractIconExW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SendMessageW, SetClassLongPtrW,
+        GCLP_HICON, GCLP_HICONSM, ICON_BIG, ICON_SMALL, WM_SETICON,
+    };
+
+    static ICONS: Mutex<[isize; 2]> = Mutex::new([0, 0]);
+
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != lparam as u32 || IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let icons = ICONS.lock().unwrap();
+        if icons[1] != 0 {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icons[1]);
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icons[0]);
+            SetClassLongPtrW(hwnd, GCLP_HICON, icons[1]);
+            SetClassLongPtrW(hwnd, GCLP_HICONSM, icons[0]);
+        }
+        1
+    }
+
+    unsafe {
+        // 从自己的 exe 里取第 0 个图标的 32x32 与 16x16 版本
+        let mut big: isize = 0;
+        let mut small: isize = 0;
+        if let Ok(exe) = std::env::current_exe() {
+            let mut path: Vec<u16> = exe.to_string_lossy().encode_utf16().collect();
+            path.push(0);
+            let n = ExtractIconExW(
+                path.as_ptr(),
+                0,
+                &mut big as *mut isize as *mut *mut core::ffi::c_void,
+                &mut small as *mut isize as *mut *mut core::ffi::c_void,
+                1,
+            );
+            if n == 0 {
+                return;
+            }
+        }
+        if big == 0 && small == 0 {
+            return;
+        }
+        *ICONS.lock().unwrap() = [small, big];
+    }
+
+    // 窗口要等事件循环跑起来才可见，所以在后台线程里反复试几秒
+    std::thread::spawn(|| {
+        for _ in 0..25 {
+            unsafe {
+                EnumWindows(Some(cb), GetCurrentProcessId() as LPARAM);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn apply_window_icon() {}
 
 /// 安装弹窗的加载器下标：0 原版、1 Forge、2 NeoForge、3 Fabric、4 Quilt
 fn kind_of(idx: i32) -> mc::loader::Kind {
