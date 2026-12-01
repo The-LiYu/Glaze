@@ -443,6 +443,8 @@ fn main() -> Result<(), slint::PlatformError> {
     // 启动时就按本地皮肤给账号卡画真实头像
     refresh_accounts(&ui, &settings);
     ui.set_cfg_mirror(SharedString::from(settings.mirror.as_str()));
+    ui.set_cfg_cache(SharedString::from(settings.cache_dir.as_str()));
+    ui.set_cfg_java(SharedString::from(settings.java_path.as_str()));
     ui.set_cfg_threads(settings.download_threads as i32);
     ui.set_cfg_auto_memory(settings.auto_memory);
     ui.set_cfg_memory(settings.memory_mb as i32);
@@ -463,7 +465,7 @@ fn main() -> Result<(), slint::PlatformError> {
             .collect::<Vec<_>>(),
     )));
     ui.set_java_hint(SharedString::from(if javas.is_empty() {
-        "未找到 Java。原型只探测了固定路径，完整的自适应 Java 检测未接。"
+        "没找到可用的 Java，可以在上面手动指定 java.exe。"
     } else {
         "以下 Java 由注册表、常见安装目录与配置扫描得到。"
     }));
@@ -888,6 +890,187 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
+    // 游戏目录：添加（原生选目录）
+    {
+        let u = ui.as_weak();
+        ui.on_add_root(move || {
+            let Some(u) = u.upgrade() else { return };
+            if u.get_install_busy() {
+                u.set_toast_text(SharedString::from("正在安装，等这次装完再改游戏目录"));
+                u.set_show_toast(true);
+                return;
+            }
+            let picked = rfd::FileDialog::new().set_title("选择游戏目录（.minecraft 或整合包根目录）").pick_folder();
+            let Some(dir) = picked else { return };
+            let raw = dir.to_string_lossy().to_string();
+            let mut cfg = settings::Settings::load();
+            if cfg.game_roots.iter().any(|r| r.path.eq_ignore_ascii_case(&raw)) {
+                u.set_toast_text(SharedString::from("这个目录已经添加过了"));
+                u.set_show_toast(true);
+                return;
+            }
+            let name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "游戏目录".into());
+            let id = format!(
+                "r{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            );
+            cfg.game_roots.push(settings::GameRoot { id, name: name.clone(), path: raw });
+            match cfg.save() {
+                Ok(_) => {
+                    u.set_roots(ModelRc::new(VecModel::from(root_items(&cfg))));
+                    push_log(&u, &format!("[Glaze] 已添加游戏目录 {name}"));
+                    u.set_toast_text(SharedString::from(format!("已添加目录 {name}")));
+                }
+                Err(e) => {
+                    u.set_toast_text(SharedString::from(format!("保存失败：{e}")));
+                }
+            }
+            u.set_show_toast(true);
+        });
+    }
+
+    // 游戏目录：移除
+    {
+        let u = ui.as_weak();
+        let st = state.clone();
+        ui.on_remove_root(move |id| {
+            let Some(u) = u.upgrade() else { return };
+            if u.get_install_busy() {
+                u.set_toast_text(SharedString::from("正在安装，等这次装完再改游戏目录"));
+                u.set_show_toast(true);
+                return;
+            }
+            let mut cfg = settings::Settings::load();
+            if cfg.game_roots.len() <= 1 {
+                u.set_toast_text(SharedString::from("至少要保留一个游戏目录"));
+                u.set_show_toast(true);
+                return;
+            }
+            let id = id.to_string();
+            let Some(pos) = cfg.game_roots.iter().position(|r| r.id == id) else { return };
+            let removed = cfg.game_roots.remove(pos).name;
+            if cfg.active_root == id {
+                cfg.active_root = cfg.game_roots[0].id.clone();
+                let path = cfg.active_root_path();
+                paths::set_game_root(&path.to_string_lossy());
+                let _ = paths::ensure_dirs();
+            }
+            match cfg.save() {
+                Ok(_) => {
+                    let gr = paths::game_dir();
+                    u.set_roots(ModelRc::new(VecModel::from(root_items(&cfg))));
+                    u.set_root_name(SharedString::from(root_name_of(&cfg, &gr)));
+                    u.set_game_path(SharedString::from(gr.to_string_lossy().to_string()));
+                    {
+                        let mut s = st.borrow_mut();
+                        s.root = gr.clone();
+                        s.sel = None;
+                        rescan_into(&u, &mut s);
+                    }
+                    push_log(&u, &format!("[Glaze] 已移除游戏目录 {removed}"));
+                    u.set_toast_text(SharedString::from(format!("已移除目录 {removed}")));
+                }
+                Err(e) => {
+                    u.set_toast_text(SharedString::from(format!("保存失败：{e}")));
+                }
+            }
+            u.set_show_toast(true);
+        });
+    }
+
+    // 缓存目录
+    {
+        let u = ui.as_weak();
+        ui.on_pick_cache(move || {
+            let Some(u) = u.upgrade() else { return };
+            let picked = rfd::FileDialog::new().set_title("选择缓存目录").pick_folder();
+            let Some(dir) = picked else { return };
+            let raw = dir.to_string_lossy().to_string();
+            let mut cfg = settings::Settings::load();
+            cfg.cache_dir = raw.clone();
+            match cfg.save() {
+                Ok(_) => {
+                    paths::set_cache_dir(&raw);
+                    let _ = paths::ensure_dirs();
+                    u.set_cfg_cache(SharedString::from(raw.as_str()));
+                    u.set_toast_text(SharedString::from("缓存目录已切换"));
+                }
+                Err(e) => {
+                    u.set_toast_text(SharedString::from(format!("保存失败：{e}")));
+                }
+            }
+            u.set_show_toast(true);
+        });
+    }
+    {
+        let u = ui.as_weak();
+        ui.on_reset_cache(move || {
+            let Some(u) = u.upgrade() else { return };
+            let mut cfg = settings::Settings::load();
+            cfg.cache_dir = String::new();
+            let _ = cfg.save();
+            paths::set_cache_dir("");
+            let _ = paths::ensure_dirs();
+            u.set_cfg_cache(SharedString::default());
+            u.set_toast_text(SharedString::from("缓存目录已恢复默认"));
+            u.set_show_toast(true);
+        });
+    }
+
+    // Java 手动指定
+    {
+        let u = ui.as_weak();
+        ui.on_pick_java(move || {
+            let Some(u) = u.upgrade() else { return };
+            let picked = rfd::FileDialog::new()
+                .set_title("选择 java.exe")
+                .add_filter("Java 可执行文件", &["exe"])
+                .pick_file();
+            let Some(p) = picked else { return };
+            let raw = p.to_string_lossy().to_string();
+            let mut cfg = settings::Settings::load();
+            cfg.java_path = raw.clone();
+            match cfg.save() {
+                Ok(_) => {
+                    u.set_cfg_java(SharedString::from(raw.as_str()));
+                    let javas = java::detect(&raw);
+                    u.set_java_items(ModelRc::new(VecModel::from(java_rows(&javas))));
+                    u.set_java_hint(SharedString::from("已手动指定 Java，启动时会优先用它。"));
+                    u.set_toast_text(SharedString::from("Java 路径已保存"));
+                }
+                Err(e) => {
+                    u.set_toast_text(SharedString::from(format!("保存失败：{e}")));
+                }
+            }
+            u.set_show_toast(true);
+        });
+    }
+    {
+        let u = ui.as_weak();
+        ui.on_reset_java(move || {
+            let Some(u) = u.upgrade() else { return };
+            let mut cfg = settings::Settings::load();
+            cfg.java_path = String::new();
+            let _ = cfg.save();
+            u.set_cfg_java(SharedString::default());
+            let javas = java::detect("");
+            u.set_java_items(ModelRc::new(VecModel::from(java_rows(&javas))));
+            u.set_java_hint(SharedString::from(if javas.is_empty() {
+                "没找到可用的 Java，可以在上面手动指定 java.exe。"
+            } else {
+                "以下 Java 由注册表、常见安装目录与配置扫描得到。"
+            }));
+            u.set_toast_text(SharedString::from("已恢复自动检测 Java"));
+            u.set_show_toast(true);
+        });
+    }
+
     // 版本管理：重命名 / 改备注（同一个输入弹窗，按 edit-mode 分流）
     {
         let u = ui.as_weak();
@@ -896,6 +1079,37 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(u) = u.upgrade() else { return };
             let mode = u.get_edit_mode();
             let val = u.get_edit_value().trim().to_string();
+            // mode 2 是给游戏目录改名，不依赖版本选中
+            if mode == 2 {
+                let id = u.get_edit_root_id().to_string();
+                let mut cfg = settings::Settings::load();
+                if val.is_empty() {
+                    u.set_toast_text(SharedString::from("名字不能为空"));
+                    u.set_show_toast(true);
+                    return;
+                }
+                let Some(root) = cfg.game_roots.iter_mut().find(|r| r.id == id) else {
+                    u.set_show_edit(false);
+                    u.set_toast_text(SharedString::from("目录已经不存在了"));
+                    u.set_show_toast(true);
+                    return;
+                };
+                root.name = val.clone();
+                match cfg.save() {
+                    Ok(_) => {
+                        u.set_show_edit(false);
+                        u.set_roots(ModelRc::new(VecModel::from(root_items(&cfg))));
+                        let gr = paths::game_dir();
+                        u.set_root_name(SharedString::from(root_name_of(&cfg, &gr)));
+                        u.set_toast_text(SharedString::from(format!("目录已改名为 {val}")));
+                    }
+                    Err(e) => {
+                        u.set_toast_text(SharedString::from(format!("保存失败：{e}")));
+                    }
+                }
+                u.set_show_toast(true);
+                return;
+            }
             let cur = {
                 let s = st.borrow();
                 s.sel.and_then(|i| s.versions.get(i).map(|v| v.name.clone()))
@@ -1699,8 +1913,24 @@ fn fmt_elapsed(secs: u64) -> String {
 
 // ---------- 数据刷新与目录辅助 ----------
 
-fn root_items(s: &settings::Settings) -> Vec<RootItem> {
-    s.game_roots
+/// 把检测到的 Java 转成 UI 行
+fn java_rows(list: &[java::JavaInfo]) -> Vec<JavaItem> {
+    list.iter()
+        .map(|j| {
+            let ver = if j.vendor.trim().is_empty() {
+                format!("Java {}", j.major)
+            } else {
+                format!("Java {} · {}", j.major, j.vendor)
+            };
+            JavaItem {
+                path: SharedString::from(j.path.as_str()),
+                ver: SharedString::from(ver),
+            }
+        })
+        .collect()
+}
+
+fn root_items(s: &settings::Settings) -> Vec<RootItem> {    s.game_roots
         .iter()
         .map(|r| RootItem {
             id: SharedString::from(r.id.as_str()),
