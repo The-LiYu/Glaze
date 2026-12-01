@@ -647,7 +647,11 @@ component DlRow inherits Rectangle {
             horizontal-alignment: right;
             width: 92px;
         }
-        GhostButton { text: "安装"; width: 62px; clicked => { root.clicked(); } }
+        // 固定高 30px 的按钮在 44px 行里同样不会自动居中，也套一层
+        VerticalLayout {
+            alignment: center;
+            GhostButton { text: "安装"; width: 62px; clicked => { root.clicked(); } }
+        }
     }
     ta := TouchArea {
         mouse-cursor: pointer;
