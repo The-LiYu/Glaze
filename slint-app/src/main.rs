@@ -2310,9 +2310,14 @@ fn main() -> Result<(), slint::PlatformError> {
             "del" => ui.set_show_del(true),
             "loader" => {
                 ui.set_loader_mc(SharedString::from("1.21.10"));
-                ui.set_loader_kind(0);
+                // GLAZE_LOADER_KIND：0 Fabric / 1 Forge / 2 NeoForge / 3 Quilt
+                let kind: i32 = std::env::var("GLAZE_LOADER_KIND")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                ui.set_loader_kind(kind);
                 ui.set_show_loader(true);
-                ui.invoke_loader_kind_set(0);
+                ui.invoke_loader_kind_set(kind);
             }
             "ins" => {
                 ui.set_ins_name(SharedString::from("故宫"));
@@ -2398,6 +2403,20 @@ fn main() -> Result<(), slint::PlatformError> {
         });
         // Timer 需要活到进程结束：主线程还卡在 ui.run() 里，泄漏一份句柄最省事
         Box::leak(Box::new(t));
+    }
+
+    // 后台预热加载器元数据：Forge / NeoForge 的 maven-metadata.xml 不小，
+    // 等用户点「装加载器」再现拉就是几秒起步，启动后顺手抓进缓存
+    {
+        let cfg = settings::Settings::load();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+                return;
+            };
+            let mirror = net::Mirror::from_settings(&cfg);
+            rt.block_on(mc::loader::prefetch_metadata(&mirror));
+        });
     }
 
     ui.show()?;
