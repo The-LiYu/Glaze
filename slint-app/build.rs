@@ -3,7 +3,7 @@ fn main() {
     #[cfg(windows)]
     {
         let mut res = winres::WindowsResource::new();
-        res.set_icon("../src-tauri/icons/icon.ico");
+        res.set_icon("assets/glaze.ico");
         res.set("ProductName", "Glaze");
         res.set("FileDescription", "Glaze 启动器");
         res.set("OriginalFilename", "Glaze.exe");
