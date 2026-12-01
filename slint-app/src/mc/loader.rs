@@ -143,11 +143,13 @@ fn parse_forge_metadata(xml: &str, mc: &str) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------- 元数据缓存
-// Forge / NeoForge 的 maven-metadata.xml 动辄几十上百 KB，每次打开装加载器弹窗都重下一遍太亏。
-// 这里落一份磁盘缓存（6 小时内直接用），镜像与官方地址并发竞速，谁先回来用谁。
+// Forge / NeoForge 的 maven-metadata.xml 动辄几十上百 KB，Fabric 列表 20 KB，Quilt 那个 900 KB 还不压缩，
+// 每次打开装加载器弹窗都重下一遍太亏。这里落一份磁盘缓存，镜像与官方地址并发竞速，谁先回来用谁。
 
-/// 元数据缓存有效期
+/// maven-metadata.xml 的缓存有效期（加载器正式版发布频率低）
 const META_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+/// Fabric / Quilt 的「某个原版可用加载器」列表更新快，缓存短一些
+const PROFILE_TTL: Duration = Duration::from_secs(60 * 60);
 /// 单个元数据请求的超时（不跟客户端那个 300s 全局超时走，网络烂时别干等）
 const META_TIMEOUT: Duration = Duration::from_secs(12);
 
@@ -156,14 +158,14 @@ fn meta_cache_path(key: &str) -> PathBuf {
 }
 
 /// 读缓存；第二个返回值表示是否还在有效期内
-fn read_meta_cache(key: &str) -> Option<(String, bool)> {
+fn read_meta_cache(key: &str, ttl: Duration) -> Option<(String, bool)> {
     let path = meta_cache_path(key);
     let text = std::fs::read_to_string(&path).ok()?;
     let fresh = std::fs::metadata(&path)
         .ok()
         .and_then(|m| m.modified().ok())
         .and_then(|t| SystemTime::now().duration_since(t).ok())
-        .map(|age| age < META_TTL)
+        .map(|age| age < ttl)
         .unwrap_or(false);
     Some((text, fresh))
 }
@@ -197,18 +199,27 @@ const CN_LOADER_MIRRORS: [&str; 3] = [
     "https://mirror.sjtu.edu.cn/bmclapi",
 ];
 
-/// 把 Forge / NeoForge 的官方地址换成国内镜像地址（其它地址不动）
+/// BMCLAPI 的 Fabric 元数据代理（实测 0.25s / 21 KB，官方要 1.2s 起步）
+const BMCLAPI_FABRIC_META: &str = "https://bmclapi2.bangbang93.com/fabric-meta";
+
+/// 给加载器元数据地址配上一组国内候选（原创地址也保留，一起竞速）
 fn cn_loader_candidates(url: &str) -> Vec<String> {
-    let path = url
+    // Forge / NeoForge 的 maven 树：三所高校镜像同步了 bmclapi 的 maven 目录
+    if let Some(path) = url
         .strip_prefix("https://maven.minecraftforge.net")
-        .or_else(|| url.strip_prefix("https://maven.neoforged.net/releases"));
-    let Some(path) = path else {
-        return Vec::new();
-    };
-    CN_LOADER_MIRRORS
-        .iter()
-        .map(|base| format!("{base}{path}"))
-        .collect()
+        .or_else(|| url.strip_prefix("https://maven.neoforged.net/releases"))
+    {
+        return CN_LOADER_MIRRORS
+            .iter()
+            .map(|base| format!("{base}{path}"))
+            .collect();
+    }
+    // Fabric：官方 meta 只有 bmclapi 代理（高校镜像没同步 fabric-meta）
+    if let Some(path) = url.strip_prefix("https://meta.fabricmc.net") {
+        return vec![format!("{BMCLAPI_FABRIC_META}{path}")];
+    }
+    // Quilt：bmclapi 与高校镜像都没有 quilt-meta，只能走官方
+    Vec::new()
 }
 
 /// 镜像与官方同时打，取最先成功的那份；全挂再重来一轮
@@ -252,8 +263,8 @@ async fn get_text_via(mirror: &Mirror, url: &str) -> Result<String, String> {
 }
 
 /// 取加载器元数据文本：缓存优先，失败时退回旧缓存
-async fn meta_text(key: &str, mirror: &Mirror, url: &str) -> Result<String, String> {
-    if let Some((text, fresh)) = read_meta_cache(key) {
+async fn meta_text(key: &str, ttl: Duration, mirror: &Mirror, url: &str) -> Result<String, String> {
+    if let Some((text, fresh)) = read_meta_cache(key, ttl) {
         if fresh {
             return Ok(text);
         }
@@ -263,7 +274,7 @@ async fn meta_text(key: &str, mirror: &Mirror, url: &str) -> Result<String, Stri
             write_meta_cache(key, &text);
             Ok(text)
         }
-        Err(e) => match read_meta_cache(key) {
+        Err(e) => match read_meta_cache(key, ttl) {
             Some((text, _)) => Ok(text),
             None => Err(e),
         },
@@ -271,7 +282,7 @@ async fn meta_text(key: &str, mirror: &Mirror, url: &str) -> Result<String, Stri
 }
 
 async fn forge_versions(mirror: &Mirror, mc: &str) -> Result<Vec<String>, String> {
-    if let Ok(xml) = meta_text("forge-maven-metadata.xml", mirror, FORGE_METADATA).await {
+    if let Ok(xml) = meta_text("forge-maven-metadata.xml", META_TTL, mirror, FORGE_METADATA).await {
         let list = parse_forge_metadata(&xml, mc);
         if !list.is_empty() {
             return Ok(list);
@@ -299,7 +310,12 @@ async fn profile_versions(mirror: &Mirror, kind: Kind, mc: &str) -> Result<Vec<S
         Kind::Quilt => QUILT_META,
         Kind::Forge | Kind::NeoForge => return Err(format!("{} 不用 profile 接口", kind.label())),
     };
-    let entries: Vec<LoaderEntry> = net::get_json(mirror, &format!("{base}/{mc}")).await?;
+    // 缓存按「加载器 + 原版号」分开：同一个原版反复切换类型就不用重下了
+    let url = format!("{base}/{mc}");
+    let key = format!("{}-loader-{mc}.json", kind.name());
+    let text = meta_text(&key, PROFILE_TTL, mirror, &url).await?;
+    let entries: Vec<LoaderEntry> =
+        serde_json::from_str(&text).map_err(|e| format!("解析 {} 版本列表失败：{e}", kind.label()))?;
     let mut pairs: Vec<(String, bool)> = entries
         .into_iter()
         .map(|e| (e.loader.version, e.loader.stable.unwrap_or(false)))
@@ -354,7 +370,7 @@ async fn neoforge_versions(mirror: &Mirror, mc: &str) -> Result<Vec<String>, Str
     let (package, prefix) = neoforge_package(mc);
     let url = format!("{NEOFORGE_MAVEN}/{package}/maven-metadata.xml");
     let key = format!("neoforge-{package}-metadata.xml");
-    let xml = meta_text(&key, mirror, &url).await?;
+    let xml = meta_text(&key, META_TTL, mirror, &url).await?;
     let list = parse_neoforge_metadata(&xml, &prefix);
     if list.is_empty() {
         return Err(format!("NeoForge 没有支持 {mc} 的版本"));
@@ -377,10 +393,10 @@ pub async fn prefetch_metadata(mirror: &Mirror) {
         ),
     ];
     for (key, url) in jobs {
-        if read_meta_cache(key).map(|(_, fresh)| fresh).unwrap_or(false) {
+        if read_meta_cache(key, META_TTL).map(|(_, fresh)| fresh).unwrap_or(false) {
             continue;
         }
-        let _ = meta_text(key, mirror, url).await;
+        let _ = meta_text(key, META_TTL, mirror, url).await;
     }
 }
 
