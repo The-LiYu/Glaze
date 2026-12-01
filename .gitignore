@@ -19,3 +19,6 @@ Temp/
 # Slint 原型工程构建产物
 /slint-app/target/
 
+
+# 账号本地皮肤（运行时数据）
+/skins/
