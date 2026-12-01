@@ -40,6 +40,17 @@ export struct JavaItem {
     ver: string,
 }
 
+export struct ResItem {
+    id: string,
+    title: string,
+    author: string,
+    desc: string,
+    meta: string,
+    state: string,
+    has-icon: bool,
+    icon: image,
+}
+
 // ---------- 基础控件 ----------
 
 // 图标：全部用 Path 在 16×16 的 viewbox 里画，绕开字体缺字形的问题
@@ -358,6 +369,7 @@ component SearchBox inherits Rectangle {
     in property <string> placeholder: "";
     in-out property <string> text;
     callback edited(string);
+    callback accepted();
     height: 32px;
     border-radius: 9px;
     background: #05080dcc;
@@ -375,6 +387,7 @@ component SearchBox inherits Rectangle {
             color: #dbe6f5;
             vertical-alignment: center;
             edited => { root.edited(input.text); }
+            accepted => { root.accepted(); }
         }
     }
     Text {
@@ -714,27 +727,97 @@ component HeadAvatar inherits Rectangle {
     }
 }
 
-component PlaceholderCard inherits Rectangle {    height: 96px;
+// 资源搜索结果的一行：图标 + 标题/作者 + 一句简介 + 元信息 + 下载
+component ResCard inherits Rectangle {
+    in property <string> title: "";
+    in property <string> author: "";
+    in property <string> desc: "";
+    in property <string> meta: "";
+    in property <string> state: "";
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    callback download-clicked();
+
+    height: 88px;
     border-radius: 12px;
-    background: #ffffff07;
+    background: ta.has-hover ? #ffffff0c : #ffffff07;
     border-width: 1px;
     border-color: #ffffff0f;
+    animate background { duration: 120ms; }
+
+    // 先声明 TouchArea（只做悬停），后面的按钮绘制在它上面，点击不会被它吃掉
+    ta := TouchArea { }
 
     HorizontalLayout {
         width: 100%;
         padding: 12px;
         spacing: 12px;
         Rectangle {
-            width: 48px;
-            height: 48px;
+            width: 56px;
+            height: 56px;
             border-radius: 10px;
-            background: @linear-gradient(135deg, #ffffff14 0%, #ffffff08 100%);
+            clip: true;
+            background: has-icon ? transparent : @linear-gradient(135deg, #ffffff14 0%, #ffffff08 100%);
+            if has-icon : Image {
+                width: 100%;
+                height: 100%;
+                image-rendering: pixelated;
+                source: root.icon;
+            }
+            if !has-icon : Text {
+                text: "◆";
+                color: #ffffff26;
+                font-size: 20px;
+                width: 100%;
+                height: 100%;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
         }
         VerticalLayout {
-            spacing: 8px;
-            Rectangle { height: 11px; border-radius: 4px; background: #ffffff14; width: 68%; }
-            Rectangle { height: 9px; border-radius: 4px; background: #ffffff0d; width: 90%; }
-            Rectangle { height: 9px; border-radius: 4px; background: #ffffff0d; width: 44%; }
+            vertical-stretch: 1;
+            horizontal-stretch: 1;
+            spacing: 4px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.title;
+                    color: #eaf4ff;
+                    font-size: 13.5px;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.author;
+                    color: #7f8ea6;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+                Rectangle { }
+                if root.state != "" : Text {
+                    text: root.state;
+                    color: root.state == "下载中…" ? #8fc6ff : (root.state == "已下载" ? #7fd3a8 : #e08a8a);
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+            }
+            Text {
+                text: root.desc;
+                color: #8996aa;
+                font-size: 11.5px;
+                overflow: elide;
+                wrap: no-wrap;
+            }
+            Rectangle { }
+            Text {
+                text: root.meta;
+                color: #61708a;
+                font-size: 11px;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            GhostButton { text: "下载"; width: 76px; clicked => { root.download-clicked(); } }
         }
     }
 }
@@ -756,6 +839,12 @@ export component AppWindow inherits Window {
     // ---- 数据 ----
     in-out property <int> page: 0;
     in-out property <int> res-cat: 0;
+    in-out property <[ResItem]> res-items;
+    in-out property <string> res-q: "";
+    in-out property <string> res-state: "";
+    in-out property <string> res-mc-label: "全部版本";
+    in-out property <string> res-loader-label: "加载器：自动";
+    in-out property <string> res-sort-label: "排序：相关度";
     in-out property <[VersionItem]> versions;
     in-out property <int> ver-count: 0;
     in-out property <string> root-name: ".minecraft";
@@ -869,6 +958,11 @@ export component AppWindow inherits Window {
     out property <length> dbg-root: root-layout.width;
     out property <length> dbg-tb: toolbar.width;
 
+    callback res-search();
+    callback res-mc-toggle();
+    callback res-loader-cycle();
+    callback res-sort-cycle();
+    callback res-download(string);
     callback nav(int);
     callback select-version(string);
     callback minimize();
@@ -1512,65 +1606,72 @@ export component AppWindow inherits Window {
                             }
                             res-tab := TouchArea {
                                 mouse-cursor: pointer;
-                                clicked => { root.res-cat = index; }
+                                clicked => { root.res-cat = index; root.res-search(); }
                             }
                         }
                         Rectangle { }
+                        Text {
+                            text: root.res-state;
+                            color: #61708a;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            horizontal-alignment: right;
+                            min-width: 120px;
+                        }
+                        if root.res-cat == 1 : GhostButton {
+                            text: "导入 .mrpack";
+                            clicked => { root.pick-pack(); }
+                        }
                     }
                     HorizontalLayout {
                         width: 100%;
                         spacing: 8px;
-                        SearchBox { width: 240px; placeholder: "搜索名称、作者或关键词…"; }
-                        for f in ["全部版本", "全部加载器", "全部来源", "全部类型"] : Rectangle {
-                            height: 32px;
-                            min-width: 94px;
-                            padding-left: 12px;
-                            padding-right: 12px;
-                            background: fd.has-hover ? #ffffff12 : #05080dcc;
-                            border-width: 1px;
-                            border-color: #ffffff12;
-                            Text {
-                                text: f;
-                                color: #8996aa;
-                                font-size: 12px;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-                            fd := TouchArea { mouse-cursor: pointer; clicked => { root.toast-text = "筛选器：原型阶段未接"; root.show-toast = true; } }
+                        SearchBox {
+                            width: 280px;
+                            placeholder: "搜索名称、作者或关键词…";
+                            text <=> root.res-q;
+                            accepted => { root.res-search(); }
                         }
+                        GhostButton { text: "搜索"; width: 72px; clicked => { root.res-search(); } }
+                        Chip { text: root.res-mc-label; clicked => { root.res-mc-toggle(); } }
+                        // 加载器只对模组 / 整合包有意义，其他分类不显示这个筛选器
+                        if root.res-cat == 0 || root.res-cat == 1 : Chip {
+                            text: root.res-loader-label;
+                            clicked => { root.res-loader-cycle(); }
+                        }
+                        Chip { text: root.res-sort-label; clicked => { root.res-sort-cycle(); } }
                         Rectangle { }
                     }
                     Panel {
                         vertical-stretch: 1;
                         VerticalLayout {
-                            padding: 14px;
-                            spacing: 12px;
-                            HorizontalLayout {
-                                width: 100%;
-                                spacing: 8px;
-                                Text { text: root.res-cat-name; color: #dbe6f5; font-size: 12.5px; font-weight: 600; vertical-alignment: center; }
-                                Rectangle { }
-                                if root.res-cat == 1 : GhostButton {
-                                    text: "导入 .mrpack";
-                                    clicked => { root.pick-pack(); }
-                                }
-                                Text { text: "接口待接入，先看版式"; color: #61708a; font-size: 11px; vertical-alignment: center; }
-                            }
-                            GridLayout {
-                                spacing: 12px;
-                                PlaceholderCard { }
-                                PlaceholderCard { }
-                                PlaceholderCard { }
-                                PlaceholderCard { }
-                                PlaceholderCard { }
-                                PlaceholderCard { }
-                            }
-                            Rectangle { }
-                            Text {
-                                text: "接口待接入：这里之后显示「" + root.res-cat-name + "」的搜索结果";
-                                color: #61708a;
-                                font-size: 11px;
+                            padding: 12px;
+                            spacing: 8px;
+                            if root.res-items.length == 0 : Text {
+                                text: root.res-cat-name + "：输入关键词回车搜索，或直接点分类看热门";
+                                color: #47556b;
+                                font-size: 11.5px;
                                 horizontal-alignment: center;
+                                vertical-alignment: center;
+                                vertical-stretch: 1;
+                            }
+                            ScrollView {
+                                width: 100%;
+                                vertical-stretch: 1;
+                                VerticalLayout {
+                                    width: 100%;
+                                    spacing: 8px;
+                                    for it in root.res-items : ResCard {
+                                        title: it.title;
+                                        author: it.author;
+                                        desc: it.desc;
+                                        meta: it.meta;
+                                        state: it.state;
+                                        has-icon: it.has-icon;
+                                        icon: it.icon;
+                                        download-clicked => { root.res-download(it.id); }
+                                    }
+                                }
                             }
                         }
                     }
