@@ -2289,6 +2289,17 @@ fn main() -> Result<(), slint::PlatformError> {
     if let Ok(state) = std::env::var("GLAZE_UI") {
         match state.as_str() {
             "roots" => ui.set_show_roots(true),
+            "prog" => {
+                // 调试用：只看下载页那条安装进度卡片（GLAZE_PROG 指定百分比）
+                ui.set_page(1);
+                let p: f32 = std::env::var("GLAZE_PROG")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0.42);
+                ui.set_install_stage(SharedString::from("下载 Forge 安装器"));
+                ui.set_install_prog(p);
+                ui.set_install_busy(true);
+            }
             "april" => {
                 // 调试用：直接看愚人节筛选下的标识
                 ui.set_page(1);
@@ -3051,8 +3062,26 @@ fn make_progress_emitter(weak: slint::Weak<AppWindow>) -> report::Emitter {
             return;
         }
         let label = v.get("label").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let pct = v.get("percent").and_then(|x| x.as_f64());
-        let text = match pct {
+        let explicit = v.get("percent").and_then(|x| x.as_f64());
+        // 没有显式百分比时按字节算；字节总量都没拿到就退化成按文件数算。
+        // 以前这里只认显式 percent，下载阶段一律 0%，进度条看着像卡死。
+        let fallback = || -> Option<f64> {
+            let bytes_total = v.get("bytes_total").and_then(|x| x.as_u64()).unwrap_or(0);
+            let bytes_done = v.get("bytes_done").and_then(|x| x.as_u64()).unwrap_or(0);
+            if bytes_total > 0 {
+                let p = (bytes_done.min(bytes_total) as f64 / bytes_total as f64) * 100.0;
+                return Some(p.min(99.0));
+            }
+            let files_total = v.get("files_total").and_then(|x| x.as_u64()).unwrap_or(0);
+            let files_done = v.get("files_done").and_then(|x| x.as_u64()).unwrap_or(0);
+            if files_total > 0 {
+                return Some((files_done as f64 / files_total as f64) * 100.0);
+            }
+            None
+        };
+        let pct = explicit.or_else(fallback);
+        // 百分比由右侧单独显示，这里只在后端给了显式百分比时才拼进文案
+        let text = match explicit {
             Some(p) => format!("{label} {p:.0}%"),
             None => label,
         };

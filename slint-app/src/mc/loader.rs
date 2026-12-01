@@ -899,7 +899,9 @@ async fn install_forgelike(
     let usable = std::fs::metadata(&installer).map(|m| m.len() > 1024).unwrap_or(false);
     if !usable {
         prog.set_label(&format!("下载 {label} 安装器"));
-        net::download_all(app.cloned(), vec![DlTask::new(&mirror, &url, installer.clone(), None, 0)], prog, 1)
+        // installer jar 的 profile 里没有 size，先探一下总大小，进度条才有百分比
+        let size = net::remote_size(&mirror, &url).await;
+        net::download_all(app.cloned(), vec![DlTask::new(&mirror, &url, installer.clone(), None, size)], prog, 1)
             .await?;
     }
 
