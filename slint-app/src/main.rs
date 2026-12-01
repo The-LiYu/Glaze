@@ -408,6 +408,7 @@ fn main() -> Result<(), slint::PlatformError> {
             .map(|v| VersionItem {
                 name: SharedString::from(v.name.as_str()),
                 sub: SharedString::from(version_sub(v)),
+                note: SharedString::from(v.note.as_str()),
                 loader: SharedString::from(type_label(&v.kind)),
                     kind: type_index(&v.kind),
                 active: false,
@@ -500,6 +501,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     .map(|(i, v)| VersionItem {
                         name: SharedString::from(v.name.as_str()),
                         sub: SharedString::from(version_sub(v)),
+                        note: SharedString::from(v.note.as_str()),
                         loader: SharedString::from(type_label(&v.kind)),
                         kind: type_index(&v.kind),
                         active: Some(i) == idx,
@@ -528,6 +530,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 .map(|(i, v)| VersionItem {
                     name: SharedString::from(v.name.as_str()),
                     sub: SharedString::from(version_sub(v)),
+                    note: SharedString::from(v.note.as_str()),
                     loader: SharedString::from(type_label(&v.kind)),
                     kind: type_index(&v.kind),
                     active: Some(i) == s.sel,
@@ -2583,6 +2586,7 @@ fn version_items(versions: &[RawVersion], sel: Option<usize>) -> Vec<VersionItem
         .map(|(i, v)| VersionItem {
             name: SharedString::from(v.name.as_str()),
             sub: SharedString::from(version_sub(v)),
+            note: SharedString::from(v.note.as_str()),
             loader: SharedString::from(type_label(&v.kind)),
             kind: type_index(&v.kind),
             active: Some(i) == sel,
