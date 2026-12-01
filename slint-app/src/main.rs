@@ -1012,13 +1012,22 @@ fn main() -> Result<(), slint::PlatformError> {
                 u.set_show_toast(true);
                 return;
             }
+            if u.get_game_running() {
+                u.set_toast_text(SharedString::from("游戏已经在运行了"));
+                u.set_show_toast(true);
+                return;
+            }
             u.set_launching(true);
             u.set_launch_prog(0.02);
             u.set_launch_stage(SharedString::from("正在准备 Java 与启动参数…"));
             push_log(&u, &format!("[Glaze] 准备启动 {name}"));
+            if let Ok(mut g) = LAST_EXIT.lock() {
+                *g = None;
+            }
 
             let weak = u.as_weak();
             let emitter = make_emitter(weak.clone());
+            let ver = SharedString::from(name.as_str());
             std::thread::spawn(move || {
                 let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
                     Ok(rt) => rt,
@@ -1041,18 +1050,55 @@ fn main() -> Result<(), slint::PlatformError> {
                         u.set_launching(false);
                         match res {
                             Ok(r) => {
-                                push_log(&u, &format!("[Glaze] 已拉起游戏，pid={} ", r.pid));
+                                // 进程可能已经崩了（依赖冲突、缺文件），退出事件先到就别再画"运行中"
+                                let early = LAST_EXIT.lock().ok().and_then(|g| *g);
+                                eprintln!("[game] launch ok pid={} early-exit={:?}", r.pid, early);
+                                if let Some(code) = early {
+                                    push_log(&u, &format!("[Glaze] 游戏进程启动后立刻退出（code={code}），详情见上方日志"));
+                                    u.set_toast_text(SharedString::from(format!("游戏启动后立刻退出（代码 {code}），详情看日志")));
+                                    u.set_show_toast(true);
+                                    return;
+                                }
+                                RUN_T0.store(unix_now(), std::sync::atomic::Ordering::Relaxed);
+                                u.set_game_running(true);
+                                u.set_game_ver(ver.clone());
+                                u.set_game_pid(SharedString::from(r.pid.to_string()));
+                                u.set_game_time(SharedString::from("00:00"));
+                                push_log(&u, &format!("[Glaze] 已拉起游戏，pid={}", r.pid));
                                 u.set_toast_text(SharedString::from("游戏已启动"));
+                                u.set_show_toast(true);
                             }
                             Err(e) => {
                                 push_log(&u, &format!("[Glaze] 启动失败：{e}"));
                                 u.set_toast_text(SharedString::from(format!("启动失败：{e}")));
+                                u.set_show_toast(true);
                             }
                         }
-                        u.set_show_toast(true);
                     }
                 });
             });
+        });
+    }
+
+    // 关闭游戏
+    {
+        let u = ui.as_weak();
+        ui.on_stop_game(move || {
+            let Some(u) = u.upgrade() else { return };
+            match mc::launch::stop_game() {
+                Ok(_) => {
+                    push_log(&u, "[Glaze] 正在关闭游戏进程…");
+                    u.set_toast_text(SharedString::from("正在关闭游戏…"));
+                }
+                Err(e) => {
+                    // 进程已经没了，只是卡片还挂着：直接清状态
+                    u.set_game_running(false);
+                    u.set_game_time(SharedString::from("00:00"));
+                    push_log(&u, &format!("[Glaze] 关闭失败：{e}"));
+                    u.set_toast_text(SharedString::from("游戏进程其实已经退出了，已清理运行状态"));
+                }
+            }
+            u.set_show_toast(true);
         });
     }
 
@@ -1086,6 +1132,20 @@ fn main() -> Result<(), slint::PlatformError> {
         match state.as_str() {
             "roots" => ui.set_show_roots(true),
             "account" => ui.set_show_account(true),
+            "run" => {
+                ui.set_game_running(true);
+                ui.set_game_ver(SharedString::from("26.3-Fabric_0.20.1"));
+                ui.set_game_pid(SharedString::from("33776"));
+                ui.set_game_time(SharedString::from("00:18"));
+            }
+            "launch" => {
+                let w = ui.as_weak();
+                slint::Timer::single_shot(Duration::from_millis(1500), move || {
+                    if let Some(u) = w.upgrade() {
+                        u.invoke_launch();
+                    }
+                });
+            }
             _ => {}
         }
     }
@@ -1116,6 +1176,29 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     }
+    // 运行中计时（每秒刷新一次"已运行 mm:ss"）
+    {
+        let u = ui.as_weak();
+        let t = slint::Timer::default();
+        t.start(slint::TimerMode::Repeated, Duration::from_millis(1000), move || {
+            let Some(u) = u.upgrade() else { return };
+            if !u.get_game_running() {
+                return;
+            }
+            let t0 = RUN_T0.load(std::sync::atomic::Ordering::Relaxed);
+            if t0 == 0 {
+                return;
+            }
+            let secs = unix_now().saturating_sub(t0);
+            let text = fmt_elapsed(secs);
+            if u.get_game_time().as_str() != text {
+                u.set_game_time(SharedString::from(text.as_str()));
+            }
+        });
+        // Timer 需要活到进程结束：主线程还卡在 ui.run() 里，泄漏一份句柄最省事
+        Box::leak(Box::new(t));
+    }
+
     ui.run()
 }
 
@@ -1205,6 +1288,12 @@ fn make_emitter(weak: slint::Weak<AppWindow>) -> report::Emitter {
                 }
                 "game-exit" => {
                     let code = v.as_i64().unwrap_or(-1);
+                    eprintln!("[game] exit code={code}");
+                    if let Ok(mut g) = LAST_EXIT.lock() {
+                        *g = Some(code);
+                    }
+                    u.set_game_running(false);
+                    u.set_game_time(SharedString::from("00:00"));
                     push_log(&u, &format!("[Glaze] 游戏已退出（code={code}）"));
                 }
                 _ => {}
@@ -1217,6 +1306,24 @@ fn pick_account(s: &settings::Settings) -> settings::Account {
     s.current_account()
         .cloned()
         .unwrap_or_else(|| settings::Account::offline("Player"))
+}
+
+// ---------- 游戏运行状态 ----------
+
+/// 本次启动的时间戳（秒），0 表示没在运行
+static RUN_T0: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 最近一次退出码，用于识别"刚拉起来就崩了"
+static LAST_EXIT: std::sync::Mutex<Option<i64>> = std::sync::Mutex::new(None);
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn fmt_elapsed(secs: u64) -> String {
+    format!("{:02}:{:02}", secs / 60, secs % 60)
 }
 
 // ---------- 数据刷新与目录辅助 ----------
