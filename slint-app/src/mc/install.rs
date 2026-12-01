@@ -298,6 +298,8 @@ pub async fn install(
     target: &str,
     prog: &Progress,
 ) -> Result<(), String> {
+    // 整段安装常驻上报：中途有不开下载的阶段（Java、安装器），没有它界面就收不到进度
+    let _keep = prog.keep_reporting(app.cloned(), "install-progress");
     let target = if target.trim().is_empty() { id } else { target.trim() };
     let mirror = Mirror::from_settings(settings);
     let vdir = paths::versions_dir().join(target);
