@@ -780,6 +780,11 @@ export component AppWindow inherits Window {
     in-out property <image> skin-image;
     in-out property <bool> skin-has: false;
     in-out property <string> skin-note: "还没有皮肤图";
+    // 皮肤页：正面全身预览（64×64 皮肤现场拼出来的，不是原图）
+    in-out property <image> skin-full;
+    in-out property <bool> skin-full-has: false;
+    in-out property <string> skin-model: "未选择皮肤";
+    in-out property <string> skin-src-note: "";
     in-out property <string> new-acc-name: "";
     in-out property <int> dl-count: 0;
     in-out property <string> dl-filter: "release";
@@ -1016,7 +1021,7 @@ export component AppWindow inherits Window {
                     padding-left: 10px;
                     padding-right: 10px;
                     spacing: 4px;
-                    NavItem { icon: 0; label: "主页"; active: root.page == 0; clicked => { root.nav(0); } }
+                    NavItem { icon: 0; label: "主页"; active: root.page == 0 || root.page == 5; clicked => { root.nav(0); } }
                     NavItem { icon: 1; label: "游戏下载"; active: root.page == 1; clicked => { root.nav(1); } }
                     NavItem { icon: 2; label: "资源下载"; active: root.page == 2; clicked => { root.nav(2); } }
                     NavItem { icon: 3; label: "版本设置"; active: root.page == 3; clicked => { root.nav(3); } }
@@ -1246,7 +1251,11 @@ export component AppWindow inherits Window {
                                     Rectangle { }
                                     VerticalLayout {
                                         alignment: center;
-                                        GhostButton { text: "切换账号"; clicked => { root.open-account(); } }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            GhostButton { text: "皮肤"; clicked => { root.nav(5); } }
+                                            GhostButton { text: "切换账号"; clicked => { root.open-account(); } }
+                                        }
                                     }
                                 }
                             }
@@ -1789,6 +1798,95 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
+
+                // ===== 皮肤 =====
+                HorizontalLayout {
+                    visible: root.page == 5;
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    padding: 14px;
+                    spacing: 14px;
+                    Panel {
+                        width: 100%;
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 12px;
+                            HorizontalLayout {
+                                width: 100%;
+                                spacing: 10px;
+                                GhostButton { text: "← 返回"; width: 78px; clicked => { root.nav(0); } }
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text { text: "皮肤"; color: #eaf4ff; font-size: 15px; font-weight: 700; }
+                                    Text { text: root.acc-name + " · " + root.acc-sub; color: #61708a; font-size: 11px; }
+                                }
+                                Rectangle { }
+                            }
+                            Rectangle { height: 1px; background: #ffffff10; }
+                            HorizontalLayout {
+                                width: 100%;
+                                spacing: 18px;
+                                vertical-stretch: 1;
+                                // 左：正面全身预览
+                                VerticalLayout {
+                                    width: 260px;
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 210px;
+                                        height: 340px;
+                                        border-radius: 14px;
+                                        background: #ffffff06;
+                                        border-width: 1px;
+                                        border-color: #ffffff12;
+                                        if root.skin-full-has : Image {
+                                            source: root.skin-full;
+                                            image-fit: contain;
+                                            x: 8px;
+                                            y: 8px;
+                                            width: parent.width - 16px;
+                                            height: parent.height - 16px;
+                                        }
+                                        if !root.skin-full-has : Text {
+                                            text: "还没有皮肤";
+                                            color: #61708a;
+                                            font-size: 12px;
+                                            width: 100%;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                                Rectangle { width: 1px; background: #ffffff10; }
+                                // 右：说明与操作
+                                VerticalLayout {
+                                    vertical-stretch: 1;
+                                    spacing: 8px;
+                                    Text { text: "模型"; color: #61708a; font-size: 10.5px; }
+                                    Text { text: root.skin-model; color: #dbe6f5; font-size: 13px; font-weight: 600; }
+                                    Text { text: root.skin-src-note; color: #7f8ea6; font-size: 11px; wrap: word-wrap; }
+                                    Text { text: root.skin-note; color: #7f8ea6; font-size: 11px; wrap: word-wrap; }
+                                    Rectangle { vertical-stretch: 1; }
+                                    HorizontalLayout {
+                                        width: 100%;
+                                        spacing: 8px;
+                                        GhostButton { text: "选择 PNG"; clicked => { root.pick-skin(); } }
+                                        if root.skin-has : GhostButton { text: "清除"; clicked => { root.clear-skin(); } }
+                                        Rectangle { }
+                                    }
+                                    Text {
+                                        text: "选完会自动上传到 Mojang（正版账号），重进游戏生效；离线账号只在本机生效。";
+                                        color: #61708a;
+                                        font-size: 10.5px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1953,40 +2051,6 @@ export component AppWindow inherits Window {
                                             root.show-acc-del = true;
                                         }
                                     }
-                                }
-                            }
-                        }
-                        Rectangle {
-                            height: 20px + 32px * (1 + (root.skin-has ? 1 : 0))
-                                      + 6px * (root.skin-has ? 1 : 0);
-                            border-radius: 10px;
-                            background: #ffffff08;
-                            border-width: 1px;
-                            border-color: #ffffff10;
-                            HorizontalLayout {
-                                padding: 10px;
-                                spacing: 12px;
-                                VerticalLayout {
-                                    alignment: center;
-                                    HeadAvatar {
-                                        sz: 64px;
-                                        src: root.skin-image;
-                                        has-head: root.skin-has;
-                                        initial: "";
-                                    }
-                                }
-                                VerticalLayout {
-                                    spacing: 4px;
-                                    alignment: center;
-                                    Text { text: "皮肤"; color: #dbe6f5; font-size: 12px; font-weight: 600; }
-                                    Text { text: root.skin-note; color: #61708a; font-size: 10.5px; width: 210px; wrap: word-wrap; }
-                                }
-                                Rectangle { }
-                                VerticalLayout {
-                                    spacing: 6px;
-                                    alignment: center;
-                                    GhostButton { text: "选择 PNG"; clicked => { root.pick-skin(); } }
-                                    if root.skin-has : GhostButton { text: "清除"; clicked => { root.clear-skin(); } }
                                 }
                             }
                         }
