@@ -29,6 +29,8 @@ pub struct Hit {
     #[serde(default)]
     pub project_id: String,
     #[serde(default)]
+    pub slug: String,
+    #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub description: String,
@@ -40,6 +42,10 @@ pub struct Hit {
     pub icon_url: Option<String>,
     #[serde(default)]
     pub versions: Vec<String>,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
+    pub project_type: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -65,9 +71,50 @@ pub struct File {
 #[derive(Deserialize, Clone, Debug, Default)]
 pub struct Version {
     #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub version_number: String,
+    #[serde(default)]
     pub version_type: String,
     #[serde(default)]
+    pub date_published: String,
+    #[serde(default)]
+    pub game_versions: Vec<String>,
+    #[serde(default)]
+    pub loaders: Vec<String>,
+    #[serde(default)]
     pub files: Vec<File>,
+}
+
+/// 详情页顶部要显示的项目信息
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct Project {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub slug: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub project_type: String,
+    #[serde(default)]
+    pub downloads: u64,
+    #[serde(default)]
+    pub followers: u64,
+    #[serde(default)]
+    pub updated: String,
+    #[serde(default)]
+    pub icon_url: Option<String>,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
+    pub loaders: Vec<String>,
+    #[serde(default)]
+    pub game_versions: Vec<String>,
 }
 
 /// 一次搜索的条件；`mc` / `loader` 为空表示不限
@@ -219,6 +266,97 @@ fn pick_from(v: &Version) -> Option<File> {
         return Some(f.clone());
     }
     v.files.iter().find(|f| !f.url.is_empty()).cloned()
+}
+
+/// 项目详情（详情页顶部）
+pub async fn project(ua: &str, id: &str) -> Result<Project, String> {
+    let resp = crate::net::client()
+        .get(format!("{API}/project/{id}"))
+        .header("User-Agent", ua)
+        .send()
+        .await
+        .map_err(|e| format!("连不上 Modrinth：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Modrinth 返回 HTTP {}", resp.status().as_u16()));
+    }
+    resp.json::<Project>()
+        .await
+        .map_err(|e| format!("解析项目信息失败：{e}"))
+}
+
+/// 详情页的版本列表：只取当前 MC 版本 + 当前加载器能用的（与 PCL 列出全部不同）
+pub async fn version_list(
+    ua: &str,
+    id: &str,
+    mc: &str,
+    loader: &str,
+    cat: i32,
+) -> Result<Vec<Version>, String> {
+    let mut req = crate::net::client()
+        .get(format!("{API}/project/{id}/version"))
+        .header("User-Agent", ua);
+    if !mc.trim().is_empty() {
+        req = req.query(&[("game_versions", format!("[\"{}\"]", mc.trim()))]);
+    }
+    if !loader.trim().is_empty() && uses_loader(cat) {
+        req = req.query(&[("loaders", format!("[\"{}\"]", loader.trim()))]);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("连不上 Modrinth：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Modrinth 返回 HTTP {}", resp.status().as_u16()));
+    }
+    let mut list: Vec<Version> = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析版本列表失败：{e}"))?;
+    // 新的排前面；同日期时正式版在前
+    list.sort_by(|a, b| {
+        b.date_published
+            .cmp(&a.date_published)
+            .then_with(|| a.version_type.cmp(&b.version_type))
+    });
+    Ok(list)
+}
+
+/// 中文关键词 → 一组合并后的结果（按下载量排）
+pub async fn search_cn(ua: &str, q: &Query, limit: u32) -> Result<Vec<Hit>, String> {
+    let hints = crate::localize::search_hints(&q.text);
+    if hints.is_empty() {
+        // 没有可对应的经典资源，就把原样中文丢给 Modrinth 试一次
+        let hits = search(ua, q, limit).await?;
+        let kept: Vec<Hit> = hits
+            .into_iter()
+            .filter(|h| crate::localize::matches_zh(&h.slug, &h.title, &q.text))
+            .collect();
+        return Ok(kept);
+    }
+    let mut all: Vec<Hit> = Vec::new();
+    for hint in hints {
+        let mut sub = q.clone();
+        sub.text = hint;
+        if let Ok(mut hits) = search(ua, &sub, 5).await {
+            all.append(&mut hits);
+        }
+    }
+    let mut seen: Vec<String> = Vec::new();
+    all.retain(|h| {
+        if seen.iter().any(|s| s == &h.project_id) {
+            false
+        } else {
+            seen.push(h.project_id.clone());
+            true
+        }
+    });
+    all.sort_by(|a, b| b.downloads.cmp(&a.downloads));
+    all.truncate(limit as usize);
+    Ok(all)
+}
+
+pub fn file_of(v: &Version) -> Option<File> {
+    pick_from(v)
 }
 
 /// 下载落点：跟随版本隔离，模组/资源包/光影/数据包各进各自目录
