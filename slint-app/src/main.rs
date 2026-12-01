@@ -9,6 +9,7 @@ mod auth;
 mod instance;
 mod java;
 mod mc;
+mod modrinth;
 mod net;
 mod paths;
 mod report;
@@ -21,7 +22,8 @@ use slint::{ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 struct RawVersion {
@@ -45,6 +47,16 @@ struct AppState {
     dl_search: String,
     /// 安装弹窗里用户是否手动改过实例名（改过就不再自动建议）
     ip_edited: bool,
+    /// 资源页：当前分类（0 模组 / 1 整合包 / 2 数据包 / 3 资源包 / 4 光影包）
+    res_cat: i32,
+    /// 资源页：当前搜索词
+    res_q: String,
+    /// 资源页：跟随当前选中版本的 mc 还是看全部版本
+    res_all_mc: bool,
+    /// 资源页：auto / all / fabric / forge / neoforge / quilt
+    res_loader: String,
+    /// 资源页：0 相关度 / 1 下载量 / 2 最新
+    res_sort: i32,
 }
 
 fn launcher_root() -> PathBuf {
@@ -409,6 +421,11 @@ fn main() -> Result<(), slint::PlatformError> {
         dl_filter: "release".into(),
         dl_search: String::new(),
         ip_edited: false,
+        res_cat: 0,
+        res_q: String::new(),
+        res_all_mc: false,
+        res_loader: "auto".into(),
+        res_sort: 0,
     }));
 
     let ui = AppWindow::new()?;
@@ -460,6 +477,10 @@ fn main() -> Result<(), slint::PlatformError> {
     }));
     // 启动时就按本地皮肤给账号卡画真实头像
     refresh_accounts(&ui, &settings);
+    {
+        let s = state.borrow();
+        push_res_labels(&ui, &s);
+    }
     ui.set_cfg_mirror(SharedString::from(settings.mirror.as_str()));
     ui.set_cfg_cache(SharedString::from(settings.cache_dir.as_str()));
     ui.set_cfg_java(SharedString::from(settings.java_path.as_str()));
@@ -487,6 +508,7 @@ fn main() -> Result<(), slint::PlatformError> {
     // 导航
     {
         let u = ui.as_weak();
+        let st = state.clone();
         ui.on_nav(move |p| {
             if let Some(u) = u.upgrade() {
                 u.set_page(p);
@@ -494,6 +516,16 @@ fn main() -> Result<(), slint::PlatformError> {
                 if p == 5 {
                     let cfg = settings::Settings::load();
                     refresh_skin(&u, &cfg);
+                }
+                // 第一次进资源页自动搜一次热门；之后只刷新筛选器文案（选中版本可能变了）
+                if p == 2 {
+                    {
+                        let s = st.borrow();
+                        push_res_labels(&u, &s);
+                    }
+                    if !res_loaded().swap(true, Ordering::Relaxed) {
+                        u.invoke_res_search();
+                    }
                 }
             }
         });
@@ -588,6 +620,243 @@ fn main() -> Result<(), slint::PlatformError> {
             u.set_dl_search(q);
             u.set_dl_count(items.len() as i32);
             u.set_dl_items(ModelRc::new(VecModel::from(items)));
+        });
+    }
+
+    // ===== 资源页：搜索 / 筛选 / 下载 =====
+
+    // 搜索（分类切换、回车、点搜索按钮、筛选变化都走这里）
+    {
+        let u = ui.as_weak();
+        let st = state.clone();
+        ui.on_res_search(move || {
+            let Some(u) = u.upgrade() else { return };
+            let cfg = settings::Settings::load();
+            let query = {
+                let mut s = st.borrow_mut();
+                s.res_q = u.get_res_q().to_string();
+                s.res_cat = u.get_res_cat();
+                push_res_labels(&u, &s);
+                modrinth::Query {
+                    cat: s.res_cat,
+                    text: s.res_q.clone(),
+                    mc: res_mc_of(&s, s.res_all_mc),
+                    loader: res_loader_of(&s),
+                    sort: s.res_sort,
+                }
+            };
+            let ua = modrinth_ua(&cfg);
+            {
+                let mut store = res_store().lock().unwrap_or_else(|e| e.into_inner());
+                store.clear();
+            }
+            u.set_res_items(ModelRc::new(VecModel::from(Vec::<ResItem>::new())));
+            u.set_res_state(SharedString::from("正在查询 Modrinth…"));
+            let my = res_gen().fetch_add(1, Ordering::Relaxed) + 1;
+            let weak = u.as_weak();
+            std::thread::spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+                    return;
+                };
+                let out = rt.block_on(async { modrinth::search(&ua, &query, 24).await });
+                let _ = slint::invoke_from_event_loop(move || {
+                    if res_gen().load(Ordering::Relaxed) != my {
+                        return;
+                    }
+                    let Some(u) = weak.upgrade() else { return };
+                    match out {
+                        Ok(hits) => {
+                            let n = hits.len();
+                            let icon_jobs: Vec<(String, String)> = hits
+                                .iter()
+                                .filter_map(|h| {
+                                    h.icon_url
+                                        .as_deref()
+                                        .filter(|s| !s.is_empty())
+                                        .map(|url| (h.project_id.clone(), url.to_string()))
+                                })
+                                .collect();
+                            {
+                                let mut store = res_store().lock().unwrap_or_else(|e| e.into_inner());
+                                store.clear();
+                                for h in hits {
+                                    store.push(ResEntry { hit: h, icon: None, state: String::new() });
+                                }
+                            }
+                            u.set_res_items(ModelRc::new(VecModel::from(res_items())));
+                            u.set_res_state(SharedString::from(if n == 0 {
+                                "没有匹配结果，换个关键词或放宽筛选".to_string()
+                            } else {
+                                format!("共 {n} 个结果")
+                            }));
+                            // 图标第二批补：先让文字结果出来，别等 CDN
+                            if !icon_jobs.is_empty() {
+                                let weak2 = u.as_weak();
+                                let my2 = my;
+                                std::thread::spawn(move || {
+                                    let Ok(rt2) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+                                        return;
+                                    };
+                                    let icons = rt2.block_on(async {
+                                        futures_util::future::join_all(icon_jobs.iter().map(|(id, url)| async {
+                                            (id.clone(), modrinth::fetch_icon(url, id).await)
+                                        }))
+                                        .await
+                                    });
+                                    let _ = slint::invoke_from_event_loop(move || {
+                                        if res_gen().load(Ordering::Relaxed) != my2 {
+                                            return;
+                                        }
+                                        let Some(u) = weak2.upgrade() else { return };
+                                        {
+                                            let mut store = res_store().lock().unwrap_or_else(|e| e.into_inner());
+                                            for (id, path) in icons {
+                                                if let Some(e) = store.iter_mut().find(|e| e.hit.project_id == id) {
+                                                    if e.icon.is_none() {
+                                                        e.icon = path;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        u.set_res_items(ModelRc::new(VecModel::from(res_items())));
+                                    });
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            u.set_res_state(SharedString::from(format!("搜索失败：{e}")));
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    // 版本筛选：跟随当前版本 ↔ 全部版本
+    {
+        let u = ui.as_weak();
+        let st = state.clone();
+        ui.on_res_mc_toggle(move || {
+            let Some(u) = u.upgrade() else { return };
+            {
+                let mut s = st.borrow_mut();
+                s.res_all_mc = !s.res_all_mc;
+                push_res_labels(&u, &s);
+            }
+            u.invoke_res_search();
+        });
+    }
+
+    // 加载器筛选：自动 → Fabric → Forge → NeoForge → Quilt → 全部 → 自动
+    {
+        let u = ui.as_weak();
+        let st = state.clone();
+        ui.on_res_loader_cycle(move || {
+            let Some(u) = u.upgrade() else { return };
+            {
+                let mut s = st.borrow_mut();
+                s.res_loader = match s.res_loader.as_str() {
+                    "auto" => "fabric".into(),
+                    "fabric" => "forge".into(),
+                    "forge" => "neoforge".into(),
+                    "neoforge" => "quilt".into(),
+                    "quilt" => "all".into(),
+                    _ => "auto".into(),
+                };
+                push_res_labels(&u, &s);
+            }
+            u.invoke_res_search();
+        });
+    }
+
+    // 排序：相关度 → 下载量 → 最新 → 相关度
+    {
+        let u = ui.as_weak();
+        let st = state.clone();
+        ui.on_res_sort_cycle(move || {
+            let Some(u) = u.upgrade() else { return };
+            {
+                let mut s = st.borrow_mut();
+                s.res_sort = (s.res_sort + 1) % 3;
+                push_res_labels(&u, &s);
+            }
+            u.invoke_res_search();
+        });
+    }
+
+    // 点卡片上的下载：挑一个匹配当前版本的文件，落到对应文件夹
+    {
+        let u = ui.as_weak();
+        let st = state.clone();
+        ui.on_res_download(move |id| {
+            let Some(u) = u.upgrade() else { return };
+            let id = id.to_string();
+            if id.is_empty() {
+                return;
+            }
+            let cfg = settings::Settings::load();
+            let (cat, mc, loader, version, title) = {
+                let s = st.borrow();
+                (
+                    s.res_cat,
+                    res_mc_of(&s, s.res_all_mc),
+                    res_loader_of(&s),
+                    res_version_of(&s),
+                    res_title_of(&id),
+                )
+            };
+            set_res_state_of(&id, "下载中…");
+            u.set_res_items(ModelRc::new(VecModel::from(res_items())));
+            u.set_toast_text(SharedString::from(format!("开始下载 {title}")));
+            u.set_show_toast(true);
+
+            let ua = modrinth_ua(&cfg);
+            let dir = modrinth::dest_dir(cat, &version, cfg.version_isolation);
+            let dir_name = modrinth::dir_label(cat);
+            let weak = u.as_weak();
+            std::thread::spawn(move || {
+                let pid = id.clone();
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+                    return;
+                };
+                let res = rt.block_on(async move {
+                    let file = modrinth::pick_file(&ua, &pid, &mc, &loader, cat).await?;
+                    // 远端文件名只取最后一段，防止带路径
+                    let name = file
+                        .filename
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if name.is_empty() {
+                        return Err("远端没给文件名".to_string());
+                    }
+                    let dest = dir.join(&name);
+                    let mirror = net::Mirror::new("official", "");
+                    let prog = net::Progress::new(&name);
+                    let sha1 = file.hashes.get("sha1").cloned().filter(|s| !s.is_empty());
+                    let task = net::DlTask::new(&mirror, &file.url, dest.clone(), sha1, file.size);
+                    net::download_all(None, vec![task], &prog, 2).await?;
+                    Ok::<String, String>(name)
+                });
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(u) = weak.upgrade() else { return };
+                    match res {
+                        Ok(name) => {
+                            set_res_state_of(&id, "已下载");
+                            u.set_res_items(ModelRc::new(VecModel::from(res_items())));
+                            u.set_toast_text(SharedString::from(format!("已下载到 {dir_name}\\{name}")));
+                        }
+                        Err(e) => {
+                            set_res_state_of(&id, "失败");
+                            u.set_res_items(ModelRc::new(VecModel::from(res_items())));
+                            u.set_toast_text(SharedString::from(format!("下载失败：{e}")));
+                        }
+                    }
+                    u.set_show_toast(true);
+                });
+            });
         });
     }
 
@@ -2340,8 +2609,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_install_prog(p);
                 ui.set_install_busy(true);
             }
-            "april" => {
-                // 调试用：直接看愚人节筛选下的标识
+            "april" => {                // 调试用：直接看愚人节筛选下的标识
                 ui.set_page(1);
                 ui.invoke_dl_filter_set(SharedString::from("april_fools"));
             }
@@ -2359,6 +2627,36 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_show_edit(true);
             }
             "del" => ui.set_show_del(true),
+            "res" => {
+                // 调试用：直接看资源页搜索结果（GLAZE_RES 指定关键词，GLAZE_RES_CAT 指定分类）
+                ui.set_page(2);
+                let q = std::env::var("GLAZE_RES").unwrap_or_else(|_| "sodium".into());
+                let cat: i32 = std::env::var("GLAZE_RES_CAT")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                ui.set_res_cat(cat);
+                ui.set_res_q(SharedString::from(q.as_str()));
+                let w = ui.as_weak();
+                slint::Timer::single_shot(Duration::from_millis(800), move || {
+                    if let Some(u) = w.upgrade() {
+                        u.invoke_res_search();
+                    }
+                });
+                // GLAZE_RES_DL=1：等结果回来后自动点第一张卡的「下载」，用来验证落盘位置
+                if std::env::var("GLAZE_RES_DL").is_ok() {
+                    let w = ui.as_weak();
+                    slint::Timer::single_shot(Duration::from_millis(4000), move || {
+                        let id = {
+                            let store = res_store().lock().unwrap_or_else(|e| e.into_inner());
+                            store.first().map(|e| e.hit.project_id.clone())
+                        };
+                        if let (Some(u), Some(id)) = (w.upgrade(), id) {
+                            u.invoke_res_download(SharedString::from(id.as_str()));
+                        }
+                    });
+                }
+            }
             "loader" => {
                 ui.set_loader_mc(SharedString::from("1.21.10"));
                 // GLAZE_LOADER_KIND：0 Fabric / 1 Forge / 2 NeoForge / 3 Quilt
@@ -3137,6 +3435,202 @@ fn open_path(p: &Path, select_file: bool) {
     {
         let _ = select_file;
         let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+    }
+}
+
+// ---------- 资源页（Modrinth） ----------
+
+/// 一行搜索结果：原始数据 + 图标本地路径 + 卡片上的状态文字
+struct ResEntry {
+    hit: modrinth::Hit,
+    icon: Option<PathBuf>,
+    state: String,
+}
+
+fn res_store() -> &'static Mutex<Vec<ResEntry>> {
+    static S: OnceLock<Mutex<Vec<ResEntry>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// 搜索代次：后发起的搜索把先前那条线程的结果丢掉，避免慢请求回来覆盖新结果
+fn res_gen() -> &'static AtomicU64 {
+    static G: OnceLock<AtomicU64> = OnceLock::new();
+    G.get_or_init(|| AtomicU64::new(0))
+}
+
+/// 进过资源页没有（第一次进去自动搜一次热门）
+fn res_loaded() -> &'static AtomicBool {
+    static L: OnceLock<AtomicBool> = OnceLock::new();
+    L.get_or_init(|| AtomicBool::new(false))
+}
+
+fn res_mc_of(s: &AppState, all: bool) -> String {
+    if all {
+        return String::new();
+    }
+    s.sel
+        .and_then(|i| s.versions.get(i))
+        .map(|v| v.mc.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn res_version_of(s: &AppState) -> String {
+    s.sel
+        .and_then(|i| s.versions.get(i))
+        .map(|v| v.name.clone())
+        .unwrap_or_default()
+}
+
+fn res_loader_of(s: &AppState) -> String {
+    let raw = match s.res_loader.as_str() {
+        "auto" => s
+            .sel
+            .and_then(|i| s.versions.get(i))
+            .map(|v| v.loader_kind.clone())
+            .unwrap_or_default(),
+        "all" => String::new(),
+        other => other.to_string(),
+    };
+    match raw.to_lowercase().as_str() {
+        "fabric" => "fabric".into(),
+        "forge" => "forge".into(),
+        "neoforge" => "neoforge".into(),
+        "quilt" => "quilt".into(),
+        _ => String::new(),
+    }
+}
+
+fn loader_name(v: &str) -> &'static str {
+    match v {
+        "fabric" => "Fabric",
+        "forge" => "Forge",
+        "neoforge" => "NeoForge",
+        "quilt" => "Quilt",
+        _ => "",
+    }
+}
+
+/// 把三个筛选器的文案刷到 UI（文案全部由 Rust 算，Slint 侧只负责显示）
+fn push_res_labels(ui: &AppWindow, s: &AppState) {
+    let mc = res_mc_of(s, s.res_all_mc);
+    let mc_label = if mc.is_empty() {
+        "版本：全部".to_string()
+    } else {
+        format!("版本：{mc}")
+    };
+    let loader = res_loader_of(s);
+    let loader_label = if s.res_loader == "auto" && loader.is_empty() {
+        "加载器：自动".to_string()
+    } else if s.res_loader == "auto" {
+        format!("加载器：自动（{}）", loader_name(&loader))
+    } else if loader.is_empty() {
+        "加载器：全部".to_string()
+    } else {
+        format!("加载器：{}", loader_name(&loader))
+    };
+    let sort_label = match s.res_sort {
+        1 => "排序：下载量",
+        2 => "排序：最新",
+        _ => "排序：相关度",
+    };
+    ui.set_res_mc_label(SharedString::from(mc_label));
+    ui.set_res_loader_label(SharedString::from(loader_label));
+    ui.set_res_sort_label(SharedString::from(sort_label.to_string()));
+}
+
+fn fmt_count(n: u64) -> String {
+    if n >= 100_000_000 {
+        format!("{:.1} 亿", n as f64 / 100_000_000.0)
+    } else if n >= 10_000 {
+        format!("{:.0} 万", n as f64 / 10_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn res_meta(h: &modrinth::Hit) -> String {
+    format!(
+        "{} 次下载 · 支持 {} 个游戏版本",
+        fmt_count(h.downloads),
+        h.versions.len()
+    )
+}
+
+/// 卡片只放一行简介：折掉换行/多空格（Modrinth 简介里常有 \n），超长在字符边界截断
+fn short_text(text: &str, max: usize) -> String {
+    let t = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if t.chars().count() <= max {
+        return t;
+    }
+    let mut s: String = t.chars().take(max).collect();
+    s.push('…');
+    s
+}
+
+/// 从全局 store 生成 UI 模型（图像解码放在锁外面）
+fn res_items() -> Vec<ResItem> {
+    let rows: Vec<(String, String, String, String, String, String, Option<PathBuf>)> = {
+        let store = res_store().lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .iter()
+            .map(|e| {
+                (
+                    e.hit.project_id.clone(),
+                    e.hit.title.clone(),
+                    format!("作者 {}", e.hit.author),
+                    short_text(&e.hit.description, 78),
+                    res_meta(&e.hit),
+                    e.state.clone(),
+                    e.icon.clone(),
+                )
+            })
+            .collect()
+    };
+    rows.into_iter()
+        .map(|(id, title, author, desc, meta, state, icon)| {
+            let (has_icon, img) = match icon {
+                Some(p) => match slint::Image::load_from_path(&p) {
+                    Ok(i) if i.size().width > 0 => (true, i),
+                    _ => (false, slint::Image::default()),
+                },
+                None => (false, slint::Image::default()),
+            };
+            ResItem {
+                id: SharedString::from(id),
+                title: SharedString::from(title),
+                author: SharedString::from(author),
+                desc: SharedString::from(desc),
+                meta: SharedString::from(meta),
+                state: SharedString::from(state),
+                has_icon,
+                icon: img,
+            }
+        })
+        .collect()
+}
+
+fn set_res_state_of(id: &str, state: &str) {
+    let mut store = res_store().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(e) = store.iter_mut().find(|e| e.hit.project_id == id) {
+        e.state = state.to_string();
+    }
+}
+
+fn res_title_of(id: &str) -> String {
+    let store = res_store().lock().unwrap_or_else(|e| e.into_inner());
+    store
+        .iter()
+        .find(|e| e.hit.project_id == id)
+        .map(|e| e.hit.title.clone())
+        .unwrap_or_default()
+}
+
+fn modrinth_ua(cfg: &settings::Settings) -> String {
+    let ua = cfg.modrinth_ua.trim();
+    if ua.is_empty() {
+        "PCLX-R/0.1 (personal launcher)".to_string()
+    } else {
+        ua.to_string()
     }
 }
 

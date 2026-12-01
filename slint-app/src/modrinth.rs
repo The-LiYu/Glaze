@@ -1,0 +1,249 @@
+//! Modrinth 资源搜索与下载（v2 API）。
+//!
+//! 只做「搜索 → 选一个兼容文件 → 落到对应文件夹」，不解析依赖。
+
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+const API: &str = "https://api.modrinth.com/v2";
+
+/// 资源页分类（与 UI 的 res-cat 一一对应）：0 模组 / 1 整合包 / 2 数据包 / 3 资源包 / 4 光影包
+pub fn project_type(cat: i32) -> &'static str {
+    match cat {
+        1 => "modpack",
+        2 => "datapack",
+        3 => "resourcepack",
+        4 => "shader",
+        _ => "mod",
+    }
+}
+
+/// 只有模组和整合包认加载器；其余类型在 Modrinth 上的 loaders 是 datapack / minecraft 之类
+pub fn uses_loader(cat: i32) -> bool {
+    matches!(cat, 0 | 1)
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct Hit {
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub downloads: u64,
+    #[serde(default)]
+    pub icon_url: Option<String>,
+    #[serde(default)]
+    pub versions: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct SearchResp {
+    #[serde(default)]
+    hits: Vec<Hit>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct File {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub filename: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub hashes: HashMap<String, String>,
+    #[serde(default)]
+    pub primary: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct Version {
+    #[serde(default)]
+    pub version_type: String,
+    #[serde(default)]
+    pub files: Vec<File>,
+}
+
+/// 一次搜索的条件；`mc` / `loader` 为空表示不限
+#[derive(Clone, Default, Debug)]
+pub struct Query {
+    pub cat: i32,
+    pub text: String,
+    pub mc: String,
+    pub loader: String,
+    /// 0 相关度 / 1 下载量 / 2 最新
+    pub sort: i32,
+}
+
+fn sort_index(sort: i32) -> &'static str {
+    match sort {
+        1 => "downloads",
+        2 => "newest",
+        _ => "relevance",
+    }
+}
+
+fn facets(q: &Query) -> String {
+    let mut groups: Vec<String> = vec![format!("[\"project_type:{}\"]", project_type(q.cat))];
+    if !q.mc.trim().is_empty() {
+        groups.push(format!("[\"versions:{}\"]", q.mc.trim()));
+    }
+    if !q.loader.trim().is_empty() && uses_loader(q.cat) {
+        groups.push(format!("[\"categories:{}\"]", q.loader.trim()));
+    }
+    format!("[{}]", groups.join(","))
+}
+
+pub async fn search(ua: &str, q: &Query, limit: u32) -> Result<Vec<Hit>, String> {
+    let params: Vec<(&str, String)> = vec![
+        ("query", q.text.trim().to_string()),
+        ("facets", facets(q)),
+        ("index", sort_index(q.sort).to_string()),
+        ("limit", limit.clamp(1, 50).to_string()),
+        ("offset", "0".to_string()),
+    ];
+    let resp = crate::net::client()
+        .get(format!("{API}/search"))
+        .header("User-Agent", ua)
+        .query(&params)
+        .send()
+        .await
+        .map_err(|e| format!("连不上 Modrinth：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Modrinth 返回 HTTP {}", resp.status().as_u16()));
+    }
+    let body: SearchResp = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析搜索结果失败：{e}"))?;
+    Ok(body.hits)
+}
+
+fn is_png(bytes: &[u8]) -> bool {
+    bytes.len() > 8 && bytes[..4] == [0x89, b'P', b'N', b'G']
+}
+
+/// 图标统一存成 PNG：Modrinth 多数图标是 webp，Slint 只认 png/jpeg
+fn to_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    let mut out: Vec<u8> = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut wr = enc.write_header().ok()?;
+    wr.write_image_data(img.as_raw()).ok()?;
+    drop(wr);
+    Some(out)
+}
+
+/// 图标落到缓存目录，返回本地路径（同一项目只下一次）
+pub async fn fetch_icon(url: &str, project_id: &str) -> Option<PathBuf> {
+    if url.trim().is_empty() || project_id.trim().is_empty() {
+        return None;
+    }
+    let dir = crate::paths::cache_dir().join("icons");
+    let path = dir.join(format!("{project_id}.png"));
+    if path.is_file() {
+        // 早期版本直接把 webp 存成了 .png，读不到就重下
+        if let Ok(data) = std::fs::read(&path) {
+            if is_png(&data) {
+                return Some(path);
+            }
+        }
+    }
+    tokio::fs::create_dir_all(&dir).await.ok()?;
+    let resp = crate::net::client()
+        .get(url)
+        .timeout(std::time::Duration::from_secs(8))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    let data = if is_png(&bytes) { bytes.to_vec() } else { to_png(&bytes)? };
+    tokio::fs::write(&path, &data).await.ok()?;
+    Some(path)
+}
+
+/// 按当前版本 / 加载器挑一个能用的文件。优先正式版，没有再退到测试版
+pub async fn pick_file(ua: &str, project_id: &str, mc: &str, loader: &str, cat: i32) -> Result<File, String> {
+    let mut req = crate::net::client()
+        .get(format!("{API}/project/{project_id}/version"))
+        .header("User-Agent", ua);
+    if !mc.trim().is_empty() {
+        req = req.query(&[("game_versions", format!("[\"{}\"]", mc.trim()))]);
+    }
+    if !loader.trim().is_empty() && uses_loader(cat) {
+        req = req.query(&[("loaders", format!("[\"{}\"]", loader.trim()))]);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("连不上 Modrinth：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Modrinth 返回 HTTP {}", resp.status().as_u16()));
+    }
+    let list: Vec<Version> = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析版本列表失败：{e}"))?;
+    if list.is_empty() {
+        let what = if mc.trim().is_empty() { "任何版本".to_string() } else { format!("Minecraft {mc}") };
+        return Err(format!("这个项目没有适配 {what} 的文件"));
+    }
+    let mut versions = list;
+    versions.sort_by_key(|v| match v.version_type.as_str() {
+        "release" => 0,
+        "beta" => 1,
+        _ => 2,
+    });
+    for v in versions {
+        if let Some(f) = pick_from(&v) {
+            return Ok(f);
+        }
+    }
+    Err("这个项目的版本里没有可下载的文件".into())
+}
+
+fn pick_from(v: &Version) -> Option<File> {
+    if let Some(f) = v.files.iter().find(|f| f.primary && !f.url.is_empty()) {
+        return Some(f.clone());
+    }
+    v.files.iter().find(|f| !f.url.is_empty()).cloned()
+}
+
+/// 下载落点：跟随版本隔离，模组/资源包/光影/数据包各进各自目录
+pub fn dest_dir(cat: i32, version: &str, isolation: bool) -> PathBuf {
+    let base = if version.trim().is_empty() {
+        crate::paths::game_dir()
+    } else {
+        crate::paths::instance_dir(version, isolation)
+    };
+    match cat {
+        1 => crate::paths::game_dir().join("modpacks"),
+        2 => base.join("datapacks"),
+        3 => base.join("resourcepacks"),
+        4 => base.join("shaderpacks"),
+        _ => base.join("mods"),
+    }
+}
+
+/// 分类 → 文件夹名（给提示文案用）
+pub fn dir_label(cat: i32) -> &'static str {
+    match cat {
+        1 => "modpacks",
+        2 => "datapacks",
+        3 => "resourcepacks",
+        4 => "shaderpacks",
+        _ => "mods",
+    }
+}
