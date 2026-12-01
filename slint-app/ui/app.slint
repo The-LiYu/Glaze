@@ -660,6 +660,11 @@ export component AppWindow inherits Window {
     in-out property <string> cfg-mirror: "official";
     in-out property <string> java-hint: "";
     in-out property <[JavaItem]> java-items;
+    // 游戏运行中
+    in-out property <bool> game-running: false;
+    in-out property <string> game-ver: "";
+    in-out property <string> game-time: "00:00";
+    in-out property <string> game-pid: "";
 
     out property <length> dbg-w: self.width;
     out property <length> dbg-h: self.height;
@@ -673,6 +678,7 @@ export component AppWindow inherits Window {
     callback toggle-max();
     callback quit();
     callback launch();
+    callback stop-game();
     callback open-account();
     callback pick-pack();
     callback dl-filter-set(string);
@@ -1022,10 +1028,10 @@ export component AppWindow inherits Window {
                                 }
                             }
                             // 启动区
-                                    Rectangle { height: 74px; }
+                            Rectangle { height: root.game-running ? 60px : 74px; }
                             VerticalLayout {
                                 spacing: 10px;
-                                HorizontalLayout {
+                                if !root.game-running : HorizontalLayout {
                                     width: 100%;
                                     Rectangle { horizontal-stretch: 1; }
                                     Rectangle {
@@ -1045,6 +1051,54 @@ export component AppWindow inherits Window {
                                         lbtn := TouchArea { mouse-cursor: pointer; clicked => { root.launch(); } }
                                     }
                                     Rectangle { horizontal-stretch: 1; }
+                                }
+                                if root.game-running : Rectangle {
+                                    height: 56px;
+                                    width: 100%;
+                                    border-radius: 12px;
+                                    background: @linear-gradient(90deg, #10241f 0%, #0e1b26 100%);
+                                    border-width: 1px;
+                                    border-color: #4ade8033;
+                                    HorizontalLayout {
+                                        width: 100%;
+                                        padding-left: 16px;
+                                        padding-right: 10px;
+                                        spacing: 10px;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Rectangle { width: 8px; height: 8px; border-radius: 4px; background: #4ade80; }
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            spacing: 2px;
+                                            Text { text: "游戏运行中"; color: #dbe6f5; font-size: 12.5px; overflow: elide; }
+                                            Text {
+                                                text: root.game-ver + " · 已运行 " + root.game-time + " · PID " + root.game-pid;
+                                                color: #61708a;
+                                                font-size: 10.5px;
+                                                overflow: elide;
+                                            }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                width: 40px;
+                                                height: 40px;
+                                                border-radius: 20px;
+                                                background: sbtn.has-hover ? #9a86ff : @linear-gradient(135deg, #6f7bff 0%, #a06bff 100%);
+                                                Path {
+                                                    width: 12px;
+                                                    height: 12px;
+                                                    x: 14px;
+                                                    y: 14px;
+                                                    commands: "M 0 0 L 12 0 L 12 12 L 0 12 Z";
+                                                    fill: #0a0f1a;
+                                                }
+                                                sbtn := TouchArea { mouse-cursor: pointer; clicked => { root.stop-game(); } }
+                                            }
+                                        }
+                                    }
                                 }
                                 Text {
                                     text: "以 " + root.acc-name + " 的身份启动 · 目录 " + root.sel-dir;

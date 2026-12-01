@@ -16,6 +16,7 @@ const state = {
   instSearch: "",
   installing: null,
   logLines: [],
+  gameExit: null,
   msOpen: false,
   paths: { root: "", game: "", cache: "" },
   ram: { total: 0, auto: 0 },
@@ -1019,7 +1020,13 @@ async function stopGame() {
     $("running-sub").textContent = `${state.game.version} · 正在关闭…`;
     toast("正在关闭 Minecraft…");
   } catch (e) {
-    toast("关闭失败：" + e, "error");
+    // 进程其实早就没了、只是卡片还挂着：直接清掉运行状态，别让用户对着死卡片点
+    if (String(e).includes("没有由启动器启动的游戏")) {
+      clearRunning();
+      toast("游戏进程已经退出了，已清理运行状态", "error");
+    } else {
+      toast("关闭失败：" + e, "error");
+    }
   } finally {
     setTimeout(() => { b.disabled = false; }, 2000);
   }
@@ -1043,6 +1050,7 @@ async function launch() {
   launching = true;
   switchPage("home");
   showLaunchScreen(state.selected);
+  state.gameExit = null;
   try {
     const r = await invoke("launch_game", { version: state.selected });
     $("ls-status").textContent = "启动完成，正在进入游戏…";
@@ -1053,9 +1061,18 @@ async function launch() {
     const wait = Math.max(0, 1500 - held);
     setTimeout(() => {
       hideLaunchScreen();
+      // 进程可能在动画这几百毫秒里就已经崩了（依赖冲突、缺文件等），
+      // 这时 game-exit 已经先到过，别再把它画成"运行中"。
+      if (state.gameExit !== null && state.gameExit !== undefined) {
+        toast(`游戏启动后立刻退出（代码 ${state.gameExit}），详情看下方日志`, "error");
+        $("launch-hint").textContent = `游戏进程已退出（代码 ${state.gameExit}）`;
+        return;
+      }
       setRunning(r.pid, state.selected);
       toast("游戏已启动", "ok");
-      $("log-box").textContent = `已启动 ${state.selected}（PID ${r.pid}），游戏日志会显示在这里…`;
+      if (!state.logLines.length) {
+        $("log-box").textContent = `已启动 ${state.selected}（PID ${r.pid}），等待游戏日志…`;
+      }
     }, wait);
   } catch (e) {
     hideLaunchScreen();
@@ -1617,7 +1634,8 @@ document.querySelectorAll(".quick-btn").forEach((b) =>
   b.addEventListener("click", () => invoke("open_path", { kind: b.dataset.open, version: state.selected }))
 );
 document.querySelectorAll('[data-open="root"]').forEach((b) => b.addEventListener("click", () => invoke("open_path", { kind: "root", version: null })));
-document.querySelectorAll('[data-open="game"]').forEach((b) => b.addEventListener("click", () => invoke("open_path", { kind: "game", version: null })));
+// 快捷卡片已经在下面的 .quick-btn 里绑过一次，这里排除掉，否则点一次弹两个资源管理器
+document.querySelectorAll('[data-open="game"]:not(.quick-btn)').forEach((b) => b.addEventListener("click", () => invoke("open_path", { kind: "game", version: null })));
 document.querySelectorAll('[data-open="cache"]').forEach((b) => b.addEventListener("click", () => invoke("open_path", { kind: "cache", version: null })));
 
 $("task-cancel").addEventListener("click", async () => {
@@ -1735,8 +1753,10 @@ listen("game-log", (e) => {
 });
 listen("game-exit", (e) => {
   hideTaskbar();
+  const wasRunning = !!state.game;
+  state.gameExit = e.payload;
   clearRunning();
-  toast(`游戏已退出（代码 ${e.payload}）`);
+  toast(wasRunning ? `游戏已退出（代码 ${e.payload}）` : `游戏没能启动（进程立刻退出，代码 ${e.payload}）`, wasRunning ? undefined : "error");
   $("btn-launch").textContent = "启动游戏";
   $("btn-launch").disabled = false;
   launching = false;

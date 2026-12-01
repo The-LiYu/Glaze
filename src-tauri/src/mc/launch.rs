@@ -123,6 +123,17 @@ fn stop_pid_tree(_pid: u32) -> Result<(), String> {
     Err("当前平台暂不支持结束游戏进程".to_string())
 }
 
+/// group:artifact:version[:classifier] → group:artifact[:classifier]
+/// 用于 classpath 去重：同一个依赖只保留最后出现的那份。
+fn dep_key(name: &str) -> String {
+    let p: Vec<&str> = name.split(':').collect();
+    match p.len() {
+        0 | 1 => name.to_string(),
+        2 | 3 => format!("{}:{}", p[0], p[1]),
+        _ => format!("{}:{}:{}", p[0], p[1], p[3..].join(":")),
+    }
+}
+
 fn main_jar(version: &str) -> Option<PathBuf> {
     let mut cur = version.to_string();
     let mut guard = 0;
@@ -223,14 +234,33 @@ pub async fn launch(app: Option<AppHandle>, settings: &Settings, account: &Accou
         m
     };
 
-    let mut classpath_entries: Vec<String> = Vec::new();
+    // classpath：同一个 group:artifact[:classifier] 只留最后出现的一份。
+    // 版本 json 里经常残留旧依赖（如 故宫.json 里同时有 asm 9.6 和 9.10.1），
+    // 两份同名 jar 一起塞进 classpath 会让 Fabric 直接抛
+    // "duplicate ASM classes found on classpath" 秒崩。
+    let mut cp_keys: Vec<String> = Vec::new();
+    let mut cp_paths: Vec<String> = Vec::new();
     for lib in &merged.libraries {
         if !rules_allow(&lib.rules, &features) {
             continue;
         }
         if let Some(art) = lib.artifact() {
             let path = paths::libraries_dir().join(art.path.clone().unwrap_or_else(|| Library::maven_path(&lib.name)));
-            classpath_entries.push(path.to_string_lossy().to_string());
+            let path = path.to_string_lossy().to_string();
+            let key = dep_key(&lib.name);
+            match cp_keys.iter().position(|k| *k == key) {
+                Some(i) => cp_paths[i] = path,
+                None => {
+                    cp_keys.push(key);
+                    cp_paths.push(path);
+                }
+            }
+        }
+    }
+    let mut classpath_entries: Vec<String> = Vec::new();
+    for p in cp_paths {
+        if !classpath_entries.iter().any(|e| e.eq_ignore_ascii_case(&p)) {
+            classpath_entries.push(p);
         }
     }
     let jar = main_jar(version).ok_or_else(|| format!("找不到 {version} 的客户端 jar，可能安装不完整"))?;
