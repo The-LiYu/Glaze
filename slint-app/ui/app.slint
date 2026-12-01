@@ -662,9 +662,10 @@ component HeadAvatar inherits Rectangle {
     width: sz;
     height: sz;
     border-radius: 3px;
-    border-width: has-head ? 1px : 0px;
-    border-color: #ffffff2b;
-    background: has-head ? #0d141f : @linear-gradient(135deg, #4de1ff 0%, #8b5cf6 100%);
+    // 有皮肤时不描边、不铺底色：皮肤本身透明的地方直接透出面板背景，不出现黑框
+    border-width: 0px;
+    border-color: transparent;
+    background: has-head ? transparent : @linear-gradient(135deg, #4de1ff 0%, #8b5cf6 100%);
     clip: true;
 
     // 脸层：缩到 84%，居中，外面留给帽子层

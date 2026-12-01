@@ -2154,8 +2154,8 @@ fn main() -> Result<(), slint::PlatformError> {
                     let Some(u) = weak.upgrade() else { return };
                     match res {
                         Ok((refreshed, skin_url)) => {
+                            let mut cfg = settings::Settings::load();
                             if let Some(p) = refreshed {
-                                let mut cfg = settings::Settings::load();
                                 if idx >= 0 && (idx as usize) < cfg.accounts.len() {
                                     let a = &mut cfg.accounts[idx as usize];
                                     a.access_token = p.access_token;
@@ -2163,16 +2163,13 @@ fn main() -> Result<(), slint::PlatformError> {
                                     a.expires_at = p.expires_at;
                                     a.xuid = p.xuid;
                                 }
-                                let _ = cfg.save();
                             }
-                            if !skin_url.is_empty() {
-                                let mut cfg = settings::Settings::load();
-                                if idx >= 0 && (idx as usize) < cfg.accounts.len() {
-                                    cfg.accounts[idx as usize].skin_url = skin_url;
-                                }
-                                let _ = cfg.save();
-                                refresh_skin(&u, &cfg);
+                            if !skin_url.is_empty() && idx >= 0 && (idx as usize) < cfg.accounts.len() {
+                                cfg.accounts[idx as usize].skin_url = skin_url;
                             }
+                            let _ = cfg.save();
+                            // 传完立刻把主页账号卡上的头像、皮肤面板一起刷一遍
+                            refresh_skin(&u, &cfg);
                             let name = if variant == "slim" { "纤细" } else { "经典" };
                             u.set_toast_text(SharedString::from(format!("皮肤已上传到 Mojang（{name}模型），重进游戏生效")));
                         }
