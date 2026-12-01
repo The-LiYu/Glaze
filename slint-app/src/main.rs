@@ -2006,6 +2006,7 @@ fn main() -> Result<(), slint::PlatformError> {
             u.set_install_id(SharedString::from(name.as_str()));
             u.set_install_stage(SharedString::from("准备补全"));
             u.set_install_prog(0.0);
+            u.set_install_speed(SharedString::from(""));
             push_log(&u, &format!("[Glaze] 开始修复 {name}"));
 
             let cfg = settings::Settings::load();
@@ -2180,6 +2181,7 @@ fn main() -> Result<(), slint::PlatformError> {
             u.set_install_id(SharedString::from(name.as_str()));
             u.set_install_stage(SharedString::from("准备安装加载器"));
             u.set_install_prog(0.0);
+            u.set_install_speed(SharedString::from(""));
             push_log(
                 &u,
                 &format!("[Glaze] 开始安装 {} {}（Minecraft {}）", kind.label(), ver, mc_ver),
@@ -2437,6 +2439,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 format!("准备安装 {} {}", kind.label(), ver)
             }));
             u.set_install_prog(0.0);
+            u.set_install_speed(SharedString::from(""));
             push_log(
                 &u,
                 &format!("[Glaze] 开始安装 {name}（Minecraft {mc_id}）"),
@@ -2755,6 +2758,7 @@ fn main() -> Result<(), slint::PlatformError> {
             u.set_install_id(SharedString::from(id.as_str()));
             u.set_install_stage(SharedString::from("准备中"));
             u.set_install_prog(0.0);
+            u.set_install_speed(SharedString::from(""));
             push_log(&u, &format!("[Glaze] 开始安装 {id}"));
 
             let cfg = settings::Settings::load();
@@ -4409,6 +4413,7 @@ fn spawn_res_file_download(
     let weak = ui.as_weak();
     ui.set_res_dl_stage(SharedString::from(format!("下载 {filename}")));
     ui.set_res_dl_prog(0.0);
+    ui.set_res_dl_speed(SharedString::from(""));
     ui.set_res_dl_busy(true);
     std::thread::spawn(move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
@@ -4532,6 +4537,18 @@ fn modrinth_url(p: &modrinth::Project) -> String {
     }
 }
 
+/// 字节/秒 → 人看的文本；拿不到速度时返回空串（界面据此隐藏）
+fn speed_text(bytes: u64) -> String {
+    let b = bytes as f64;
+    if b >= 1024.0 * 1024.0 {
+        format!("{:.1} MB/s", b / (1024.0 * 1024.0))
+    } else if b >= 1024.0 {
+        format!("{:.0} KB/s", b / 1024.0)
+    } else {
+        String::new()
+    }
+}
+
 /// 从 install-progress 负载里取 (文案, 显式百分比, 最终百分比)
 fn progress_of(v: &serde_json::Value) -> (String, Option<f64>, Option<f64>) {
     let label = v.get("label").and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -4568,11 +4585,13 @@ fn make_progress_emitter(weak: slint::Weak<AppWindow>) -> report::Emitter {
             None => label,
         };
         let prog = pct.map(|p| (p / 100.0) as f32).unwrap_or(0.0);
+        let speed = speed_text(v.get("speed").and_then(|x| x.as_u64()).unwrap_or(0));
         let w = weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(u) = w.upgrade() {
                 u.set_install_stage(SharedString::from(text.as_str()));
                 u.set_install_prog(prog);
+                u.set_install_speed(SharedString::from(speed.as_str()));
             }
         });
     })
@@ -4590,12 +4609,15 @@ fn make_res_dl_emitter(weak: slint::Weak<AppWindow>) -> report::Emitter {
             None => label,
         };
         let prog = pct.map(|p| (p / 100.0) as f32).unwrap_or(0.0);
+        let speed = speed_text(v.get("speed").and_then(|x| x.as_u64()).unwrap_or(0));
         let w = weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(u) = w.upgrade() {
                 u.set_res_dl_stage(SharedString::from(text.as_str()));
                 u.set_res_dl_prog(prog);
+                u.set_res_dl_speed(SharedString::from(speed.as_str()));
             }
         });
     })
 }
+

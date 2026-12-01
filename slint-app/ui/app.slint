@@ -975,6 +975,7 @@ export component AppWindow inherits Window {
     in-out property <bool> res-dl-busy: false;
     in-out property <string> res-dl-stage: "";
     in-out property <float> res-dl-prog: 0.0;
+    in-out property <string> res-dl-speed: "";
     in-out property <[VersionItem]> versions;
     in-out property <int> ver-count: 0;
     in-out property <string> root-name: ".minecraft";
@@ -995,6 +996,7 @@ export component AppWindow inherits Window {
     in-out property <string> install-id: "";
     in-out property <string> install-stage: "";
     in-out property <float> install-prog: 0.0;
+    in-out property <string> install-speed: "";
     in-out property <bool> show-roots: false;
     in-out property <image> skin-image;
     in-out property <bool> skin-has: false;
@@ -1676,6 +1678,14 @@ export component AppWindow inherits Window {
                                 horizontal-alignment: right;
                                 vertical-alignment: center;
                             }
+                            if root.install-speed != "" : Text {
+                                text: root.install-speed;
+                                color: #61708a;
+                                font-size: 11px;
+                                width: 76px;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
                             // 取消按钮也一样，包一层保证和进度条同一条中线
                             VerticalLayout {
                                 alignment: center;
@@ -1997,6 +2007,14 @@ export component AppWindow inherits Window {
                                             color: #8996aa;
                                             font-size: 11px;
                                             width: 38px;
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
+                                        }
+                                        if root.res-dl-speed != "" : Text {
+                                            text: root.res-dl-speed;
+                                            color: #61708a;
+                                            font-size: 11px;
+                                            width: 76px;
                                             horizontal-alignment: right;
                                             vertical-alignment: center;
                                         }
@@ -3007,6 +3025,7 @@ export component AppWindow inherits Window {
 
     property <string> res-cat-name: root.res-cat == 0 ? "模组" : (root.res-cat == 1 ? "整合包" : (root.res-cat == 2 ? "数据包" : (root.res-cat == 3 ? "资源包" : "光影包")));
 }
+
 
 
 
