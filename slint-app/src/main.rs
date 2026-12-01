@@ -2293,6 +2293,32 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
+    // 调试用：把当前账号皮肤的正面立绘直接落盘，方便核对 UV 与图层
+    if let Ok(out) = std::env::var("GLAZE_SKIN_DUMP") {
+        let cfg_dbg = settings::Settings::load();
+        // GLAZE_SKIN_FILE 可以指定任意皮肤文件，省得改配置
+        let path = std::env::var("GLAZE_SKIN_FILE").unwrap_or_else(|_| {
+            cfg_dbg
+                .current_account()
+                .map(|a| a.skin_path.clone())
+                .unwrap_or_default()
+        });
+        if let Ok(bytes) = std::fs::read(&path) {
+            if let Ok(s) = skin::Skin::decode(&bytes) {
+                if let Some(p) = s.front_preview(10) {
+                    if let Ok(f) = std::fs::File::create(&out) {
+                        let mut enc = png::Encoder::new(f, p.width, p.height);
+                        enc.set_color(png::ColorType::Rgba);
+                        enc.set_depth(png::BitDepth::Eight);
+                        if let Ok(mut w) = enc.write_header() {
+                            let _ = w.write_image_data(&p.rgba);
+                        }
+                    }
+                }
+            }
+        }
+        std::process::exit(0);
+    }
     if let Ok(pg) = std::env::var("GLAZE_PAGE") {
         ui.set_page(pg.parse().unwrap_or(0));
     }
@@ -3011,51 +3037,37 @@ fn refresh_skin(ui: &AppWindow, cfg: &settings::Settings) {
     let model = skin_model_text(&local, &a.skin_variant);
     if local.exists() {
         ui.set_skin_image(slint::Image::load_from_path(&local).unwrap_or_default()); ui.set_skin_has(true);
-        if online {
-            ui.set_skin_note(SharedString::from(
-                "正版账号 · 皮肤已上传到 Mojang，重进游戏全服可见",
-            ));
-            ui.set_skin_src_note(SharedString::from(if a.skin_url.is_empty() {
-                "Mojang 档案里还没有记录皮肤地址"
-            } else {
-                "Mojang 档案里已有这份皮肤"
-            }));
+        ui.set_skin_note(SharedString::from(if online {
+            "皮肤已上传"
         } else {
-            ui.set_skin_note(SharedString::from("离线账号 · 皮肤只在本机，进游戏需装皮肤模组"));
-            ui.set_skin_src_note(SharedString::from("离线账号不会上传，只改本机文件"));
-        }
+            "仅本机生效"
+        }));
         set_skin_full(ui, &local, &model);
     } else {
         ui.set_skin_image(slint::Image::default()); ui.set_skin_has(false);
-        let note = if online {
-            if a.skin_url.is_empty() {
-                "这个正版账号还没有皮肤"
-            } else {
-                "皮肤在 Mojang 服务器上，选一张 PNG 才能预览并更换"
-            }
+        ui.set_skin_note(SharedString::from(if online && !a.skin_url.is_empty() {
+            "皮肤在服务器上"
         } else {
-            "还没有皮肤图，选一张 64×64 PNG"
-        };
-        ui.set_skin_note(SharedString::from(note));
-        ui.set_skin_src_note(SharedString::from(""));
-        clear_skin_full(ui, "未选择皮肤");
+            "还没有皮肤"
+        }));
+        clear_skin_full(ui, "未知");
     }
 }
 
-/// 模型文案：优先用 Mojang 给的 variant，没有再读本地皮肤像素判一遍
+/// 模型文案：以本地文件的实际像素为准，Mojang 的 variant 只在本地判不出来时兜底
+///
+/// 上传后 Mojang 给的 variant 可能和当前文件对不上（换了图还没传完就会被记住），
+/// 所以不能让配置里的旧值压过真实文件。
 fn skin_model_text(local: &Path, official: &str) -> String {
-    let v = if !official.is_empty() {
-        official.to_ascii_lowercase()
-    } else {
-        std::fs::read(local)
-            .ok()
-            .and_then(|b| auth::skin_variant(&b).ok().map(|s| s.to_string()))
-            .unwrap_or_default()
-    };
+    let v = std::fs::read(local)
+        .ok()
+        .and_then(|b| auth::skin_variant(&b).ok().map(|s| s.to_string()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| official.to_ascii_lowercase());
     match v.as_str() {
-        "slim" => "纤细模型（slim，3 像素手臂）".to_string(),
-        "classic" => "经典模型（classic，4 像素手臂）".to_string(),
-        _ => "模型未知".to_string(),
+        "slim" => "Slim".to_string(),
+        "classic" => "Classic".to_string(),
+        _ => "未知".to_string(),
     }
 }
 
