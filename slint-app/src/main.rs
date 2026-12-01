@@ -1,12 +1,22 @@
-//! Glaze · Slint 原型：只做 UI + 真实数据读取，不接安装/启动流程。
+//! Glaze · Slint 原型：UI + 真实数据读取，已接上真正的启动流程。
 
 slint::include_modules!();
+
+mod auth;
+mod instance;
+mod java;
+mod mc;
+mod net;
+mod paths;
+mod report;
+mod settings;
 
 use serde_json::Value;
 use slint::{ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 struct RawVersion {
@@ -163,6 +173,14 @@ fn scan_versions(gr: &Path, manifest: &[(String, String, String)]) -> Vec<RawVer
     out
 }
 
+fn acc_label(kind: &str) -> String {
+    match kind {
+        "offline" => "离线登录".into(),
+        "microsoft" => "微软正版".into(),
+        k => k.to_string(),
+    }
+}
+
 fn loader_label(kind: &str) -> &'static str {
     match kind {
         "fabric" => "Fabric",
@@ -182,7 +200,6 @@ fn version_kind(json: &serde_json::Value, mc: &str, manifest: &[(String, String,
         match t {
             "snapshot" => return "snapshot".into(),
             "old_beta" | "old_alpha" => return "old".into(),
-            "release" => {}
             _ => {}
         }
     }
@@ -272,6 +289,7 @@ fn is_april_fools(id: &str) -> bool {
     )
 }
 
+#[allow(dead_code)]
 fn accounts(root: &Path) -> (Vec<(String, String)>, String, String) {
     let cfg = read_json(&root.join("config.json")).unwrap_or(Value::Null);
     let mut list = Vec::new();
@@ -307,6 +325,7 @@ fn accounts(root: &Path) -> (Vec<(String, String)>, String, String) {
     (list, name, kind)
 }
 
+#[allow(dead_code)]
 fn detect_java(root: &Path) -> Vec<(String, String)> {
     let cfg = read_json(&root.join("config.json")).unwrap_or(Value::Null);
     let mut out = Vec::new();
@@ -327,13 +346,38 @@ fn detect_java(root: &Path) -> Vec<(String, String)> {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
-    let root = launcher_root();
-    let gr = game_root(&root);
+    let root = paths::init();
+    let settings = settings::Settings::load();
+    paths::set_game_root(&settings.active_root_path().to_string_lossy());
+    paths::set_cache_dir(&settings.cache_dir);
+    let _ = paths::ensure_dirs();
+    let gr = paths::game_dir();
 
     let manifest = load_manifest(&root);
     let versions = scan_versions(&gr, &manifest);
-    let (acc_list, acc_name, acc_kind) = accounts(&root);
-    let javas = detect_java(&root);
+    let acc_list: Vec<(String, String)> = settings
+        .accounts
+        .iter()
+        .map(|a| (a.name.clone(), acc_label(&a.kind)))
+        .collect();
+    let (mut acc_name, acc_kind) = match settings.current_account() {
+        Some(a) => (a.name.clone(), acc_label(&a.kind)),
+        None => (String::new(), String::new()),
+    };
+    if acc_name.is_empty() {
+        acc_name = "未登录".into();
+    }
+    let javas: Vec<(String, String)> = java::detect(&settings.java_path)
+        .into_iter()
+        .map(|j| {
+            let ver = if j.vendor.trim().is_empty() {
+                format!("Java {}", j.major)
+            } else {
+                format!("Java {} · {}", j.major, j.vendor)
+            };
+            (j.path, ver)
+        })
+        .collect();
 
     let state = Rc::new(RefCell::new(AppState {
         root: root.clone(),
@@ -370,7 +414,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     name: SharedString::from(n.as_str()),
                     kind: SharedString::from(k.as_str()),
                     initial: SharedString::from(n.chars().next().map(|c| c.to_string()).unwrap_or_default()),
-                    active: i == 0,
+                    active: i as i64 == settings.selected_account,
                 })
                 .collect::<Vec<_>>(),
         )));
@@ -390,11 +434,17 @@ fn main() -> Result<(), slint::PlatformError> {
     } else {
         format!("{acc_kind}账号")
     }));
-    ui.set_cfg_mirror(SharedString::from(
-        read_json(&root.join("config.json"))
-            .and_then(|c| c.get("mirror").and_then(|v| v.as_str()).map(|s| s.to_string()))
-            .unwrap_or_else(|| "official".into()),
-    ));
+    ui.set_cfg_mirror(SharedString::from(settings.mirror.as_str()));
+    ui.set_cfg_threads(settings.download_threads as i32);
+    ui.set_cfg_auto_memory(settings.auto_memory);
+    ui.set_cfg_memory(settings.memory_mb as i32);
+    ui.set_cfg_optimize(settings.optimize_jvm);
+    ui.set_cfg_isolation(settings.version_isolation);
+    ui.set_mirror_tip(SharedString::from(match settings.mirror.as_str() {
+        "bmclapi" => "下载源：BMCLAPI 镜像",
+        "custom" => "下载源：自定义镜像",
+        _ => "下载源：官方",
+    }));
     ui.set_java_items(ModelRc::new(VecModel::from(
         javas
             .iter()
@@ -407,7 +457,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_java_hint(SharedString::from(if javas.is_empty() {
         "未找到 Java。原型只探测了固定路径，完整的自适应 Java 检测未接。"
     } else {
-        "以下是从固定路径与配置里探测到的 Java。"
+        "以下 Java 由注册表、常见安装目录与配置扫描得到。"
     }));
 
     // 导航
@@ -567,28 +617,57 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // 启动（原型：只放动画）
+    // 启动（真实流程）
     {
         let u = ui.as_weak();
         ui.on_launch(move || {
             let Some(u) = u.upgrade() else { return };
-            if u.get_sel_name().as_str() == "未选择版本" {
-                u.set_show_toast(false);
+            let name = u.get_sel_name().to_string();
+            if name.is_empty() || name == "未选择版本" {
                 u.set_toast_text(SharedString::from("先从左侧选一个版本"));
                 u.set_show_toast(true);
                 return;
             }
             u.set_launching(true);
-            let u2 = u.as_weak();
-            slint::Timer::single_shot(Duration::from_millis(1700), move || {
-                if let Some(u) = u2.upgrade() {
-                    u.set_launching(false);
-                    u.set_toast_text(SharedString::from("原型阶段：Slint 版还没接启动流程"));
-                    u.set_show_toast(true);
-                    u.set_log_text(SharedString::from(
-                        "[原型] UI 跑通了，启动管线仍在 Tauri 分支上。",
-                    ));
-                }
+            u.set_launch_prog(0.02);
+            u.set_launch_stage(SharedString::from("正在准备 Java 与启动参数…"));
+            push_log(&u, &format!("[Glaze] 准备启动 {name}"));
+
+            let weak = u.as_weak();
+            let emitter = make_emitter(weak.clone());
+            std::thread::spawn(move || {
+                let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(u) = weak.upgrade() {
+                                u.set_launching(false);
+                                u.set_toast_text(SharedString::from(format!("无法创建运行时：{e}")));
+                                u.set_show_toast(true);
+                            }
+                        });
+                        return;
+                    }
+                };
+                let settings = settings::Settings::load();
+                let account = pick_account(&settings);
+                let res = rt.block_on(mc::launch::launch(Some(emitter), &settings, &account, &name));
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(u) = weak.upgrade() {
+                        u.set_launching(false);
+                        match res {
+                            Ok(r) => {
+                                push_log(&u, &format!("[Glaze] 已拉起游戏，pid={} ", r.pid));
+                                u.set_toast_text(SharedString::from("游戏已启动"));
+                            }
+                            Err(e) => {
+                                push_log(&u, &format!("[Glaze] 启动失败：{e}"));
+                                u.set_toast_text(SharedString::from(format!("启动失败：{e}")));
+                            }
+                        }
+                        u.set_show_toast(true);
+                    }
+                });
             });
         });
     }
@@ -604,7 +683,28 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    ui.on_cfg_changed(|| {});
+    {
+        let u = ui.as_weak();
+        ui.on_cfg_changed(move || {
+            let Some(u) = u.upgrade() else { return };
+            let mut cfg = settings::Settings::load();
+            cfg.download_threads = u.get_cfg_threads().clamp(1, 64) as u32;
+            cfg.auto_memory = u.get_cfg_auto_memory();
+            cfg.memory_mb = u.get_cfg_memory().clamp(512, 65536) as u32;
+            cfg.optimize_jvm = u.get_cfg_optimize();
+            cfg.version_isolation = u.get_cfg_isolation();
+            cfg.mirror = u.get_cfg_mirror().to_string();
+            match cfg.save() {
+                Ok(_) => {
+                    u.set_toast_text(SharedString::from("设置已保存"));
+                }
+                Err(e) => {
+                    u.set_toast_text(SharedString::from(format!("保存设置失败：{e}")));
+                }
+            }
+            u.set_show_toast(true);
+        });
+    }
 
     if let Ok(pg) = std::env::var("GLAZE_PAGE") {
         ui.set_page(pg.parse().unwrap_or(0));
@@ -657,10 +757,77 @@ fn dl_items(s: &AppState, filter: &str, q: &str) -> Vec<DlItem> {
         .collect()
 }
 
+// ---------- 启动辅助 ----------
 
+/// 往右下角日志面板追加一行，只保留最近 80 行。
+fn push_log(u: &AppWindow, line: &str) {
+    let mut cur = u.get_log_text().to_string();
+    if cur.trim_start().starts_with("等待启动游戏") || cur.starts_with("[原型]") {
+        cur.clear();
+    }
+    if !cur.is_empty() {
+        cur.push('\n');
+    }
+    cur.push_str(line);
+    let lines: Vec<&str> = cur.lines().collect();
+    if lines.len() > 80 {
+        cur = lines[lines.len() - 80..].join("\n");
+    }
+    u.set_log_text(SharedString::from(cur));
+}
 
+fn human_speed(bps: u64) -> String {
+    let kb = bps as f64 / 1024.0;
+    if kb < 1024.0 {
+        format!("{kb:.0} KB/s")
+    } else {
+        format!("{:.1} MB/s", kb / 1024.0)
+    }
+}
 
+/// 把后端模块的事件（launch-progress / game-log / game-exit）搬到 UI 线程。
+fn make_emitter(weak: slint::Weak<AppWindow>) -> report::Emitter {
+    report::Emitter::new(move |event, v| {
+        let ev = event.to_string();
+        let w = weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(u) = w.upgrade() else { return };
+            match ev.as_str() {
+                "launch-progress" => {
+                    let label = v
+                        .get("label")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let speed = v.get("speed").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let pct = v.get("percent").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    if !label.is_empty() {
+                        let text = if speed > 0 {
+                            format!("{label} · {}", human_speed(speed))
+                        } else {
+                            label
+                        };
+                        u.set_launch_stage(SharedString::from(text));
+                    }
+                    u.set_launch_prog((pct / 100.0).clamp(0.02, 1.0) as f32);
+                }
+                "game-log" => {
+                    if let Some(line) = v.get("line").and_then(|x| x.as_str()) {
+                        push_log(&u, line.trim_end());
+                    }
+                }
+                "game-exit" => {
+                    let code = v.as_i64().unwrap_or(-1);
+                    push_log(&u, &format!("[Glaze] 游戏已退出（code={code}）"));
+                }
+                _ => {}
+            }
+        });
+    })
+}
 
-
-
-
+fn pick_account(s: &settings::Settings) -> settings::Account {
+    s.current_account()
+        .cloned()
+        .unwrap_or_else(|| settings::Account::offline("Player"))
+}
