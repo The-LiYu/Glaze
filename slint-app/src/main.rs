@@ -10,6 +10,7 @@ mod instance;
 mod java;
 mod localize;
 mod mc;
+mod mcmod;
 mod modrinth;
 mod net;
 mod paths;
@@ -1047,23 +1048,73 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // 详情页：外链（0 Modrinth / 1 MC 百科 / 2 CurseForge）
     {
+        let u = ui.as_weak();
         ui.on_res_link(move |kind| {
-            let cur = {
-                let g = res_detail_cur().lock().unwrap_or_else(|e| e.into_inner());
-                g.clone()
-            };
-            let Some(p) = cur else { return };
-            match kind {
-                1 => open_url(&mcmod_url(&p)),
-                2 => {
-                    // CurseForge 走自建转发服务，暂未接入
-                    open_url(&format!(
-                        "https://www.curseforge.com/minecraft/search?search={}",
-                        url_escape(if p.title.is_empty() { &p.slug } else { &p.title })
-                    ));
-                }
-                _ => open_url(&modrinth_url(&p)),
+        let Some(u) = u.upgrade() else { return };
+        let cur = {
+            let g = res_detail_cur().lock().unwrap_or_else(|e| e.into_inner());
+            g.clone()
+        };
+        let Some(p) = cur else { return };
+        match kind {
+            1 => {
+                // MC 百科：先按名字反查 class 编号，查到就跳项目主页，查不到退回搜索页
+                let zh = localize::zh_of(&p.slug).unwrap_or("").to_string();
+                let en = if p.title.is_empty() { p.slug.clone() } else { p.title.clone() };
+                let key = if zh.is_empty() { en.clone() } else { zh.clone() };
+                let ua = modrinth_ua(&settings::Settings::load());
+                u.set_toast_text(SharedString::from(format!("正在 MC 百科查找「{key}」…")));
+                u.set_show_toast(true);
+                let weak = u.as_weak();
+                let no_open = std::env::var("GLAZE_NO_OPEN").is_ok();
+                std::thread::spawn(move || {
+                    let mut id = None;
+                    let mut err = String::new();
+                    if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                        match rt.block_on(mcmod::find(&ua, &key, &en, &zh)) {
+                            Ok(v) => id = v,
+                            Err(e) => err = e,
+                        }
+                    }
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let Some(u) = weak.upgrade() else { return };
+                        match id {
+                            Some(i) => {
+                                let url = mcmod::page_url(i);
+                                if no_open {
+                                    u.set_res_d_state(SharedString::from(format!("(测试) {url}")));
+                                } else {
+                                    open_url(&url);
+                                }
+                                u.set_show_toast(false);
+                            }
+                            None => {
+                                let url = mcmod::search_url(&key);
+                                if no_open {
+                                    u.set_res_d_state(SharedString::from(format!("(测试·未命中) {url}")));
+                                } else {
+                                    open_url(&url);
+                                }
+                                u.set_toast_text(SharedString::from(if err.is_empty() {
+                                    "MC 百科里没找到这个项目，已打开搜索页".to_string()
+                                } else {
+                                    format!("MC 百科查找失败：{err}")
+                                }));
+                                u.set_show_toast(true);
+                            }
+                        }
+                    });
+                });
             }
+            2 => {
+                // CurseForge 走自建转发服务，暂未接入
+                open_url(&format!(
+                    "https://www.curseforge.com/minecraft/search?search={}",
+                    url_escape(if p.title.is_empty() { &p.slug } else { &p.title })
+                ));
+            }
+            _ => open_url(&modrinth_url(&p)),
+        }
         });
     }
 
@@ -2931,6 +2982,15 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                     });
                 }
+                // GLAZE_RES_LINK=1：详情页出来后自动点「转到 MC 百科」（配 GLAZE_NO_OPEN 只看结果不开浏览器）
+                if std::env::var("GLAZE_RES_LINK").is_ok() {
+                    let w = ui.as_weak();
+                    slint::Timer::single_shot(Duration::from_millis(6000), move || {
+                        if let Some(u) = w.upgrade() {
+                            u.invoke_res_link(1);
+                        }
+                    });
+                }
             }
             "loader" => {
                 ui.set_loader_mc(SharedString::from("1.21.10"));
@@ -4115,12 +4175,6 @@ fn modrinth_url(p: &modrinth::Project) -> String {
     } else {
         format!("https://modrinth.com/{kind}/{}", p.slug)
     }
-}
-
-fn mcmod_url(p: &modrinth::Project) -> String {
-    let name = localize::zh_of(&p.slug).unwrap_or("").to_string();
-    let key = if name.is_empty() { p.title.clone() } else { name };
-    format!("https://search.mcmod.cn/s?key={}", url_escape(key.trim()))
 }
 
 /// 安装/导入进度 → UI（只发 install-progress）
