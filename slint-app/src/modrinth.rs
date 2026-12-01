@@ -46,6 +46,9 @@ pub struct Hit {
     pub categories: Vec<String>,
     #[serde(default)]
     pub project_type: String,
+    /// 只有 CurseForge 的命中会填：最近更新日期（yyyy-mm-dd）
+    #[serde(skip)]
+    pub updated: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -190,22 +193,44 @@ fn to_png(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// 图标缓存文件路径（cache/icons/<key>.png）
+pub fn icon_cache_path(key: &str) -> PathBuf {
+    crate::paths::cache_dir().join("icons").join(format!("{key}.png"))
+}
+
+/// 缓存里已有合法 PNG 就直接用
+pub fn cached_icon(path: &std::path::Path) -> Option<PathBuf> {
+    if !path.is_file() {
+        return None;
+    }
+    // 早期版本直接把 webp 存成了 .png，读不到就重下
+    match std::fs::read(path) {
+        Ok(data) if is_png(&data) => Some(path.to_path_buf()),
+        _ => None,
+    }
+}
+
+/// 任意图片字节 → 转成 PNG 落盘（Slint 只认 png/jpeg）
+pub fn save_icon_bytes(bytes: &[u8], key: &str) -> Option<PathBuf> {
+    let path = icon_cache_path(key);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).ok()?;
+    }
+    let data = if is_png(bytes) { bytes.to_vec() } else { to_png(bytes)? };
+    std::fs::write(&path, &data).ok()?;
+    Some(path)
+}
+
 /// 图标落到缓存目录，返回本地路径（同一项目只下一次）
 pub async fn fetch_icon(url: &str, project_id: &str) -> Option<PathBuf> {
     if url.trim().is_empty() || project_id.trim().is_empty() {
         return None;
     }
-    let dir = crate::paths::cache_dir().join("icons");
-    let path = dir.join(format!("{project_id}.png"));
-    if path.is_file() {
-        // 早期版本直接把 webp 存成了 .png，读不到就重下
-        if let Ok(data) = std::fs::read(&path) {
-            if is_png(&data) {
-                return Some(path);
-            }
-        }
+    let path = icon_cache_path(project_id);
+    if let Some(p) = cached_icon(&path) {
+        return Some(p);
     }
-    tokio::fs::create_dir_all(&dir).await.ok()?;
+    tokio::fs::create_dir_all(path.parent()?).await.ok()?;
     let resp = crate::net::client()
         .get(url)
         .timeout(std::time::Duration::from_secs(8))
@@ -216,9 +241,7 @@ pub async fn fetch_icon(url: &str, project_id: &str) -> Option<PathBuf> {
         return None;
     }
     let bytes = resp.bytes().await.ok()?;
-    let data = if is_png(&bytes) { bytes.to_vec() } else { to_png(&bytes)? };
-    tokio::fs::write(&path, &data).await.ok()?;
-    Some(path)
+    save_icon_bytes(&bytes, project_id)
 }
 
 /// 按当前版本 / 加载器挑一个能用的文件。优先正式版，没有再退到测试版

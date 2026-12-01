@@ -136,6 +136,55 @@ pub fn zh_of(slug: &str) -> Option<&'static str> {
         .find(|(s, _)| s.eq_ignore_ascii_case(slug))
         .map(|(_, z)| *z)
 }
+/// CurseForge 分类 → 中文标签。slug 大部分与 Modrinth 重名，先查上面那张表，
+/// 剩下的是 CF 自己的一套写法（world-gen / api-and-library 之类）
+pub fn cf_cat_zh(slug: &str) -> &'static str {
+    let z = cat_zh(slug);
+    if !z.is_empty() {
+        return z;
+    }
+    match slug {
+        "map-and-information" => "地图与信息",
+        "api-and-library" => "API 与支持库",
+        "world-gen" => "世界生成",
+        "world-biomes" => "生物群系",
+        "world-ores-resources" => "矿物与资源",
+        "world-structures" => "结构",
+        "world-dimensions" => "维度",
+        "world-mobs" => "生物",
+        "technology-processing" => "加工",
+        "technology-player-transport" => "玩家运输",
+        "technology-item-fluid-energy-transport" => "物流",
+        "technology-farming" => "农业",
+        "technology-energy" => "能源",
+        "technology-equipment" => "装备",
+        "technology-redstone" => "红石",
+        "adventure-and-rpg" => "冒险与 RPG",
+        "mini-game" => "小游戏",
+        "small-light" => "轻量",
+        "extra-large" => "大型",
+        "tech" => "科技",
+        "hardcore" => "硬核",
+        "quests" => "任务",
+        "exploration" => "探索",
+        "cosmetic" => "装饰",
+        "twitch-integration" => "直播集成",
+        "addons" => "扩展",
+        "weapons" => "武器",
+        "ore-gen" => "矿物",
+        "processing" => "加工",
+        "player-transport" => "玩家运输",
+        "armor" => "盔甲",
+        "tools" => "工具",
+        "food" => "食物",
+        "storage" => "存储",
+        "transport" => "交通",
+        "utility" => "实用",
+        "library" => "支持库",
+        "mobs" => "生物",
+        _ => "",
+    }
+}
 
 fn has_cjk(s: &str) -> bool {
     s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))

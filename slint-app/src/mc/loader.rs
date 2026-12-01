@@ -432,6 +432,9 @@ pub async fn install(
     name: &str,
     prog: &Progress,
 ) -> Result<LoaderReport, String> {
+    // 整段安装常驻上报：Forge / NeoForge 跑安装器那段没有任何 download_all 在跑，
+    // 不常驻上报的话界面一条 progress 都收不到（进度条丝毫不动）。
+    let _keep = prog.keep_reporting(app.cloned(), "install-progress");
     let mc = mc.trim();
     if mc.is_empty() {
         return Err("缺少原版版本号".into());
@@ -785,7 +788,7 @@ fn run_installer(
             if let Some(next) = advance_installer_percent(&text, pct) {
                 if next > pct {
                     pct = next;
-                    prog.set_percent(Some(pct));
+                    prog.raise_percent(pct);
                 }
             }
             tail.push_back(text);
@@ -919,8 +922,9 @@ async fn install_forgelike(
     // 3. 跑 installer：临时占用 launcher_profiles.json，出错也会还原
     let versions_dir = paths::versions_dir();
     let before = dir_names(&versions_dir);
-    // 这一段没有下载计数，进度条交给 installer 的输出行驱动
-    prog.set_percent(Some(0.0));
+    // 这一段没有可靠的下载计数（安装器自己吞了下载），进度条交给安装器输出行 + 兜底蠕动
+    prog.raise_percent(3.0);
+    let creep = prog.spawn_creep(0.35, 92.0);
     let guard = ProfileGuard::new(&game)?;
     prog.set_label(&format!("运行 {label} 安装器"));
     let first = run_installer_async(&java, &installer, &game, prog, label).await;
@@ -937,6 +941,7 @@ async fn install_forgelike(
             run = retry?;
         }
     }
+    creep.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = std::fs::remove_file(installer_log_path(&game, &installer));
     if !run.ok {
         // 本次留下的半成品会挡住下次安装
@@ -999,7 +1004,7 @@ async fn install_forgelike(
             size: art.size.unwrap_or(0),
         });
     }
-    prog.set_percent(Some(100.0));
+    prog.raise_percent(100.0);
     write_manifest(name, kind, ver, mc, files)
 }
 

@@ -144,6 +144,37 @@ impl Progress {
         self.percent.lock().ok().and_then(|p| *p)
     }
 
+    /// 只许往上走，避免不同阶段来回跳（例如下载完 98% 又退回 3%）
+    pub fn raise_percent(&self, value: f64) {
+        if let Ok(mut p) = self.percent.lock() {
+            let v = value.clamp(0.0, 100.0);
+            if p.map(|cur| v > cur).unwrap_or(true) {
+                *p = Some(v);
+            }
+        }
+    }
+
+    /// 兜底蠕动：真实进度拿不到时（安装器把自己的下载吞掉了），每秒挪一点，别让条看着卡死。
+    /// 返回停止句柄，调用方结束阶段时置 true。
+    pub fn spawn_creep(&self, step: f64, cap: f64) -> Arc<AtomicBool> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let me = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(1000)).await;
+                if stop2.load(Ordering::Relaxed) {
+                    break;
+                }
+                let cur = me.percent().unwrap_or(0.0);
+                if cur < cap {
+                    me.raise_percent((cur + step).min(cap));
+                }
+            }
+        });
+        stop
+    }
+
     pub fn add_total_file(&self) {
         self.files_total.fetch_add(1, Ordering::Relaxed);
     }
@@ -202,6 +233,29 @@ impl Progress {
             }
         });
         stop
+    }
+}
+
+/// 整段安装常驻的上报任务句柄，Drop 时停。
+///
+/// 注意：`download_all` 只在自己的下载期间上报；Forge / NeoForge 跑 Java 安装器那段
+/// 没有任何 download_all 在跑，界面一条进度事件都收不到，进度条就永远是死的。
+/// 所以要在整个安装外面套一层常驻上报。
+pub struct ReporterGuard(Arc<AtomicBool>);
+
+impl Drop for ReporterGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Progress {
+    /// 整个安装期间常驻上报（没有 emitter 时返回 None，不占资源）
+    pub fn keep_reporting(&self, app: Option<Emitter>, event: &'static str) -> Option<ReporterGuard> {
+        if app.is_none() {
+            return None;
+        }
+        Some(ReporterGuard(self.spawn_reporter(app, event)))
     }
 }
 
