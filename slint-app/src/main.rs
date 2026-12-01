@@ -525,7 +525,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 if !v.pack.is_empty() {
                     badges.push(SharedString::from(v.pack.as_str()));
                 }
-                badges.push(SharedString::from("版本隔离"));
+                if settings::Settings::load().version_isolation {
+                    badges.push(SharedString::from("版本隔离"));
+                }
                 u.set_sel_badges(ModelRc::new(VecModel::from(badges)));
             }
         });
@@ -731,6 +733,192 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
+    // 版本管理：重命名 / 改备注（同一个输入弹窗，按 edit-mode 分流）
+    {
+        let u = ui.as_weak();
+        let st = state.clone();
+        ui.on_edit_confirm(move || {
+            let Some(u) = u.upgrade() else { return };
+            let mode = u.get_edit_mode();
+            let val = u.get_edit_value().trim().to_string();
+            let cur = {
+                let s = st.borrow();
+                s.sel.and_then(|i| s.versions.get(i).map(|v| v.name.clone()))
+            };
+            let Some(name) = cur else {
+                u.set_show_edit(false);
+                u.set_toast_text(SharedString::from("先在左边选一个版本"));
+                u.set_show_toast(true);
+                return;
+            };
+            if mode == 0 {
+                if val == name {
+                    u.set_show_edit(false);
+                    return;
+                }
+                if let Err(e) = mc::install::validate_name(&val) {
+                    u.set_toast_text(SharedString::from(e));
+                    u.set_show_toast(true);
+                    return;
+                }
+                if paths::versions_dir().join(&val).exists() {
+                    u.set_toast_text(SharedString::from("同名版本已存在"));
+                    u.set_show_toast(true);
+                    return;
+                }
+                match mc::install::rename_version(&name, &val) {
+                    Ok(_) => {
+                        // last_version 跟着改，免得下次启动指向旧名
+                        let mut cfg = settings::Settings::load();
+                        if cfg.last_version == name {
+                            cfg.last_version = val.clone();
+                            let _ = cfg.save();
+                        }
+                        u.set_show_edit(false);
+                        u.invoke_rescan();
+                        u.invoke_select_version(SharedString::from(val.as_str()));
+                        u.set_toast_text(SharedString::from(format!("已重命名为 {val}")));
+                        push_log(&u, &format!("[Glaze] 版本 {name} 重命名为 {val}"));
+                    }
+                    Err(e) => {
+                        u.set_toast_text(SharedString::from(format!("重命名失败：{e}")));
+                    }
+                }
+            } else {
+                match mc::install::set_note(&name, &val) {
+                    Ok(_) => {
+                        u.set_show_edit(false);
+                        u.set_sel_note(SharedString::from(val.as_str()));
+                        u.invoke_rescan();
+                        u.invoke_select_version(SharedString::from(name.as_str()));
+                        u.set_toast_text(SharedString::from("备注已保存"));
+                    }
+                    Err(e) => {
+                        u.set_toast_text(SharedString::from(format!("保存备注失败：{e}")));
+                    }
+                }
+            }
+            u.set_show_toast(true);
+        });
+    }
+
+    // 版本管理：重装修复（缺什么补什么）
+    {
+        let u = ui.as_weak();
+        let st = state.clone();
+        ui.on_repair_version(move || {
+            let Some(u) = u.upgrade() else { return };
+            let cur = {
+                let s = st.borrow();
+                s.sel.and_then(|i| s.versions.get(i).map(|v| v.name.clone()))
+            };
+            let Some(name) = cur else {
+                u.set_toast_text(SharedString::from("先在左边选一个版本"));
+                u.set_show_toast(true);
+                return;
+            };
+            if u.get_install_busy() {
+                u.set_toast_text(SharedString::from("正在装另一个版本，等它完成"));
+                u.set_show_toast(true);
+                return;
+            }
+            if !paths::versions_dir().join(&name).join(format!("{name}.json")).exists() {
+                u.set_toast_text(SharedString::from(format!("找不到版本 {name}")));
+                u.set_show_toast(true);
+                return;
+            }
+            u.set_install_busy(true);
+            u.set_install_id(SharedString::from(name.as_str()));
+            u.set_install_stage(SharedString::from("准备补全"));
+            u.set_install_prog(0.0);
+            push_log(&u, &format!("[Glaze] 开始修复 {name}"));
+
+            let cfg = settings::Settings::load();
+            let weak = u.as_weak();
+            let emitter = make_progress_emitter(weak.clone());
+            std::thread::spawn(move || {
+                let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(u) = weak.upgrade() {
+                                u.set_install_busy(false);
+                                u.set_toast_text(SharedString::from(format!("无法创建运行时：{e}")));
+                                u.set_show_toast(true);
+                            }
+                        });
+                        return;
+                    }
+                };
+                let prog = net::Progress::new("准备补全");
+                let res = rt.block_on(mc::install::install(Some(&emitter), &cfg, &name, &name, &prog));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(u) = weak.upgrade() else { return };
+                    u.set_install_busy(false);
+                    match res {
+                        Ok(_) => {
+                            push_log(&u, &format!("[Glaze] {name} 修复完成"));
+                            u.set_toast_text(SharedString::from(format!("{name} 修复完成")));
+                        }
+                        Err(e) => {
+                            push_log(&u, &format!("[Glaze] {name} 修复失败：{e}"));
+                            u.set_toast_text(SharedString::from(format!("修复失败：{e}")));
+                        }
+                    }
+                    u.set_show_toast(true);
+                    u.invoke_rescan();
+                });
+            });
+        });
+    }
+
+    // 版本管理：删除版本目录
+    {
+        let u = ui.as_weak();
+        let st = state.clone();
+        ui.on_delete_version(move || {
+            let Some(u) = u.upgrade() else { return };
+            let cur = {
+                let s = st.borrow();
+                s.sel.and_then(|i| s.versions.get(i).map(|v| v.name.clone()))
+            };
+            let Some(name) = cur else {
+                u.set_show_del(false);
+                u.set_toast_text(SharedString::from("先在左边选一个版本"));
+                u.set_show_toast(true);
+                return;
+            };
+            if !paths::versions_dir().join(&name).join(format!("{name}.json")).exists() {
+                u.set_show_del(false);
+                u.set_toast_text(SharedString::from(format!("找不到版本 {name}")));
+                u.set_show_toast(true);
+                return;
+            }
+            match mc::install::delete_version(&name) {
+                Ok(_) => {
+                    u.set_show_del(false);
+                    {
+                        let mut s = st.borrow_mut();
+                        s.sel = None;
+                    }
+                    u.set_sel_name(SharedString::from("未选择版本"));
+                    u.set_sel_sub(SharedString::default());
+                    u.set_sel_dir(SharedString::default());
+                    u.set_sel_note(SharedString::default());
+                    u.set_sel_loader(SharedString::default());
+                    u.set_sel_badges(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+                    u.invoke_rescan();
+                    push_log(&u, &format!("[Glaze] 已删除版本 {name}"));
+                    u.set_toast_text(SharedString::from(format!("已删除 {name}")));
+                }
+                Err(e) => {
+                    u.set_show_del(false);
+                    u.set_toast_text(SharedString::from(format!("删除失败：{e}")));
+                }
+            }
+            u.set_show_toast(true);
+        });
+    }
     // 安装原版版本
     {
         let u = ui.as_weak();
@@ -1139,6 +1327,13 @@ fn main() -> Result<(), slint::PlatformError> {
         match state.as_str() {
             "roots" => ui.set_show_roots(true),
             "account" => ui.set_show_account(true),
+            "edit" => {
+                ui.set_edit_mode(0);
+                ui.set_edit_title(SharedString::from("重命名版本"));
+                ui.set_edit_value(SharedString::from("故宫"));
+                ui.set_show_edit(true);
+            }
+            "del" => ui.set_show_del(true),
             "run" => {
                 ui.set_game_running(true);
                 ui.set_game_ver(SharedString::from("26.3-Fabric_0.20.1"));
