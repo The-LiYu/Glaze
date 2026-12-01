@@ -705,6 +705,10 @@ export component AppWindow inherits Window {
     in-out property <string> sel-dir: "";
     in-out property <string> sel-note: "";
     in-out property <string> sel-loader: "";
+    in-out property <string> sel-main: "";
+    in-out property <string> sel-java: "";
+    in-out property <string> sel-libs: "";
+    in-out property <string> sel-base: "";
     in-out property <[string]> sel-badges;
     in-out property <[DlItem]> dl-items;
     in-out property <[RootItem]> roots;
@@ -1478,8 +1482,12 @@ export component AppWindow inherits Window {
                     Panel {
                         width: parent.width - 292px - 42px;
                         VerticalLayout {
-                            padding: 18px;
-                            spacing: 14px;
+                        ScrollView {
+                            width: 100%;
+                            vertical-stretch: 1;
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 9px;
                             Text {
                                 text: root.sel-name;
                                 color: #eaf4ff;
@@ -1489,25 +1497,55 @@ export component AppWindow inherits Window {
                             }
                             Text { text: root.sel-sub; color: #61708a; font-size: 11.5px; }
                             Rectangle { height: 1px; background: #ffffff10; }
-                            FieldRow { label: "游戏目录"; desc: root.game-path; }
-                            FieldRow { label: "版本目录"; desc: root.sel-dir; }
-                            FieldRow { label: "加载器"; desc: root.sel-loader == "" ? "原版" : root.sel-loader; }
-                            FieldRow { label: "版本备注"; desc: root.sel-note == "" ? "未设置" : root.sel-note; }
-                            Rectangle { }
+                            HorizontalLayout {
+                                width: 100%;
+                                spacing: 12px;
+                                FieldRow { label: "游戏目录"; desc: root.game-path; horizontal-stretch: 1; }
+                                FieldRow { label: "版本目录"; desc: root.sel-dir; horizontal-stretch: 1; }
+                            }
+                            HorizontalLayout {
+                                width: 100%;
+                                spacing: 12px;
+                                FieldRow { label: "加载器"; desc: root.sel-loader == "" ? "原版" : root.sel-loader; horizontal-stretch: 1; }
+                                FieldRow { label: "版本备注"; desc: root.sel-note == "" ? "未设置" : root.sel-note; horizontal-stretch: 1; }
+                            }
+                            Rectangle { height: 1px; background: #ffffff10; }
+                            HorizontalLayout {
+                                width: 100%;
+                                spacing: 12px;
+                                FieldRow { label: "版本类型"; desc: root.sel-base == "" ? "—" : root.sel-base; horizontal-stretch: 1; }
+                                FieldRow { label: "Java 要求"; desc: root.sel-java == "" ? "—" : root.sel-java; horizontal-stretch: 1; }
+                            }
+                            HorizontalLayout {
+                                width: 100%;
+                                spacing: 12px;
+                                FieldRow { label: "库与客户端"; desc: root.sel-libs == "" ? "—" : root.sel-libs; horizontal-stretch: 1; }
+                                FieldRow { label: "主类"; desc: root.sel-main == "" ? "—" : root.sel-main; horizontal-stretch: 1; }
+                            }
+                            }
+                        }
+                        // 底部操作区（固定，不随内容滚动）
+                        VerticalLayout {
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            padding-top: 6px;
+                            padding-bottom: 14px;
+                            spacing: 8px;
                             HorizontalLayout {
                                 width: 100%;
                                 spacing: 8px;
-                                GhostButton { text: "打开版本目录"; width: (parent.width - 16px) / 3; clicked => { root.open-dir(0); } }
-                                GhostButton { text: "重命名"; width: (parent.width - 16px) / 3; clicked => { root.edit-mode = 0; root.edit-title = "重命名版本"; root.edit-value = root.sel-name; root.show-edit = true; } }
-                                GhostButton { text: "改备注"; width: (parent.width - 16px) / 3; clicked => { root.edit-mode = 1; root.edit-title = "版本备注"; root.edit-value = root.sel-note; root.show-edit = true; } }
+                                GhostButton { text: "打开版本目录"; horizontal-stretch: 1; clicked => { root.open-dir(0); } }
+                                GhostButton { text: "重命名"; horizontal-stretch: 1; clicked => { root.edit-mode = 0; root.edit-title = "重命名版本"; root.edit-value = root.sel-name; root.show-edit = true; } }
+                                GhostButton { text: "改备注"; horizontal-stretch: 1; clicked => { root.edit-mode = 1; root.edit-title = "版本备注"; root.edit-value = root.sel-note; root.show-edit = true; } }
                             }
                             HorizontalLayout {
                                 width: 100%;
                                 spacing: 8px;
-                                GhostButton { text: "重装修复"; width: (parent.width - 16px) / 3; clicked => { root.repair-version(); } }
-                                GhostButton { text: "装加载器"; width: (parent.width - 16px) / 3; clicked => { root.open-loader(); } }
-                                GhostButton { text: "删除版本"; width: (parent.width - 16px) / 3; clicked => { root.show-del = true; } }
+                                GhostButton { text: "重装修复"; horizontal-stretch: 1; clicked => { root.repair-version(); } }
+                                GhostButton { text: "装加载器"; horizontal-stretch: 1; clicked => { root.open-loader(); } }
+                                GhostButton { text: "删除版本"; horizontal-stretch: 1; clicked => { root.show-del = true; } }
                             }
+                        }
                         }
                     }
                 }

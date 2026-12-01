@@ -486,52 +486,26 @@ fn main() -> Result<(), slint::PlatformError> {
         let st = state.clone();
         ui.on_select_version(move |name| {
             let Some(u) = u.upgrade() else { return };
-            let mut s = st.borrow_mut();
-            let idx = s.versions.iter().position(|v| v.name == name.as_str());
-            s.sel = idx;
-            let items: Vec<VersionItem> = s
-                .versions
-                .iter()
-                .enumerate()
-                .map(|(i, v)| VersionItem {
-                    name: SharedString::from(v.name.as_str()),
-                    sub: SharedString::from(version_sub(v)),
-                    loader: SharedString::from(type_label(&v.kind)),
-                    kind: type_index(&v.kind),
-                    active: Some(i) == idx,
-                })
-                .collect();
-            u.set_versions(ModelRc::new(VecModel::from(items)));
-            if let Some(i) = idx {
-                let v = &s.versions[i];
-                u.set_sel_name(SharedString::from(v.name.as_str()));
-                let l = loader_label(&v.loader_kind);
-                u.set_sel_sub(SharedString::from(if l.is_empty() {
-                    format!("Minecraft {}", v.mc)
-                } else {
-                    format!("Minecraft {} · {} {}", v.mc, l, v.loader_ver)
-                }));
-                u.set_sel_dir(SharedString::from(v.dir.to_string_lossy().to_string()));
-                u.set_sel_note(SharedString::from(v.note.as_str()));
-                u.set_sel_loader(SharedString::from(l));
-                let mut badges: Vec<SharedString> = Vec::new();
-                if !l.is_empty() {
-                    badges.push(SharedString::from(format!(
-                        "{} {}",
-                        l, v.loader_ver
-                    ).trim()));
-                }
-                if !v.mc.is_empty() {
-                    badges.push(SharedString::from(format!("Minecraft {}", v.mc)));
-                }
-                if !v.pack.is_empty() {
-                    badges.push(SharedString::from(v.pack.as_str()));
-                }
-                if settings::Settings::load().version_isolation {
-                    badges.push(SharedString::from("版本隔离"));
-                }
-                u.set_sel_badges(ModelRc::new(VecModel::from(badges)));
+            {
+                let mut s = st.borrow_mut();
+                let idx = s.versions.iter().position(|v| v.name == name.as_str());
+                s.sel = idx;
+                let items: Vec<VersionItem> = s
+                    .versions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| VersionItem {
+                        name: SharedString::from(v.name.as_str()),
+                        sub: SharedString::from(version_sub(v)),
+                        loader: SharedString::from(type_label(&v.kind)),
+                        kind: type_index(&v.kind),
+                        active: Some(i) == idx,
+                    })
+                    .collect();
+                u.set_versions(ModelRc::new(VecModel::from(items)));
             }
+            let s = st.borrow();
+            fill_sel(&u, &s);
         });
     }
 
@@ -648,11 +622,7 @@ fn main() -> Result<(), slint::PlatformError> {
             u.set_roots(ModelRc::new(VecModel::from(root_items(&cfg))));
             u.set_root_name(SharedString::from(root_name_of(&cfg, &gr)));
             u.set_game_path(SharedString::from(gr.to_string_lossy().to_string()));
-            u.set_sel_name(SharedString::from("未选择版本"));
-            u.set_sel_sub(SharedString::default());
-            u.set_sel_dir(SharedString::default());
-            u.set_sel_note(SharedString::default());
-            u.set_sel_badges(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+            clear_sel(&u);
             u.set_toast_text(SharedString::from(format!("已切换到 {label}")));
             u.set_show_toast(true);
         });
@@ -1457,12 +1427,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         let mut s = st.borrow_mut();
                         s.sel = None;
                     }
-                    u.set_sel_name(SharedString::from("未选择版本"));
-                    u.set_sel_sub(SharedString::default());
-                    u.set_sel_dir(SharedString::default());
-                    u.set_sel_note(SharedString::default());
-                    u.set_sel_loader(SharedString::default());
-                    u.set_sel_badges(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+                    clear_sel(&u);
                     u.invoke_rescan();
                     push_log(&u, &format!("[Glaze] 已删除版本 {name}"));
                     u.set_toast_text(SharedString::from(format!("已删除 {name}")));
@@ -2172,6 +2137,84 @@ fn rescan_into(ui: &AppWindow, st: &mut AppState) {
         st.sel,
     ))));
     ui.set_ver_count(st.versions.len() as i32);
+    fill_sel(ui, st);
+}
+
+/// 右侧详情面板：把当前选中的版本信息（含版本 JSON 详情）写进 UI
+fn fill_sel(ui: &AppWindow, st: &AppState) {
+    let cur = st.sel.and_then(|i| st.versions.get(i));
+    let Some(v) = cur else {
+        clear_sel(ui);
+        return;
+    };
+    ui.set_sel_name(SharedString::from(v.name.as_str()));
+    let l = loader_label(&v.loader_kind);
+    ui.set_sel_sub(SharedString::from(if l.is_empty() {
+        format!("Minecraft {}", v.mc)
+    } else {
+        format!("Minecraft {} · {} {}", v.mc, l, v.loader_ver)
+    }));
+    ui.set_sel_dir(SharedString::from(v.dir.to_string_lossy().to_string()));
+    ui.set_sel_note(SharedString::from(v.note.as_str()));
+    ui.set_sel_loader(SharedString::from(l));
+
+    let mut badges: Vec<SharedString> = Vec::new();
+    if !l.is_empty() {
+        badges.push(SharedString::from(format!("{} {}", l, v.loader_ver).trim()));
+    }
+    if !v.mc.is_empty() {
+        badges.push(SharedString::from(format!("Minecraft {}", v.mc)));
+    }
+    if !v.pack.is_empty() {
+        badges.push(SharedString::from(v.pack.as_str()));
+    }
+    if settings::Settings::load().version_isolation {
+        badges.push(SharedString::from("版本隔离"));
+    }
+    ui.set_sel_badges(ModelRc::new(VecModel::from(badges)));
+
+    // 版本 JSON 详情
+    match mc::install::detail(&v.name) {
+        Ok(d) => {
+            ui.set_sel_main(SharedString::from(d.main_class.as_str()));
+            let java = if d.java_component.trim().is_empty() {
+                format!("Java {}", d.java_major)
+            } else {
+                format!("Java {}（{}）", d.java_major, d.java_component)
+            };
+            ui.set_sel_java(SharedString::from(java));
+            ui.set_sel_libs(SharedString::from(format!(
+                "{} 个库 · {}",
+                d.libraries,
+                if d.has_jar { "含客户端 jar" } else { "缺客户端 jar" }
+            )));
+            let base = if d.inherits_from.trim().is_empty() {
+                "独立（已合并原版）".to_string()
+            } else {
+                format!("继承自 {}", d.inherits_from)
+            };
+            ui.set_sel_base(SharedString::from(base));
+        }
+        Err(_) => {
+            ui.set_sel_main(SharedString::default());
+            ui.set_sel_java(SharedString::default());
+            ui.set_sel_libs(SharedString::default());
+            ui.set_sel_base(SharedString::default());
+        }
+    }
+}
+
+fn clear_sel(ui: &AppWindow) {
+    ui.set_sel_name(SharedString::from("未选择版本"));
+    ui.set_sel_sub(SharedString::default());
+    ui.set_sel_dir(SharedString::default());
+    ui.set_sel_note(SharedString::default());
+    ui.set_sel_loader(SharedString::default());
+    ui.set_sel_main(SharedString::default());
+    ui.set_sel_java(SharedString::default());
+    ui.set_sel_libs(SharedString::default());
+    ui.set_sel_base(SharedString::default());
+    ui.set_sel_badges(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
 }
 
 fn refresh_dl(ui: &AppWindow, st: &AppState) {
