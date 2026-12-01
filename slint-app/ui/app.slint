@@ -30,6 +30,8 @@ export struct AccountItem {
     kind: string,
     initial: string,
     active: bool,
+    has-head: bool,
+    head: image,
 }
 
 export struct JavaItem {
@@ -574,8 +576,58 @@ component DlRow inherits Rectangle {
     }
 }
 
-component PlaceholderCard inherits Rectangle {
-    height: 96px;
+// PCL 风格的皮肤头像：方角小圆边 + 1px 描边，8x8 脸层叠 8x8 帽子层，像素化放大不糊
+component HeadAvatar inherits Rectangle {
+    in property <image> src;
+    in property <bool> has-head: false;
+    in property <string> initial: "";
+    in property <length> sz: 26px;
+
+    width: sz;
+    height: sz;
+    border-radius: 3px;
+    border-width: has-head ? 1px : 0px;
+    border-color: #ffffff2b;
+    background: has-head ? #0d141f : @linear-gradient(135deg, #4de1ff 0%, #8b5cf6 100%);
+    clip: true;
+
+    if has-head : Image {
+        x: 0px;
+        y: 0px;
+        width: sz;
+        height: sz;
+        image-rendering: pixelated;
+        source: src;
+        source-clip-x: 8;
+        source-clip-y: 8;
+        source-clip-width: 8;
+        source-clip-height: 8;
+    }
+    if has-head : Image {
+        x: 0px;
+        y: 0px;
+        width: sz;
+        height: sz;
+        image-rendering: pixelated;
+        source: src;
+        source-clip-x: 40;
+        source-clip-y: 8;
+        source-clip-width: 8;
+        source-clip-height: 8;
+    }
+    if !has-head : Text {
+        text: initial;
+        color: #04121a;
+        font-size: sz * 0.44;
+        font-weight: 700;
+        width: 100%;
+        height: 100%;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component PlaceholderCard inherits Rectangle {    height: 96px;
     border-radius: 12px;
     background: #ffffff07;
     border-width: 1px;
@@ -647,6 +699,8 @@ export component AppWindow inherits Window {
     in-out property <string> acc-name: "未登录";
     in-out property <string> acc-sub: "登录后才能启动游戏";
     in-out property <string> acc-initial: "?";
+    in-out property <bool> acc-has-head: false;
+    in-out property <image> acc-head-image;
     in-out property <string> log-text: "等待启动游戏…";
     in-out property <float> launch-prog: 0.02;
     in-out property <string> launch-stage: "正在准备 Java 与启动参数…";
@@ -1001,21 +1055,12 @@ export component AppWindow inherits Window {
                                     spacing: 10px;
                                     VerticalLayout {
                                         alignment: center;
-                                        Rectangle {
-                                            width: 32px;
-                                            height: 32px;
-                                            border-radius: 9px;
-                                            background: @linear-gradient(135deg, #4de1ff 0%, #8b5cf6 100%);
-                                            Text {
-                                                text: root.acc-initial;
-                                                color: #04121a;
-                                                font-size: 14px;
-                                                font-weight: 700;
-                                                width: 100%;
-                                                height: 100%;
-                                                horizontal-alignment: center;
-                                                vertical-alignment: center;
-                                            }
+                                        padding-top: 2px;
+                                        HeadAvatar {
+                                            sz: 32px;
+                                            src: root.acc-head-image;
+                                            has-head: root.acc-has-head;
+                                            initial: root.acc-initial;
                                         }
                                     }
                                     VerticalLayout {
@@ -1498,20 +1543,14 @@ export component AppWindow inherits Window {
                                 padding-left: 12px;
                                 padding-right: 12px;
                                 spacing: 10px;
-                                Rectangle {
-                                    width: 26px;
-                                    height: 26px;
-                                    border-radius: 8px;
-                                    background: @linear-gradient(135deg, #4de1ff 0%, #8b5cf6 100%);
-                                    Text {
-                                        text: a.initial;
-                                        color: #04121a;
-                                        font-size: 12px;
-                                        font-weight: 700;
-                                        width: 100%;
-                                        height: 100%;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
+                                VerticalLayout {
+                                    alignment: center;
+                                    padding-top: 3px;
+                                    HeadAvatar {
+                                        sz: 26px;
+                                        src: a.head;
+                                        has-head: a.has-head;
+                                        initial: a.initial;
                                     }
                                 }
                                 Text { text: a.name; color: #dbe6f5; font-size: 12.5px; vertical-alignment: center; }
@@ -1534,30 +1573,13 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 padding: 10px;
                                 spacing: 12px;
-                                Rectangle {
-                                    width: 64px;
-                                    height: 64px;
-                                    border-radius: 10px;
-                                    background: #0b1220;
-                                    clip: true;
-                                    // 皮肤是 64×64 双层的：底层脸在 (8,8)，帽子/外层在 (40,8)，两层叠起来才是完整头像
-                                    if root.skin-has : Image {
-                                        width: 64px;
-                                        height: 64px;
-                                        source: root.skin-image;
-                                        source-clip-x: 8;
-                                        source-clip-y: 8;
-                                        source-clip-width: 8;
-                                        source-clip-height: 8;
-                                    }
-                                    if root.skin-has : Image {
-                                        width: 64px;
-                                        height: 64px;
-                                        source: root.skin-image;
-                                        source-clip-x: 40;
-                                        source-clip-y: 8;
-                                        source-clip-width: 8;
-                                        source-clip-height: 8;
+                                VerticalLayout {
+                                    alignment: center;
+                                    HeadAvatar {
+                                        sz: 64px;
+                                        src: root.skin-image;
+                                        has-head: root.skin-has;
+                                        initial: "";
                                     }
                                 }
                                 VerticalLayout {

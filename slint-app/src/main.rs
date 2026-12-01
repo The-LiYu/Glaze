@@ -422,6 +422,8 @@ fn main() -> Result<(), slint::PlatformError> {
                     kind: SharedString::from(k.as_str()),
                     initial: SharedString::from(n.chars().next().map(|c| c.to_string()).unwrap_or_default()),
                     active: i as i64 == settings.selected_account,
+                    has_head: false,
+                    head: slint::Image::default(),
                 })
                 .collect::<Vec<_>>(),
         )));
@@ -438,6 +440,8 @@ fn main() -> Result<(), slint::PlatformError> {
     } else {
         format!("{acc_kind}账号")
     }));
+    // 启动时就按本地皮肤给账号卡画真实头像
+    refresh_accounts(&ui, &settings);
     ui.set_cfg_mirror(SharedString::from(settings.mirror.as_str()));
     ui.set_cfg_threads(settings.download_threads as i32);
     ui.set_cfg_auto_memory(settings.auto_memory);
@@ -1390,15 +1394,27 @@ fn refresh_dl(ui: &AppWindow, st: &AppState) {
 }
 
 fn refresh_accounts(ui: &AppWindow, cfg: &settings::Settings) {
+    // 当前账号的头像图（有本地皮肤就画真实皮肤头，没有就退回首字母）
+    let cur_head = cfg
+        .current_account()
+        .map(|a| load_head(&a.skin_path))
+        .unwrap_or((false, slint::Image::default()));
+    ui.set_acc_has_head(cur_head.0);
+    ui.set_acc_head_image(cur_head.1);
     let items: Vec<AccountItem> = cfg
         .accounts
         .iter()
         .enumerate()
-        .map(|(i, a)| AccountItem {
-            name: SharedString::from(a.name.as_str()),
-            kind: SharedString::from(acc_label(&a.kind)),
-            initial: SharedString::from(a.name.chars().next().map(|c| c.to_string()).unwrap_or_default()),
-            active: i as i64 == cfg.selected_account,
+        .map(|(i, a)| {
+            let (has_head, head) = load_head(&a.skin_path);
+            AccountItem {
+                name: SharedString::from(a.name.as_str()),
+                kind: SharedString::from(acc_label(&a.kind)),
+                initial: SharedString::from(a.name.chars().next().map(|c| c.to_string()).unwrap_or_default()),
+                active: i as i64 == cfg.selected_account,
+                has_head,
+                head,
+            }
         })
         .collect();
     ui.set_accounts(ModelRc::new(VecModel::from(items)));
@@ -1419,6 +1435,21 @@ fn refresh_accounts(ui: &AppWindow, cfg: &settings::Settings) {
     refresh_skin(ui, cfg);
 }
 
+/// 账号头像用：读本地皮肤 PNG，读不到就返回 (false, 空图) 由 UI 退回首字母
+fn load_head(skin_path: &str) -> (bool, slint::Image) {
+    if skin_path.is_empty() {
+        return (false, slint::Image::default());
+    }
+    let p = Path::new(skin_path);
+    if !p.is_file() {
+        return (false, slint::Image::default());
+    }
+    match slint::Image::load_from_path(p) {
+        Ok(img) if img.size().width > 0 => (true, img),
+        _ => (false, slint::Image::default()),
+    }
+}
+
 fn set_skin_preview(ui: &AppWindow, p: &Path, has: bool) {
     ui.set_skin_has(has && p.exists());
     if has && p.exists() {
@@ -1435,6 +1466,10 @@ fn refresh_skin(ui: &AppWindow, cfg: &settings::Settings) {
         ui.set_skin_can_upload(false);
         return;
     };
+    // 换/清皮肤后，主页账号卡上的头像也要跟着换
+    let (has_head, head_img) = load_head(&a.skin_path);
+    ui.set_acc_has_head(has_head);
+    ui.set_acc_head_image(head_img);
     let local = PathBuf::from(&a.skin_path);
     if a.kind == "microsoft" {
         ui.set_skin_can_upload(!a.access_token.is_empty());
