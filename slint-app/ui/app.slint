@@ -613,18 +613,22 @@ component DlRow inherits Rectangle {
             width: 170px;
             overflow: elide;
         }
-        Rectangle {
-            width: 56px;
-            height: 19px;
-            border-radius: 6px;
-            background: root.kind == "正式版" ? #4de1ff1f : #8b5cf61f;
-            Text {
-                text: root.kind;
-                color: root.kind == "正式版" ? #7fe6ff : #b9a3ff;
-                font-size: 10px;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-                overflow: elide;
+        // 类型徽章：布局里固定尺寸的子元素不自动居中，套一层 VerticalLayout
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 56px;
+                height: 19px;
+                border-radius: 6px;
+                background: root.kind == "正式版" ? #4de1ff1f : (root.kind == "愚人节" ? #0ea5e93d : (root.kind == "旧版" ? #ffffff10 : #8b5cf61f));
+                Text {
+                    text: root.kind;
+                    color: root.kind == "正式版" ? #7fe6ff : (root.kind == "愚人节" ? #38bdf8 : (root.kind == "旧版" ? #a9b6c8 : #b9a3ff));
+                    font-size: 10px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
             }
         }
         Rectangle { }
