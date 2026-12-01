@@ -732,6 +732,11 @@ export component AppWindow inherits Window {
     in-out property <float> launch-prog: 0.02;
     in-out property <string> launch-stage: "正在准备 Java 与启动参数…";
     in-out property <bool> show-account: false;
+    // 微软设备码登录
+    in-out property <bool> ms-busy: false;
+    in-out property <string> ms-code: "";
+    in-out property <string> ms-uri: "";
+    in-out property <string> ms-msg: "";
     // 版本管理：重命名 / 改备注 的输入弹窗
     in-out property <bool> show-edit: false;
     in-out property <int> edit-mode: 0;
@@ -739,6 +744,10 @@ export component AppWindow inherits Window {
     in-out property <string> edit-value: "";
     // 删除确认弹窗
     in-out property <bool> show-del: false;
+    // 删除账号确认
+    in-out property <bool> show-acc-del: false;
+    in-out property <string> acc-del-name: "";
+    in-out property <int> acc-del-index: 0;
     in-out property <bool> launching: false;
     in-out property <bool> show-toast: false;
     in-out property <string> toast-text: "";
@@ -787,6 +796,9 @@ export component AppWindow inherits Window {
     callback edit-confirm();
     callback repair-version();
     callback delete-version();
+    callback ms-login();
+    callback open-ms-url();
+    callback confirm-acc-del();
 
     // 背景光晕：CSS 的 radial-gradient 在 Slint 里只能近似成线性渐变，边缘会露出斜切硬边，
     // 所以这里直接去掉，保持纯色底（属于可接受的特效阉割）
@@ -1679,6 +1691,10 @@ export component AppWindow inherits Window {
                             background: a.active ? #5ea8fe1f : #ffffff08;
                             border-width: 1px;
                             border-color: a.active ? #6ea8fe4d : #ffffff10;
+                            acc-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.select-account(index); }
+                            }
                             HorizontalLayout {
                                 width: 100%;
                                 padding-left: 12px;
@@ -1698,10 +1714,19 @@ export component AppWindow inherits Window {
                                 Text { text: a.kind; color: #61708a; font-size: 10.5px; vertical-alignment: center; }
                                 Rectangle { }
                                 Text { text: a.active ? "使用中" : ""; color: #7fe6ff; font-size: 10.5px; vertical-alignment: center; }
-                            }
-                            acc-ta := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.select-account(index); }
+                                VerticalLayout {
+                                    alignment: center;
+                                    GhostButton {
+                                        text: "删除";
+                                        width: 54px;
+                                        height: 24px;
+                                        clicked => {
+                                            root.acc-del-index = index;
+                                            root.acc-del-name = a.name;
+                                            root.show-acc-del = true;
+                                        }
+                                    }
+                                }
                             }
                         }
                         Rectangle {
@@ -1764,12 +1789,80 @@ export component AppWindow inherits Window {
                             }
                             GhostButton { text: "添加离线账号"; clicked => { root.add-offline(); } }
                         }
+                        if root.ms-busy : Rectangle {
+                            height: 86px;
+                            border-radius: 10px;
+                            background: #5ea8fe14;
+                            border-width: 1px;
+                            border-color: #6ea8fe3d;
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 4px;
+                                Text {
+                                    text: "在浏览器打开 " + root.ms-uri + " 并输入下面的代码";
+                                    color: #8996aa;
+                                    font-size: 10.5px;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: root.ms-code == "" ? "获取中…" : root.ms-code;
+                                    color: #7fe6ff;
+                                    font-size: 20px;
+                                    font-weight: 700;
+                                    letter-spacing: 3px;
+                                }
+                                Text { text: root.ms-msg; color: #7f8ea6; font-size: 10.5px; }
+                            }
+                        }
                         HorizontalLayout {
                             width: 100%;
                             spacing: 8px;
-                            GhostButton { text: "微软正版登录"; clicked => { root.toast-text = "微软登录流程还没接，先用离线账号"; root.show-toast = true; } }
+                            if !root.ms-busy : GhostButton { text: "微软正版登录"; clicked => { root.ms-login(); } }
+                            if root.ms-busy : GhostButton { text: "打开浏览器"; width: 96px; clicked => { root.open-ms-url(); } }
                             Rectangle { }
                             PrimaryButton { text: "完成"; clicked => { root.show-account = false; } }
+                        }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            Rectangle { vertical-stretch: 1; }
+        }
+    }
+
+    // ---------- 删除账号确认 ----------
+    if root.show-acc-del : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #05080dbc;
+        TouchArea { clicked => { root.show-acc-del = false; } }
+        VerticalLayout {
+            Rectangle { vertical-stretch: 1; }
+            HorizontalLayout {
+                Rectangle { horizontal-stretch: 1; }
+                Rectangle {
+                    width: 400px;
+                    border-radius: 16px;
+                    background: #111826f7;
+                    border-width: 1px;
+                    border-color: #ffffff17;
+                    TouchArea { }
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 12px;
+                        Text { text: "删除账号"; color: #eaf4ff; font-size: 16px; font-weight: 700; }
+                        Text {
+                            text: "确定删除账号「" + root.acc-del-name + "」？正版账号删除后，下次使用需要重新登录授权。";
+                            color: #8996aa;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 8px;
+                            Rectangle { }
+                            GhostButton { text: "取消"; width: 86px; clicked => { root.show-acc-del = false; } }
+                            DangerButton { text: "删除"; width: 86px; clicked => { root.confirm-acc-del(); } }
                         }
                     }
                 }

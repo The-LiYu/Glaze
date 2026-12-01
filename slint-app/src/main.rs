@@ -733,6 +733,161 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
+    // 微软正版登录（设备码流程，参考 Tauri 版 ms_login_start）
+    {
+        let u = ui.as_weak();
+        ui.on_ms_login(move || {
+            let Some(u) = u.upgrade() else { return };
+            if u.get_ms_busy() {
+                u.set_toast_text(SharedString::from("正在等上一次授权，稍等"));
+                u.set_show_toast(true);
+                return;
+            }
+            let cfg = settings::Settings::load();
+            let client_id = auth::resolve_client_id(&cfg.ms_client_id);
+            u.set_ms_busy(true);
+            u.set_ms_code(SharedString::default());
+            u.set_ms_uri(SharedString::default());
+            u.set_ms_msg(SharedString::from("正在向微软申请设备码…"));
+            push_log(&u, "[Glaze] 开始微软设备码登录");
+
+            let weak = u.as_weak();
+            std::thread::spawn(move || {
+                let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(u) = weak.upgrade() {
+                                u.set_ms_busy(false);
+                                u.set_ms_msg(SharedString::from(format!("无法创建运行时：{e}")));
+                            }
+                        });
+                        return;
+                    }
+                };
+                let res = rt.block_on(async {
+                    let code = auth::start_device_code(&client_id).await?;
+                    let w2 = weak.clone();
+                    let user_code = code.user_code.clone();
+                    let uri = code.verification_uri.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(u) = w2.upgrade() {
+                            u.set_ms_code(SharedString::from(user_code.as_str()));
+                            u.set_ms_uri(SharedString::from(uri.as_str()));
+                            u.set_ms_msg(SharedString::from("等待浏览器中完成授权…"));
+                        }
+                    });
+                    let (ms, refresh, exp) =
+                        auth::poll_device_token(&client_id, &code.device_code, code.interval, code.expires_in)
+                            .await?;
+                    auth::login_with_ms(&ms, &refresh, exp).await
+                });
+
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(u) = weak.upgrade() else { return };
+                    u.set_ms_busy(false);
+                    match res {
+                        Ok(p) => {
+                            let mut cfg = settings::Settings::load();
+                            let acc = settings::Account {
+                                kind: "microsoft".into(),
+                                name: p.name.clone(),
+                                uuid: p.uuid.clone(),
+                                access_token: p.access_token.clone(),
+                                refresh_token: p.refresh_token.clone(),
+                                expires_at: p.expires_at,
+                                xuid: p.xuid.clone(),
+                                skin_path: String::new(),
+                                skin_url: p.skin_url.clone(),
+                            };
+                            let mut pos = None;
+                            for (i, a) in cfg.accounts.iter().enumerate() {
+                                if !a.uuid.is_empty() && a.uuid == acc.uuid {
+                                    pos = Some(i);
+                                    break;
+                                }
+                            }
+                            match pos {
+                                Some(i) => {
+                                    cfg.accounts[i] = acc.clone();
+                                    cfg.selected_account = i as i64;
+                                }
+                                None => {
+                                    cfg.accounts.push(acc.clone());
+                                    cfg.selected_account = cfg.accounts.len() as i64 - 1;
+                                }
+                            }
+                            let _ = cfg.save();
+                            refresh_accounts(&u, &cfg);
+                            refresh_skin(&u, &cfg);
+                            push_log(&u, &format!("[Glaze] 微软登录成功：{}", acc.name));
+                            u.set_ms_msg(SharedString::from(format!("已登录：{}", acc.name)));
+                            u.set_toast_text(SharedString::from(format!("已登录：{}", acc.name)));
+                        }
+                        Err(e) => {
+                            push_log(&u, &format!("[Glaze] 微软登录失败：{e}"));
+                            u.set_ms_msg(SharedString::from(format!("登录失败：{e}")));
+                            u.set_toast_text(SharedString::from(format!("登录失败：{e}")));
+                        }
+                    }
+                    u.set_show_toast(true);
+                });
+            });
+        });
+    }
+
+    // 打开微软授权页
+    {
+        let u = ui.as_weak();
+        ui.on_open_ms_url(move || {
+            let Some(u) = u.upgrade() else { return };
+            let url = u.get_ms_uri().to_string();
+            if url.is_empty() {
+                return;
+            }
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "start", "", &url])
+                .spawn();
+        });
+    }
+
+    // 删除账号（弹窗里确认后执行）
+    {
+        let u = ui.as_weak();
+        ui.on_confirm_acc_del(move || {
+            let Some(u) = u.upgrade() else { return };
+            let i = u.get_acc_del_index() as usize;
+            let mut cfg = settings::Settings::load();
+            if i >= cfg.accounts.len() {
+                u.set_show_acc_del(false);
+                return;
+            }
+            let removed = cfg.accounts.remove(i).name;
+            let len = cfg.accounts.len() as i64;
+            let pick = cfg.selected_account;
+            if len == 0 {
+                cfg.selected_account = 0;
+            } else if pick > i as i64 {
+                cfg.selected_account = pick - 1;
+            } else if pick >= len {
+                cfg.selected_account = len - 1;
+            }
+            u.set_show_acc_del(false);
+            match cfg.save() {
+                Ok(_) => {
+                    refresh_accounts(&u, &cfg);
+                    refresh_skin(&u, &cfg);
+                    push_log(&u, &format!("[Glaze] 已删除账号 {removed}"));
+                    u.set_toast_text(SharedString::from(format!("已删除账号 {removed}")));
+                }
+                Err(e) => {
+                    u.set_toast_text(SharedString::from(format!("保存失败：{e}")));
+                }
+            }
+            u.set_show_toast(true);
+        });
+    }
+
     // 版本管理：重命名 / 改备注（同一个输入弹窗，按 edit-mode 分流）
     {
         let u = ui.as_weak();
@@ -1334,6 +1489,20 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_show_edit(true);
             }
             "del" => ui.set_show_del(true),
+            "accdel" => {
+                ui.set_show_account(true);
+                ui.set_acc_del_name(SharedString::from("The_LiYu"));
+                ui.set_show_acc_del(true);
+            }
+            "ms" => {
+                ui.set_show_account(true);
+                let w = ui.as_weak();
+                slint::Timer::single_shot(Duration::from_millis(1200), move || {
+                    if let Some(u) = w.upgrade() {
+                        u.invoke_ms_login();
+                    }
+                });
+            }
             "run" => {
                 ui.set_game_running(true);
                 ui.set_game_ver(SharedString::from("26.3-Fabric_0.20.1"));
