@@ -36,6 +36,8 @@ struct AppState {
     manifest: Vec<(String, String, String)>, // id, type, releaseTime
     accounts: Vec<(String, String)>,          // name, kind
     sel: Option<usize>,
+    dl_filter: String,
+    dl_search: String,
 }
 
 fn launcher_root() -> PathBuf {
@@ -385,6 +387,8 @@ fn main() -> Result<(), slint::PlatformError> {
         manifest,
         accounts: acc_list.clone(),
         sel: None,
+        dl_filter: "release".into(),
+        dl_search: String::new(),
     }));
 
     let ui = AppWindow::new()?;
@@ -420,11 +424,8 @@ fn main() -> Result<(), slint::PlatformError> {
         )));
     }
     ui.set_game_path(SharedString::from(gr.to_string_lossy().to_string()));
-    ui.set_root_name(SharedString::from(
-        gr.file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default(),
-    ));
+    ui.set_root_name(SharedString::from(root_name_of(&settings, &gr)));
+    ui.set_roots(ModelRc::new(VecModel::from(root_items(&settings))));
     ui.set_acc_name(SharedString::from(acc_name.clone()));
     ui.set_acc_initial(SharedString::from(
         acc_name.chars().next().map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
@@ -554,9 +555,12 @@ fn main() -> Result<(), slint::PlatformError> {
         let st = state.clone();
         ui.on_dl_filter_set(move |f| {
             let Some(u) = u.upgrade() else { return };
-            let s = st.borrow();
-            let q = u.get_dl_search().to_lowercase();
-            let items = dl_items(&s, f.as_str(), &q);
+            let mut s = st.borrow_mut();
+            s.dl_filter = f.to_string();
+            s.dl_search = u.get_dl_search().to_lowercase();
+            let filter = s.dl_filter.clone();
+            let q = s.dl_search.clone();
+            let items = dl_items(&s, &filter, &q);
             u.set_dl_filter(f.clone());
             u.set_dl_count(items.len() as i32);
             u.set_dl_items(ModelRc::new(VecModel::from(items)));
@@ -569,15 +573,395 @@ fn main() -> Result<(), slint::PlatformError> {
         let st = state.clone();
         ui.on_dl_search_set(move |q| {
             let Some(u) = u.upgrade() else { return };
-            let s = st.borrow();
-            let filter = u.get_dl_filter();
-            let items = dl_items(&s, filter.as_str(), &q.to_lowercase());
+            let mut s = st.borrow_mut();
+            s.dl_search = q.to_lowercase();
+            s.dl_filter = u.get_dl_filter().to_string();
+            let filter = s.dl_filter.clone();
+            let qq = s.dl_search.clone();
+            let items = dl_items(&s, &filter, &qq);
             u.set_dl_search(q);
             u.set_dl_count(items.len() as i32);
             u.set_dl_items(ModelRc::new(VecModel::from(items)));
         });
     }
 
+    // 重新扫描已装版本
+    {
+        let u = ui.as_weak();
+        let st = state.clone();
+        ui.on_rescan(move || {
+            let Some(u) = u.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            rescan_into(&u, &mut s);
+            refresh_dl(&u, &s);
+            let n = s.versions.len();
+            u.set_toast_text(SharedString::from(format!("已扫描到 {n} 个版本")));
+            u.set_show_toast(true);
+        });
+    }
+
+    // 切换游戏根目录
+    {
+        let u = ui.as_weak();
+        let st = state.clone();
+        ui.on_switch_root(move |id| {
+            let Some(u) = u.upgrade() else { return };
+            let mut cfg = settings::Settings::load();
+            if cfg.active_root == id.as_str() {
+                return;
+            }
+            if cfg.root_by_id(id.as_str()).is_none() {
+                return;
+            }
+            let pid = id.to_string();
+            cfg.active_root = pid.clone();
+            let label = cfg
+                .root_by_id(&pid)
+                .map(|r| r.name.clone())
+                .unwrap_or_default();
+            if let Err(e) = cfg.save() {
+                u.set_toast_text(SharedString::from(format!("保存配置失败：{e}")));
+                u.set_show_toast(true);
+                return;
+            }
+            paths::set_game_root(&cfg.active_root_path().to_string_lossy());
+            paths::set_cache_dir(&cfg.cache_dir);
+            let _ = paths::ensure_dirs();
+            {
+                let mut s = st.borrow_mut();
+                s.sel = None;
+                rescan_into(&u, &mut s);
+                refresh_dl(&u, &s);
+            }
+            let gr = paths::game_dir();
+            u.set_roots(ModelRc::new(VecModel::from(root_items(&cfg))));
+            u.set_root_name(SharedString::from(root_name_of(&cfg, &gr)));
+            u.set_game_path(SharedString::from(gr.to_string_lossy().to_string()));
+            u.set_sel_name(SharedString::from("未选择版本"));
+            u.set_sel_sub(SharedString::default());
+            u.set_sel_dir(SharedString::default());
+            u.set_sel_note(SharedString::default());
+            u.set_sel_badges(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+            u.set_toast_text(SharedString::from(format!("已切换到 {label}")));
+            u.set_show_toast(true);
+        });
+    }
+
+    // 打开目录 / 配置文件
+    {
+        let u = ui.as_weak();
+        ui.on_open_dir(move |kind| {
+            let Some(u) = u.upgrade() else { return };
+            match kind {
+                0 => {
+                    let n = u.get_sel_name().to_string();
+                    let p = if n.is_empty() || n == "未选择版本" {
+                        paths::versions_dir()
+                    } else {
+                        paths::versions_dir().join(n)
+                    };
+                    open_path(&p, false);
+                }
+                1 => open_path(&paths::game_dir(), false),
+                2 => open_path(&paths::logs_dir(), false),
+                _ => open_path(&paths::config_path(), true),
+            }
+        });
+    }
+
+    // 切换账号
+    {
+        let u = ui.as_weak();
+        ui.on_select_account(move |i| {
+            let Some(u) = u.upgrade() else { return };
+            let mut cfg = settings::Settings::load();
+            if i < 0 || (i as usize) >= cfg.accounts.len() {
+                return;
+            }
+            cfg.selected_account = i as i64;
+            if let Err(e) = cfg.save() {
+                u.set_toast_text(SharedString::from(format!("保存配置失败：{e}")));
+                u.set_show_toast(true);
+                return;
+            }
+            refresh_accounts(&u, &cfg);
+            let name = cfg.current_account().map(|a| a.name.clone()).unwrap_or_default();
+            u.set_toast_text(SharedString::from(format!("已切换到 {name}")));
+            u.set_show_toast(true);
+        });
+    }
+
+    // 添加离线账号
+    {
+        let u = ui.as_weak();
+        ui.on_add_offline(move || {
+            let Some(u) = u.upgrade() else { return };
+            let name = u.get_new_acc_name().trim().to_string();
+            if name.is_empty() {
+                u.set_toast_text(SharedString::from("先填一个账号名"));
+                u.set_show_toast(true);
+                return;
+            }
+            let mut cfg = settings::Settings::load();
+            if cfg.accounts.iter().any(|a| a.name == name) {
+                u.set_toast_text(SharedString::from("已有同名账号"));
+                u.set_show_toast(true);
+                return;
+            }
+            cfg.accounts.push(settings::Account::offline(&name));
+            cfg.selected_account = cfg.accounts.len() as i64 - 1;
+            match cfg.save() {
+                Ok(_) => {
+                    u.set_new_acc_name(SharedString::default());
+                    refresh_accounts(&u, &cfg);
+                    u.set_toast_text(SharedString::from(format!("已添加离线账号 {name}")));
+                }
+                Err(e) => {
+                    u.set_toast_text(SharedString::from(format!("保存失败：{e}")));
+                }
+            }
+            u.set_show_toast(true);
+        });
+    }
+
+    // 安装原版版本
+    {
+        let u = ui.as_weak();
+        let st = state.clone();
+        ui.on_install_version(move |id| {
+            let Some(u) = u.upgrade() else { return };
+            if u.get_install_busy() {
+                u.set_toast_text(SharedString::from("正在装另一个版本，等它完成"));
+                u.set_show_toast(true);
+                return;
+            }
+            let id = id.to_string();
+            {
+                let mut s = st.borrow_mut();
+                s.dl_filter = u.get_dl_filter().to_string();
+                s.dl_search = u.get_dl_search().to_lowercase();
+                let filter = s.dl_filter.clone();
+                let q = s.dl_search.clone();
+                let items = dl_items(&s, &filter, &q);
+                u.set_dl_items(ModelRc::new(VecModel::from(items)));
+            }
+            u.set_install_busy(true);
+            u.set_install_id(SharedString::from(id.as_str()));
+            u.set_install_stage(SharedString::from("准备中"));
+            u.set_install_prog(0.0);
+            push_log(&u, &format!("[Glaze] 开始安装 {id}"));
+
+            let cfg = settings::Settings::load();
+            let weak = u.as_weak();
+            let emitter = make_progress_emitter(weak.clone());
+            std::thread::spawn(move || {
+                let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(u) = weak.upgrade() {
+                                u.set_install_busy(false);
+                                u.set_toast_text(SharedString::from(format!("无法创建运行时：{e}")));
+                                u.set_show_toast(true);
+                            }
+                        });
+                        return;
+                    }
+                };
+                let prog = net::Progress::new("准备中");
+                let res = rt.block_on(mc::install::install(Some(&emitter), &cfg, &id, &id, &prog));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(u) = weak.upgrade() else { return };
+                    u.set_install_busy(false);
+                    match res {
+                        Ok(_) => {
+                            push_log(&u, &format!("[Glaze] {id} 安装完成"));
+                            u.set_toast_text(SharedString::from(format!("{id} 安装完成")));
+                        }
+                        Err(e) => {
+                            push_log(&u, &format!("[Glaze] {id} 安装失败：{e}"));
+                            u.set_toast_text(SharedString::from(format!("安装失败：{e}")));
+                        }
+                    }
+                    u.set_show_toast(true);
+                    u.invoke_rescan();
+                });
+            });
+        });
+    }
+
+    // 导入 .mrpack
+    {
+        let u = ui.as_weak();
+        ui.on_pick_pack(move || {
+            let Some(u) = u.upgrade() else { return };
+            if u.get_install_busy() {
+                u.set_toast_text(SharedString::from("正在安装，先等它完成"));
+                u.set_show_toast(true);
+                return;
+            }
+            let weak = u.as_weak();
+            std::thread::spawn(move || {
+                let picked = rfd::FileDialog::new()
+                    .add_filter("Modrinth 整合包", &["mrpack"])
+                    .pick_file();
+                let Some(path) = picked else { return };
+                let _ = slint::invoke_from_event_loop({
+                    let w = weak.clone();
+                    let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    move || {
+                        if let Some(u) = w.upgrade() {
+                            u.set_install_busy(true);
+                            u.set_install_stage(SharedString::from("读取整合包"));
+                            u.set_install_id(SharedString::from(name.clone()));
+                        }
+                    }
+                });
+                let cfg = settings::Settings::load();
+                let emitter = make_progress_emitter(weak.clone());
+                let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+                    Ok(rt) => rt,
+                    Err(_) => return,
+                };
+                let prog = net::Progress::new("读取整合包");
+                let res = rt.block_on(mc::modpack::import(&emitter, &cfg, &path, "", &prog));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(u) = weak.upgrade() else { return };
+                    u.set_install_busy(false);
+                    match res {
+                        Ok(r) => {
+                            push_log(&u, &format!("[Glaze] 整合包导入完成：{}", r.name));
+                            u.set_toast_text(SharedString::from(format!("已导入 {}", r.name)));
+                        }
+                        Err(e) => {
+                            push_log(&u, &format!("[Glaze] 整合包导入失败：{e}"));
+                            u.set_toast_text(SharedString::from(format!("导入失败：{e}")));
+                        }
+                    }
+                    u.set_show_toast(true);
+                    u.invoke_rescan();
+                });
+            });
+        });
+    }
+
+    // 换肤：选 PNG
+    {
+        let u = ui.as_weak();
+        ui.on_pick_skin(move || {
+            let Some(u) = u.upgrade() else { return };
+            let weak = u.as_weak();
+            std::thread::spawn(move || {
+                let picked = rfd::FileDialog::new()
+                    .add_filter("PNG 皮肤", &["png"])
+                    .pick_file();
+                let Some(src) = picked else { return };
+                let bytes = std::fs::read(&src).unwrap_or_default();
+                let is_png = bytes.len() > 8 && &bytes[1..4] == b"PNG";
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(u) = weak.upgrade() else { return };
+                    if !is_png {
+                        u.set_toast_text(SharedString::from("不是有效的 PNG"));
+                        u.set_show_toast(true);
+                        return;
+                    }
+                    let mut cfg = settings::Settings::load();
+                    let idx = cfg.selected_account;
+                    if idx < 0 || idx as usize >= cfg.accounts.len() {
+                        u.set_toast_text(SharedString::from("先选一个账号"));
+                        u.set_show_toast(true);
+                        return;
+                    }
+                    let dir = paths::root().join("skins");
+                    let _ = std::fs::create_dir_all(&dir);
+                    let fname = format!("{}.png", sanitize_name(&cfg.accounts[idx as usize].name));
+                    let dst = dir.join(fname);
+                    if let Err(e) = std::fs::write(&dst, &bytes) {
+                        u.set_toast_text(SharedString::from(format!("写入皮肤失败：{e}")));
+                        u.set_show_toast(true);
+                        return;
+                    }
+                    cfg.accounts[idx as usize].skin_path = dst.to_string_lossy().to_string();
+                    cfg.accounts[idx as usize].skin_url.clear();
+                    match cfg.save() {
+                        Ok(_) => {
+                            refresh_skin(&u, &cfg);
+                            u.set_toast_text(SharedString::from("皮肤已保存"));
+                        }
+                        Err(e) => {
+                            u.set_toast_text(SharedString::from(format!("保存失败：{e}")));
+                        }
+                    }
+                    u.set_show_toast(true);
+                });
+            });
+        });
+    }
+
+    // 换肤：上传到 Mojang
+    {
+        let u = ui.as_weak();
+        ui.on_upload_skin(move || {
+            let Some(u) = u.upgrade() else { return };
+            let cfg = settings::Settings::load();
+            let Some(acc) = cfg.current_account() else { return };
+            if acc.kind != "microsoft" || acc.access_token.is_empty() {
+                u.set_toast_text(SharedString::from("离线账号不能上传，皮肤只在本机生效"));
+                u.set_show_toast(true);
+                return;
+            }
+            let bytes = std::fs::read(&acc.skin_path).unwrap_or_default();
+            if bytes.is_empty() {
+                u.set_toast_text(SharedString::from("先选一张 PNG 再上传"));
+                u.set_show_toast(true);
+                return;
+            }
+            let token = acc.access_token.clone();
+            let weak = u.as_weak();
+            std::thread::spawn(move || {
+                let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+                    Ok(rt) => rt,
+                    Err(_) => return,
+                };
+                let res = rt.block_on(auth::upload_skin(&token, bytes, "classic"));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(u) = weak.upgrade() else { return };
+                    match res {
+                        Ok(_) => u.set_toast_text(SharedString::from("皮肤已上传到 Mojang")),
+                        Err(e) => u.set_toast_text(SharedString::from(format!("上传失败：{e}"))),
+                    }
+                    u.set_show_toast(true);
+                });
+            });
+        });
+    }
+
+    // 换肤：清除
+    {
+        let u = ui.as_weak();
+        ui.on_clear_skin(move || {
+            let Some(u) = u.upgrade() else { return };
+            let mut cfg = settings::Settings::load();
+            let idx = cfg.selected_account;
+            if idx < 0 || idx as usize >= cfg.accounts.len() {
+                return;
+            }
+            let p = cfg.accounts[idx as usize].skin_path.clone();
+            if !p.is_empty() {
+                let _ = std::fs::remove_file(&p);
+            }
+            cfg.accounts[idx as usize].skin_path.clear();
+            cfg.accounts[idx as usize].skin_url.clear();
+            match cfg.save() {
+                Ok(_) => {
+                    refresh_skin(&u, &cfg);
+                    u.set_toast_text(SharedString::from("已清除本地皮肤"));
+                }
+                Err(e) => u.set_toast_text(SharedString::from(format!("保存失败：{e}"))),
+            }
+            u.set_show_toast(true);
+        });
+    }
     // 窗口按钮
     {
         let u = ui.as_weak();
@@ -672,17 +1056,6 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // 导入整合包（占位）
-    {
-        let u = ui.as_weak();
-        ui.on_pick_pack(move || {
-            if let Some(u) = u.upgrade() {
-                u.set_toast_text(SharedString::from("导入 .mrpack：原型阶段未接"));
-                u.set_show_toast(true);
-            }
-        });
-    }
-
     {
         let u = ui.as_weak();
         ui.on_cfg_changed(move || {
@@ -708,6 +1081,13 @@ fn main() -> Result<(), slint::PlatformError> {
 
     if let Ok(pg) = std::env::var("GLAZE_PAGE") {
         ui.set_page(pg.parse().unwrap_or(0));
+    }
+    if let Ok(state) = std::env::var("GLAZE_UI") {
+        match state.as_str() {
+            "roots" => ui.set_show_roots(true),
+            "account" => ui.set_show_account(true),
+            _ => {}
+        }
     }
 
     // 默认选中上次启动的版本
@@ -749,10 +1129,17 @@ fn dl_items(s: &AppState, filter: &str, q: &str) -> Vec<DlItem> {
             _ => true,
         })
         .filter(|(id, _, _)| q.is_empty() || id.to_lowercase().contains(q))
-        .map(|(id, kind, date)| DlItem {
-            ver_id: SharedString::from(id.as_str()),
-            kind: SharedString::from(kind.as_str()),
-            date: SharedString::from(date.as_str()),
+        .map(|(id, kind, date)| {
+            let installed = s
+                .versions
+                .iter()
+                .any(|v| v.mc == *id || v.name == *id);
+            DlItem {
+                ver_id: SharedString::from(id.as_str()),
+                kind: SharedString::from(kind.as_str()),
+                date: SharedString::from(date.as_str()),
+                state: SharedString::from(if installed { "已安装" } else { "" }),
+            }
         })
         .collect()
 }
@@ -830,4 +1217,192 @@ fn pick_account(s: &settings::Settings) -> settings::Account {
     s.current_account()
         .cloned()
         .unwrap_or_else(|| settings::Account::offline("Player"))
+}
+
+// ---------- 数据刷新与目录辅助 ----------
+
+fn root_items(s: &settings::Settings) -> Vec<RootItem> {
+    s.game_roots
+        .iter()
+        .map(|r| RootItem {
+            id: SharedString::from(r.id.as_str()),
+            name: SharedString::from(if r.name.is_empty() { r.path.as_str() } else { r.name.as_str() }),
+            path: SharedString::from(r.path.as_str()),
+            active: r.id == s.active_root,
+        })
+        .collect()
+}
+
+fn root_name_of(s: &settings::Settings, gr: &Path) -> String {
+    if let Some(r) = s.root_by_id(&s.active_root) {
+        if !r.name.is_empty() {
+            return r.name.clone();
+        }
+    }
+    gr.file_name()
+        .map(|x| x.to_string_lossy().to_string())
+        .unwrap_or_else(|| ".minecraft".into())
+}
+
+fn version_items(versions: &[RawVersion], sel: Option<usize>) -> Vec<VersionItem> {
+    versions
+        .iter()
+        .enumerate()
+        .map(|(i, v)| VersionItem {
+            name: SharedString::from(v.name.as_str()),
+            sub: SharedString::from(version_sub(v)),
+            loader: SharedString::from(type_label(&v.kind)),
+            kind: type_index(&v.kind),
+            active: Some(i) == sel,
+        })
+        .collect()
+}
+
+fn rescan_into(ui: &AppWindow, st: &mut AppState) {
+    let gr = paths::game_dir();
+    st.versions = scan_versions(&gr, &st.manifest);
+    if let Some(i) = st.sel {
+        if i >= st.versions.len() {
+            st.sel = None;
+        }
+    }
+    ui.set_versions(ModelRc::new(VecModel::from(version_items(
+        &st.versions,
+        st.sel,
+    ))));
+    ui.set_ver_count(st.versions.len() as i32);
+}
+
+fn refresh_dl(ui: &AppWindow, st: &AppState) {
+    let items = dl_items(st, &st.dl_filter, &st.dl_search);
+    ui.set_dl_count(items.len() as i32);
+    ui.set_dl_items(ModelRc::new(VecModel::from(items)));
+}
+
+fn refresh_accounts(ui: &AppWindow, cfg: &settings::Settings) {
+    let items: Vec<AccountItem> = cfg
+        .accounts
+        .iter()
+        .enumerate()
+        .map(|(i, a)| AccountItem {
+            name: SharedString::from(a.name.as_str()),
+            kind: SharedString::from(acc_label(&a.kind)),
+            initial: SharedString::from(a.name.chars().next().map(|c| c.to_string()).unwrap_or_default()),
+            active: i as i64 == cfg.selected_account,
+        })
+        .collect();
+    ui.set_accounts(ModelRc::new(VecModel::from(items)));
+    let (name, kind) = match cfg.current_account() {
+        Some(a) => (a.name.clone(), acc_label(&a.kind)),
+        None => (String::new(), String::new()),
+    };
+    let shown = if name.is_empty() { "未登录".to_string() } else { name };
+    ui.set_acc_name(SharedString::from(shown.as_str()));
+    ui.set_acc_initial(SharedString::from(
+        shown.chars().next().map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
+    ));
+    ui.set_acc_sub(SharedString::from(if kind.is_empty() {
+        "登录后才能启动游戏".to_string()
+    } else {
+        format!("{kind}账号")
+    }));
+    refresh_skin(ui, cfg);
+}
+
+fn set_skin_preview(ui: &AppWindow, p: &Path, has: bool) {
+    ui.set_skin_has(has && p.exists());
+    if has && p.exists() {
+        ui.set_skin_image(slint::Image::load_from_path(p).unwrap_or_default());
+    } else {
+        ui.set_skin_image(slint::Image::default());
+    }
+}
+
+fn refresh_skin(ui: &AppWindow, cfg: &settings::Settings) {
+    let Some(a) = cfg.current_account() else {
+        ui.set_skin_image(slint::Image::default()); ui.set_skin_has(false);
+        ui.set_skin_note(SharedString::from("先选择一个账号"));
+        ui.set_skin_can_upload(false);
+        return;
+    };
+    let local = PathBuf::from(&a.skin_path);
+    if a.kind == "microsoft" {
+        ui.set_skin_can_upload(!a.access_token.is_empty());
+        if local.exists() {
+            ui.set_skin_image(slint::Image::load_from_path(&local).unwrap_or_default()); ui.set_skin_has(true);
+            ui.set_skin_note(SharedString::from("正版账号 · 这是本地预览图，上传后全服生效"));
+        } else {
+            ui.set_skin_image(slint::Image::default()); ui.set_skin_has(false);
+            ui.set_skin_note(SharedString::from(if a.skin_url.is_empty() {
+                "这个正版账号还没有皮肤"
+            } else {
+                "皮肤在 Mojang 服务器上，选一张 PNG 才能预览并更换"
+            }));
+        }
+    } else {
+        ui.set_skin_can_upload(false);
+        if local.exists() {
+            ui.set_skin_image(slint::Image::load_from_path(&local).unwrap_or_default()); ui.set_skin_has(true);
+            ui.set_skin_note(SharedString::from("离线账号 · 皮肤只在本机，进游戏需装皮肤模组"));
+        } else {
+            ui.set_skin_image(slint::Image::default()); ui.set_skin_has(false);
+            ui.set_skin_note(SharedString::from("还没有皮肤图，选一张 64×64 PNG"));
+        }
+    }
+}
+
+fn sanitize_name(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect()
+}
+
+fn open_path(p: &Path, select_file: bool) {
+    if !select_file && !p.exists() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const NO_WINDOW: u32 = 0x08000000;
+        if select_file && p.is_file() {
+            let _ = std::process::Command::new("explorer")
+                .arg(format!("/select,{}", p.display()))
+                .creation_flags(NO_WINDOW)
+                .spawn();
+        } else {
+            let _ = std::process::Command::new("explorer")
+                .arg(p)
+                .creation_flags(NO_WINDOW)
+                .spawn();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = select_file;
+        let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+    }
+}
+
+/// 安装/导入进度 → UI（只发 install-progress）
+fn make_progress_emitter(weak: slint::Weak<AppWindow>) -> report::Emitter {
+    report::Emitter::new(move |event, v| {
+        if event != "install-progress" {
+            return;
+        }
+        let label = v.get("label").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let pct = v.get("percent").and_then(|x| x.as_f64());
+        let text = match pct {
+            Some(p) => format!("{label} {p:.0}%"),
+            None => label,
+        };
+        let prog = pct.map(|p| (p / 100.0) as f32).unwrap_or(0.0);
+        let w = weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(u) = w.upgrade() {
+                u.set_install_stage(SharedString::from(text.as_str()));
+                u.set_install_prog(prog);
+            }
+        });
+    })
 }

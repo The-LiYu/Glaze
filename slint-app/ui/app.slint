@@ -15,6 +15,14 @@ export struct DlItem {
     ver-id: string,
     kind: string,
     date: string,
+    state: string,
+}
+
+export struct RootItem {
+    id: string,
+    name: string,
+    path: string,
+    active: bool,
 }
 
 export struct AccountItem {
@@ -511,6 +519,7 @@ component DlRow inherits Rectangle {
     in property <string> ver-id: "";
     in property <string> kind: "";
     in property <string> date: "";
+    in property <string> state: "";
     callback clicked();
     height: 44px;
     border-radius: 10px;
@@ -544,6 +553,12 @@ component DlRow inherits Rectangle {
             }
         }
         Rectangle { }
+        Text {
+            text: root.state;
+            color: #7fe6ff;
+            font-size: 10.5px;
+            vertical-alignment: center;
+        }
         Text {
             text: root.date;
             color: #61708a;
@@ -611,6 +626,17 @@ export component AppWindow inherits Window {
     in-out property <string> sel-loader: "";
     in-out property <[string]> sel-badges;
     in-out property <[DlItem]> dl-items;
+    in-out property <[RootItem]> roots;
+    in-out property <bool> install-busy: false;
+    in-out property <string> install-id: "";
+    in-out property <string> install-stage: "";
+    in-out property <float> install-prog: 0.0;
+    in-out property <bool> show-roots: false;
+    in-out property <image> skin-image;
+    in-out property <bool> skin-has: false;
+    in-out property <string> skin-note: "还没有皮肤图";
+    in-out property <bool> skin-can-upload: false;
+    in-out property <string> new-acc-name: "";
     in-out property <int> dl-count: 0;
     in-out property <string> dl-filter: "release";
     in-out property <string> dl-search: "";
@@ -653,6 +679,15 @@ export component AppWindow inherits Window {
     callback dl-search-set(string);
     callback version-search(string);
     callback cfg-changed();
+    callback rescan();
+    callback switch-root(string);
+    callback open-dir(int);
+    callback select-account(int);
+    callback install-version(string);
+    callback pick-skin();
+    callback upload-skin();
+    callback clear-skin();
+    callback add-offline();
 
     // 背景光晕：CSS 的 radial-gradient 在 Slint 里只能近似成线性渐变，边缘会露出斜切硬边，
     // 所以这里直接去掉，保持纯色底（属于可接受的特效阉割）
@@ -821,8 +856,8 @@ export component AppWindow inherits Window {
                                     vertical-alignment: center;
                                 }
                                 Rectangle { }
-                                IconButton { kind: 5; clicked => { root.toast-text = "游戏目录管理：原型阶段未接"; root.show-toast = true; } }
-                                IconButton { kind: 6; clicked => { root.version-search(""); } }
+                                IconButton { kind: 5; clicked => { root.show-roots = !root.show-roots; } }
+                                IconButton { kind: 6; clicked => { root.rescan(); } }
                                 IconButton { kind: 7; clicked => { root.nav(1); } }
                             }
                             SearchBox {
@@ -831,21 +866,51 @@ export component AppWindow inherits Window {
                             }
                             // 目录选择（原型只显示当前目录）
                             Rectangle {
-                                height: 32px;
+                                height: root.show-roots ? 34px + root.roots.length * 30px : 34px;
                                 border-radius: 9px;
-                                background: #ffffff0a;
+                                background: root.show-roots ? #0d1522 : #ffffff0a;
                                 border-width: 1px;
-                                border-color: #ffffff10;
-                                HorizontalLayout {
+                                border-color: root.show-roots ? #6ea8fe40 : #ffffff10;
+                                clip: true;
+                                VerticalLayout {
                                     width: 100%;
-                                    padding-left: 10px;
-                                    padding-right: 10px;
-                                    spacing: 6px;
-                                    Text { text: root.root-name; color: #cfdaea; font-size: 12px; vertical-alignment: center; overflow: elide; }
-                                    Rectangle { }
-                                    VerticalLayout {
-                                        alignment: center;
-                                        Path { width: 8px; height: 5px; commands: "M 0 0 L 8 0 L 4 5 Z"; fill: #61708a; }
+                                    spacing: 0px;
+                                    Rectangle {
+                                        height: 32px;
+                                        HorizontalLayout {
+                                            width: 100%;
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            spacing: 6px;
+                                            Text { text: root.root-name; color: #cfdaea; font-size: 12px; vertical-alignment: center; overflow: elide; }
+                                            Rectangle { }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Path { width: 9px; height: 5px; commands: root.show-roots ? "M 0 5 L 9 5 L 4.5 0 Z" : "M 0 0 L 9 0 L 4.5 5 Z"; fill: root.show-roots ? #7fe6ff : #61708a; }
+                                            }
+                                        }
+                                        TouchArea { mouse-cursor: pointer; clicked => { root.show-roots = !root.show-roots; } }
+                                    }
+                                    if root.show-roots : VerticalLayout {
+                                        width: 100%;
+                                        spacing: 0px;
+                                        for r[index] in root.roots : Rectangle {
+                                            height: 30px;
+                                            background: rh.has-hover ? #ffffff12 : transparent;
+                                            HorizontalLayout {
+                                                width: 100%;
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                spacing: 6px;
+                                                Text { text: r.name; color: r.active ? #7fe6ff : #cfdaea; font-size: 11.5px; vertical-alignment: center; overflow: elide; }
+                                                Rectangle { }
+                                                Text { text: r.active ? "当前" : ""; color: #61708a; font-size: 10px; vertical-alignment: center; }
+                                            }
+                                            rh := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.switch-root(r.id); root.show-roots = false; }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -863,8 +928,8 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 width: 100%;
                                 spacing: 8px;
-                                GhostButton { text: "游戏文件夹"; width: 128px; clicked => { root.toast-text = "打开目录：原型阶段未接"; root.show-toast = true; } }
-                                GhostButton { text: "日志"; width: 128px; clicked => { root.toast-text = "日志：原型阶段未接"; root.show-toast = true; } }
+                                GhostButton { text: "游戏文件夹"; width: 128px; clicked => { root.open-dir(1); } }
+                                GhostButton { text: "日志"; width: 128px; clicked => { root.open-dir(2); } }
                             }
                         }
                     }
@@ -994,10 +1059,10 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 width: 100%;
                                 spacing: 8px;
-                                QuickCard { label: "版本目录"; kind: 8; clicked => { root.toast-text = "版本目录：原型阶段未接"; root.show-toast = true; } }
-                                QuickCard { label: "游戏根目录"; kind: 9; clicked => { root.toast-text = "游戏根目录：原型阶段未接"; root.show-toast = true; } }
-                                QuickCard { label: "启动器日志"; kind: 10; clicked => { root.toast-text = "启动器日志：原型阶段未接"; root.show-toast = true; } }
-                                QuickCard { label: "配置文件"; kind: 4; clicked => { root.toast-text = "配置文件：原型阶段未接"; root.show-toast = true; } }
+                                QuickCard { label: "版本目录"; kind: 8; clicked => { root.open-dir(0); } }
+                                QuickCard { label: "游戏根目录"; kind: 9; clicked => { root.open-dir(1); } }
+                                QuickCard { label: "启动器日志"; kind: 10; clicked => { root.open-dir(2); } }
+                                QuickCard { label: "配置文件"; kind: 4; clicked => { root.open-dir(3); } }
                             }
                             // 日志
                             Rectangle {
@@ -1044,7 +1109,20 @@ export component AppWindow inherits Window {
                         Chip { text: "愚人节版"; active: root.dl-filter == "april_fools"; clicked => { root.dl-filter-set("april_fools"); } }
                         Chip { text: "全部"; active: root.dl-filter == "all"; clicked => { root.dl-filter-set("all"); } }
                         Rectangle { }
-                        GhostButton { text: "刷新版本列表"; clicked => { root.toast-text = "已读取本地缓存的版本清单"; root.show-toast = true; } }
+                        if root.install-busy : Text { text: root.install-stage; color: #7fe6ff; font-size: 11px; vertical-alignment: center; }
+                        if root.install-busy : Rectangle {
+                            width: 120px;
+                            height: 6px;
+                            border-radius: 3px;
+                            background: #ffffff14;
+                            Rectangle {
+                                height: 6px;
+                                border-radius: 3px;
+                                width: parent.width * root.install-prog;
+                                background: @linear-gradient(90deg, #4de1ff 0%, #8b5cf6 100%);
+                            }
+                        }
+                        GhostButton { text: "刷新版本列表"; clicked => { root.rescan(); } }
                     }
                     Panel {
                         vertical-stretch: 1;
@@ -1067,7 +1145,8 @@ export component AppWindow inherits Window {
                                     ver-id: item.ver-id;
                                     kind: item.kind;
                                     date: item.date;
-                                    clicked => { root.toast-text = "安装 " + item.ver-id + "：原型阶段未接"; root.show-toast = true; }
+                                    state: root.install-busy && item.ver-id == root.install-id ? root.install-stage : item.state;
+                                    clicked => { root.install-version(item.ver-id); }
                                 }
                             }
                         }
@@ -1226,7 +1305,7 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 width: 100%;
                                 spacing: 8px;
-                                GhostButton { text: "打开版本目录"; width: 234px; clicked => { root.toast-text = "打开目录：原型阶段未接"; root.show-toast = true; } }
+                                GhostButton { text: "打开版本目录"; width: 234px; clicked => { root.open-dir(0); } }
                                 GhostButton { text: "重命名"; width: 234px; clicked => { root.toast-text = "重命名：原型阶段未接"; root.show-toast = true; } }
                                 GhostButton { text: "删除"; width: 234px; clicked => { root.toast-text = "删除：原型阶段未接"; root.show-toast = true; } }
                             }
@@ -1344,7 +1423,7 @@ export component AppWindow inherits Window {
                         spacing: 12px;
                         Text { text: "账号"; color: #eaf4ff; font-size: 17px; font-weight: 700; }
                         Text { text: "选择要使用的账号，或添加新的离线 / 正版账号。"; color: #8996aa; font-size: 11.5px; wrap: word-wrap; }
-                        for a in root.accounts : Rectangle {
+                        for a[index] in root.accounts : Rectangle {
                             height: 46px;
                             border-radius: 10px;
                             background: a.active ? #5ea8fe1f : #ffffff08;
@@ -1374,12 +1453,81 @@ export component AppWindow inherits Window {
                                 Rectangle { }
                                 Text { text: a.active ? "使用中" : ""; color: #7fe6ff; font-size: 10.5px; vertical-alignment: center; }
                             }
+                            acc-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.select-account(index); }
+                            }
+                        }
+                        Rectangle {
+                            height: 88px;
+                            border-radius: 10px;
+                            background: #ffffff08;
+                            border-width: 1px;
+                            border-color: #ffffff10;
+                            HorizontalLayout {
+                                padding: 10px;
+                                spacing: 12px;
+                                Rectangle {
+                                    width: 64px;
+                                    height: 64px;
+                                    border-radius: 10px;
+                                    background: #0b1220;
+                                    clip: true;
+                                    if root.skin-has : Image {
+                                        width: 64px;
+                                        height: 64px;
+                                        source: root.skin-image;
+                                        source-clip-x: 8;
+                                        source-clip-y: 8;
+                                        source-clip-width: 8;
+                                        source-clip-height: 8;
+                                    }
+                                }
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    alignment: center;
+                                    Text { text: "皮肤"; color: #dbe6f5; font-size: 12px; font-weight: 600; }
+                                    Text { text: root.skin-note; color: #61708a; font-size: 10.5px; width: 210px; wrap: word-wrap; }
+                                }
+                                Rectangle { }
+                                VerticalLayout {
+                                    spacing: 6px;
+                                    alignment: center;
+                                    GhostButton { text: "选择 PNG"; clicked => { root.pick-skin(); } }
+                                    if root.skin-can-upload : GhostButton { text: "上传到 Mojang"; clicked => { root.upload-skin(); } }
+                                    if root.skin-has : GhostButton { text: "清除"; clicked => { root.clear-skin(); } }
+                                }
+                            }
                         }
                         HorizontalLayout {
                             width: 100%;
                             spacing: 8px;
-                            GhostButton { text: "添加离线账号"; clicked => { root.toast-text = "添加账号：原型阶段未接"; root.show-toast = true; } }
-                            GhostButton { text: "微软正版登录"; clicked => { root.toast-text = "微软登录：原型阶段未接"; root.show-toast = true; } }
+                            Rectangle {
+                                height: 30px;
+                                border-radius: 9px;
+                                background: #05080dcc;
+                                border-width: 1px;
+                                border-color: #ffffff12;
+                                horizontal-stretch: 1;
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    TextInput {
+                                        width: 100%;
+                                        text <=> root.new-acc-name;
+                                        color: #dbe6f5;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        single-line: true;
+                                    }
+                                }
+                            }
+                            GhostButton { text: "添加离线账号"; clicked => { root.add-offline(); } }
+                        }
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 8px;
+                            GhostButton { text: "微软正版登录"; clicked => { root.toast-text = "微软登录流程还没接，先用离线账号"; root.show-toast = true; } }
                             Rectangle { }
                             PrimaryButton { text: "完成"; clicked => { root.show-account = false; } }
                         }
