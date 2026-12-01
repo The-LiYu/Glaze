@@ -1,0 +1,481 @@
+use serde::Serialize;
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use crate::report::Emitter;
+
+use crate::net::Progress;
+use crate::paths;
+use crate::settings::{Account, Settings};
+
+use super::install;
+use super::model::*;
+
+const LAUNCHER_NAME: &str = "Glaze";
+const LAUNCHER_VERSION: &str = "0.1.0";
+
+#[derive(Serialize, Clone)]
+pub struct GameLog {
+    pub line: String,
+}
+
+/// 当前由启动器拉起的游戏进程
+#[derive(Serialize, Clone, Default)]
+pub struct GameRunInfo {
+    pub pid: u32,
+    pub version: String,
+}
+
+static GAME: Mutex<Option<GameRunInfo>> = Mutex::new(None);
+
+pub fn game_info() -> Option<GameRunInfo> {
+    GAME.lock().ok().and_then(|g| g.clone())
+}
+
+/// 结束游戏进程（含子进程树）。
+/// 直接在进程内调用 Win32，不创建子进程，所以不会弹控制台、也不会阻塞界面线程。
+pub fn stop_game() -> Result<(), String> {
+    let Some(info) = game_info() else {
+        return Err("当前没有由启动器启动的游戏".to_string());
+    };
+    stop_pid_tree(info.pid)
+}
+
+#[cfg(windows)]
+fn stop_pid_tree(root: u32) -> Result<(), String> {
+    let mut targets = descendant_pids(root);
+    targets.reverse();
+    targets.push(root);
+    let mut last_err: Option<String> = None;
+    let mut killed = 0;
+    for pid in targets {
+        match terminate_pid(pid) {
+            Ok(()) => killed += 1,
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if killed == 0 {
+        return Err(last_err.unwrap_or_else(|| "进程已经退出".to_string()));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn terminate_pid(pid: u32) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if h.is_null() {
+            return Err(format!("无法结束进程 {pid}（可能已退出或权限不足）"));
+        }
+        let ok = TerminateProcess(h, 1);
+        CloseHandle(h);
+        if ok == 0 {
+            return Err(format!("结束进程 {pid} 失败"));
+        }
+    }
+    Ok(())
+}
+
+/// 取某个进程的所有子孙进程（Minecraft 一般没有子进程，这里只是保证等价于 taskkill /T）
+#[cfg(windows)]
+fn descendant_pids(root: u32) -> Vec<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return Vec::new();
+        }
+        let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut pe) != 0 {
+            loop {
+                pairs.push((pe.th32ProcessID, pe.th32ParentProcessID));
+                if Process32NextW(snap, &mut pe) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    let mut out: Vec<u32> = Vec::new();
+    let mut stack = vec![root];
+    while let Some(p) = stack.pop() {
+        for (pid, ppid) in &pairs {
+            if *ppid == p && *pid != p && !out.contains(pid) {
+                out.push(*pid);
+                stack.push(*pid);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn stop_pid_tree(_pid: u32) -> Result<(), String> {
+    Err("当前平台暂不支持结束游戏进程".to_string())
+}
+
+fn main_jar(version: &str) -> Option<PathBuf> {
+    let mut cur = version.to_string();
+    let mut guard = 0;
+    loop {
+        guard += 1;
+        if guard > 8 {
+            return None;
+        }
+        let jar = paths::versions_dir().join(&cur).join(format!("{cur}.jar"));
+        if jar.exists() {
+            return Some(jar);
+        }
+        match install::read_local_version(&cur).ok().and_then(|j| j.inherits_from) {
+            Some(p) if !p.is_empty() => cur = p,
+            _ => return None,
+        }
+    }
+}
+
+fn substitute(arg: &str, map: &HashMap<&str, String>) -> String {
+    let mut out = arg.to_string();
+    for (k, v) in map {
+        if out.contains("${") {
+            out = out.replace(&format!("${{{k}}}"), v);
+        }
+    }
+    out
+}
+
+fn split_args(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in raw.chars() {
+        match ch {
+            '"' | '\'' if quote.is_none() => quote = Some(ch),
+            c if Some(c) == quote => quote = None,
+            ' ' | '\t' if quote.is_none() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn asset_root(assets_id: &str) -> PathBuf {
+    let index = paths::assets_dir().join("indexes").join(format!("{assets_id}.json"));
+    if let Ok(text) = std::fs::read_to_string(&index) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            if v.get("virtual").and_then(|x| x.as_bool()).unwrap_or(false) {
+                return paths::assets_dir().join("virtual").join(assets_id);
+            }
+        }
+    }
+    paths::assets_dir()
+}
+
+#[derive(Serialize, Clone)]
+pub struct LaunchResult {
+    pub pid: u32,
+    pub command: String,
+}
+
+pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account, version: &str) -> Result<LaunchResult, String> {
+    let merged = install::load_merged(version)?;
+    let required = merged.required_java();
+    let component = merged.java_version.as_ref().map(|j| j.component.clone()).unwrap_or_default();
+
+    let prog = Progress::new("准备启动环境");
+    let stop = prog.spawn_reporter(app.clone(), "launch-progress");
+    let java_exe = crate::java::ensure(app.as_ref(), settings, required, &component, &prog).await?;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+
+    // 目录准备
+    let isolated = settings.version_isolation;
+    let game_dir = paths::instance_dir(version, isolated);
+    for sub in ["mods", "saves", "resourcepacks", "shaderpacks", "config", "logs", "screenshots"] {
+        let _ = std::fs::create_dir_all(game_dir.join(sub));
+    }
+    let natives = paths::versions_dir().join(version).join("natives");
+    let _ = std::fs::create_dir_all(&natives);
+
+    // 依赖与 classpath
+    let features: HashMap<String, bool> = {
+        let mut m = HashMap::new();
+        m.insert("has_custom_resolution".to_string(), settings.width > 0 && settings.height > 0);
+        m.insert("is_demo_user".to_string(), false);
+        m.insert("has_quick_plays_support".to_string(), false);
+        m.insert("is_quick_play_singleplayer".to_string(), false);
+        m.insert("is_quick_play_multiplayer".to_string(), false);
+        m.insert("is_quick_play_realms".to_string(), false);
+        m
+    };
+
+    let mut classpath_entries: Vec<String> = Vec::new();
+    for lib in &merged.libraries {
+        if !rules_allow(&lib.rules, &features) {
+            continue;
+        }
+        if let Some(art) = lib.artifact() {
+            let path = paths::libraries_dir().join(art.path.clone().unwrap_or_else(|| Library::maven_path(&lib.name)));
+            classpath_entries.push(path.to_string_lossy().to_string());
+        }
+    }
+    let jar = main_jar(version).ok_or_else(|| format!("找不到 {version} 的客户端 jar，可能安装不完整"))?;
+    classpath_entries.push(jar.to_string_lossy().to_string());
+    let classpath = classpath_entries.join(";");
+
+    let assets_id = if merged.assets.is_empty() { "legacy".to_string() } else { merged.assets.clone() };
+    let assets_root = asset_root(&assets_id);
+
+    let mut map: HashMap<&str, String> = HashMap::new();
+    map.insert("auth_player_name", account.name.clone());
+    map.insert("version_name", version.to_string());
+    map.insert("game_directory", game_dir.to_string_lossy().to_string());
+    map.insert("assets_root", assets_root.to_string_lossy().to_string());
+    map.insert("game_assets", assets_root.to_string_lossy().to_string());
+    map.insert("assets_index_name", assets_id.clone());
+    map.insert("auth_uuid", account.uuid.replace('-', ""));
+    map.insert("auth_access_token", account.access_token.clone());
+    map.insert("auth_session", format!("token:{}:{}", account.access_token, account.uuid.replace('-', "")));
+    map.insert("auth_xuid", account.xuid.clone());
+    map.insert("clientid", String::new());
+    map.insert("user_type", if account.kind == "microsoft" { "msa".into() } else { "legacy".into() });
+    map.insert("user_properties", "{}".into());
+    map.insert("user_properties_json", "{}".into());
+    map.insert("version_type", if merged.kind.is_empty() { "release".into() } else { merged.kind.clone() });
+    map.insert("natives_directory", natives.to_string_lossy().to_string());
+    map.insert("launcher_name", LAUNCHER_NAME.to_string());
+    map.insert("launcher_version", LAUNCHER_VERSION.to_string());
+    map.insert("classpath", classpath.clone());
+    map.insert("classpath_separator", ";".to_string());
+    map.insert("library_directory", paths::libraries_dir().to_string_lossy().to_string());
+    map.insert("resolution_width", settings.width.to_string());
+    map.insert("resolution_height", settings.height.to_string());
+
+    // 内存：自动模式按物理内存分档，手动模式用设置值
+    let mem = crate::java::resolve_memory(settings);
+    let xms = (mem / 2).clamp(512, mem);
+    let mut jvm: Vec<String> = vec![
+        format!("-Xmx{mem}M"),
+        format!("-Xms{xms}M"),
+        "-Dfile.encoding=UTF-8".into(),
+        "-Dstdout.encoding=UTF-8".into(),
+        "-Dstderr.encoding=UTF-8".into(),
+        format!("-Dminecraft.launcher.brand={LAUNCHER_NAME}"),
+        format!("-Dminecraft.launcher.version={LAUNCHER_VERSION}"),
+        "-Dlog4j2.formatMsgNoLookups=true".into(),
+        "-Dfml.ignoreInvalidMinecraftCertificates=true".into(),
+        "-Dfml.ignorePatchDiscrepancies=true".into(),
+        format!("-Djava.library.path={}", natives.to_string_lossy()),
+        format!("-Djna.tmpdir={}", natives.to_string_lossy()),
+        format!("-Dorg.lwjgl.system.SharedLibraryExtractPath={}", natives.to_string_lossy()),
+        format!("-Dio.netty.native.workdir={}", natives.to_string_lossy()),
+    ];
+
+    // 自动优化：G1 + 合理停顿目标 + 去重；参数按堆大小与 Java 版本适配，避免被新版 JVM 拒绝
+    if settings.optimize_jvm {
+        jvm.push("-XX:+UseG1GC".into());
+        jvm.push("-XX:+ParallelRefProcEnabled".into());
+        jvm.push("-XX:MaxGCPauseMillis=200".into());
+        jvm.push("-XX:-OmitStackTraceInFastThrow".into());
+        jvm.push("-XX:+DisableExplicitGC".into());
+        let region = if mem >= 8192 {
+            32
+        } else if mem >= 4096 {
+            16
+        } else if mem >= 2048 {
+            8
+        } else {
+            4
+        };
+        jvm.push(format!("-XX:G1HeapRegionSize={region}M"));
+        if required >= 8 {
+            jvm.push("-XX:+UseStringDeduplication".into());
+        }
+    }
+
+    // 日志配置
+    if let Some(logging) = &merged.logging {
+        if let Some(client) = &logging.client {
+            let name = client.file.path.clone().unwrap_or_default();
+            let cfg = paths::assets_dir().join("log_configs").join(&name);
+            if cfg.exists() {
+                jvm.push(format!("-Dlog4j.configurationFile={}", cfg.to_string_lossy()));
+            }
+        }
+    }
+
+    let mut game: Vec<String> = Vec::new();
+    match (&merged.arguments, &merged.minecraft_arguments) {
+        (Some(args), _) => {
+            let jvm_args = VersionJson::flatten_args(&args.jvm, &features);
+            for a in jvm_args {
+                jvm.push(substitute(&a, &map));
+            }
+            let game_args = VersionJson::flatten_args(&args.game, &features);
+            for a in game_args {
+                game.push(substitute(&a, &map));
+            }
+        }
+        (None, Some(raw)) => {
+            jvm.push("-cp".into());
+            jvm.push(classpath.clone());
+            for a in split_args(raw) {
+                game.push(substitute(&a, &map));
+            }
+        }
+        _ => {
+            jvm.push("-cp".into());
+            jvm.push(classpath.clone());
+        }
+    }
+
+    // 分辨率（现代版本参数里没有 --width/--height 时补上）
+    if settings.width > 0 && settings.height > 0 && !game.iter().any(|a| a == "--width") {
+        if merged.arguments.is_some() {
+            game.push("--width".into());
+            game.push(settings.width.to_string());
+            game.push("--height".into());
+            game.push(settings.height.to_string());
+        }
+    }
+
+    // 用户自定义 JVM 参数
+    for a in split_args(&settings.jvm_args) {
+        jvm.push(a);
+    }
+
+    let main_class = if merged.main_class.is_empty() {
+        "net.minecraft.client.main.Main".to_string()
+    } else {
+        merged.main_class.clone()
+    };
+
+    let mut cmd = Command::new(&java_exe);
+    cmd.current_dir(&game_dir);
+    for a in &jvm {
+        cmd.arg(a);
+    }
+    cmd.arg(&main_class);
+    for a in &game {
+        cmd.arg(a);
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+
+    let display: Vec<String> = jvm
+        .iter()
+        .take(6)
+        .cloned()
+        .chain(std::iter::once(main_class.clone()))
+        .collect();
+    let _ = std::fs::write(
+        paths::logs_dir().join("latest-command.txt"),
+        format!("{}\n{}\n{}", java_exe.display(), display.join(" "), game.join(" ")),
+    );
+
+    let mut child = cmd.spawn().map_err(|e| format!("启动进程失败：{e}"))?;
+    let pid = child.id();
+    if let Ok(mut g) = GAME.lock() {
+        *g = Some(GameRunInfo { pid, version: version.to_string() });
+    }
+
+    // 输出转发
+    let log_path = game_dir.join("logs").join("launcher-output.log");
+    if let Some(out) = child.stdout.take() {
+        let app2 = app.clone();
+        let lp = log_path.clone();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&lp).ok();
+            let reader = BufReader::new(out);
+            for line in reader.lines().map_while(Result::ok) {
+                    if let Some(a) = &app2 { let _ = a.emit("game-log", GameLog { line: line.clone() }); }
+                if let Some(f) = file.as_mut() {
+                    let _ = writeln!(f, "{line}");
+                }
+            }
+        });
+    }
+    if let Some(err) = child.stderr.take() {
+        let app2 = app.clone();
+        let lp = log_path.clone();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&lp).ok();
+            let reader = BufReader::new(err);
+            for line in reader.lines().map_while(Result::ok) {
+                    if let Some(a) = &app2 { let _ = a.emit("game-log", GameLog { line: line.clone() }); }
+                if let Some(f) = file.as_mut() {
+                    let _ = writeln!(f, "{line}");
+                }
+            }
+        });
+    }
+
+    let app3 = app.clone();
+    std::thread::spawn(move || {
+        let status = child.wait();
+        let code = match status {
+            Ok(s) => s.code().unwrap_or(-1),
+            Err(_) => -1,
+        };
+        if let Ok(mut g) = GAME.lock() {
+            if g.as_ref().map(|i| i.pid) == Some(pid) {
+                *g = None;
+            }
+        }
+        if let Some(a) = &app3 { let _ = a.emit("game-exit", code); }
+    });
+
+    Ok(LaunchResult { pid, command: display.join(" ") })
+}
+
+#[allow(dead_code)]
+fn _unused(_: &Path) {}
+
+
+
+
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_game_kills_tracked_process() {
+        let mut child = Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 > nul"])
+            .spawn()
+            .expect("spawn dummy");
+        let pid = child.id();
+        if let Ok(mut g) = GAME.lock() {
+            *g = Some(GameRunInfo { pid, version: "test".to_string() });
+        }
+        stop_game().expect("stop ok");
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        let st = child.try_wait().expect("try_wait");
+        assert!(st.is_some(), "进程应已被 taskkill 结束");
+        if let Ok(mut g) = GAME.lock() { *g = None; }
+        let _ = child.kill();
+    }
+}
+

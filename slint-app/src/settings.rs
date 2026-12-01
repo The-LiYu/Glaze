@@ -1,0 +1,187 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+use crate::paths;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Account {
+    #[serde(default)]
+    pub kind: String, // offline | microsoft
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub uuid: String,
+    #[serde(default)]
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: String,
+    #[serde(default)]
+    pub expires_at: u64,
+    #[serde(default)]
+    pub xuid: String,
+    /// 离线账号的本地皮肤 PNG 路径（正版账号用服务端皮肤，这里是空）
+    #[serde(default)]
+    pub skin_path: String,
+    /// 正版账号当前皮肤图的地址（登录/刷新时顺手记下，用来画头像）
+    #[serde(default)]
+    pub skin_url: String,
+}
+
+impl Account {
+    pub fn offline(name: &str) -> Self {
+        let uuid = crate::auth::offline_uuid(name);
+        Self {
+            kind: "offline".into(),
+            name: name.to_string(),
+            uuid,
+            access_token: "0".into(),
+            refresh_token: String::new(),
+            expires_at: u64::MAX,
+            xuid: String::new(),
+            skin_path: String::new(),
+            skin_url: String::new(),
+        }
+    }
+}
+
+/// 一个独立的 Minecraft 游戏根目录（各自有自己的 versions/assets/libraries）
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct GameRoot {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+}
+
+impl Default for GameRoot {
+    fn default() -> Self {
+        Self { id: "default".into(), name: "启动器目录".into(), path: String::new() }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct Settings {
+    /// official | bmclapi | custom
+    pub mirror: String,
+    pub custom_mirror: String,
+    pub download_threads: u32,
+    pub memory_mb: u32,
+    /// 自动按物理内存分配 Xmx（开启时忽略 memory_mb）
+    pub auto_memory: bool,
+    /// 自动附加 JVM 优化参数
+    pub optimize_jvm: bool,
+    /// 自定义缓存目录；空 = 根目录下 cache
+    pub cache_dir: String,
+    pub jvm_args: String,
+    pub java_path: String,
+    pub version_isolation: bool,
+    pub width: u32,
+    pub height: u32,
+    pub fullscreen: bool,
+    pub last_version: String,
+    pub ms_client_id: String,
+    pub curseforge_key: String,
+    pub modrinth_ua: String,
+    pub close_on_launch: bool,
+    pub show_snapshots: bool,
+    pub accounts: Vec<Account>,
+    pub selected_account: i64,
+    /// 已登记的游戏根目录
+    pub game_roots: Vec<GameRoot>,
+    /// 当前选中的根目录 id
+    pub active_root: String,
+    #[serde(skip)]
+    pub config_path: PathBuf,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            mirror: "official".into(),
+            custom_mirror: String::new(),
+            download_threads: 32,
+            memory_mb: 4096,
+            auto_memory: true,
+            optimize_jvm: true,
+            cache_dir: String::new(),
+            jvm_args: String::new(),
+            java_path: String::new(),
+            version_isolation: true,
+            width: 1280,
+            height: 720,
+            fullscreen: false,
+            last_version: String::new(),
+            ms_client_id: String::new(),
+            curseforge_key: String::new(),
+            modrinth_ua: "PCLX-R/0.1 (personal launcher)".into(),
+            close_on_launch: false,
+            show_snapshots: false,
+            accounts: Vec::new(),
+            selected_account: -1,
+            game_roots: Vec::new(),
+            active_root: String::new(),
+            config_path: PathBuf::new(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        let path = paths::config_path();
+        let mut s = match std::fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str::<Settings>(&text).unwrap_or_default(),
+            Err(_) => Settings::default(),
+        };
+        s.config_path = path;
+        if s.download_threads == 0 {
+            s.download_threads = 32;
+        }
+        s.ensure_roots();
+        s
+    }
+
+    /// 保证至少有一个根目录，且 active_root 指向一个存在的条目
+    pub fn ensure_roots(&mut self) {
+        if self.game_roots.is_empty() {
+            self.game_roots.push(GameRoot {
+                id: "default".into(),
+                name: "启动器目录".into(),
+                path: paths::default_game_root().to_string_lossy().to_string(),
+            });
+        }
+        if self.active_root.is_empty() || !self.game_roots.iter().any(|r| r.id == self.active_root) {
+            self.active_root = self.game_roots[0].id.clone();
+        }
+    }
+
+    pub fn root_by_id(&self, id: &str) -> Option<&GameRoot> {
+        self.game_roots.iter().find(|r| r.id == id)
+    }
+
+    /// 当前生效的游戏根目录路径
+    pub fn active_root_path(&self) -> std::path::PathBuf {
+        self.root_by_id(&self.active_root)
+            .map(|r| std::path::PathBuf::from(&r.path))
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(paths::default_game_root)
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let path = if self.config_path.as_os_str().is_empty() {
+            paths::config_path()
+        } else {
+            self.config_path.clone()
+        };
+        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(&path, text).map_err(|e| format!("写入配置失败：{e}"))
+    }
+
+    pub fn current_account(&self) -> Option<&Account> {
+        if self.selected_account < 0 {
+            return None;
+        }
+        self.accounts.get(self.selected_account as usize)
+    }
+}
+
