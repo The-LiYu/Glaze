@@ -1414,16 +1414,20 @@ export component AppWindow inherits Window {
                                 vertical-alignment: center;
                                 overflow: elide;
                             }
-                            Rectangle {
-                                height: 6px;
-                                horizontal-stretch: 1;
-                                border-radius: 3px;
-                                background: #ffffff14;
+                            // 6px 的条在 40px 行里同样不会自动居中，套一层
+                            VerticalLayout {
+                                alignment: center;
                                 Rectangle {
                                     height: 6px;
+                                    horizontal-stretch: 1;
                                     border-radius: 3px;
-                                    width: parent.width * root.install-prog;
-                                    background: @linear-gradient(90deg, #4de1ff 0%, #8b5cf6 100%);
+                                    background: #ffffff14;
+                                    Rectangle {
+                                        height: 6px;
+                                        border-radius: 3px;
+                                        width: parent.width * root.install-prog;
+                                        background: @linear-gradient(90deg, #4de1ff 0%, #8b5cf6 100%);
+                                    }
                                 }
                             }
                             Text {
@@ -1434,7 +1438,11 @@ export component AppWindow inherits Window {
                                 horizontal-alignment: right;
                                 vertical-alignment: center;
                             }
-                            GhostButton { text: "取消"; width: 62px; clicked => { root.cancel-install(); } }
+                            // 取消按钮也一样，包一层保证和进度条同一条中线
+                            VerticalLayout {
+                                alignment: center;
+                                GhostButton { text: "取消"; width: 62px; clicked => { root.cancel-install(); } }
+                            }
                         }
                     }
                     Panel {

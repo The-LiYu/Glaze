@@ -249,6 +249,9 @@ async fn download_one(task: &DlTask, prog: &Progress) -> Result<(), String> {
     }
 
     let mut last_err = String::new();
+    // 有些任务建的时候不知道大小（installer jar 就没给 size），第一次拿到响应头就把总补上，
+    // 否则 bytes_total 一直是 0，进度条永远是 0%
+    let mut size_patched = false;
     for attempt in 0..4u64 {
         if prog.cancelled() {
             return Err("已取消".into());
@@ -274,6 +277,16 @@ async fn download_one(task: &DlTask, prog: &Progress) -> Result<(), String> {
                 continue;
             }
         };
+
+        // 大小未知的任务：按 Content-Length 补齐总量（只补一次，重试不再累加）
+        if task.size == 0 && !size_patched {
+            if let Some(len) = resp.content_length() {
+                if len > 0 {
+                    prog.add_total_bytes(len);
+                    size_patched = true;
+                }
+            }
+        }
 
         let tmp = task.path.with_extension("part");
         let mut file = tokio::fs::File::create(&tmp).await.map_err(|e| format!("写入失败：{e}"))?;
@@ -420,6 +433,28 @@ pub async fn get_text(url: &str) -> Result<String, String> {
         return Err(format!("HTTP {}", resp.status()));
     }
     resp.text().await.map_err(|e| e.to_string())
+}
+
+/// 探一下远端文件大小（HEAD，拿不到就返回 0）。
+/// 给「大小未知的单个大文件」用：有了总量，下载进度才不是一条 0% 的死条。
+pub async fn remote_size(mirror: &Mirror, official_url: &str) -> u64 {
+    for url in mirror.candidates(official_url) {
+        let resp = client()
+            .head(&url)
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await;
+        if let Ok(resp) = resp {
+            if resp.status().is_success() {
+                if let Some(len) = resp.content_length() {
+                    if len > 0 {
+                        return len;
+                    }
+                }
+            }
+        }
+    }
+    0
 }
 
 
