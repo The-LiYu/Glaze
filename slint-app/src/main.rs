@@ -2855,7 +2855,8 @@ fn refresh_dl(ui: &AppWindow, st: &AppState) {
     ui.set_dl_items(ModelRc::new(VecModel::from(items)));
 }
 
-fn refresh_accounts(ui: &AppWindow, cfg: &settings::Settings) {
+/// 只刷头像相关的三处：主页账号卡、账号弹窗里每行的小头像、当前账号头像图
+fn refresh_account_heads(ui: &AppWindow, cfg: &settings::Settings) {
     // 当前账号的头像图（有本地皮肤就画真实皮肤头，没有就退回首字母）
     let cur_head = cfg
         .current_account()
@@ -2880,6 +2881,9 @@ fn refresh_accounts(ui: &AppWindow, cfg: &settings::Settings) {
         })
         .collect();
     ui.set_accounts(ModelRc::new(VecModel::from(items)));
+}
+
+fn refresh_accounts(ui: &AppWindow, cfg: &settings::Settings) {
     let (name, kind) = match cfg.current_account() {
         Some(a) => (a.name.clone(), acc_label(&a.kind)),
         None => (String::new(), String::new()),
@@ -2922,16 +2926,14 @@ fn set_skin_preview(ui: &AppWindow, p: &Path, has: bool) {
 }
 
 fn refresh_skin(ui: &AppWindow, cfg: &settings::Settings) {
+    // 换皮肤后，账号卡头像和账号列表里每行的小头像也要跟着换
+    refresh_account_heads(ui, cfg);
     let Some(a) = cfg.current_account() else {
         ui.set_skin_image(slint::Image::default()); ui.set_skin_has(false);
         ui.set_skin_note(SharedString::from("先选择一个账号"));
         ui.set_skin_can_upload(false);
         return;
     };
-    // 换/清皮肤后，主页账号卡上的头像也要跟着换
-    let (has_head, head_img) = load_head(&a.skin_path);
-    ui.set_acc_has_head(has_head);
-    ui.set_acc_head_image(head_img);
     let local = PathBuf::from(&a.skin_path);
     if a.kind == "microsoft" {
         ui.set_skin_can_upload(!a.access_token.is_empty());
