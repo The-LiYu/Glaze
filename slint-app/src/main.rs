@@ -8,6 +8,7 @@ slint::include_modules!();
 mod auth;
 mod instance;
 mod java;
+mod localize;
 mod mc;
 mod modrinth;
 mod net;
@@ -658,7 +659,14 @@ fn main() -> Result<(), slint::PlatformError> {
                 let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
                     return;
                 };
-                let out = rt.block_on(async { modrinth::search(&ua, &query, 24).await });
+                // 中文关键词走本地词表反查英文项目；英文照旧直接交给 Modrinth
+                let out = rt.block_on(async {
+                    if localize::is_cn(&query.text) {
+                        modrinth::search_cn(&ua, &query, 24).await
+                    } else {
+                        modrinth::search(&ua, &query, 24).await
+                    }
+                });
                 let _ = slint::invoke_from_event_loop(move || {
                     if res_gen().load(Ordering::Relaxed) != my {
                         return;
@@ -857,6 +865,260 @@ fn main() -> Result<(), slint::PlatformError> {
                     u.set_show_toast(true);
                 });
             });
+        });
+    }
+
+    // 点卡片 → 进详情页（顶部信息 + 三个外链 + 当前版本可用的全部版本）
+    {
+        let u = ui.as_weak();
+        let st = state.clone();
+        ui.on_res_open(move |id| {
+            let Some(u) = u.upgrade() else { return };
+            let id = id.to_string();
+            if id.is_empty() {
+                return;
+            }
+            let cfg = settings::Settings::load();
+            let (cat, mc, loader, version) = {
+                let s = st.borrow();
+                (
+                    s.res_cat,
+                    res_mc_of(&s, s.res_all_mc),
+                    res_loader_of(&s),
+                    res_version_of(&s),
+                )
+            };
+            // 先用列表里已有的信息把详情页铺上，别让页面空着
+            let (title, sub, icon) = {
+                let store = res_store().lock().unwrap_or_else(|e| e.into_inner());
+                match store.iter().find(|e| e.hit.project_id == id) {
+                    Some(e) => {
+                        let zh = localize::zh_of(&e.hit.slug);
+                        (
+                            zh.unwrap_or(&e.hit.title).to_string(),
+                            if zh.is_some() { e.hit.title.clone() } else { String::new() },
+                            e.icon.clone(),
+                        )
+                    }
+                    None => (String::new(), String::new(), None),
+                }
+            };
+            let (has_icon, img) = match icon {
+                Some(p) => match slint::Image::load_from_path(&p) {
+                    Ok(i) if i.size().width > 0 => (true, i),
+                    _ => (false, slint::Image::default()),
+                },
+                None => (false, slint::Image::default()),
+            };
+            u.set_res_d_tip(SharedString::from(if version.is_empty() {
+                "未选择版本：下面列出全部文件".to_string()
+            } else {
+                format!("只显示 {version}（MC {mc}{}）可用的版本", if loader.is_empty() { "".to_string() } else { format!(" · {loader}") })
+            }));
+            u.set_res_d_title(SharedString::from(title));
+            u.set_res_d_sub(SharedString::from(sub));
+            u.set_res_d_tags(SharedString::from(""));
+            u.set_res_d_desc(SharedString::from(""));
+            u.set_res_d_meta(SharedString::from(""));
+            u.set_res_d_icon(img);
+            u.set_res_d_has_icon(has_icon);
+            u.set_res_d_state(SharedString::from("正在读取项目信息…"));
+            u.set_res_d_vers(ModelRc::new(VecModel::from(Vec::<ResVerItem>::new())));
+            u.set_res_detail(SharedString::from(id.as_str()));
+            {
+                let mut cur = res_detail_cur().lock().unwrap_or_else(|e| e.into_inner());
+                *cur = Some(modrinth::Project { id: id.clone(), ..Default::default() });
+                let mut vers = res_vers().lock().unwrap_or_else(|e| e.into_inner());
+                vers.clear();
+            }
+
+            let ua = modrinth_ua(&cfg);
+            let weak = u.as_weak();
+            std::thread::spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+                    return;
+                };
+                let out = rt.block_on(async {
+                    let project = modrinth::project(&ua, &id).await;
+                    let versions = modrinth::version_list(&ua, &id, &mc, &loader, cat).await;
+                    (project, versions)
+                });
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(u) = weak.upgrade() else { return };
+                    if u.get_res_detail().as_str() != id {
+                        // 用户已经点去别的项目了
+                        return;
+                    }
+                    match out.0 {
+                        Ok(p) => {
+                            let zh = localize::zh_of(&p.slug);
+                            let tags = p
+                                .categories
+                                .iter()
+                                .filter_map(|c| {
+                                    let z = localize::cat_zh(c);
+                                    if z.is_empty() { None } else { Some(z) }
+                                })
+                                .take(4)
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            let mut meta = format!("{} 次下载", fmt_count(p.downloads));
+                            if p.followers > 0 {
+                                meta.push_str(&format!(" · {} 人关注", fmt_count(p.followers)));
+                            }
+                            if !p.updated.is_empty() {
+                                meta.push_str(&format!(" · 更新于 {}", p.updated.get(0..10).unwrap_or(&p.updated)));
+                            }
+                            meta.push_str(" · 来源 Modrinth");
+                            u.set_res_d_title(SharedString::from(zh.unwrap_or(&p.title)));
+                            u.set_res_d_sub(SharedString::from(if zh.is_some() { p.title.clone() } else { String::new() }));
+                            u.set_res_d_tags(SharedString::from(tags));
+                            u.set_res_d_desc(SharedString::from(short_text(&p.description, 220)));
+                            u.set_res_d_meta(SharedString::from(meta));
+                            {
+                                let mut cur = res_detail_cur().lock().unwrap_or_else(|e| e.into_inner());
+                                *cur = Some(p);
+                            }
+                        }
+                        Err(e) => {
+                            u.set_res_d_state(SharedString::from(format!("项目信息读取失败：{e}")));
+                        }
+                    }
+                    match out.1 {
+                        Ok(list) => {
+                            let mut rows: Vec<ResVer> = Vec::new();
+                            for v in list {
+                                let Some(f) = modrinth::file_of(&v) else { continue };
+                                let name = f
+                                    .filename
+                                    .rsplit(['/', '\\'])
+                                    .next()
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                if name.is_empty() {
+                                    continue;
+                                }
+                                rows.push(ResVer {
+                                    number: if v.version_number.is_empty() { v.name.clone() } else { v.version_number.clone() },
+                                    kind: v.version_type.clone(),
+                                    date: v.date_published.get(0..10).unwrap_or(&v.date_published).to_string(),
+                                    loader: v.loaders.join("/"),
+                                    game: v.game_versions.first().cloned().unwrap_or_default(),
+                                    filename: name,
+                                    size: f.size,
+                                    url: f.url,
+                                    sha1: f.hashes.get("sha1").cloned().unwrap_or_default(),
+                                    state: String::new(),
+                                });
+                            }
+                            u.set_res_d_state(SharedString::from(if rows.is_empty() {
+                                "这个项目没有适配当前版本/加载器的文件".to_string()
+                            } else {
+                                format!("共 {} 个可用版本", rows.len())
+                            }));
+                            {
+                                let mut store = res_vers().lock().unwrap_or_else(|e| e.into_inner());
+                                *store = rows;
+                            }
+                            u.set_res_d_vers(ModelRc::new(VecModel::from(res_ver_items())));
+                        }
+                        Err(e) => {
+                            u.set_res_d_state(SharedString::from(format!("版本列表读取失败：{e}")));
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    // 详情页：返回列表
+    {
+        let u = ui.as_weak();
+        ui.on_res_back(move || {
+            let Some(u) = u.upgrade() else { return };
+            u.set_res_detail(SharedString::from(""));
+            {
+                let mut store = res_vers().lock().unwrap_or_else(|e| e.into_inner());
+                store.clear();
+            }
+        });
+    }
+
+    // 详情页：外链（0 Modrinth / 1 MC 百科 / 2 CurseForge）
+    {
+        ui.on_res_link(move |kind| {
+            let cur = {
+                let g = res_detail_cur().lock().unwrap_or_else(|e| e.into_inner());
+                g.clone()
+            };
+            let Some(p) = cur else { return };
+            match kind {
+                1 => open_url(&mcmod_url(&p)),
+                2 => {
+                    // CurseForge 走自建转发服务，暂未接入
+                    open_url(&format!(
+                        "https://www.curseforge.com/minecraft/search?search={}",
+                        url_escape(if p.title.is_empty() { &p.slug } else { &p.title })
+                    ));
+                }
+                _ => open_url(&modrinth_url(&p)),
+            }
+        });
+    }
+
+    // 详情页：复制名称
+    {
+        let u = ui.as_weak();
+        ui.on_res_copy(move || {
+            let Some(u) = u.upgrade() else { return };
+            let cur = {
+                let g = res_detail_cur().lock().unwrap_or_else(|e| e.into_inner());
+                g.clone()
+            };
+            let Some(p) = cur else { return };
+            copy_text(&p.title);
+            u.set_toast_text(SharedString::from(format!("已复制 {}", p.title)));
+            u.set_show_toast(true);
+        });
+    }
+
+    // 详情页：下载某一行的版本
+    {
+        let u = ui.as_weak();
+        let st = state.clone();
+        ui.on_res_dl_ver(move |idx| {
+            let Some(u) = u.upgrade() else { return };
+            let idx = idx.max(0) as usize;
+            let cfg = settings::Settings::load();
+            let (cat, version) = {
+                let s = st.borrow();
+                (s.res_cat, res_version_of(&s))
+            };
+            let (filename, url, sha1, size) = {
+                let mut store = res_vers().lock().unwrap_or_else(|e| e.into_inner());
+                match store.get_mut(idx) {
+                    Some(v) => {
+                        v.state = "下载中…".into();
+                        (v.filename.clone(), v.url.clone(), v.sha1.clone(), v.size)
+                    }
+                    None => return,
+                }
+            };
+            u.set_res_d_vers(ModelRc::new(VecModel::from(res_ver_items())));
+            u.set_toast_text(SharedString::from(format!("开始下载 {filename}")));
+            u.set_show_toast(true);
+            spawn_res_file_download(
+                &u,
+                cat,
+                version,
+                cfg.version_isolation,
+                filename,
+                url,
+                sha1,
+                size,
+                Some(idx),
+            );
         });
     }
 
@@ -2656,6 +2918,19 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                     });
                 }
+                // GLAZE_RES_DETAIL=1：等结果回来后自动点开第一张卡，验证详情页
+                if std::env::var("GLAZE_RES_DETAIL").is_ok() {
+                    let w = ui.as_weak();
+                    slint::Timer::single_shot(Duration::from_millis(4000), move || {
+                        let id = {
+                            let store = res_store().lock().unwrap_or_else(|e| e.into_inner());
+                            store.first().map(|e| e.hit.project_id.clone())
+                        };
+                        if let (Some(u), Some(id)) = (w.upgrade(), id) {
+                            u.invoke_res_open(SharedString::from(id.as_str()));
+                        }
+                    });
+                }
             }
             "loader" => {
                 ui.set_loader_mc(SharedString::from("1.21.10"));
@@ -3447,6 +3722,31 @@ struct ResEntry {
     state: String,
 }
 
+/// 详情页每一个可下载版本
+struct ResVer {
+    number: String,
+    kind: String,
+    date: String,
+    loader: String,
+    game: String,
+    filename: String,
+    size: u64,
+    url: String,
+    sha1: String,
+    state: String,
+}
+
+fn res_vers() -> &'static Mutex<Vec<ResVer>> {
+    static S: OnceLock<Mutex<Vec<ResVer>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// 详情页当前显示的项目（点外链要用 slug / 名字）
+fn res_detail_cur() -> &'static Mutex<Option<modrinth::Project>> {
+    static S: OnceLock<Mutex<Option<modrinth::Project>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(None))
+}
+
 fn res_store() -> &'static Mutex<Vec<ResEntry>> {
     static S: OnceLock<Mutex<Vec<ResEntry>>> = OnceLock::new();
     S.get_or_init(|| Mutex::new(Vec::new()))
@@ -3556,6 +3856,24 @@ fn res_meta(h: &modrinth::Hit) -> String {
     )
 }
 
+/// 分类标签中文化，最多取 3 个；全是没收录的英文分类时返回空
+fn res_tags(h: &modrinth::Hit) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for c in &h.categories {
+        let zh = localize::cat_zh(c);
+        if zh.is_empty() {
+            continue;
+        }
+        if !out.contains(&zh) {
+            out.push(zh);
+        }
+        if out.len() >= 3 {
+            break;
+        }
+    }
+    out.join(" · ")
+}
+
 /// 卡片只放一行简介：折掉换行/多空格（Modrinth 简介里常有 \n），超长在字符边界截断
 fn short_text(text: &str, max: usize) -> String {
     let t = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -3567,28 +3885,44 @@ fn short_text(text: &str, max: usize) -> String {
     s
 }
 
+struct ResRow {
+    id: String,
+    title: String,
+    sub: String,
+    tags: String,
+    author: String,
+    desc: String,
+    meta: String,
+    state: String,
+    icon: Option<PathBuf>,
+}
+
 /// 从全局 store 生成 UI 模型（图像解码放在锁外面）
 fn res_items() -> Vec<ResItem> {
-    let rows: Vec<(String, String, String, String, String, String, Option<PathBuf>)> = {
+    let rows: Vec<ResRow> = {
         let store = res_store().lock().unwrap_or_else(|e| e.into_inner());
         store
             .iter()
             .map(|e| {
-                (
-                    e.hit.project_id.clone(),
-                    e.hit.title.clone(),
-                    format!("作者 {}", e.hit.author),
-                    short_text(&e.hit.description, 78),
-                    res_meta(&e.hit),
-                    e.state.clone(),
-                    e.icon.clone(),
-                )
+                let zh = localize::zh_of(&e.hit.slug);
+                ResRow {
+                    id: e.hit.project_id.clone(),
+                    // 有中文名就分层：中文名当标题，英文名降一级放在后面
+                    title: zh.unwrap_or(&e.hit.title).to_string(),
+                    sub: if zh.is_some() { e.hit.title.clone() } else { String::new() },
+                    tags: res_tags(&e.hit),
+                    author: format!("作者 {}", e.hit.author),
+                    desc: short_text(&e.hit.description, 78),
+                    meta: res_meta(&e.hit),
+                    state: e.state.clone(),
+                    icon: e.icon.clone(),
+                }
             })
             .collect()
     };
     rows.into_iter()
-        .map(|(id, title, author, desc, meta, state, icon)| {
-            let (has_icon, img) = match icon {
+        .map(|r| {
+            let (has_icon, img) = match r.icon {
                 Some(p) => match slint::Image::load_from_path(&p) {
                     Ok(i) if i.size().width > 0 => (true, i),
                     _ => (false, slint::Image::default()),
@@ -3596,14 +3930,46 @@ fn res_items() -> Vec<ResItem> {
                 None => (false, slint::Image::default()),
             };
             ResItem {
-                id: SharedString::from(id),
-                title: SharedString::from(title),
-                author: SharedString::from(author),
-                desc: SharedString::from(desc),
-                meta: SharedString::from(meta),
-                state: SharedString::from(state),
+                id: SharedString::from(r.id),
+                title: SharedString::from(r.title),
+                sub: SharedString::from(r.sub),
+                tags: SharedString::from(r.tags),
+                author: SharedString::from(r.author),
+                desc: SharedString::from(r.desc),
+                meta: SharedString::from(r.meta),
+                state: SharedString::from(r.state),
                 has_icon,
                 icon: img,
+            }
+        })
+        .collect()
+}
+
+/// 详情页的版本模型
+fn res_ver_items() -> Vec<ResVerItem> {
+    let store = res_vers().lock().unwrap_or_else(|e| e.into_inner());
+    store
+        .iter()
+        .map(|v| {
+            let mut meta = v.date.clone();
+            if !v.loader.is_empty() {
+                meta.push_str(" · ");
+                meta.push_str(&v.loader);
+            }
+            if !v.game.is_empty() {
+                meta.push_str(" · MC ");
+                meta.push_str(&v.game);
+            }
+            ResVerItem {
+                num: SharedString::from(v.number.as_str()),
+                kind: match v.kind.as_str() {
+                    "release" => 0,
+                    "beta" => 1,
+                    _ => 2,
+                },
+                meta: SharedString::from(meta),
+                file: SharedString::from(format!("{} · {:.1} MB", v.filename, v.size as f64 / 1_048_576.0)),
+                state: SharedString::from(v.state.as_str()),
             }
         })
         .collect()
@@ -3614,6 +3980,58 @@ fn set_res_state_of(id: &str, state: &str) {
     if let Some(e) = store.iter_mut().find(|e| e.hit.project_id == id) {
         e.state = state.to_string();
     }
+}
+
+/// 把一个具体文件下到 cat 对应的目录；`ver_idx` 有值时顺手更新详情页那一行的状态
+fn spawn_res_file_download(
+    ui: &AppWindow,
+    cat: i32,
+    version_name: String,
+    isolation: bool,
+    filename: String,
+    url: String,
+    sha1: String,
+    size: u64,
+    ver_idx: Option<usize>,
+) {
+    let dir = modrinth::dest_dir(cat, &version_name, isolation);
+    let dir_name = modrinth::dir_label(cat);
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+            return;
+        };
+        let res = rt.block_on(async {
+            if let Some(parent) = dir.parent() {
+                let _ = tokio::fs::create_dir_all(parent).await;
+            }
+            tokio::fs::create_dir_all(&dir).await.map_err(|e| format!("创建目录失败：{e}"))?;
+            let dest = dir.join(&filename);
+            let mirror = net::Mirror::new("official", "");
+            let prog = net::Progress::new(&filename);
+            let sha = if sha1.trim().is_empty() { None } else { Some(sha1.clone()) };
+            let task = net::DlTask::new(&mirror, &url, dest, sha, size);
+            net::download_all(None, vec![task], &prog, 2).await
+        });
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(u) = weak.upgrade() else { return };
+            let ok = res.is_ok();
+            if let Some(i) = ver_idx {
+                {
+                    let mut store = res_vers().lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(v) = store.get_mut(i) {
+                        v.state = if ok { "已下载".into() } else { "失败".into() };
+                    }
+                }
+                u.set_res_d_vers(ModelRc::new(VecModel::from(res_ver_items())));
+            }
+            match res {
+                Ok(()) => u.set_toast_text(SharedString::from(format!("已下载到 {dir_name}\\{filename}"))),
+                Err(e) => u.set_toast_text(SharedString::from(format!("下载失败：{e}"))),
+            }
+            u.set_show_toast(true);
+        });
+    });
 }
 
 fn res_title_of(id: &str) -> String {
@@ -3632,6 +4050,77 @@ fn modrinth_ua(cfg: &settings::Settings) -> String {
     } else {
         ua.to_string()
     }
+}
+
+/// 用系统默认浏览器打开链接
+fn open_url(url: &str) {
+    if url.trim().is_empty() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const NO_WINDOW: u32 = 0x08000000;
+        let _ = std::process::Command::new("cmd")
+            .args(["/c", "start", "", url])
+            .creation_flags(NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+/// 把文本塞进剪贴板（cmd /c clip 是 Windows 上最省事的做法）
+fn copy_text(text: &str) {
+    use std::io::Write;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const NO_WINDOW: u32 = 0x08000000;
+        if let Ok(mut child) = std::process::Command::new("cmd")
+            .args(["/c", "clip"])
+            .stdin(std::process::Stdio::piped())
+            .creation_flags(NO_WINDOW)
+            .spawn()
+        {
+            if let Some(mut si) = child.stdin.take() {
+                let _ = si.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+    }
+}
+
+fn url_escape(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn modrinth_url(p: &modrinth::Project) -> String {
+    let kind = if p.project_type.is_empty() { "mod".to_string() } else { p.project_type.clone() };
+    if p.slug.is_empty() {
+        format!("https://modrinth.com/{kind}/{}", p.id)
+    } else {
+        format!("https://modrinth.com/{kind}/{}", p.slug)
+    }
+}
+
+fn mcmod_url(p: &modrinth::Project) -> String {
+    let name = localize::zh_of(&p.slug).unwrap_or("").to_string();
+    let key = if name.is_empty() { p.title.clone() } else { name };
+    format!("https://search.mcmod.cn/s?key={}", url_escape(key.trim()))
 }
 
 /// 安装/导入进度 → UI（只发 install-progress）
