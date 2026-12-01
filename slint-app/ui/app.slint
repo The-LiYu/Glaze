@@ -7,6 +7,7 @@ export struct VersionItem {
     name: string,
     sub: string,
     loader: string,
+    kind: int,
     active: bool,
 }
 
@@ -441,6 +442,7 @@ component VersionRow inherits Rectangle {
     in property <string> name: "";
     in property <string> sub: "";
     in property <string> badge: "";
+    in property <int> badge-kind: 0;
     in property <bool> active: false;
     callback clicked();
     height: 56px;
@@ -484,11 +486,13 @@ component VersionRow inherits Rectangle {
                 width: 56px;
                 height: 18px;
                 border-radius: 6px;
-                background: #ffffff12;
+                border-width: 1px;
+                background: root.badge-kind == 0 ? #7fe3c014 : (root.badge-kind == 1 ? #ffd28a12 : (root.badge-kind == 3 ? #b8a5ff18 : #ffffff10));
+                border-color: root.badge-kind == 0 ? #7fe3c047 : (root.badge-kind == 1 ? #ffd28a40 : (root.badge-kind == 3 ? #b8a5ff40 : #ffffff12));
                 visible: root.badge != "";
                 Text {
                     text: root.badge;
-                    color: #8fa3bd;
+                    color: root.badge-kind == 0 ? #7fe3c0 : (root.badge-kind == 1 ? #ffd28a : (root.badge-kind == 3 ? #cdb8ff : #a9b6c8));
                     font-size: 10px;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -845,6 +849,7 @@ export component AppWindow inherits Window {
                                     name: v.name;
                                     sub: v.sub;
                                     badge: v.loader;
+                                    badge-kind: v.kind;
                                     active: v.active;
                                     clicked => { root.select-version(v.name); }
                                 }
@@ -1186,6 +1191,7 @@ export component AppWindow inherits Window {
                                     name: v.name;
                                     sub: v.sub;
                                     badge: v.loader;
+                                    badge-kind: v.kind;
                                     active: v.active;
                                     clicked => { root.select-version(v.name); }
                                 }

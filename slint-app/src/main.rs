@@ -16,6 +16,7 @@ struct RawVersion {
     loader_ver: String,
     pack: String,
     note: String,
+    kind: String,
     dir: PathBuf,
 }
 
@@ -61,7 +62,7 @@ fn game_root(root: &Path) -> PathBuf {
     root.join(".minecraft")
 }
 
-fn scan_versions(gr: &Path) -> Vec<RawVersion> {
+fn scan_versions(gr: &Path, manifest: &[(String, String, String)]) -> Vec<RawVersion> {
     let mut out = Vec::new();
     let dir = gr.join("versions");
     let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -145,6 +146,8 @@ fn scan_versions(gr: &Path) -> Vec<RawVersion> {
             })
             .unwrap_or_default();
 
+        let kind = version_kind(&json, &mc, manifest);
+
         out.push(RawVersion {
             name,
             mc,
@@ -152,6 +155,7 @@ fn scan_versions(gr: &Path) -> Vec<RawVersion> {
             loader_ver,
             pack,
             note,
+            kind,
             dir: path,
         });
     }
@@ -170,19 +174,53 @@ fn loader_label(kind: &str) -> &'static str {
     }
 }
 
+fn version_kind(json: &serde_json::Value, mc: &str, manifest: &[(String, String, String)]) -> String {
+    if is_april_fools(mc) {
+        return "april_fools".into();
+    }
+    if let Some(t) = json.get("type").and_then(|v| v.as_str()) {
+        match t {
+            "snapshot" => return "snapshot".into(),
+            "old_beta" | "old_alpha" => return "old".into(),
+            "release" => {}
+            _ => {}
+        }
+    }
+    if let Some((_, label, _)) = manifest.iter().find(|(id, _, _)| id == mc) {
+        return match label.as_str() {
+            "预览版" => "snapshot".into(),
+            "旧版" => "old".into(),
+            _ => "release".into(),
+        };
+    }
+    "release".into()
+}
+
+fn type_label(kind: &str) -> &'static str {
+    match kind {
+        "snapshot" => "预览版",
+        "old" => "远古版本",
+        "april_fools" => "愚人节版",
+        _ => "正式版",
+    }
+}
+
+fn type_index(kind: &str) -> i32 {
+    match kind {
+        "snapshot" => 1,
+        "old" => 2,
+        "april_fools" => 3,
+        _ => 0,
+    }
+}
+
 fn version_sub(v: &RawVersion) -> String {
-    let base = if v.mc.is_empty() {
-        String::new()
-    } else {
-        format!("Minecraft {}", v.mc)
-    };
     let l = loader_label(&v.loader_kind);
-    let mut s = if l.is_empty() {
-        base
-    } else if v.loader_ver.is_empty() {
-        format!("{base} · {l}")
+    let head = if l.is_empty() { "原版" } else { l };
+    let mut s = if v.mc.is_empty() {
+        head.to_string()
     } else {
-        format!("{base} · {l} {}", v.loader_ver)
+        format!("{head}•{}", v.mc)
     };
     if !v.pack.is_empty() {
         s = if s.is_empty() { v.pack.clone() } else { format!("{s} · {}", v.pack) };
@@ -292,8 +330,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let root = launcher_root();
     let gr = game_root(&root);
 
-    let versions = scan_versions(&gr);
     let manifest = load_manifest(&root);
+    let versions = scan_versions(&gr, &manifest);
     let (acc_list, acc_name, acc_kind) = accounts(&root);
     let javas = detect_java(&root);
 
@@ -316,7 +354,8 @@ fn main() -> Result<(), slint::PlatformError> {
             .map(|v| VersionItem {
                 name: SharedString::from(v.name.as_str()),
                 sub: SharedString::from(version_sub(v)),
-                loader: SharedString::from(loader_label(&v.loader_kind)),
+                loader: SharedString::from(type_label(&v.kind)),
+                    kind: type_index(&v.kind),
                 active: false,
             })
             .collect();
@@ -397,7 +436,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 .map(|(i, v)| VersionItem {
                     name: SharedString::from(v.name.as_str()),
                     sub: SharedString::from(version_sub(v)),
-                    loader: SharedString::from(loader_label(&v.loader_kind)),
+                    loader: SharedString::from(type_label(&v.kind)),
+                    kind: type_index(&v.kind),
                     active: Some(i) == idx,
                 })
                 .collect();
@@ -449,7 +489,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 .map(|(i, v)| VersionItem {
                     name: SharedString::from(v.name.as_str()),
                     sub: SharedString::from(version_sub(v)),
-                    loader: SharedString::from(loader_label(&v.loader_kind)),
+                    loader: SharedString::from(type_label(&v.kind)),
+                    kind: type_index(&v.kind),
                     active: Some(i) == s.sel,
                 })
                 .collect();
