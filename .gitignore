@@ -2,16 +2,12 @@
 Temp/
 ./losg/
 
-# Rust / Tauri
-/src-tauri/target/
-/src-tauri/gen/
 
 # 运行产物
 /cache/
 /logs/
 /config.json
 /*.exe
-/dist/
 
 # 本地规划文档，不随仓库发布
 /docs/roadmap.md
