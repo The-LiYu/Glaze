@@ -14,6 +14,7 @@ mod paths;
 mod report;
 mod settings;
 mod skin;
+mod skin3d;
 
 use serde_json::Value;
 use slint::{ModelRc, SharedString, VecModel};
@@ -2305,7 +2306,10 @@ fn main() -> Result<(), slint::PlatformError> {
         });
         if let Ok(bytes) = std::fs::read(&path) {
             if let Ok(s) = skin::Skin::decode(&bytes) {
-                if let Some(p) = s.front_preview(10) {
+                let t0 = std::time::Instant::now();
+                let rendered = skin3d::render(&s, 10.0);
+                eprintln!("skin3d render: {:?}", t0.elapsed());
+                if let Some(p) = rendered {
                     if let Ok(f) = std::fs::File::create(&out) {
                         let mut enc = png::Encoder::new(f, p.width, p.height);
                         enc.set_color(png::ColorType::Rgba);
@@ -3013,15 +3017,6 @@ fn load_head(skin_path: &str) -> (bool, slint::Image) {
     }
 }
 
-fn set_skin_preview(ui: &AppWindow, p: &Path, has: bool) {
-    ui.set_skin_has(has && p.exists());
-    if has && p.exists() {
-        ui.set_skin_image(slint::Image::load_from_path(p).unwrap_or_default());
-    } else {
-        ui.set_skin_image(slint::Image::default());
-    }
-}
-
 fn refresh_skin(ui: &AppWindow, cfg: &settings::Settings) {
     // 换皮肤后，账号卡头像和账号列表里每行的小头像也要跟着换
     refresh_account_heads(ui, cfg);
@@ -3077,7 +3072,7 @@ fn clear_skin_full(ui: &AppWindow, model: &str) {
     ui.set_skin_model(SharedString::from(model));
 }
 
-/// 拼正面全身图并交给 slint（皮肤页左侧那张）
+/// 渲染皮肤立体预览并交给 slint（皮肤页左侧那张）
 fn set_skin_full(ui: &AppWindow, local: &Path, model: &str) {
     ui.set_skin_model(SharedString::from(model));
     let Ok(bytes) = std::fs::read(local) else {
@@ -3087,7 +3082,7 @@ fn set_skin_full(ui: &AppWindow, local: &Path, model: &str) {
     };
     let img = skin::Skin::decode(&bytes)
         .ok()
-        .and_then(|s| s.front_preview(10))
+        .and_then(|s| skin3d::render(&s, 10.0))
         .map(|p| {
             let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(p.width, p.height);
             let dst = buf.make_mut_slice();
