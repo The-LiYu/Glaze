@@ -292,16 +292,19 @@ fn load_manifest(root: &Path) -> Vec<(String, String, String)> {
 }
 
 fn is_april_fools(id: &str) -> bool {
+    // 只认真正的愚人节版本：按版本号精确匹配（大小写不敏感）。
+    // 不能按“4 月 1 日发布”判断——21w13a、26.1.1 都是愚人节当天发的正常版本。
     matches!(
-        id,
-        "15w14a"
-            | "1.rv-pre1"
-            | "3d shareware v1.34"
-            | "20w14infinite"
-            | "22w13oneblockatatime"
-            | "23w13a_or_b"
-            | "24w14potato"
-            | "25w14craftmine"
+        id.to_lowercase().as_str(),
+        "15w14a"                  // 2015 爱与拥抱
+            | "1.rv-pre1"         // 2016 时尚更新
+            | "3d shareware v1.34" // 2019 3D 共享软件
+            | "20w14infinite"     // 2020 无限快照
+            | "22w13oneblockatatime" // 2022 一块方块
+            | "23w13a_or_b"       // 2023 投票更新
+            | "24w14potato"       // 2024 毒马铃薯
+            | "25w14craftmine"    // 2025 合成我的世界
+            | "26w14a"            // 2026
     )
 }
 
