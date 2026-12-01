@@ -25,6 +25,9 @@ pub struct Account {
     /// 正版账号当前皮肤图的地址（登录/刷新时顺手记下，用来画头像）
     #[serde(default)]
     pub skin_url: String,
+    /// Mojang 档案给出的模型（CLASSIC / SLIM），有值就以它为准，本地判定只做兜底
+    #[serde(default)]
+    pub skin_variant: String,
 }
 
 impl Account {
@@ -40,6 +43,7 @@ impl Account {
             xuid: String::new(),
             skin_path: String::new(),
             skin_url: String::new(),
+            skin_variant: String::new(),
         }
     }
 }

@@ -305,49 +305,18 @@ pub async fn fetch_profile(mc_token: &str) -> Result<McProfileInfo, String> {
     resp.json::<McProfileInfo>().await.map_err(|e| format!("档案解析失败：{e}"))
 }
 
-/// 判断皮肤模型：手臂贴图最外一列（x=47）是透明的就是纤细(slim)，否则经典(classic)
+/// 判断皮肤模型并校验尺寸（Mojang 只收 64×64，老皮肤 64×32 也按经典模型算）
 ///
-/// 顺手校验一下尺寸，Mojang 只收 64×64（老皮肤 64×32 也算经典）。
+/// 具体像素判定在 `crate::skin`，那边皮肤页拼预览也用同一份逻辑，避免两处判得不一样。
 pub fn skin_variant(png: &[u8]) -> Result<&'static str, String> {
-    let dec = png::Decoder::new(std::io::Cursor::new(png));
-    let mut reader = dec.read_info().map_err(|_| "这个文件不是有效的 PNG".to_string())?;
-    let (w, h) = {
-        let info = reader.info();
-        (info.width, info.height)
-    };
-    if !(w == 64 && (h == 64 || h == 32)) {
-        return Err(format!("皮肤必须是 64×64 的 PNG（当前 {w}×{h}）"));
+    let skin = crate::skin::Skin::decode(png)?;
+    if !skin.is_valid_size() {
+        return Err(format!(
+            "皮肤必须是 64×64 的 PNG（当前 {}×{}）",
+            skin.width, skin.height
+        ));
     }
-    let mut buf = vec![0u8; reader.output_buffer_size()];
-    let frame = reader.next_frame(&mut buf).map_err(|e| format!("读取皮肤像素失败：{e}"))?;
-    let data = &buf[..frame.buffer_size()];
-    let channels = match frame.color_type {
-        png::ColorType::Rgba => 4,
-        png::ColorType::Rgb => 3,
-        png::ColorType::GrayscaleAlpha => 2,
-        png::ColorType::Grayscale => 1,
-        png::ColorType::Indexed => return Ok("classic"),
-    };
-    // 老 64×32 皮肤没有第二层，也没有 slim 版本
-    if h == 32 {
-        return Ok("classic");
-    }
-    let stride = w as usize * channels;
-    let mut transparent = 0;
-    for y in 20..32usize {
-        let i = y * stride + 47 * channels;
-        let a = if channels == 4 {
-            data[i + 3]
-        } else if channels == 2 {
-            data[i + 1]
-        } else {
-            255
-        };
-        if a == 0 {
-            transparent += 1;
-        }
-    }
-    Ok(if transparent >= 10 { "slim" } else { "classic" })
+    Ok(skin.variant())
 }
 
 /// 上传皮肤：POST /minecraft/profile/skins，multipart（variant + file）
@@ -415,6 +384,17 @@ pub async fn login_with_ms(ms_access: &str, ms_refresh: &str, _expires_in: u64) 
         xuid: uhs,
         skin_url,
     })
+}
+
+/// 取当前皮肤的模型（CLASSIC / SLIM），Mojang 才是权威
+pub fn active_skin_variant(profile: &McProfileInfo) -> String {
+    profile
+        .skins
+        .iter()
+        .find(|s| s.state.eq_ignore_ascii_case("active"))
+        .or_else(|| profile.skins.first())
+        .map(|s| s.variant.clone())
+        .unwrap_or_default()
 }
 
 /// 取当前皮肤图地址，统一成 https（WebView 里加载 http 图会被拦）

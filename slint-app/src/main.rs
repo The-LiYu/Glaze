@@ -13,6 +13,7 @@ mod net;
 mod paths;
 mod report;
 mod settings;
+mod skin;
 
 use serde_json::Value;
 use slint::{ModelRc, SharedString, VecModel};
@@ -488,6 +489,11 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_nav(move |p| {
             if let Some(u) = u.upgrade() {
                 u.set_page(p);
+                // 进皮肤页时重算一遍预览，避免拿着旧图
+                if p == 5 {
+                    let cfg = settings::Settings::load();
+                    refresh_skin(&u, &cfg);
+                }
             }
         });
     }
@@ -785,6 +791,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                 xuid: p.xuid.clone(),
                                 skin_path: String::new(),
                                 skin_url: p.skin_url.clone(),
+                                skin_variant: String::new(),
                             };
                             let mut pos = None;
                             for (i, a) in cfg.accounts.iter().enumerate() {
@@ -2075,6 +2082,8 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                     cfg.accounts[idx as usize].skin_path = dst.to_string_lossy().to_string();
                     cfg.accounts[idx as usize].skin_url.clear();
+                    // 新图还没上传，模型等本地判定/上传结果再填
+                    cfg.accounts[idx as usize].skin_variant.clear();
                     match cfg.save() {
                         Ok(_) => {
                             refresh_skin(&u, &cfg);
@@ -2108,6 +2117,7 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             cfg.accounts[idx as usize].skin_path.clear();
             cfg.accounts[idx as usize].skin_url.clear();
+            cfg.accounts[idx as usize].skin_variant.clear();
             match cfg.save() {
                 Ok(_) => {
                     refresh_skin(&u, &cfg);
@@ -2875,18 +2885,18 @@ fn start_skin_upload(u: &AppWindow) {
                 }
             }
             r?;
-            // 传完重新拉一次档案，拿到新的皮肤地址
-            let skin_url = match auth::fetch_profile(&token).await {
-                Ok(p) => auth::active_skin_url(&p),
-                Err(_) => String::new(),
+            // 传完重新拉一次档案，拿到新的皮肤地址与 Mojang 认定的模型
+            let (skin_url, skin_variant) = match auth::fetch_profile(&token).await {
+                Ok(p) => (auth::active_skin_url(&p), auth::active_skin_variant(&p)),
+                Err(_) => (String::new(), String::new()),
             };
-            Ok::<(Option<auth::MsProfile>, String), String>((refreshed, skin_url))
+            Ok::<(Option<auth::MsProfile>, String, String), String>((refreshed, skin_url, skin_variant))
         });
 
         let _ = slint::invoke_from_event_loop(move || {
             let Some(u) = weak.upgrade() else { return };
             match res {
-                Ok((refreshed, skin_url)) => {
+                Ok((refreshed, skin_url, skin_variant)) => {
                     let mut cfg = settings::Settings::load();
                     if let Some(p) = refreshed {
                         if idx >= 0 && (idx as usize) < cfg.accounts.len() {
@@ -2897,8 +2907,12 @@ fn start_skin_upload(u: &AppWindow) {
                             a.xuid = p.xuid;
                         }
                     }
-                    if !skin_url.is_empty() && idx >= 0 && (idx as usize) < cfg.accounts.len() {
-                        cfg.accounts[idx as usize].skin_url = skin_url;
+                    if idx >= 0 && (idx as usize) < cfg.accounts.len() {
+                        let a = &mut cfg.accounts[idx as usize];
+                        if !skin_url.is_empty() {
+                            a.skin_url = skin_url;
+                        }
+                        a.skin_variant = skin_variant;
                     }
                     let _ = cfg.save();
                     refresh_skin(&u, &cfg);
@@ -2988,36 +3002,100 @@ fn refresh_skin(ui: &AppWindow, cfg: &settings::Settings) {
     let Some(a) = cfg.current_account() else {
         ui.set_skin_image(slint::Image::default()); ui.set_skin_has(false);
         ui.set_skin_note(SharedString::from("先选择一个账号"));
+        clear_skin_full(ui, "未登录");
         return;
     };
     let local = PathBuf::from(&a.skin_path);
-    if a.kind == "microsoft" {
-        if local.exists() {
-            ui.set_skin_image(slint::Image::load_from_path(&local).unwrap_or_default()); ui.set_skin_has(true);
-            // 顺便标一下是经典还是纤细模型，省得传错了自己不知道
-            let model = std::fs::read(&local)
-                .ok()
-                .and_then(|b| auth::skin_variant(&b).ok())
-                .map(|v| if v == "slim" { "纤细模型" } else { "经典模型" })
-                .unwrap_or("模型未知");
-            ui.set_skin_note(SharedString::from(format!(
-                "正版账号 · {model} · 这是本地预览图，上传后全服生效"
-            )));
+    let online = a.kind == "microsoft";
+    // 正版账号优先信 Mojang 档案里的模型，本地判定只做兜底
+    let model = skin_model_text(&local, &a.skin_variant);
+    if local.exists() {
+        ui.set_skin_image(slint::Image::load_from_path(&local).unwrap_or_default()); ui.set_skin_has(true);
+        if online {
+            ui.set_skin_note(SharedString::from(
+                "正版账号 · 皮肤已上传到 Mojang，重进游戏全服可见",
+            ));
+            ui.set_skin_src_note(SharedString::from(if a.skin_url.is_empty() {
+                "Mojang 档案里还没有记录皮肤地址"
+            } else {
+                "Mojang 档案里已有这份皮肤"
+            }));
         } else {
-            ui.set_skin_image(slint::Image::default()); ui.set_skin_has(false);
-            ui.set_skin_note(SharedString::from(if a.skin_url.is_empty() {
+            ui.set_skin_note(SharedString::from("离线账号 · 皮肤只在本机，进游戏需装皮肤模组"));
+            ui.set_skin_src_note(SharedString::from("离线账号不会上传，只改本机文件"));
+        }
+        set_skin_full(ui, &local, &model);
+    } else {
+        ui.set_skin_image(slint::Image::default()); ui.set_skin_has(false);
+        let note = if online {
+            if a.skin_url.is_empty() {
                 "这个正版账号还没有皮肤"
             } else {
                 "皮肤在 Mojang 服务器上，选一张 PNG 才能预览并更换"
-            }));
-        }
-    } else {
-        if local.exists() {
-            ui.set_skin_image(slint::Image::load_from_path(&local).unwrap_or_default()); ui.set_skin_has(true);
-            ui.set_skin_note(SharedString::from("离线账号 · 皮肤只在本机，进游戏需装皮肤模组"));
+            }
         } else {
-            ui.set_skin_image(slint::Image::default()); ui.set_skin_has(false);
-            ui.set_skin_note(SharedString::from("还没有皮肤图，选一张 64×64 PNG"));
+            "还没有皮肤图，选一张 64×64 PNG"
+        };
+        ui.set_skin_note(SharedString::from(note));
+        ui.set_skin_src_note(SharedString::from(""));
+        clear_skin_full(ui, "未选择皮肤");
+    }
+}
+
+/// 模型文案：优先用 Mojang 给的 variant，没有再读本地皮肤像素判一遍
+fn skin_model_text(local: &Path, official: &str) -> String {
+    let v = if !official.is_empty() {
+        official.to_ascii_lowercase()
+    } else {
+        std::fs::read(local)
+            .ok()
+            .and_then(|b| auth::skin_variant(&b).ok().map(|s| s.to_string()))
+            .unwrap_or_default()
+    };
+    match v.as_str() {
+        "slim" => "纤细模型（slim，3 像素手臂）".to_string(),
+        "classic" => "经典模型（classic，4 像素手臂）".to_string(),
+        _ => "模型未知".to_string(),
+    }
+}
+
+fn clear_skin_full(ui: &AppWindow, model: &str) {
+    ui.set_skin_full(slint::Image::default());
+    ui.set_skin_full_has(false);
+    ui.set_skin_model(SharedString::from(model));
+}
+
+/// 拼正面全身图并交给 slint（皮肤页左侧那张）
+fn set_skin_full(ui: &AppWindow, local: &Path, model: &str) {
+    ui.set_skin_model(SharedString::from(model));
+    let Ok(bytes) = std::fs::read(local) else {
+        ui.set_skin_full(slint::Image::default());
+        ui.set_skin_full_has(false);
+        return;
+    };
+    let img = skin::Skin::decode(&bytes)
+        .ok()
+        .and_then(|s| s.front_preview(10))
+        .map(|p| {
+            let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(p.width, p.height);
+            let dst = buf.make_mut_slice();
+            for (i, px) in dst.iter_mut().enumerate() {
+                let o = i * 4;
+                px.r = p.rgba[o];
+                px.g = p.rgba[o + 1];
+                px.b = p.rgba[o + 2];
+                px.a = p.rgba[o + 3];
+            }
+            slint::Image::from_rgba8(buf)
+        });
+    match img {
+        Some(i) => {
+            ui.set_skin_full(i);
+            ui.set_skin_full_has(true);
+        }
+        None => {
+            ui.set_skin_full(slint::Image::default());
+            ui.set_skin_full_has(false);
         }
     }
 }
