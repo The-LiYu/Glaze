@@ -869,10 +869,10 @@ export component AppWindow inherits Window {
     callback open-loader();
     callback loader-kind-set(int);
     callback loader-install();
-    callback open-ins();
-    callback save-ins();
+    callback open-ins();    callback save-ins();
     callback clear-ins();
     callback pick-ins-java();
+    callback cancel-install();
 
     // 背景光晕：CSS 的 radial-gradient 在 Slint 里只能近似成线性渐变，边缘会露出斜切硬边，
     // 所以这里直接去掉，保持纯色底（属于可接受的特效阉割）
@@ -1367,6 +1367,7 @@ export component AppWindow inherits Window {
                                 background: @linear-gradient(90deg, #4de1ff 0%, #8b5cf6 100%);
                             }
                         }
+                        if root.install-busy : GhostButton { text: "取消"; width: 60px; clicked => { root.cancel-install(); } }
                         GhostButton { text: "刷新版本列表"; clicked => { root.rescan(); } }
                     }
                     Panel {

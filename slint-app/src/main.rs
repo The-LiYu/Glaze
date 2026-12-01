@@ -1190,6 +1190,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 };
                 let prog = net::Progress::new("准备补全");
+                *install_slot().lock().unwrap() = Some(prog.clone());
                 let res = rt.block_on(mc::install::install(Some(&emitter), &cfg, &name, &name, &prog));
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(u) = weak.upgrade() else { return };
@@ -1352,6 +1353,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let weak = u.as_weak();
             let emitter = make_progress_emitter(weak.clone());
             let name2 = name.clone();
+            let fresh = !paths::versions_dir().join(&name).exists();
             std::thread::spawn(move || {
                 let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
                     Ok(rt) => rt,
@@ -1367,6 +1369,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 };
                 let prog = net::Progress::new("准备安装加载器");
+                *install_slot().lock().unwrap() = Some(prog.clone());
                 let res = rt.block_on(mc::loader::install(
                     Some(&emitter),
                     &cfg,
@@ -1388,6 +1391,9 @@ fn main() -> Result<(), slint::PlatformError> {
                             u.invoke_select_version(SharedString::from(name2.as_str()));
                         }
                         Err(e) => {
+                            if e.contains("取消") && fresh {
+                                let _ = std::fs::remove_dir_all(paths::versions_dir().join(&name2));
+                            }
                             push_log(&u, &format!("[Glaze] {name2} 安装失败：{e}"));
                             u.set_toast_text(SharedString::from(format!("安装失败：{e}")));
                             u.set_show_toast(true);
@@ -1543,6 +1549,39 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
+    // 取消当前安装
+    {
+        let u = ui.as_weak();
+        ui.on_cancel_install(move || {
+            let Some(u) = u.upgrade() else { return };
+            if !u.get_install_busy() {
+                u.set_toast_text(SharedString::from("当前没有正在跑的安装"));
+                u.set_show_toast(true);
+                return;
+            }
+            let hit = {
+                let slot = install_slot().lock().ok();
+                let p = slot.as_ref().and_then(|s| s.as_ref().cloned());
+                match p {
+                    Some(p) => {
+                        p.cancel
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        true
+                    }
+                    None => false,
+                }
+            };
+            if hit {
+                u.set_install_stage(SharedString::from("正在取消…"));
+                push_log(&u, "[Glaze] 已请求取消安装");
+                u.set_toast_text(SharedString::from("正在取消安装…"));
+            } else {
+                u.set_toast_text(SharedString::from("当前没有正在跑的安装"));
+            }
+            u.set_show_toast(true);
+        });
+    }
+
     // 版本管理：删除版本目录
     {
         let u = ui.as_weak();
@@ -1615,6 +1654,8 @@ fn main() -> Result<(), slint::PlatformError> {
             let cfg = settings::Settings::load();
             let weak = u.as_weak();
             let emitter = make_progress_emitter(weak.clone());
+            let fresh = !paths::versions_dir().join(&id).exists();
+            let id2 = id.clone();
             std::thread::spawn(move || {
                 let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
                     Ok(rt) => rt,
@@ -1630,6 +1671,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 };
                 let prog = net::Progress::new("准备中");
+                *install_slot().lock().unwrap() = Some(prog.clone());
                 let res = rt.block_on(mc::install::install(Some(&emitter), &cfg, &id, &id, &prog));
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(u) = weak.upgrade() else { return };
@@ -1640,6 +1682,10 @@ fn main() -> Result<(), slint::PlatformError> {
                             u.set_toast_text(SharedString::from(format!("{id} 安装完成")));
                         }
                         Err(e) => {
+                            // 取消后如果这个版本目录原本不存在，清掉半成品
+                            if e.contains("取消") && fresh {
+                                let _ = std::fs::remove_dir_all(paths::versions_dir().join(&id2));
+                            }
                             push_log(&u, &format!("[Glaze] {id} 安装失败：{e}"));
                             u.set_toast_text(SharedString::from(format!("安装失败：{e}")));
                         }
@@ -1685,6 +1731,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     Err(_) => return,
                 };
                 let prog = net::Progress::new("读取整合包");
+                *install_slot().lock().unwrap() = Some(prog.clone());
                 let res = rt.block_on(mc::modpack::import(&emitter, &cfg, &path, "", &prog));
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(u) = weak.upgrade() else { return };
@@ -2272,6 +2319,14 @@ fn version_items(versions: &[RawVersion], sel: Option<usize>) -> Vec<VersionItem
             active: Some(i) == sel,
         })
         .collect()
+}
+
+/// 当前正在跑的安装进度（用于「取消」按钮）
+static INSTALL_PROG: std::sync::OnceLock<std::sync::Mutex<Option<net::Progress>>> =
+    std::sync::OnceLock::new();
+
+fn install_slot() -> &'static std::sync::Mutex<Option<net::Progress>> {
+    INSTALL_PROG.get_or_init(|| std::sync::Mutex::new(None))
 }
 
 fn rescan_into(ui: &AppWindow, st: &mut AppState) {
