@@ -853,8 +853,8 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 width: 100%;
                                 spacing: 8px;
-                                GhostButton { text: "游戏文件夹"; clicked => { root.toast-text = "打开目录：原型阶段未接"; root.show-toast = true; } }
-                                GhostButton { text: "日志"; clicked => { root.toast-text = "日志：原型阶段未接"; root.show-toast = true; } }
+                                GhostButton { text: "游戏文件夹"; width: 128px; clicked => { root.toast-text = "打开目录：原型阶段未接"; root.show-toast = true; } }
+                                GhostButton { text: "日志"; width: 128px; clicked => { root.toast-text = "日志：原型阶段未接"; root.show-toast = true; } }
                             }
                         }
                     }
@@ -916,27 +916,34 @@ export component AppWindow inherits Window {
                                     padding-left: 12px;
                                     padding-right: 12px;
                                     spacing: 10px;
-                                    Rectangle {
-                                        width: 32px;
-                                        height: 32px;
-                                        border-radius: 9px;
-                                        background: @linear-gradient(135deg, #4de1ff 0%, #8b5cf6 100%);
-                                        Text {
-                                            text: root.acc-initial;
-                                            color: #04121a;
-                                            font-size: 14px;
-                                            font-weight: 700;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: 32px;
+                                            height: 32px;
+                                            border-radius: 9px;
+                                            background: @linear-gradient(135deg, #4de1ff 0%, #8b5cf6 100%);
+                                            Text {
+                                                text: root.acc-initial;
+                                                color: #04121a;
+                                                font-size: 14px;
+                                                font-weight: 700;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
                                         }
                                     }
                                     VerticalLayout {
+                                        alignment: center;
                                         spacing: 2px;
                                         Text { text: root.acc-name; color: #dbe6f5; font-size: 12.5px; overflow: elide; }
                                         Text { text: root.acc-sub; color: #61708a; font-size: 10.5px; overflow: elide; }
                                     }
                                     Rectangle { }
-                                    GhostButton { text: "切换账号"; clicked => { root.open-account(); } }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        GhostButton { text: "切换账号"; clicked => { root.open-account(); } }
+                                    }
                                 }
                             }
                             // 启动区
@@ -1208,9 +1215,9 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 width: 100%;
                                 spacing: 8px;
-                                GhostButton { text: "打开版本目录"; clicked => { root.toast-text = "打开目录：原型阶段未接"; root.show-toast = true; } }
-                                GhostButton { text: "重命名"; clicked => { root.toast-text = "重命名：原型阶段未接"; root.show-toast = true; } }
-                                GhostButton { text: "删除"; clicked => { root.toast-text = "删除：原型阶段未接"; root.show-toast = true; } }
+                                GhostButton { text: "打开版本目录"; width: 234px; clicked => { root.toast-text = "打开目录：原型阶段未接"; root.show-toast = true; } }
+                                GhostButton { text: "重命名"; width: 234px; clicked => { root.toast-text = "重命名：原型阶段未接"; root.show-toast = true; } }
+                                GhostButton { text: "删除"; width: 234px; clicked => { root.toast-text = "删除：原型阶段未接"; root.show-toast = true; } }
                             }
                         }
                     }
