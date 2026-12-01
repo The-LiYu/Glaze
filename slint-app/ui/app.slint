@@ -416,10 +416,45 @@ component Chip inherits Rectangle {
     }
 }
 
+// 实例设置里用的小输入框：外框 + 单行输入，value 双向绑定
+component InsInput inherits Rectangle {
+    in-out property <string> value: "";
+    in property <string> placeholder: "";
+    horizontal-stretch: 1;
+    height: 30px;
+    border-radius: 9px;
+    background: #05080dcc;
+    border-width: 1px;
+    border-color: #ffffff12;
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        TextInput {
+            width: 100%;
+            text <=> root.value;
+            color: #dbe6f5;
+            font-size: 12px;
+            vertical-alignment: center;
+            single-line: true;
+        }
+    }
+    Text {
+        x: 10px;
+        y: 0px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.value == "" ? root.placeholder : "";
+        color: #5b6a80;
+        font-size: 11.5px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
 component Switch inherits Rectangle {
     in-out property <bool> checked: false;
-    callback toggled(bool);
-    width: 38px;
+    callback toggled(bool);    width: 38px;
     height: 21px;
     border-radius: 11px;
     background: root.checked ? #4de1ffb3 : #ffffff1f;
@@ -764,6 +799,16 @@ export component AppWindow inherits Window {
     in-out property <[string]> loader-versions;
     in-out property <string> loader-ver: "";
     in-out property <string> loader-msg: "";
+    // 实例级设置
+    in-out property <bool> show-ins: false;
+    in-out property <string> ins-name: "";
+    in-out property <string> ins-mem: "";
+    in-out property <string> ins-jvm: "";
+    in-out property <string> ins-java: "";
+    in-out property <string> ins-w: "";
+    in-out property <string> ins-h: "";
+    in-out property <bool> ins-fullscreen: false;
+    in-out property <string> ins-hint: "";
     in-out property <bool> launching: false;
     in-out property <bool> show-toast: false;
     in-out property <string> toast-text: "";
@@ -824,6 +869,10 @@ export component AppWindow inherits Window {
     callback open-loader();
     callback loader-kind-set(int);
     callback loader-install();
+    callback open-ins();
+    callback save-ins();
+    callback clear-ins();
+    callback pick-ins-java();
 
     // 背景光晕：CSS 的 radial-gradient 在 Slint 里只能近似成线性渐变，边缘会露出斜切硬边，
     // 所以这里直接去掉，保持纯色底（属于可接受的特效阉割）
@@ -1543,6 +1592,7 @@ export component AppWindow inherits Window {
                                 spacing: 8px;
                                 GhostButton { text: "重装修复"; horizontal-stretch: 1; clicked => { root.repair-version(); } }
                                 GhostButton { text: "装加载器"; horizontal-stretch: 1; clicked => { root.open-loader(); } }
+                                GhostButton { text: "实例设置"; horizontal-stretch: 1; clicked => { root.open-ins(); } }
                                 GhostButton { text: "删除版本"; horizontal-stretch: 1; clicked => { root.show-del = true; } }
                             }
                         }
@@ -2119,6 +2169,89 @@ export component AppWindow inherits Window {
                             Rectangle { }
                             GhostButton { text: "取消"; width: 86px; clicked => { root.show-loader = false; } }
                             PrimaryButton { text: "开始安装"; width: 96px; clicked => { root.loader-install(); } }
+                        }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            Rectangle { vertical-stretch: 1; }
+        }
+    }
+
+    // ---------- 实例设置 ----------
+    if root.show-ins : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #05080dbc;
+        TouchArea { clicked => { root.show-ins = false; } }
+        VerticalLayout {
+            Rectangle { vertical-stretch: 1; }
+            HorizontalLayout {
+                Rectangle { horizontal-stretch: 1; }
+                Rectangle {
+                    width: 480px;
+                    border-radius: 16px;
+                    background: #111826f7;
+                    border-width: 1px;
+                    border-color: #ffffff17;
+                    TouchArea { }
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 9px;
+                        Text { text: "实例设置"; color: #eaf4ff; font-size: 16px; font-weight: 700; }
+                        Text { text: "只对「" + root.ins-name + "」生效，留空即跟随全局设置。"; color: #8996aa; font-size: 11.5px; wrap: word-wrap; }
+                        Text { text: "内存上限（MB）"; color: #dbe6f5; font-size: 11.5px; }
+                        InsInput { value: root.ins-mem; placeholder: "留空 = 跟随全局"; }
+                        Text { text: "额外 JVM 参数"; color: #dbe6f5; font-size: 11.5px; }
+                        InsInput { value: root.ins-jvm; placeholder: "留空 = 用全局参数"; }
+                        Text { text: "Java 路径"; color: #dbe6f5; font-size: 11.5px; }
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 8px;
+                            Rectangle {
+                                height: 30px;
+                                horizontal-stretch: 1;
+                                border-radius: 9px;
+                                background: #05080dcc;
+                                border-width: 1px;
+                                border-color: #ffffff12;
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    Text {
+                                        text: root.ins-java == "" ? "跟随全局" : root.ins-java;
+                                        color: root.ins-java == "" ? #5b6a80 : #dbe6f5;
+                                        font-size: 11.5px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                            GhostButton { text: "选择"; width: 66px; clicked => { root.pick-ins-java(); } }
+                        }
+                        Text { text: "窗口大小（宽 × 高，留空用默认）"; color: #dbe6f5; font-size: 11.5px; }
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 8px;
+                            InsInput { value: root.ins-w; placeholder: "宽"; }
+                            Text { text: "×"; color: #61708a; font-size: 12px; vertical-alignment: center; }
+                            InsInput { value: root.ins-h; placeholder: "高"; }
+                        }
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 8px;
+                            Text { text: "全屏启动"; color: #dbe6f5; font-size: 11.5px; vertical-alignment: center; }
+                            Rectangle { }
+                            Switch { checked: root.ins-fullscreen; toggled(v) => { root.ins-fullscreen = v; } }
+                        }
+                        Text { text: root.ins-hint; color: #61708a; font-size: 10.5px; wrap: word-wrap; }
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 8px;
+                            GhostButton { text: "清除覆盖"; horizontal-stretch: 1; clicked => { root.clear-ins(); } }
+                            Rectangle { }
+                            GhostButton { text: "取消"; width: 78px; clicked => { root.show-ins = false; } }
+                            PrimaryButton { text: "保存"; width: 84px; clicked => { root.save-ins(); } }
                         }
                     }
                 }
