@@ -3,63 +3,7 @@
 
 import { ListView, ScrollView } from "std-widgets.slint";
 
-export struct VersionItem {
-    name: string,
-    sub: string,
-    note: string,
-    loader: string,
-    kind: int,
-    active: bool,
-}
-
-export struct DlItem {
-    ver-id: string,
-    kind: string,
-    date: string,
-    state: string,
-}
-
-export struct RootItem {
-    id: string,
-    name: string,
-    path: string,
-    active: bool,
-}
-
-export struct AccountItem {
-    name: string,
-    kind: string,
-    initial: string,
-    active: bool,
-    has-head: bool,
-    head: image,
-}
-
-export struct JavaItem {
-    path: string,
-    ver: string,
-}
-
-export struct ResItem {
-    id: string,
-    title: string,
-    sub: string,
-    tags: string,
-    author: string,
-    desc: string,
-    meta: string,
-    state: string,
-    has-icon: bool,
-    icon: image,
-}
-
-export struct ResVerItem {
-    num: string,
-    kind: int,
-    meta: string,
-    file: string,
-    state: string,
-}
+import { VersionItem, DlItem, RootItem, AccountItem, JavaItem, ResItem, ResVerItem } from "types.slint";
 
 // ---------- 基础控件 ----------
 
