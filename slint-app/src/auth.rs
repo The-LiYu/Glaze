@@ -5,7 +5,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::net;
 
 pub fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// 内置 Azure 公共客户端 ID（仅个人 Microsoft 账户）。
@@ -26,7 +29,14 @@ pub fn offline_uuid(name: &str) -> String {
     hasher.update(format!("OfflinePlayer:{name}").as_bytes());
     let d = hasher.finalize();
     let hex: String = d.iter().map(|b| format!("{b:02x}")).collect();
-    format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -83,28 +93,43 @@ pub async fn start_device_code(client_id: &str) -> Result<DeviceCode, String> {
     }
     let resp = net::client()
         .post("https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode")
-        .form(&[("client_id", client_id.trim()), ("scope", "XboxLive.signin offline_access")])
+        .form(&[
+            ("client_id", client_id.trim()),
+            ("scope", "XboxLive.signin offline_access"),
+        ])
         .send()
         .await
         .map_err(|e| format!("请求设备码失败：{e}"))?;
     let text = resp.text().await.map_err(|e| e.to_string())?;
-    let v: serde_json::Value = serde_json::from_str(&text).map_err(|_| format!("设备码响应异常：{text}"))?;
+    let v: serde_json::Value =
+        serde_json::from_str(&text).map_err(|_| format!("设备码响应异常：{text}"))?;
     if v.get("error").is_some() {
-        let d = v.get("error_description").and_then(|x| x.as_str()).unwrap_or("");
+        let d = v
+            .get("error_description")
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
         let e = v.get("error").and_then(|x| x.as_str()).unwrap_or("");
         return Err(format!("请求设备码失败：{e} {d}"));
     }
     Ok(DeviceCode {
         device_code: v["device_code"].as_str().unwrap_or_default().to_string(),
         user_code: v["user_code"].as_str().unwrap_or_default().to_string(),
-        verification_uri: v["verification_uri"].as_str().unwrap_or("https://microsoft.com/link").to_string(),
+        verification_uri: v["verification_uri"]
+            .as_str()
+            .unwrap_or("https://microsoft.com/link")
+            .to_string(),
         expires_in: v["expires_in"].as_u64().unwrap_or(900),
         interval: v["interval"].as_u64().unwrap_or(5),
         message: v["message"].as_str().unwrap_or_default().to_string(),
     })
 }
 
-pub async fn poll_device_token(client_id: &str, device_code: &str, interval: u64, expires_in: u64) -> Result<(String, String, u64), String> {
+pub async fn poll_device_token(
+    client_id: &str,
+    device_code: &str,
+    interval: u64,
+    expires_in: u64,
+) -> Result<(String, String, u64), String> {
     let deadline = now_secs() + expires_in;
     let mut wait = interval.max(2);
     loop {
@@ -144,7 +169,10 @@ pub async fn poll_device_token(client_id: &str, device_code: &str, interval: u64
     }
 }
 
-pub async fn refresh_ms(client_id: &str, refresh_token: &str) -> Result<(String, String, u64), String> {
+pub async fn refresh_ms(
+    client_id: &str,
+    refresh_token: &str,
+) -> Result<(String, String, u64), String> {
     let resp = net::client()
         .post("https://login.microsoftonline.com/consumers/oauth2/v2.0/token")
         .form(&[
@@ -157,7 +185,8 @@ pub async fn refresh_ms(client_id: &str, refresh_token: &str) -> Result<(String,
         .await
         .map_err(|e| format!("刷新令牌失败：{e}"))?;
     let text = resp.text().await.map_err(|e| e.to_string())?;
-    let t: TokenResponse = serde_json::from_str(&text).map_err(|_| format!("刷新响应异常：{text}"))?;
+    let t: TokenResponse =
+        serde_json::from_str(&text).map_err(|_| format!("刷新响应异常：{text}"))?;
     if t.access_token.is_empty() {
         return Err(format!("刷新令牌失败：{} {}", t.error, t.error_description));
     }
@@ -181,7 +210,10 @@ async fn xbox_authenticate(ms_token: &str) -> Result<String, String> {
         .send()
         .await
         .map_err(|e| format!("Xbox Live 认证失败：{e}"))?;
-    let v: serde_json::Value = resp.json().await.map_err(|e| format!("Xbox 响应异常：{e}"))?;
+    let v: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Xbox 响应异常：{e}"))?;
     v.get("Token")
         .and_then(|t| t.as_str())
         .map(|s| s.to_string())
@@ -205,7 +237,10 @@ async fn xsts_authorize(xbl_token: &str) -> Result<(String, String), String> {
         .await
         .map_err(|e| format!("XSTS 授权失败：{e}"))?;
     let status = resp.status();
-    let v: serde_json::Value = resp.json().await.map_err(|e| format!("XSTS 响应异常：{e}"))?;
+    let v: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("XSTS 响应异常：{e}"))?;
     if !status.is_success() {
         let code = v.get("XErr").and_then(|c| c.as_u64()).unwrap_or(0);
         let hint = match code {
@@ -216,7 +251,11 @@ async fn xsts_authorize(xbl_token: &str) -> Result<(String, String), String> {
         };
         return Err(format!("{hint}（XErr={code}）"));
     }
-    let token = v.get("Token").and_then(|t| t.as_str()).unwrap_or_default().to_string();
+    let token = v
+        .get("Token")
+        .and_then(|t| t.as_str())
+        .unwrap_or_default()
+        .to_string();
     let uhs = v
         .get("DisplayClaims")
         .and_then(|d| d.get("xui"))
@@ -241,15 +280,27 @@ async fn minecraft_login(xsts: &str, uhs: &str) -> Result<(String, u64), String>
         .await
         .map_err(|e| format!("Minecraft 登录失败：{e}"))?;
     let status = resp.status();
-    let v: serde_json::Value = resp.json().await.map_err(|e| format!("Minecraft 响应异常：{e}"))?;
+    let v: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Minecraft 响应异常：{e}"))?;
     if !status.is_success() {
         return Err(format!("Minecraft 登录失败：{v}"));
     }
-    let token = v.get("access_token").and_then(|t| t.as_str()).unwrap_or_default().to_string();
+    let token = v
+        .get("access_token")
+        .and_then(|t| t.as_str())
+        .unwrap_or_default()
+        .to_string();
     if token.is_empty() {
         return Err("Minecraft 登录没有返回 access_token".into());
     }
-    Ok((token, v.get("expires_in").and_then(|e| e.as_u64()).unwrap_or(86400)))
+    Ok((
+        token,
+        v.get("expires_in")
+            .and_then(|e| e.as_u64())
+            .unwrap_or(86400),
+    ))
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -302,7 +353,9 @@ pub async fn fetch_profile(mc_token: &str) -> Result<McProfileInfo, String> {
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
         return Err("登录已过期，请重新登录微软账号".into());
     }
-    resp.json::<McProfileInfo>().await.map_err(|e| format!("档案解析失败：{e}"))
+    resp.json::<McProfileInfo>()
+        .await
+        .map_err(|e| format!("档案解析失败：{e}"))
 }
 
 /// 判断皮肤模型并校验尺寸（Mojang 只收 64×64，老皮肤 64×32 也按经典模型算）
@@ -325,11 +378,17 @@ pub fn skin_variant(png: &[u8]) -> Result<&'static str, String> {
 /// reqwest 没开 multipart feature，就手搓一个两段 body，够用且少一个依赖。
 pub async fn upload_skin(mc_token: &str, png: Vec<u8>, variant: &str) -> Result<(), String> {
     const BOUNDARY: &str = "----GlazeSkin7MA4YWxkTrZu0gW";
-    let variant = if variant.eq_ignore_ascii_case("slim") { "slim" } else { "classic" };
+    let variant = if variant.eq_ignore_ascii_case("slim") {
+        "slim"
+    } else {
+        "classic"
+    };
     let mut body: Vec<u8> = Vec::with_capacity(png.len() + 512);
     body.extend_from_slice(
-        format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"variant\"\r\n\r\n{variant}\r\n")
-            .as_bytes(),
+        format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"variant\"\r\n\r\n{variant}\r\n"
+        )
+        .as_bytes(),
     );
     body.extend_from_slice(
         format!(
@@ -362,14 +421,22 @@ pub async fn upload_skin(mc_token: &str, png: Vec<u8>, variant: &str) -> Result<
     // 400 时体里通常是 {"errorMessage":"..."}，例如图片尺寸不对
     let msg = serde_json::from_str::<serde_json::Value>(&text)
         .ok()
-        .and_then(|v| v.get("errorMessage").and_then(|m| m.as_str()).map(str::to_string))
+        .and_then(|v| {
+            v.get("errorMessage")
+                .and_then(|m| m.as_str())
+                .map(str::to_string)
+        })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
     Err(format!("上传皮肤失败：{msg}"))
 }
 
 /// 完整登录链路：微软 token -> Xbox -> XSTS -> Minecraft
-pub async fn login_with_ms(ms_access: &str, ms_refresh: &str, _expires_in: u64) -> Result<MsProfile, String> {
+pub async fn login_with_ms(
+    ms_access: &str,
+    ms_refresh: &str,
+    _expires_in: u64,
+) -> Result<MsProfile, String> {
     let xbl = xbox_authenticate(ms_access).await?;
     let (xsts, uhs) = xsts_authorize(&xbl).await?;
     let (mc_token, mc_expires) = minecraft_login(&xsts, &uhs).await?;
