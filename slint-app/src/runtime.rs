@@ -16,6 +16,14 @@ pub(crate) fn install_slot() -> &'static std::sync::Mutex<Option<net::Progress>>
     INSTALL_PROG.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+/// 当前正在跑的资源文件下载进度（详情页那一条的「取消」用，和安装进度分开）
+pub(crate) static RES_PROG: std::sync::OnceLock<std::sync::Mutex<Option<net::Progress>>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn res_slot() -> &'static std::sync::Mutex<Option<net::Progress>> {
+    RES_PROG.get_or_init(|| std::sync::Mutex::new(None))
+}
+
 /// 一行搜索结果：原始数据 + 图标本地路径 + 卡片上的状态文字
 pub(crate) struct ResEntry {
     pub(crate) hit: modrinth::Hit,

@@ -33,6 +33,7 @@ export component DetailPage inherits Rectangle {
     callback res-link(int);
     callback res-copy();
     callback res-dl-ver(int);
+    callback res-dl-cancel();
 
     // ---- 视图 ----
     Rectangle {
@@ -187,6 +188,11 @@ export component DetailPage inherits Rectangle {
                                                 width: 76px;
                                                 horizontal-alignment: right;
                                                 vertical-alignment: center;
+                                            }
+                                            GhostButton {
+                                                text: "取消";
+                                                width: 62px;
+                                                clicked => { root.res-dl-cancel(); }
                                             }
                                         }
                                     }

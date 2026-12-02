@@ -196,6 +196,7 @@ export component AppWindow inherits Window {
     callback res-link(int);
     callback res-copy();
     callback res-dl-ver(int);
+    callback res-dl-cancel();
     callback nav(int);
     callback select-version(string);
     callback minimize();
@@ -496,6 +497,7 @@ export component AppWindow inherits Window {
                     res-link(a) => { root.res-link(a); }
                     res-copy() => { root.res-copy(); }
                     res-dl-ver(a) => { root.res-dl-ver(a); }
+                    res-dl-cancel() => { root.res-dl-cancel(); }
                 }
 
                 // ===== 版本设置 =====

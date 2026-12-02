@@ -78,6 +78,37 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             });
         });
     }
+    // 详情页进度条上的「取消」：打断当前这一份文件的下载（.part 留着，下次能续传）
+    {
+        let u = ui.as_weak();
+        ui.on_res_dl_cancel(move || {
+            let Some(u) = u.upgrade() else { return };
+            if !u.get_res_dl_busy() {
+                u.set_toast_text(SharedString::from("当前没有正在下载的文件"));
+                u.set_show_toast(true);
+                return;
+            }
+            let hit = {
+                let slot = res_slot().lock().unwrap_or_else(|e| e.into_inner());
+                match slot.as_ref() {
+                    Some(p) => {
+                        p.cancel.store(true, Ordering::Relaxed);
+                        // 上报线程每 220ms 用 prog 的标签刷界面，只改 UI 属性会被盖掉
+                        p.set_label("正在取消…");
+                        true
+                    }
+                    None => false,
+                }
+            };
+            if hit {
+                u.set_res_dl_stage(SharedString::from("正在取消…"));
+                u.set_toast_text(SharedString::from("正在取消下载…"));
+            } else {
+                u.set_toast_text(SharedString::from("当前没有正在下载的文件"));
+            }
+            u.set_show_toast(true);
+        });
+    }
     // 详情页：下载某一行的版本
     {
         let u = ui.as_weak();
