@@ -477,13 +477,16 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
     }
 
     // 分辨率（现代版本参数里没有 --width/--height 时补上；最大化 / 全屏不需要）
-    if windowed && settings.width > 0 && settings.height > 0 && !game.iter().any(|a| a == "--width") {
-        if merged.arguments.is_some() {
-            game.push("--width".into());
-            game.push(settings.width.to_string());
-            game.push("--height".into());
-            game.push(settings.height.to_string());
-        }
+    if windowed
+        && settings.width > 0
+        && settings.height > 0
+        && !game.iter().any(|a| a == "--width")
+        && merged.arguments.is_some()
+    {
+        game.push("--width".into());
+        game.push(settings.width.to_string());
+        game.push("--height".into());
+        game.push(settings.height.to_string());
     }
 
     // 用户自定义 JVM 参数
@@ -546,7 +549,7 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
             let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&lp).ok();
             let reader = BufReader::new(out);
             for line in reader.lines().map_while(Result::ok) {
-                    if let Some(a) = &app2 { let _ = a.emit("game-log", GameLog { line: line.clone() }); }
+                if let Some(a) = &app2 { a.emit("game-log", GameLog { line: line.clone() }); }
                 if let Some(f) = file.as_mut() {
                     let _ = writeln!(f, "{line}");
                 }
@@ -561,7 +564,7 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
             let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&lp).ok();
             let reader = BufReader::new(err);
             for line in reader.lines().map_while(Result::ok) {
-                    if let Some(a) = &app2 { let _ = a.emit("game-log", GameLog { line: line.clone() }); }
+                if let Some(a) = &app2 { a.emit("game-log", GameLog { line: line.clone() }); }
                 if let Some(f) = file.as_mut() {
                     let _ = writeln!(f, "{line}");
                 }
@@ -581,7 +584,7 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
                 *g = None;
             }
         }
-        if let Some(a) = &app3 { let _ = a.emit("game-exit", code); }
+        if let Some(a) = &app3 { a.emit("game-exit", code); }
     });
 
     Ok(LaunchResult { pid, command: display.join(" ") })
@@ -610,8 +613,10 @@ mod tests {
         )
         .unwrap();
 
-        let mut s = Settings::default();
-        s.window_mode = "fullscreen".into();
+        let mut s = Settings {
+            window_mode: "fullscreen".into(),
+            ..Default::default()
+        };
         apply_window_mode(&dir, &s);
         let t = std::fs::read_to_string(dir.join("options.txt")).unwrap();
         assert!(t.contains("fullscreen:true"));

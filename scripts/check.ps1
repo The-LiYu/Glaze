@@ -4,6 +4,7 @@
 #   powershell -NoProfile -File scripts\check.ps1
 #   powershell -NoProfile -File scripts\check.ps1 -Fmt      # 额外检查 rustfmt（全仓尚未统一格式，默认不查）
 #
+# clippy 带 -D warnings：任何告警都算失败。
 # 退出码非 0 表示有一步没通过；每一步的完整输出都在控制台上。
 
 param(
@@ -21,8 +22,9 @@ try {
     }
 
     Write-Host '== cargo clippy ==' -ForegroundColor Cyan
-    cargo clippy --all-targets --release
-    if ($LASTEXITCODE -ne 0) { throw 'clippy 报错（error 级别），先修掉再看警告' }
+    # -D warnings：告警也当场算失败，避免又攒起来
+    cargo clippy --all-targets --release -- -D warnings
+    if ($LASTEXITCODE -ne 0) { throw 'clippy 不通过（error / warning 都算），按提示修掉' }
 
     Write-Host '== cargo test ==' -ForegroundColor Cyan
     cargo test --release
