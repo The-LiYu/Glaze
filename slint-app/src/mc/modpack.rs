@@ -477,7 +477,6 @@ async fn import_mrpack<R: Read + Seek>(
 
     finish_pack(
         &name,
-        &inst_dir,
         &PackMeta {
             pack: index.name.clone(),
             pack_version: index.version_id.clone(),
@@ -610,7 +609,6 @@ async fn import_curseforge<R: Read + Seek>(
 
     finish_pack(
         &name,
-        &inst_dir,
         &PackMeta {
             pack: m.name.clone(),
             pack_version: m.version.clone(),
@@ -785,9 +783,8 @@ fn import_game_body<R: Read + Seek>(
     mf.base_id = if orig_id.is_empty() { name.clone() } else { orig_id.clone() };
     mf.installed_at = manifest::now_iso();
     manifest::write(&name, &mf)?;
-    if install::read_note(&inst_dir).is_empty() && !mf.pack_name.trim().is_empty() {
-        let _ = install::set_note(&name, &mf.pack_name);
-    }
+    // 备注清空（包内 PCL\Setup.ini 自带的备注也不要）
+    let _ = install::set_note(&name, "");
 
     Ok(PackReport {
         name,
@@ -815,7 +812,6 @@ struct PackMeta {
 
 fn finish_pack(
     name: &str,
-    inst_dir: &Path,
     meta: &PackMeta,
     total: usize,
     ok: usize,
@@ -855,15 +851,8 @@ fn finish_pack(
     }
     manifest::write(name, &m)?;
 
-    // 没写过备注的话，用包名当备注，列表里一眼能认出来
-    if install::read_note(inst_dir).is_empty() && !meta.pack.trim().is_empty() {
-        let note = if meta.pack_version.trim().is_empty() {
-            meta.pack.clone()
-        } else {
-            format!("{} {}", meta.pack.trim(), meta.pack_version.trim())
-        };
-        let _ = install::set_note(name, &note);
-    }
+    // 备注：导入的实例不显示任何备注（包里自带的 PCL\Setup.ini 备注也一并清掉）
+    let _ = install::set_note(name, "");
 
     Ok(PackReport {
         name: name.to_string(),
