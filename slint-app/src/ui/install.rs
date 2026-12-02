@@ -248,6 +248,10 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 };
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(u) = weak.upgrade() else { return };
+                    // 收尾时把槽位清空，否则下一次点取消会命中上一次的残影，假装"正在取消"
+                    if let Ok(mut s) = install_slot().lock() {
+                        *s = None;
+                    }
                     u.set_install_busy(false);
                     match res {
                         Ok(_) => {
@@ -258,11 +262,22 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                             u.invoke_select_version(SharedString::from(name2.as_str()));
                         }
                         Err(e) => {
-                            if e.contains("取消") && fresh {
+                            let cancelled = e.contains("取消");
+                            if cancelled && fresh {
                                 let _ = std::fs::remove_dir_all(paths::versions_dir().join(&name2));
                             }
-                            push_log(&u, &format!("[Glaze] {name2} 安装失败：{e}"));
-                            u.set_toast_text(SharedString::from(format!("安装失败：{e}")));
+                            push_log(
+                                &u,
+                                &format!(
+                                    "[Glaze] {name2} {}：{e}",
+                                    if cancelled { "已取消安装" } else { "安装失败" }
+                                ),
+                            );
+                            u.set_toast_text(SharedString::from(if cancelled {
+                                "已取消安装".to_string()
+                            } else {
+                                format!("安装失败：{e}")
+                            }));
                             u.set_show_toast(true);
                         }
                     }
@@ -287,6 +302,9 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     Some(p) => {
                         p.cancel
                             .store(true, std::sync::atomic::Ordering::Relaxed);
+                        // 进度上报每 220ms 把 prog 里的阶段名刷到界面，只改 UI 属性会被立刻盖掉，
+                        // 所以这里连 prog 的标签一起改，用户才看得见「正在取消…」。
+                        p.set_label("正在取消…");
                         true
                     }
                     None => false,

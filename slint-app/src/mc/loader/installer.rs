@@ -136,29 +136,72 @@ pub(crate) fn run_installer(
         })
     });
 
-    let mut tail: VecDeque<String> = VecDeque::new();
-    let mut pct = prog.percent().unwrap_or(0.0);
-    if let Some(out) = child.stdout.take() {
-        for line in BufReader::new(out).lines().map_while(Result::ok) {
-            let text = strip_ansi(&line);
-            if text.trim().is_empty() {
-                continue;
-            }
-            prog.set_label(&format!("{label} 安装器：{}", short(&text, 48)));
-            if let Some(next) = advance_installer_percent(&text, pct) {
-                if next > pct {
-                    pct = next;
-                    prog.raise_percent(pct);
+    // stdout 交给独立线程读进 channel：主线程要能每隔一小会儿抬头看一眼
+    // 「用户是不是点了取消」，直接阻塞在 lines() 上就永远看不到取消标志。
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let out_thread = child.stdout.take().map(|out| {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if tx.send(strip_ansi(&line)).is_err() {
+                    break;
                 }
             }
-            tail.push_back(text);
-            if tail.len() > 20 {
-                tail.pop_front();
+        })
+    });
+    drop(tx);
+
+    let mut tail: VecDeque<String> = VecDeque::new();
+    let mut pct = prog.percent().unwrap_or(0.0);
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(150)) {
+            Ok(text) => {
+                if text.trim().is_empty() {
+                    continue;
+                }
+                // 取消后别再刷新阶段名，否则「正在取消…」会被安装器输出盖掉
+                if prog.cancelled() {
+                    break;
+                }
+                prog.set_label(&format!("{label} 安装器：{}", short(&text, 48)));
+                if let Some(next) = advance_installer_percent(&text, pct) {
+                    if next > pct {
+                        pct = next;
+                        prog.raise_percent(pct);
+                    }
+                }
+                tail.push_back(text);
+                if tail.len() > 20 {
+                    tail.pop_front();
+                }
             }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if prog.cancelled() {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 
+    if prog.cancelled() {
+        // installer 内部的下载线程挂在它的进程里，杀进程等于一并停掉
+        let _ = child.kill();
+        prog.set_label("正在取消安装…");
+        let _ = child.wait();
+        if let Some(h) = out_thread {
+            let _ = h.join();
+        }
+        if let Some(h) = err_thread {
+            let _ = h.join();
+        }
+        return Err("已取消".into());
+    }
+
     let status = child.wait().map_err(|e| format!("等待安装器结束失败：{e}"))?;
+    if let Some(h) = out_thread {
+        let _ = h.join();
+    }
     let mut errs = err_thread
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
