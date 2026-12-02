@@ -137,7 +137,19 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                                 u.set_res_d_vers(ModelRc::new(VecModel::from(res_ver_items())));
                                 u.set_toast_text(SharedString::from(format!("开始下载 {name}")));
                                 u.set_show_toast(true);
-                                spawn_res_file_download(&u, cat, ver, iso, name, link, sha, sz, Some(idx));
+                                spawn_res_file_download(
+                                    &u,
+                                    ResFileJob {
+                                        cat,
+                                        version_name: ver,
+                                        isolation: iso,
+                                        filename: name,
+                                        url: link,
+                                        sha1: sha,
+                                        size: sz,
+                                        ver_idx: Some(idx),
+                                    },
+                                );
                             }
                             None => {
                                 {
@@ -161,14 +173,16 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             u.set_show_toast(true);
             spawn_res_file_download(
                 &u,
-                cat,
-                version,
-                cfg.version_isolation,
-                filename,
-                url,
-                sha1,
-                size,
-                Some(idx),
+                ResFileJob {
+                    cat,
+                    version_name: version,
+                    isolation: cfg.version_isolation,
+                    filename,
+                    url,
+                    sha1,
+                    size,
+                    ver_idx: Some(idx),
+                },
             );
         });
     }

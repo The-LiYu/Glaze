@@ -230,17 +230,20 @@ pub(crate) fn res_title_of(id: &str) -> String {
 }
 
 /// 把一个具体文件下到 cat 对应的目录；`ver_idx` 有值时顺手更新详情页那一行的状态
-pub(crate) fn spawn_res_file_download(
-    ui: &AppWindow,
-    cat: i32,
-    version_name: String,
-    isolation: bool,
-    filename: String,
-    url: String,
-    sha1: String,
-    size: u64,
-    ver_idx: Option<usize>,
-) {
+/// 一次资源文件下载要带的信息。参数太多，打包成结构体，调用处也更清楚。
+pub(crate) struct ResFileJob {
+    pub cat: i32,
+    pub version_name: String,
+    pub isolation: bool,
+    pub filename: String,
+    pub url: String,
+    pub sha1: String,
+    pub size: u64,
+    pub ver_idx: Option<usize>,
+}
+
+pub(crate) fn spawn_res_file_download(ui: &AppWindow, job: ResFileJob) {
+    let ResFileJob { cat, version_name, isolation, filename, url, sha1, size, ver_idx } = job;
     let dir = modrinth::dest_dir(cat, &version_name, isolation);
     let dir_name = modrinth::dir_label(cat);
     let weak = ui.as_weak();
