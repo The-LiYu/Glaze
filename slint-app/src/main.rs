@@ -560,6 +560,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     ui.show()?;
+    crate::ui::pack::bind(&ui);
     apply_window_icon();
     apply_rounded_corners();
     ui.run()

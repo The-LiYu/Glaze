@@ -235,7 +235,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             });
         });
     }
-    // 导入 .mrpack
+    // 导入整合包（.mrpack / .zip，含拖拽入口）
     {
         let u = ui.as_weak();
         ui.on_pick_pack(move || {
@@ -248,58 +248,13 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let weak = u.as_weak();
             std::thread::spawn(move || {
                 let picked = rfd::FileDialog::new()
-                    .add_filter("Modrinth 整合包", &["mrpack"])
+                    .add_filter("整合包", &["mrpack", "zip"])
                     .pick_file();
                 let Some(path) = picked else { return };
-                let _ = slint::invoke_from_event_loop({
-                    let w = weak.clone();
-                    let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                    move || {
-                        if let Some(u) = w.upgrade() {
-                            u.set_install_busy(true);
-                            u.set_install_stage(SharedString::from("读取整合包"));
-                            u.set_install_id(SharedString::from(name.clone()));
-                        }
-                    }
-                });
-                let cfg = settings::Settings::load();
-                let emitter = make_progress_emitter(weak.clone());
-                let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
-                    Ok(rt) => rt,
-                    Err(_) => return,
-                };
-                let prog = net::Progress::new("读取整合包");
-                *install_slot().lock().unwrap() = Some(prog.clone());
-                let res = rt.block_on(mc::modpack::import(&emitter, &cfg, &path, "", &prog));
                 let _ = slint::invoke_from_event_loop(move || {
-                    let Some(u) = weak.upgrade() else { return };
-                    if let Ok(mut s) = install_slot().lock() {
-                        *s = None;
+                    if let Some(u) = weak.upgrade() {
+                        crate::ui::pack::start(&u, path);
                     }
-                    u.set_install_busy(false);
-                    match res {
-                        Ok(r) => {
-                            push_log(&u, &format!("[Glaze] 整合包导入完成：{}", r.name));
-                            u.set_toast_text(SharedString::from(format!("已导入 {}", r.name)));
-                        }
-                        Err(e) => {
-                            let cancelled = e.contains("取消");
-                            push_log(
-                                &u,
-                                &format!(
-                                    "[Glaze] 整合包导入{}：{e}",
-                                    if cancelled { "已取消" } else { "失败" }
-                                ),
-                            );
-                            u.set_toast_text(SharedString::from(if cancelled {
-                                "已取消导入".to_string()
-                            } else {
-                                format!("导入失败：{e}")
-                            }));
-                        }
-                    }
-                    u.set_show_toast(true);
-                    u.invoke_rescan();
                 });
             });
         });

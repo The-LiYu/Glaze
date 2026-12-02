@@ -1626,6 +1626,7 @@ dependencies = [
  "md-5",
  "once_cell",
  "png 0.17.16",
+ "raw-window-handle",
  "reqwest",
  "rfd",
  "serde",
@@ -4480,6 +4481,7 @@ dependencies = [
  "i-slint-renderer-software",
  "once_cell",
  "pin-weak",
+ "raw-window-handle",
  "slint-macros",
  "vtable",
 ]
