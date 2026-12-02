@@ -58,7 +58,6 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                 return;
             }
             u.set_launching(true);
-            u.set_launch_prog(0.02);
             u.set_launch_stage(SharedString::from("正在准备 Java 与启动参数…"));
             push_log(&u, &format!("[Glaze] 准备启动 {name}"));
             if let Ok(mut g) = LAST_EXIT.lock() {

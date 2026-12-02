@@ -282,6 +282,16 @@ fn spawn_maximize(pid: u32) {
 #[cfg(not(windows))]
 fn spawn_maximize(_pid: u32) {}
 
+/// 进度上报任务的停止句柄：无论从哪条路径离开作用域，都会把常驻的 220ms 上报任务停掉，
+/// 否则出错提前返回时会留下一个永远在发事件的循环。
+struct StopGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StopGuard {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account, version: &str) -> Result<LaunchResult, String> {
     let merged = install::load_merged(version)?;
     let required = merged.required_java();
@@ -291,13 +301,17 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
     // classpath 就会指向不存在的 jar，游戏起来直接 ClassNotFound。缺什么先补齐再启动。
     if install::missing_files(version) > 0 {
         let fix = Progress::new("补齐缺失的游戏文件");
+        let _fix_stop = StopGuard(fix.spawn_reporter(app.clone(), "launch-progress"));
         install::install(app.as_ref(), settings, version, version, &fix).await?;
     }
 
-    let prog = Progress::new("准备启动环境");
-    let stop = prog.spawn_reporter(app.clone(), "launch-progress");
+    // 这一路要一直报到进程起来为止：遮罩上的阶段文案得跟着走，
+    // 否则「检测 Java 环境」会一直挂到游戏出来，看着像卡住。
+    let prog = Progress::new("检测 Java 环境");
+    let _stop = StopGuard(prog.spawn_reporter(app.clone(), "launch-progress"));
     let java_exe = crate::java::ensure(app.as_ref(), settings, required, &component, &prog).await?;
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+
+    prog.set_label("整理启动参数");
 
     // 目录准备
     let isolated = settings.version_isolation;
@@ -483,6 +497,8 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
         merged.main_class.clone()
     };
 
+    prog.set_label("启动游戏进程");
+
     let mut cmd = Command::new(&java_exe);
     cmd.current_dir(&game_dir);
     for a in &jvm {
@@ -512,6 +528,7 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
 
     let mut child = cmd.spawn().map_err(|e| format!("启动进程失败：{e}"))?;
     let pid = child.id();
+    prog.set_label("游戏进程已启动");
     if settings.window_mode == "maximized" {
         spawn_maximize(pid);
     }

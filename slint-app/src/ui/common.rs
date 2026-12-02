@@ -57,7 +57,8 @@ pub(crate) fn make_emitter(weak: slint::Weak<AppWindow>) -> report::Emitter {
                         .unwrap_or("")
                         .to_string();
                     let speed = v.get("speed").and_then(|x| x.as_u64()).unwrap_or(0);
-                    let pct = v.get("percent").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    // 启动遮罩不再画进度条（进度不可控，条子容易卡在 0），
+                    // 只把阶段文案搬上去，让用户知道现在在干什么。
                     if !label.is_empty() {
                         let text = if speed > 0 {
                             format!("{label} · {}", human_speed(speed))
@@ -66,7 +67,6 @@ pub(crate) fn make_emitter(weak: slint::Weak<AppWindow>) -> report::Emitter {
                         };
                         u.set_launch_stage(SharedString::from(text));
                     }
-                    u.set_launch_prog((pct / 100.0).clamp(0.02, 1.0) as f32);
                 }
                 "game-log" => {
                     if let Some(line) = v.get("line").and_then(|x| x.as_str()) {

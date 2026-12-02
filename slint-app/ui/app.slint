@@ -100,7 +100,6 @@ export component AppWindow inherits Window {
     in-out property <bool> acc-has-head: false;
     in-out property <image> acc-head-image;
     in-out property <string> log-text: "等待启动游戏…";
-    in-out property <float> launch-prog: 0.02;
     in-out property <string> launch-stage: "正在准备 Java 与启动参数…";
     in-out property <bool> show-account: false;
     // 微软设备码登录
@@ -1167,28 +1166,49 @@ export component AppWindow inherits Window {
     }
 
     // ---------- 启动动画 ----------
-    if root.launching : Rectangle {
+    // 不用进度条：启动耗时的分布不可控，条子要么跳要么卡在 0，看着像死机。
+    // 改成「整层淡入 + 徽标呼吸」，只表达"在启动"，不承诺进度。
+    ov := Rectangle {
         width: 100%;
         height: 100%;
-        background: #05080df2;
+        background: #05080df0;
+        opacity: root.launching ? 1 : 0;
+        animate opacity { duration: 220ms; easing: ease-out; }
+
+        // 呼吸节奏：1s 一个来回，缓入缓出，幅度压小，避免晃眼
+        property <bool> breath: false;
+        property <length> logo-size: breath ? 76px : 68px;
+        Timer {
+            interval: 1000ms;
+            running: true;
+            triggered => { ov.breath = !ov.breath; }
+        }
+
         VerticalLayout {
             alignment: center;
-            spacing: 14px;
+            spacing: 16px;
             HorizontalLayout {
                 alignment: center;
-            Rectangle {
-                    width: 96px;
-                    height: 96px;
-                    border-radius: 48px;
-                    border-width: 2px;
-                    border-color: #4de1ff59;
+                // 外圈光晕跟着一起呼吸，徽标放大时光晕变淡
+                Rectangle {
+                    width: 112px;
+                    height: 112px;
+                    border-radius: 56px;
+                    border-width: 1px;
+                    border-color: #4de1ff2e;
+                    background: #4de1ff0d;
+                    opacity: ov.breath ? 0.55 : 1;
+                    animate opacity { duration: 1000ms; easing: ease-in-out; }
+
                     Rectangle {
-                        width: 72px;
-                        height: 72px;
-                        x: 10px;
-                        y: 10px;
-                        border-radius: 36px;
+                        width: ov.logo-size;
+                        height: ov.logo-size;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: self.width / 2;
                         background: @linear-gradient(135deg, #4de1ff 0%, #8b5cf6 100%);
+                        animate width { duration: 1000ms; easing: ease-in-out; }
+                        animate height { duration: 1000ms; easing: ease-in-out; }
                         Text {
                             text: "G";
                             color: #04121a;
@@ -1198,25 +1218,10 @@ export component AppWindow inherits Window {
                             vertical-alignment: center;
                         }
                     }
-            }
+                }
             }
             Text { text: "正在启动 Minecraft"; color: #eaf4ff; font-size: 16px; font-weight: 600; horizontal-alignment: center; }
             Text { text: root.sel-name; color: #8996aa; font-size: 12px; horizontal-alignment: center; }
-            HorizontalLayout {
-                alignment: center;
-            Rectangle {
-                    width: 320px;
-                    height: 4px;
-                    border-radius: 2px;
-                    background: #ffffff14;
-                    Rectangle {
-                        height: 4px;
-                        border-radius: 2px;
-                        width: parent.width * root.launch-prog;
-                        background: @linear-gradient(90deg, #4de1ff 0%, #8b5cf6 100%);
-                    }
-            }
-            }
             Text { text: root.launch-stage; color: #61708a; font-size: 11px; horizontal-alignment: center; overflow: elide; }
         }
     }
