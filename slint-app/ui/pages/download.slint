@@ -28,6 +28,9 @@ export component DownloadPage inherits Rectangle {
     Rectangle {
                     VerticalLayout {
                         visible: root.page == 1;
+                        // 切页淡入，避免硬切
+                        opacity: root.page == 1 ? 1 : 0;
+                        animate opacity { duration: 160ms; easing: ease-out; }
                         width: parent.width;
                         height: parent.height;
                         padding: 14px;
