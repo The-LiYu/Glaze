@@ -22,11 +22,13 @@ export component SettingsPage inherits Rectangle {
     in-out property <bool> cfg-optimize;
     in-out property <bool> cfg-isolation;
     in-out property <string> cfg-cache;
+    in-out property <string> cfg-cache-size;
     in-out property <string> cfg-java;
     // ---- 动作（父级转发到 AppWindow） ----
     callback cfg-changed();
     callback pick-cache();
     callback reset-cache();
+    callback clean-cache();
     callback pick-java();
     callback reset-java();
     callback open-account();
@@ -124,6 +126,11 @@ export component SettingsPage inherits Rectangle {
                                             GhostButton { text: "选择目录"; clicked => { root.pick-cache(); } }
                                             GhostButton { text: "恢复默认"; clicked => { root.reset-cache(); } }
                                         }
+                                    }
+                                    FieldRow {
+                                        label: "缓存占用";
+                                        desc: root.cfg-cache-size + " · 版本文件、加载器、图标等，清理后用到会重新下载";
+                                        GhostButton { text: "清理缓存"; clicked => { root.clean-cache(); } }
                                     }
                                 }
                             }

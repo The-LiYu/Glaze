@@ -122,7 +122,11 @@ export component AppWindow inherits Window {
     in-out property <bool> show-roots-manage: false;
     in-out property <string> edit-root-id: "";
     in-out property <string> cfg-cache: "";
+    // 缓存占用的可读大小（Rust 算好塞进来，清完再刷新）
+    in-out property <string> cfg-cache-size: "";
     in-out property <string> cfg-java: "";
+    // 清理缓存确认弹窗
+    in-out property <bool> show-clean: false;
     // 加载器安装
     in-out property <bool> show-loader: false;
     in-out property <string> loader-mc: "";
@@ -220,6 +224,7 @@ export component AppWindow inherits Window {
     callback remove-root(string);
     callback pick-cache();
     callback reset-cache();
+    callback clean-cache();
     callback pick-java();
     callback reset-java();
     callback open-loader();
@@ -542,10 +547,12 @@ export component AppWindow inherits Window {
                     cfg-optimize <=> root.cfg-optimize;
                     cfg-isolation <=> root.cfg-isolation;
                     cfg-cache <=> root.cfg-cache;
+                    cfg-cache-size <=> root.cfg-cache-size;
                     cfg-java <=> root.cfg-java;
                     cfg-changed() => { root.cfg-changed(); }
                     pick-cache() => { root.pick-cache(); }
                     reset-cache() => { root.reset-cache(); }
+                    clean-cache() => { root.show-clean = true; }
                     pick-java() => { root.pick-java(); }
                     reset-java() => { root.reset-java(); }
                     open-account() => { root.open-account(); }
@@ -668,6 +675,51 @@ export component AppWindow inherits Window {
                             Rectangle { }
                             GhostButton { text: "取消"; width: 86px; clicked => { root.show-del = false; } }
                             DangerButton { text: "删除"; width: 86px; clicked => { root.delete-version(); } }
+                        }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            Rectangle { vertical-stretch: 1; }
+        }
+    }
+
+    // ---------- 清理缓存确认 ----------
+    Rectangle {
+        visible: root.show-clean;
+        opacity: root.show-clean ? 1 : 0;
+        animate opacity { duration: 170ms; easing: ease-out; }
+        width: 100%;
+        height: 100%;
+        background: #05080dbc;
+        TouchArea { clicked => { root.show-clean = false; } }
+        VerticalLayout {
+            Rectangle { vertical-stretch: 1; }
+            HorizontalLayout {
+                Rectangle { horizontal-stretch: 1; }
+                Rectangle {
+                    width: 400px;
+                    border-radius: 16px;
+                    background: #111826f7;
+                    border-width: 1px;
+                    border-color: #ffffff17;
+                    TouchArea { }
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 12px;
+                        Text { text: "清理缓存"; color: #eaf4ff; font-size: 16px; font-weight: 700; }
+                        Text {
+                            text: "将清空缓存目录里的全部文件（当前 " + root.cfg-cache-size + "）。版本、存档、模组都不受影响，下次下载会重新补齐。";
+                            color: #8996aa;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 8px;
+                            Rectangle { }
+                            GhostButton { text: "取消"; width: 86px; clicked => { root.show-clean = false; } }
+                            PrimaryButton { text: "清理"; width: 86px; clicked => { root.show-clean = false; root.clean-cache(); } }
                         }
                     }
                 }

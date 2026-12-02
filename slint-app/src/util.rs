@@ -77,6 +77,20 @@ pub(crate) fn human_speed(bps: u64) -> String {
     }
 }
 
+/// 字节数 → 人看的文本（不带 /s，用于显示目录占用）
+pub(crate) fn human_size(bytes: u64) -> String {
+    let b = bytes as f64;
+    if b >= 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.2} GB", b / (1024.0 * 1024.0 * 1024.0))
+    } else if b >= 1024.0 * 1024.0 {
+        format!("{:.1} MB", b / (1024.0 * 1024.0))
+    } else if b >= 1024.0 {
+        format!("{:.0} KB", b / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// 字节/秒 → 人看的文本；拿不到速度时返回空串（界面据此隐藏）
 pub(crate) fn speed_text(bytes: u64) -> String {
     let b = bytes as f64;

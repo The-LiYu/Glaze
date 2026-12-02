@@ -2,8 +2,55 @@
 
 use crate::prelude::*;
 
+/// 递归统计目录占用；没权限/读不到的项直接跳过，别为统计报错
+fn dir_size(dir: &std::path::Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    let mut total = 0;
+    for e in rd.flatten() {
+        let p = e.path();
+        match e.file_type() {
+            Ok(t) if t.is_dir() => total += dir_size(&p),
+            Ok(_) => total += e.metadata().map(|m| m.len()).unwrap_or(0),
+            _ => {}
+        }
+    }
+    total
+}
+
+/// 缓存占用文案，给设置页的「缓存占用」那一行
+fn cache_size_text() -> String {
+    let n = dir_size(&paths::cache_dir());
+    if n == 0 {
+        "0 B".to_string()
+    } else {
+        human_size(n)
+    }
+}
+
+/// 清空某个目录里的内容（保留目录本身），返回清掉的字节数
+fn clear_dir_contents(dir: &Path) -> u64 {
+    let before = dir_size(dir);
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            let _ = std::fs::remove_dir_all(&p);
+        } else {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    before
+}
+
+/// 清空缓存目录
+fn clear_cache() -> u64 {
+    clear_dir_contents(&paths::cache_dir())
+}
+
 /// 注册本页所有回调；ui 与 state 由 main 传入，回调内部各自 clone。
 pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
+    // 进设置页就把缓存占用算出来（磁盘遍历很快，不值得开线程）
+    ui.set_cfg_cache_size(SharedString::from(cache_size_text()));
     // 游戏目录：添加（原生选目录）
     {
         let u = ui.as_weak();
@@ -111,6 +158,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     paths::set_cache_dir(&raw);
                     let _ = paths::ensure_dirs();
                     u.set_cfg_cache(SharedString::from(raw.as_str()));
+                    u.set_cfg_cache_size(SharedString::from(cache_size_text()));
                     u.set_toast_text(SharedString::from("缓存目录已切换"));
                 }
                 Err(e) => {
@@ -130,8 +178,32 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             paths::set_cache_dir("");
             let _ = paths::ensure_dirs();
             u.set_cfg_cache(SharedString::default());
+            u.set_cfg_cache_size(SharedString::from(cache_size_text()));
             u.set_toast_text(SharedString::from("缓存目录已恢复默认"));
             u.set_show_toast(true);
+        });
+    }
+    // 清理缓存：弹窗点「清理」后进来，删文件放线程里，别卡界面
+    {
+        let weak = ui.as_weak();
+        ui.on_clean_cache(move || {
+            let Some(u) = weak.upgrade() else { return };
+            let weak2 = u.as_weak();
+            std::thread::spawn(move || {
+                let freed = clear_cache();
+                let size = cache_size_text();
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(u) = weak2.upgrade() else { return };
+                    u.set_cfg_cache_size(SharedString::from(size));
+                    let msg = if freed > 0 {
+                        format!("已清理 {}", human_size(freed))
+                    } else {
+                        "缓存本来就是空的".to_string()
+                    };
+                    u.set_toast_text(SharedString::from(msg));
+                    u.set_show_toast(true);
+                });
+            });
         });
     }
     // Java 手动指定
@@ -213,5 +285,26 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             }
             u.set_show_toast(true);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_dir_contents_keeps_dir_and_reports_freed() {
+        let d = std::env::temp_dir().join("glaze-clear-cache-test");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("a.bin"), vec![0u8; 1024]).unwrap();
+        std::fs::write(d.join("sub").join("b.bin"), vec![0u8; 2048]).unwrap();
+        assert_eq!(dir_size(&d), 3072);
+
+        assert_eq!(clear_dir_contents(&d), 3072);
+        assert!(d.is_dir(), "缓存目录本身要留着");
+        assert_eq!(dir_size(&d), 0);
+
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
