@@ -1,6 +1,6 @@
 //! 版本设置页：改名、备注、修复、加载器、实例设置、删除、整合包、皮肤
 
-use crate::*;
+use crate::prelude::*;
 
 /// 注册本页所有回调；ui 与 state 由 main 传入，回调内部各自 clone。
 pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {

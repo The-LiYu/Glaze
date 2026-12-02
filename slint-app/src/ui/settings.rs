@@ -1,6 +1,6 @@
 //! 设置页：游戏目录、缓存目录、Java、全局配置
 
-use crate::*;
+use crate::prelude::*;
 
 /// 注册本页所有回调；ui 与 state 由 main 传入，回调内部各自 clone。
 pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
