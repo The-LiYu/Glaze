@@ -22,7 +22,7 @@ fn parse_major(version: &str) -> Option<u32> {
         .skip_while(|c| !c.is_ascii_digit())
         .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '_')
         .collect();
-    let mut parts = cleaned.split(|c| c == '.' || c == '_');
+    let mut parts = cleaned.split(['.', '_']);
     let first: u32 = parts.next()?.parse().ok()?;
     if first == 1 {
         Some(parts.next().and_then(|s| s.parse().ok()).unwrap_or(8))

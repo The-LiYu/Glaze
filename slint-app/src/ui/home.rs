@@ -191,7 +191,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 1 => open_path(&paths::game_dir(), false),
                 2 => open_path(&paths::logs_dir(), false),
                 // 3 mods / 4 saves / 5 screenshots：都在实例目录下（按是否版本隔离取根）
-                3 | 4 | 5 => {
+                3..=5 => {
                     let n = u.get_sel_name().to_string();
                     if n.trim().is_empty() || n == "未选择版本" {
                         u.set_toast_text(SharedString::from("先在左边选一个版本"));

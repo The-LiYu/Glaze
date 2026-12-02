@@ -217,9 +217,9 @@ impl Progress {
                 let speed = ((bytes.saturating_sub(last_bytes)) as f64 / dt) as u64;
                 last_bytes = bytes;
                 last_t = now;
-                let _ = app.emit(&ev, me.snapshot(speed));
+                app.emit(&ev, me.snapshot(speed));
                 if stop2.load(Ordering::Relaxed) {
-                    let _ = app.emit(&ev, me.snapshot(speed));
+                    app.emit(&ev, me.snapshot(speed));
                     break;
                 }
             }
@@ -244,9 +244,7 @@ impl Drop for ReporterGuard {
 impl Progress {
     /// 整个安装期间常驻上报（没有 emitter 时返回 None，不占资源）
     pub fn keep_reporting(&self, app: Option<Emitter>, event: &'static str) -> Option<ReporterGuard> {
-        if app.is_none() {
-            return None;
-        }
+        app.as_ref()?;
         Some(ReporterGuard(self.spawn_reporter(app, event)))
     }
 }
@@ -285,12 +283,14 @@ async fn download_one(task: &DlTask, prog: &Progress) -> Result<(), String> {
                     return Ok(());
                 }
             }
-        } else if task.size > 0 {
-            if std::fs::metadata(&task.path).map(|m| m.len() == task.size).unwrap_or(false) {
-                prog.add_done_file();
-                prog.add_bytes(task.size);
-                return Ok(());
-            }
+        } else if task.size > 0
+            && std::fs::metadata(&task.path)
+                .map(|m| m.len() == task.size)
+                .unwrap_or(false)
+        {
+            prog.add_done_file();
+            prog.add_bytes(task.size);
+            return Ok(());
         }
     }
 

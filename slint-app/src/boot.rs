@@ -176,8 +176,8 @@ pub(crate) fn apply_rounded_corners() {
             &mut cur as *mut i32 as *mut core::ffi::c_void,
             std::mem::size_of::<i32>() as u32,
         );
-        if hr != 0 || cur != DWMWCP_ROUND as i32 {
-            let pref: i32 = DWMWCP_ROUND as i32;
+        if hr != 0 || cur != DWMWCP_ROUND {
+            let pref: i32 = DWMWCP_ROUND;
             if DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_WINDOW_CORNER_PREFERENCE as u32,
@@ -195,7 +195,7 @@ pub(crate) fn apply_rounded_corners() {
                 cur = pref;
             }
         }
-        if width >= MAIN_WIDTH && cur == DWMWCP_ROUND as i32 {
+        if width >= MAIN_WIDTH && cur == DWMWCP_ROUND {
             DONE.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         1

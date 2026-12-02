@@ -147,7 +147,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(u) = weak.upgrade() else { return };
                     // 期间换了类型/版本就丢弃这次结果
-                    if u.get_loader_kind() != idx || u.get_loader_mc().to_string() != mc_ver {
+                    if u.get_loader_kind() != idx || u.get_loader_mc() != mc_ver {
                         return;
                     }
                     match res {
