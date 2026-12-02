@@ -360,7 +360,7 @@ pub async fn search(q: &Query, limit: u32) -> Result<Vec<crate::modrinth::Hit>, 
             }
         }
     }
-    all.sort_by(|a, b| b.download_count.cmp(&a.download_count));
+    all.sort_by_key(|m| std::cmp::Reverse(m.download_count));
     all.truncate(limit as usize);
     Ok(all.into_iter().map(to_hit).collect())
 }

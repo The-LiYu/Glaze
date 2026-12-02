@@ -7,9 +7,12 @@
 
 use std::sync::Arc;
 
+/// 事件回调的签名。单独起个名字，免得 Arc<dyn Fn..> 到处写一长串。
+pub type EventSink = dyn Fn(&str, serde_json::Value) + Send + Sync;
+
 #[derive(Clone)]
 pub struct Emitter {
-    sink: Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>,
+    sink: Arc<EventSink>,
 }
 
 impl Emitter {

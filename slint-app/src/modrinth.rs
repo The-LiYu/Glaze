@@ -375,7 +375,7 @@ pub async fn search_cn(ua: &str, q: &Query, limit: u32) -> Result<Vec<Hit>, Stri
             true
         }
     });
-    all.sort_by(|a, b| b.downloads.cmp(&a.downloads));
+    all.sort_by_key(|h| std::cmp::Reverse(h.downloads));
     all.truncate(limit as usize);
     Ok(all)
 }

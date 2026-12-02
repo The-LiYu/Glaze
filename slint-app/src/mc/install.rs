@@ -16,8 +16,8 @@ pub fn read_note(instance_dir: &std::path::Path) -> String {
     let ini = instance_dir.join("PCL").join("Setup.ini");
     let Ok(text) = std::fs::read_to_string(&ini) else { return String::new() };
     for line in text.lines() {
-        if line.starts_with("CustomInfo:") {
-            return line["CustomInfo:".len()..].trim().to_string();
+        if let Some(rest) = line.strip_prefix("CustomInfo:") {
+            return rest.trim().to_string();
         }
     }
     String::new()

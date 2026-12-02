@@ -337,7 +337,6 @@ pub(crate) fn start_skin_upload(u: &AppWindow) {
 
     let client_id = auth::resolve_client_id(&cfg.ms_client_id);
     let idx = cfg.selected_account;
-    let acc = acc;
     let weak = u.as_weak();
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
