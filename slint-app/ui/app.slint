@@ -53,6 +53,9 @@ export component AppWindow inherits Window {
     in-out property <bool> res-d-has-icon: false;
     in-out property <[ResVerItem]> res-d-vers;
     // 资源下载进度（详情页那一条，和安装进度互不干扰）
+    in-out property <int> res-page: 1;
+    in-out property <int> res-pages: 0;
+    in-out property <bool> res-has-next: false;
     in-out property <bool> res-dl-busy: false;
     in-out property <string> res-dl-stage: "";
     in-out property <float> res-dl-prog: 0.0;
@@ -197,6 +200,7 @@ export component AppWindow inherits Window {
     callback res-copy();
     callback res-dl-ver(int);
     callback res-dl-cancel();
+    callback res-page-go(int);
     callback nav(int);
     callback select-version(string);
     callback minimize();
@@ -462,12 +466,16 @@ export component AppWindow inherits Window {
                     res-src <=> root.res-src;
                     res-cat <=> root.res-cat;
                     res-q <=> root.res-q;
+                    res-page <=> root.res-page;
+                    res-pages <=> root.res-pages;
+                    res-has-next: root.res-has-next;
                     res-src-set(a) => { root.res-src-set(a); }
                     res-search() => { root.res-search(); }
                     pick-pack() => { root.pick-pack(); }
                     res-mc-toggle() => { root.res-mc-toggle(); }
                     res-loader-cycle() => { root.res-loader-cycle(); }
                     res-sort-cycle() => { root.res-sort-cycle(); }
+                    res-page-go(a) => { root.res-page-go(a); }
                     res-open(a) => { root.res-open(a); }
                 }
 

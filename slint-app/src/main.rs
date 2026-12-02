@@ -86,6 +86,7 @@ fn main() -> Result<(), slint::PlatformError> {
         res_loader: "auto".into(),
         res_sort: 0,
         res_src: 0,
+        res_page: 1,
     }));
 
     let ui = AppWindow::new()?;

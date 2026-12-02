@@ -35,6 +35,8 @@ pub(crate) struct AppState {
     pub(crate) res_sort: i32,
     /// 资源页：数据源 0 Modrinth / 1 CurseForge
     pub(crate) res_src: i32,
+    /// 资源页：当前第几页（1 起）
+    pub(crate) res_page: i32,
 }
 
 pub(crate) fn read_json(p: &Path) -> Option<Value> {

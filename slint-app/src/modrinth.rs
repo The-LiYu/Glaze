@@ -57,6 +57,9 @@ pub struct Hit {
 struct SearchResp {
     #[serde(default)]
     hits: Vec<Hit>,
+    /// 命中总数（翻页用，接口没有任何结果时会给 0）
+    #[serde(default)]
+    total_hits: u32,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -153,12 +156,22 @@ fn facets(q: &Query) -> String {
 }
 
 pub async fn search(ua: &str, q: &Query, limit: u32) -> Result<Vec<Hit>, String> {
+    Ok(search_page(ua, q, limit, 0).await?.0)
+}
+
+/// 带分页的搜索：返回 (本页结果, 总条数)。总条数用来算页数。
+pub async fn search_page(
+    ua: &str,
+    q: &Query,
+    limit: u32,
+    offset: u32,
+) -> Result<(Vec<Hit>, u32), String> {
     let params: Vec<(&str, String)> = vec![
         ("query", q.text.trim().to_string()),
         ("facets", facets(q)),
         ("index", sort_index(q.sort).to_string()),
         ("limit", limit.clamp(1, 50).to_string()),
-        ("offset", "0".to_string()),
+        ("offset", offset.clamp(0, 10_000).to_string()),
     ];
     let resp = crate::net::client()
         .get(format!("{API}/search"))
@@ -174,7 +187,7 @@ pub async fn search(ua: &str, q: &Query, limit: u32) -> Result<Vec<Hit>, String>
         .json()
         .await
         .map_err(|e| format!("解析搜索结果失败：{e}"))?;
-    Ok(body.hits)
+    Ok((body.hits, body.total_hits))
 }
 
 fn is_png(bytes: &[u8]) -> bool {
@@ -348,26 +361,39 @@ pub async fn version_list(
 
 /// 中文关键词 → 一组合并后的结果（按下载量排）
 pub async fn search_cn(ua: &str, q: &Query, limit: u32) -> Result<Vec<Hit>, String> {
+    Ok(search_cn_page(ua, q, limit, 0).await?.0)
+}
+
+/// 中文关键词 + 翻页。多词表查询合并后没有可信的「总数」，
+/// 所以这里返回 None，界面只用「下一页」是否还有内容来判断。
+pub async fn search_cn_page(
+    ua: &str,
+    q: &Query,
+    limit: u32,
+    offset: u32,
+) -> Result<(Vec<Hit>, Option<u32>), String> {
     let hints = crate::localize::search_hints(&q.text);
+    // 合并多词表时要取到 offset+limit 才能切出这一页，所以请求量按目标页放大
+    let need = offset.saturating_add(limit);
+    let mut merged: Vec<Hit> = Vec::new();
     if hints.is_empty() {
         // 没有可对应的经典资源，就把原样中文丢给 Modrinth 试一次
-        let hits = search(ua, q, limit).await?;
-        let kept: Vec<Hit> = hits
+        let (hits, total) = search_page(ua, q, need.clamp(1, 50), 0).await?;
+        merged = hits
             .into_iter()
             .filter(|h| crate::localize::matches_zh(&h.slug, &h.title, &q.text))
             .collect();
-        return Ok(kept);
+        return Ok((page_slice(merged, limit, offset), Some(total)));
     }
-    let mut all: Vec<Hit> = Vec::new();
     for hint in hints {
         let mut sub = q.clone();
         sub.text = hint;
-        if let Ok(mut hits) = search(ua, &sub, 5).await {
-            all.append(&mut hits);
+        if let Ok((mut hits, _)) = search_page(ua, &sub, need.clamp(1, 50), 0).await {
+            merged.append(&mut hits);
         }
     }
     let mut seen: Vec<String> = Vec::new();
-    all.retain(|h| {
+    merged.retain(|h| {
         if seen.iter().any(|s| s == &h.project_id) {
             false
         } else {
@@ -375,9 +401,16 @@ pub async fn search_cn(ua: &str, q: &Query, limit: u32) -> Result<Vec<Hit>, Stri
             true
         }
     });
-    all.sort_by_key(|h| std::cmp::Reverse(h.downloads));
-    all.truncate(limit as usize);
-    Ok(all)
+    merged.sort_by_key(|h| std::cmp::Reverse(h.downloads));
+    Ok((page_slice(merged, limit, offset), None))
+}
+
+/// 从合并结果里切出第 offset..offset+limit 条（翻页公共逻辑）
+fn page_slice(all: Vec<Hit>, limit: u32, offset: u32) -> Vec<Hit> {
+    all.into_iter()
+        .skip(offset as usize)
+        .take(limit as usize)
+        .collect()
 }
 
 pub fn file_of(v: &Version) -> Option<File> {

@@ -12,6 +12,10 @@ export component ResListPage inherits Rectangle {
     in property <string> res-sort-label;
     in property <[ResItem]> res-items;
     in property <string> res-cat-name;
+    // ---- 分页 ----
+    in-out property <int> res-page: 1;
+    in property <int> res-pages: 0;
+    in property <bool> res-has-next: false;
     // ---- 页面内可写（双向） ----
     in-out property <int> page;
     in-out property <string> res-detail;
@@ -26,6 +30,7 @@ export component ResListPage inherits Rectangle {
     callback res-loader-cycle();
     callback res-sort-cycle();
     callback res-open(string);
+    callback res-page-go(int);
 
     // ---- 视图 ----
     Rectangle {
@@ -163,6 +168,31 @@ export component ResListPage inherits Rectangle {
                                             open-clicked => { root.res-open(it.id); }
                                         }
                                     }
+                                }
+                                // 分页条：到底切上一页 / 下一页
+                                if root.res-items.length > 0 : HorizontalLayout {
+                                    width: 100%;
+                                    height: 30px;
+                                    spacing: 8px;
+                                    GhostButton {
+                                        text: "上一页";
+                                        width: 76px;
+                                        clickable: root.res-page > 1;
+                                        clicked => { root.res-page-go(-1); }
+                                    }
+                                    GhostButton {
+                                        text: "下一页";
+                                        width: 76px;
+                                        clickable: root.res-has-next;
+                                        clicked => { root.res-page-go(1); }
+                                    }
+                                    Text {
+                                        text: root.res-pages > 0 ? "第 \{root.res-page} / \{root.res-pages} 页" : "第 \{root.res-page} 页";
+                                        color: #8996aa;
+                                        font-size: 11.5px;
+                                        vertical-alignment: center;
+                                    }
+                                    Rectangle { }
                                 }
                             }
                         }
