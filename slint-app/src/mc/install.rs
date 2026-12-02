@@ -11,18 +11,6 @@ use crate::paths;
 const MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 
 
-/// 读实例备注：只认 PCL 的 CustomInfo（用户手写的那条），Info 是 PCL 自动生成的描述，不用
-pub fn read_note(instance_dir: &std::path::Path) -> String {
-    let ini = instance_dir.join("PCL").join("Setup.ini");
-    let Ok(text) = std::fs::read_to_string(&ini) else { return String::new() };
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("CustomInfo:") {
-            return rest.trim().to_string();
-        }
-    }
-    String::new()
-}
-
 /// 写实例备注，格式与 PCL 一致（CustomInfo + Info 同步）
 pub fn set_note(id: &str, note: &str) -> Result<(), String> {
     let dir = paths::versions_dir().join(id);
