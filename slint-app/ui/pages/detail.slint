@@ -5,6 +5,11 @@ import { ListView, ScrollView } from "std-widgets.slint";
 import { Ico, IconButton, GhostButton, PrimaryButton, DangerButton, QuickCard, Panel, SearchBox, Chip, InsInput, Switch, FieldRow, VersionRow, DlRow, HeadAvatar, ResVerRow, ResCard } from "../components.slint";
 
 export component DetailPage inherits Rectangle {
+    // 详情页是否显示由父级条件决定，这里自己算一遍，好做淡入
+    private property <bool> shown: root.page == 2 && root.res-detail != "";
+    visible: root.shown;
+    opacity: root.shown ? 1 : 0;
+    animate opacity { duration: 160ms; easing: ease-out; }
     // ---- 输入 ----
     in property <string> res-detail;
     in property <string> res-d-tip;

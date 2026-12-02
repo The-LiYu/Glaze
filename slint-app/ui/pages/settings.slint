@@ -35,6 +35,9 @@ export component SettingsPage inherits Rectangle {
     Rectangle {
                     ScrollView {
                         visible: root.page == 4;
+                        // 切页淡入，避免硬切
+                        opacity: root.page == 4 ? 1 : 0;
+                        animate opacity { duration: 160ms; easing: ease-out; }
                         width: parent.width;
                         height: parent.height;
                         VerticalLayout {

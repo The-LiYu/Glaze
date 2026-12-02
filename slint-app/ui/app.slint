@@ -462,7 +462,7 @@ export component AppWindow inherits Window {
                 }
 
                 // ===== 资源下载（详情） =====
-                if root.page == 2 && root.res-detail != "" : DetailPage {
+                DetailPage {
                     x: 0px;
                     y: 0px;
                     width: parent.width;
@@ -574,7 +574,10 @@ export component AppWindow inherits Window {
     }
 
     // ---------- 重命名 / 备注 输入弹窗 ----------
-    if root.show-edit : Rectangle {
+    Rectangle {
+        visible: root.show-edit;
+        opacity: root.show-edit ? 1 : 0;
+        animate opacity { duration: 170ms; easing: ease-out; }
         width: 100%;
         height: 100%;
         background: #05080dbc;
@@ -630,7 +633,10 @@ export component AppWindow inherits Window {
     }
 
     // ---------- 删除版本确认 ----------
-    if root.show-del : Rectangle {
+    Rectangle {
+        visible: root.show-del;
+        opacity: root.show-del ? 1 : 0;
+        animate opacity { duration: 170ms; easing: ease-out; }
         width: 100%;
         height: 100%;
         background: #05080dbc;
@@ -672,7 +678,10 @@ export component AppWindow inherits Window {
     }
 
     // ---------- 账号弹窗 ----------
-    if root.show-account : Rectangle {
+    Rectangle {
+        visible: root.show-account;
+        opacity: root.show-account ? 1 : 0;
+        animate opacity { duration: 170ms; easing: ease-out; }
         width: 100%;
         height: 100%;
         background: #05080dbc;
@@ -803,7 +812,10 @@ export component AppWindow inherits Window {
     }
 
     // ---------- 删除账号确认 ----------
-    if root.show-acc-del : Rectangle {
+    Rectangle {
+        visible: root.show-acc-del;
+        opacity: root.show-acc-del ? 1 : 0;
+        animate opacity { duration: 170ms; easing: ease-out; }
         width: 100%;
         height: 100%;
         background: #05080dbc;
@@ -845,7 +857,10 @@ export component AppWindow inherits Window {
     }
 
     // ---------- 游戏目录管理 ----------
-    if root.show-roots-manage : Rectangle {
+    Rectangle {
+        visible: root.show-roots-manage;
+        opacity: root.show-roots-manage ? 1 : 0;
+        animate opacity { duration: 170ms; easing: ease-out; }
         width: 100%;
         height: 100%;
         background: #05080dbc;
@@ -927,7 +942,10 @@ export component AppWindow inherits Window {
     }
 
     // ---------- 安装加载器 ----------
-    if root.show-loader : Rectangle {
+    Rectangle {
+        visible: root.show-loader;
+        opacity: root.show-loader ? 1 : 0;
+        animate opacity { duration: 170ms; easing: ease-out; }
         width: 100%;
         height: 100%;
         background: #05080dbc;
@@ -1001,7 +1019,10 @@ export component AppWindow inherits Window {
     }
 
     // ---------- 下载页安装（原版 + 可选加载器） ----------
-    if root.show-install : Rectangle {
+    Rectangle {
+        visible: root.show-install;
+        opacity: root.show-install ? 1 : 0;
+        animate opacity { duration: 170ms; easing: ease-out; }
         width: 100%;
         height: 100%;
         background: #05080dbc;
@@ -1083,7 +1104,10 @@ export component AppWindow inherits Window {
     }
 
     // ---------- 实例设置 ----------
-    if root.show-ins : Rectangle {
+    Rectangle {
+        visible: root.show-ins;
+        opacity: root.show-ins ? 1 : 0;
+        animate opacity { duration: 170ms; easing: ease-out; }
         width: 100%;
         height: 100%;
         background: #05080dbc;
@@ -1227,8 +1251,12 @@ export component AppWindow inherits Window {
     }
 
     // ---------- toast ----------
-    if root.show-toast : Rectangle {
-        y: parent.height - 54px;
+    Rectangle {
+        visible: root.show-toast;
+        opacity: root.show-toast ? 1 : 0;
+        y: parent.height - 54px + (root.show-toast ? 0px : 6px);
+        animate opacity { duration: 150ms; easing: ease-out; }
+        animate y { duration: 150ms; easing: ease-out; }
         x: (parent.width - self.width) / 2;
         width: 420px;
         height: 34px;
