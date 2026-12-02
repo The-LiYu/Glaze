@@ -1,6 +1,6 @@
 //! 下载页安装弹窗：选加载器、选版本、填名、开始安装、取消
 
-use crate::*;
+use crate::prelude::*;
 
 /// 注册本页所有回调；ui 与 state 由 main 传入，回调内部各自 clone。
 pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {

@@ -1,6 +1,6 @@
 //! 账号：选择、离线登录、微软登录
 
-use crate::*;
+use crate::prelude::*;
 
 /// 注册本页所有回调；ui 与 state 由 main 传入，回调内部各自 clone。
 pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {

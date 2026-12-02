@@ -1,6 +1,6 @@
 //! 窗口壳与启动：最小化、最大化、关闭、账号入口、启动 / 停止
 
-use crate::*;
+use crate::prelude::*;
 
 /// 注册本页所有回调；ui 与 state 由 main 传入，回调内部各自 clone。
 pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {

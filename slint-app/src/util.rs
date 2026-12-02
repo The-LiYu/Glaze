@@ -1,0 +1,268 @@
+//! 纯工具函数：文案标签、格式化、临时文件与外部打开
+
+use crate::prelude::*;
+
+pub(crate) fn acc_label(kind: &str) -> String {
+    match kind {
+        "offline" => "离线登录".into(),
+        "microsoft" => "微软正版".into(),
+        k => k.to_string(),
+    }
+}
+
+pub(crate) fn loader_label(kind: &str) -> &'static str {
+    match kind {
+        "fabric" => "Fabric",
+        "quilt" => "Quilt",
+        "forge" => "Forge",
+        "neoforge" => "NeoForge",
+        "optifine" => "OptiFine",
+        _ => "",
+    }
+}
+
+pub(crate) fn type_label(kind: &str) -> &'static str {
+    match kind {
+        "snapshot" => "预览版",
+        "old" => "远古版本",
+        "april_fools" => "愚人节版",
+        _ => "正式版",
+    }
+}
+
+pub(crate) fn type_index(kind: &str) -> i32 {
+    match kind {
+        "snapshot" => 1,
+        "old" => 2,
+        "april_fools" => 3,
+        _ => 0,
+    }
+}
+
+/// 下载页右上角显示的下载源文案
+pub(crate) fn mirror_tip_text(m: &str) -> &'static str {
+    match m {
+        "bmclapi" => "下载源：BMCLAPI 镜像",
+        "custom" => "下载源：自定义镜像",
+        _ => "下载源：官方",
+    }
+}
+
+pub(crate) fn loader_name(v: &str) -> &'static str {
+    match v {
+        "fabric" => "Fabric",
+        "forge" => "Forge",
+        "neoforge" => "NeoForge",
+        "quilt" => "Quilt",
+        _ => "",
+    }
+}
+
+/// 安装弹窗的加载器下标：0 原版、1 Forge、2 NeoForge、3 Fabric、4 Quilt
+pub(crate) fn kind_of(idx: i32) -> mc::loader::Kind {
+    match idx {
+        1 => mc::loader::Kind::Forge,
+        2 => mc::loader::Kind::NeoForge,
+        4 => mc::loader::Kind::Quilt,
+        _ => mc::loader::Kind::Fabric,
+    }
+}
+
+pub(crate) fn human_speed(bps: u64) -> String {
+    let kb = bps as f64 / 1024.0;
+    if kb < 1024.0 {
+        format!("{kb:.0} KB/s")
+    } else {
+        format!("{:.1} MB/s", kb / 1024.0)
+    }
+}
+
+/// 字节/秒 → 人看的文本；拿不到速度时返回空串（界面据此隐藏）
+pub(crate) fn speed_text(bytes: u64) -> String {
+    let b = bytes as f64;
+    if b >= 1024.0 * 1024.0 {
+        format!("{:.1} MB/s", b / (1024.0 * 1024.0))
+    } else if b >= 1024.0 {
+        format!("{:.0} KB/s", b / 1024.0)
+    } else {
+        String::new()
+    }
+}
+
+pub(crate) fn fmt_elapsed(secs: u64) -> String {
+    format!("{:02}:{:02}", secs / 60, secs % 60)
+}
+
+pub(crate) fn fmt_count(n: u64) -> String {
+    if n >= 100_000_000 {
+        format!("{:.1} 亿", n as f64 / 100_000_000.0)
+    } else if n >= 10_000 {
+        format!("{:.0} 万", n as f64 / 10_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+/// 卡片只放一行简介：折掉换行/多空格（Modrinth 简介里常有 \n），超长在字符边界截断
+pub(crate) fn short_text(text: &str, max: usize) -> String {
+    let t = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if t.chars().count() <= max {
+        return t;
+    }
+    let mut s: String = t.chars().take(max).collect();
+    s.push('…');
+    s
+}
+
+pub(crate) fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub(crate) fn sanitize_name(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect()
+}
+
+/// 重名就加「 (2)」「 (3)」，重复安装同一版本也能共存
+pub(crate) fn suggest_name(base: &str) -> String {
+    let dir = paths::versions_dir();
+    if !dir.join(base).exists() {
+        return base.to_string();
+    }
+    for i in 2..200 {
+        let n = format!("{base} ({i})");
+        if !dir.join(&n).exists() {
+            return n;
+        }
+    }
+    format!("{base} ({})", 100 + (unix_now() % 900))
+}
+
+pub(crate) fn url_escape(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+pub(crate) fn modrinth_url(p: &modrinth::Project) -> String {
+    let kind = if p.project_type.is_empty() { "mod".to_string() } else { p.project_type.clone() };
+    if p.slug.is_empty() {
+        format!("https://modrinth.com/{kind}/{}", p.id)
+    } else {
+        format!("https://modrinth.com/{kind}/{}", p.slug)
+    }
+}
+
+pub(crate) fn modrinth_ua(cfg: &settings::Settings) -> String {
+    let ua = cfg.modrinth_ua.trim();
+    if ua.is_empty() {
+        crate::USER_AGENT.to_string()
+    } else {
+        ua.to_string()
+    }
+}
+
+/// 从 install-progress 负载里取 (文案, 显式百分比, 最终百分比)
+pub(crate) fn progress_of(v: &serde_json::Value) -> (String, Option<f64>, Option<f64>) {
+    let label = v.get("label").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let explicit = v.get("percent").and_then(|x| x.as_f64());
+    // 没有显式百分比时按字节算；字节总量都没拿到就退化成按文件数算。
+    // 以前这里只认显式 percent，下载阶段一律 0%，进度条看着像卡死。
+    let fallback = || -> Option<f64> {
+        let bytes_total = v.get("bytes_total").and_then(|x| x.as_u64()).unwrap_or(0);
+        let bytes_done = v.get("bytes_done").and_then(|x| x.as_u64()).unwrap_or(0);
+        if bytes_total > 0 {
+            let p = (bytes_done.min(bytes_total) as f64 / bytes_total as f64) * 100.0;
+            return Some(p.min(99.0));
+        }
+        let files_total = v.get("files_total").and_then(|x| x.as_u64()).unwrap_or(0);
+        let files_done = v.get("files_done").and_then(|x| x.as_u64()).unwrap_or(0);
+        if files_total > 0 {
+            return Some((files_done as f64 / files_total as f64) * 100.0);
+        }
+        None
+    };
+    (label, explicit, explicit.or_else(fallback))
+}
+
+pub(crate) fn open_path(p: &Path, select_file: bool) {
+    if !select_file && !p.exists() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const NO_WINDOW: u32 = 0x08000000;
+        if select_file && p.is_file() {
+            let _ = std::process::Command::new("explorer")
+                .arg(format!("/select,{}", p.display()))
+                .creation_flags(NO_WINDOW)
+                .spawn();
+        } else {
+            let _ = std::process::Command::new("explorer")
+                .arg(p)
+                .creation_flags(NO_WINDOW)
+                .spawn();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = select_file;
+        let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+    }
+}
+
+/// 用系统默认浏览器打开链接
+pub(crate) fn open_url(url: &str) {
+    if url.trim().is_empty() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const NO_WINDOW: u32 = 0x08000000;
+        let _ = std::process::Command::new("cmd")
+            .args(["/c", "start", "", url])
+            .creation_flags(NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+/// 把文本塞进剪贴板（cmd /c clip 是 Windows 上最省事的做法）
+pub(crate) fn copy_text(text: &str) {
+    use std::io::Write;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const NO_WINDOW: u32 = 0x08000000;
+        if let Ok(mut child) = std::process::Command::new("cmd")
+            .args(["/c", "clip"])
+            .stdin(std::process::Stdio::piped())
+            .creation_flags(NO_WINDOW)
+            .spawn()
+        {
+            if let Some(mut si) = child.stdin.take() {
+                let _ = si.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+    }
+}
+

@@ -1,6 +1,6 @@
 //! 首页 / 版本列表 / 下载页筛选 / 目录切换
 
-use crate::*;
+use crate::prelude::*;
 
 /// 注册本页所有回调；ui 与 state 由 main 传入，回调内部各自 clone。
 pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
