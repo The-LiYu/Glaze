@@ -216,10 +216,11 @@ Minecraft Services 对第三方应用采取白名单制。未经审核的 client
 
 ## 构建
 
-需要 MSVC 工具链（Rust `x86_64-pc-windows-msvc`）和 Windows SDK。
+需要 MSVC 工具链（Rust `x86_64-pc-windows-msvc`）和 Windows SDK。本机已把
+`RUSTUP_HOME`、`CARGO_HOME`、MSVC/SDK 的 `PATH` 等写进用户环境变量（详见 `E:\Env\README.md`），
+新开终端直接构建即可，不用再手工设环境：
 
 ```powershell
-$env:RUSTUP_HOME='D:\Rust\rustup'; $env:CARGO_HOME='D:\Rust\cargo'
 cd slint-app
 cargo build --release
 ```
