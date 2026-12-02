@@ -132,6 +132,69 @@ pub fn load_merged(id: &str) -> Result<VersionJson, String> {
     }
 }
 
+/// 已装版本在共享目录里缺多少文件（依赖库 / 客户端 jar / 资源索引与资源对象 / log4j 配置）。
+///
+/// 只看「在不在」，不校验哈希：调用方拿它判断要不要补一遍 `install`（`install` 会对
+/// 已存在的文件做 sha1 比对并跳过，所以重跑是幂等的）。返回 0 表示齐全。
+pub fn missing_files(id: &str) -> usize {
+    let Ok(merged) = load_merged(id) else {
+        return 1;
+    };
+    let features: HashMap<String, bool> = HashMap::new();
+    let mut missing = 0usize;
+
+    for lib in &merged.libraries {
+        if !rules_allow(&lib.rules, &features) {
+            continue;
+        }
+        let Some(art) = lib.artifact() else { continue };
+        let rel = art.path.clone().unwrap_or_else(|| Library::maven_path(&lib.name));
+        if !paths::libraries_dir().join(&rel).exists() {
+            missing += 1;
+        }
+    }
+
+    let jar = paths::versions_dir().join(id).join(format!("{id}.jar"));
+    if !jar.exists() {
+        missing += 1;
+    }
+
+    if !merged.assets.is_empty() {
+        let index = paths::assets_dir().join("indexes").join(format!("{}.json", merged.assets));
+        match std::fs::read_to_string(&index) {
+            Ok(text) => match serde_json::from_str::<AssetIndexFile>(&text) {
+                Ok(data) => {
+                    for obj in data.objects.values() {
+                        if obj.hash.len() < 2 {
+                            continue;
+                        }
+                        let p = paths::assets_dir()
+                            .join("objects")
+                            .join(&obj.hash[0..2])
+                            .join(&obj.hash);
+                        if !p.exists() {
+                            missing += 1;
+                        }
+                    }
+                }
+                Err(_) => missing += 1,
+            },
+            Err(_) => missing += 1,
+        }
+    }
+
+    if let Some(client) = merged.logging.as_ref().and_then(|l| l.client.as_ref()) {
+        if !client.file.url.is_empty() {
+            let name = client.file.path.clone().unwrap_or_else(|| format!("{id}.xml"));
+            if !paths::assets_dir().join("log_configs").join(name).exists() {
+                missing += 1;
+            }
+        }
+    }
+
+    missing
+}
+
 fn detect_loader(id: &str, json: &VersionJson) -> String {
     let lower = id.to_lowercase();
     if lower.contains("neoforge") {

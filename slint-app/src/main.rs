@@ -3141,6 +3141,21 @@ fn main() -> Result<(), slint::PlatformError> {
         }
         std::process::exit(0);
     }
+    // 调试用：不开界面，把某个版本缺的库 / 资源补齐（等价于点一次「重补」），完事直接退出
+    if let Ok(id) = std::env::var("GLAZE_REPAIR") {
+        let cfg = settings::Settings::load();
+        let before = mc::install::missing_files(&id);
+        eprintln!("[repair] {id} 缺失 {before} 项");
+        if before > 0 {
+            let rt = tokio::runtime::Runtime::new().expect("build runtime");
+            let prog = net::Progress::new("补齐缺失文件");
+            match rt.block_on(mc::install::install(None, &cfg, &id, &id, &prog)) {
+                Ok(_) => eprintln!("[repair] 完成，剩余缺失 {}", mc::install::missing_files(&id)),
+                Err(e) => eprintln!("[repair] 失败：{e}"),
+            }
+        }
+        std::process::exit(0);
+    }
     if let Ok(pg) = std::env::var("GLAZE_PAGE") {
         ui.set_page(pg.parse().unwrap_or(0));
     }

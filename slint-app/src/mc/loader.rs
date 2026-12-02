@@ -484,23 +484,37 @@ async fn ensure_vanilla(
 ) -> Result<bool, String> {
     let json = install::version_json_path(mc);
     let jar = paths::versions_dir().join(mc).join(format!("{mc}.jar"));
+    let mut restored = false;
     if json.exists() && jar.exists() {
-        return Ok(false);
+        // json 与 jar 在，但共享目录可能被清过（例如手动删了 .minecraft）：只补 json/jar
+        // 是不够的，库和资源还缺着，装出来的实例一启动就 ClassNotFound。这里先做个完整性判断。
+        if install::missing_files(mc) == 0 {
+            return Ok(false);
+        }
+    } else {
+        // 上次合并安装后删掉的底座，从缓存里恢复：json / jar 有缓存，libraries 与 assets 本该在共享目录
+        let cache = vanilla_cache_dir(mc);
+        let cached_json = cache.join(format!("{mc}.json"));
+        let cached_jar = cache.join(format!("{mc}.jar"));
+        let dir = paths::versions_dir().join(mc);
+        if cached_json.exists() && cached_jar.exists() {
+            prog.set_label(&format!("恢复原版 {mc}"));
+            std::fs::create_dir_all(&dir).map_err(|e| format!("创建原版目录失败：{e}"))?;
+            std::fs::copy(&cached_json, &json).map_err(|e| format!("还原原版 json 失败：{e}"))?;
+            std::fs::copy(&cached_jar, &jar).map_err(|e| format!("还原原版 jar 失败：{e}"))?;
+            restored = true;
+        }
     }
 
-    // 上次合并安装后删掉的底座，从缓存里恢复：只丢了 json / jar，libraries 与 assets 本来就在共享目录
-    let cache = vanilla_cache_dir(mc);
-    let cached_json = cache.join(format!("{mc}.json"));
-    let cached_jar = cache.join(format!("{mc}.jar"));
-    let dir = paths::versions_dir().join(mc);
-    if cached_json.exists() && cached_jar.exists() {
-        prog.set_label(&format!("恢复原版 {mc}"));
-        std::fs::create_dir_all(&dir).map_err(|e| format!("创建原版目录失败：{e}"))?;
-        std::fs::copy(&cached_json, &json).map_err(|e| format!("还原原版 json 失败：{e}"))?;
-        std::fs::copy(&cached_jar, &jar).map_err(|e| format!("还原原版 jar 失败：{e}"))?;
-        if json.exists() && jar.exists() {
-            return Ok(true);
+    // 库 / 资源缺了就按原版完整装一遍（已存在的文件会被 sha1 校验后跳过，不会重下）
+    if json.exists() && jar.exists() {
+        if install::missing_files(mc) == 0 {
+            return Ok(restored);
         }
+        prog.set_label(&format!("补齐原版 {mc} 的依赖库与资源"));
+        install::install(app, settings, mc, mc, prog).await?;
+        let _ = write_vanilla_cache(mc);
+        return Ok(true);
     }
 
     prog.set_label(&format!("先安装原版 {mc}"));
