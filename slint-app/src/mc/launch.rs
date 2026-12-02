@@ -203,6 +203,84 @@ pub struct LaunchResult {
     pub command: String,
 }
 
+/// 启动前把窗口模式落到 options.txt：全屏靠 fullscreen 键，窗口模式顺便写死初始尺寸。
+/// 游戏每次启动都会读这个文件、退出时又按当前窗口状态重写，所以这里每次都覆盖一遍。
+fn apply_window_mode(game_dir: &Path, settings: &Settings) {
+    let (fullscreen, ow, oh) = match settings.window_mode.as_str() {
+        "fullscreen" => (true, 0, 0),
+        "maximized" => (false, 0, 0),
+        _ => (false, settings.width, settings.height),
+    };
+    let path = game_dir.join("options.txt");
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    let (mut has_fs, mut has_w, mut has_h) = (false, false, false);
+    for line in text.lines() {
+        let key = line.split(':').next().unwrap_or("").trim();
+        match key {
+            "fullscreen" => {
+                out.push(format!("fullscreen:{fullscreen}"));
+                has_fs = true;
+            }
+            "overrideWidth" => {
+                out.push(format!("overrideWidth:{ow}"));
+                has_w = true;
+            }
+            "overrideHeight" => {
+                out.push(format!("overrideHeight:{oh}"));
+                has_h = true;
+            }
+            _ => out.push(line.to_string()),
+        }
+    }
+    // 文件不存在或老版本没这几项：补在末尾
+    if !has_fs {
+        out.push(format!("fullscreen:{fullscreen}"));
+    }
+    if !has_w {
+        out.push(format!("overrideWidth:{ow}"));
+    }
+    if !has_h {
+        out.push(format!("overrideHeight:{oh}"));
+    }
+    let body = if out.is_empty() { String::new() } else { out.join("\n") + "\n" };
+    let _ = std::fs::write(&path, body);
+}
+
+/// “最大化”不是游戏支持的命令行参数：等游戏窗口真正出现后，再对它发 SW_MAXIMIZE。
+#[cfg(windows)]
+fn spawn_maximize(pid: u32) {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, ShowWindow, SW_MAXIMIZE,
+    };
+
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let target = lparam as u32;
+        let mut owner = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut owner);
+        if owner == target && IsWindowVisible(hwnd) != 0 && GetWindowTextLengthW(hwnd) > 0 {
+            ShowWindow(hwnd, SW_MAXIMIZE);
+            return 0; // 找到了，停止枚举
+        }
+        1
+    }
+
+    std::thread::spawn(move || {
+        // 最多等 2 分钟：窗口还没画出来之前一直找
+        for _ in 0..400 {
+            let ok = unsafe { EnumWindows(Some(cb), pid as LPARAM) };
+            if ok == 0 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn spawn_maximize(_pid: u32) {}
+
 pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account, version: &str) -> Result<LaunchResult, String> {
     let merged = install::load_merged(version)?;
     let required = merged.required_java();
@@ -228,11 +306,14 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
     }
     let natives = paths::versions_dir().join(version).join("natives");
     let _ = std::fs::create_dir_all(&natives);
+    // 全屏 / 窗口尺寸都靠 options.txt 落地，启动前先按设置覆盖
+    apply_window_mode(&game_dir, settings);
+    let windowed = settings.window_mode == "window";
 
     // 依赖与 classpath
     let features: HashMap<String, bool> = {
         let mut m = HashMap::new();
-        m.insert("has_custom_resolution".to_string(), settings.width > 0 && settings.height > 0);
+        m.insert("has_custom_resolution".to_string(), windowed && settings.width > 0 && settings.height > 0);
         m.insert("is_demo_user".to_string(), false);
         m.insert("has_quick_plays_support".to_string(), false);
         m.insert("is_quick_play_singleplayer".to_string(), false);
@@ -380,8 +461,8 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
         }
     }
 
-    // 分辨率（现代版本参数里没有 --width/--height 时补上）
-    if settings.width > 0 && settings.height > 0 && !game.iter().any(|a| a == "--width") {
+    // 分辨率（现代版本参数里没有 --width/--height 时补上；最大化 / 全屏不需要）
+    if windowed && settings.width > 0 && settings.height > 0 && !game.iter().any(|a| a == "--width") {
         if merged.arguments.is_some() {
             game.push("--width".into());
             game.push(settings.width.to_string());
@@ -430,6 +511,9 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
 
     let mut child = cmd.spawn().map_err(|e| format!("启动进程失败：{e}"))?;
     let pid = child.id();
+    if settings.window_mode == "maximized" {
+        spawn_maximize(pid);
+    }
     if let Ok(mut g) = GAME.lock() {
         *g = Some(GameRunInfo { pid, version: version.to_string() });
     }
@@ -496,6 +580,44 @@ fn _unused(_: &Path) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_mode_writes_options() {
+        let dir = std::env::current_dir().unwrap().join("Temp").join(format!("opt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("options.txt"),
+            "fov:0.5\nfullscreen:false\noverrideWidth:800\noverrideHeight:600\n",
+        )
+        .unwrap();
+
+        let mut s = Settings::default();
+        s.window_mode = "fullscreen".into();
+        apply_window_mode(&dir, &s);
+        let t = std::fs::read_to_string(dir.join("options.txt")).unwrap();
+        assert!(t.contains("fullscreen:true"));
+        assert!(t.contains("fov:0.5"), "其它选项必须原样保留：{t}");
+        assert_eq!(t.matches("fullscreen:").count(), 1, "不能写出重复的键：{t}");
+
+        s.window_mode = "window".into();
+        s.width = 1600;
+        s.height = 900;
+        apply_window_mode(&dir, &s);
+        let t = std::fs::read_to_string(dir.join("options.txt")).unwrap();
+        assert!(t.contains("fullscreen:false"));
+        assert!(t.contains("overrideWidth:1600"));
+        assert!(t.contains("overrideHeight:900"));
+        assert!(!t.contains("800"), "旧尺寸应被覆盖：{t}");
+
+        // 文件不存在时也要能新建
+        let _ = std::fs::remove_file(dir.join("options.txt"));
+        apply_window_mode(&dir, &s);
+        let t = std::fs::read_to_string(dir.join("options.txt")).unwrap();
+        assert!(t.contains("overrideWidth:1600"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn stop_game_kills_tracked_process() {

@@ -109,6 +109,10 @@ pub fn merge(base: &Settings, ins: &InstanceSettings) -> Settings {
     }
     if let Some(v) = ins.fullscreen {
         s.fullscreen = v;
+        // 实例里开了“全屏启动”就直接压过全局的窗口模式
+        if v {
+            s.window_mode = "fullscreen".into();
+        }
     }
     s
 }

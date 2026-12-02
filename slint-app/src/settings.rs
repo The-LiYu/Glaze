@@ -83,6 +83,8 @@ pub struct Settings {
     pub width: u32,
     pub height: u32,
     pub fullscreen: bool,
+    /// 启动时的游戏窗口：window（自定义大小）| maximized | fullscreen
+    pub window_mode: String,
     pub last_version: String,
     pub ms_client_id: String,
     pub curseforge_key: String,
@@ -115,6 +117,7 @@ impl Default for Settings {
             width: 1280,
             height: 720,
             fullscreen: false,
+            window_mode: "window".into(),
             last_version: String::new(),
             ms_client_id: String::new(),
             curseforge_key: String::new(),
@@ -140,6 +143,10 @@ impl Settings {
         s.config_path = path;
         if s.download_threads == 0 {
             s.download_threads = 32;
+        }
+        // 老配置里没有这个字段（serde 补成空串），按“窗口”处理
+        if !matches!(s.window_mode.as_str(), "window" | "maximized" | "fullscreen") {
+            s.window_mode = "window".into();
         }
         s.ensure_roots();
         s

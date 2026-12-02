@@ -1113,6 +1113,10 @@ export component AppWindow inherits Window {
     in-out property <bool> cfg-optimize: true;
     in-out property <bool> cfg-isolation: true;
     in-out property <string> cfg-mirror: "official";
+    // 启动时的游戏窗口：window（自定义大小）/ maximized / fullscreen
+    in-out property <string> cfg-window-mode: "window";
+    in-out property <string> cfg-win-w: "1280";
+    in-out property <string> cfg-win-h: "720";
     in-out property <string> java-hint: "";
     in-out property <[JavaItem]> java-items;
     // 游戏运行中
@@ -2229,6 +2233,29 @@ export component AppWindow inherits Window {
                                     label: "内存分配";
                                     desc: root.cfg-auto-memory ? "自动按物理内存分配（当前 " + root.cfg-memory + " MB）" : "手动指定堆大小";
                                     Switch { checked: root.cfg-auto-memory; toggled(v) => { root.cfg-auto-memory = v; root.cfg-changed(); } }
+                                }
+                                FieldRow {
+                                    label: "游戏窗口";
+                                    desc: root.cfg-window-mode == "window" ? "按下面的尺寸开窗口" : (root.cfg-window-mode == "maximized" ? "启动后自动拉满（带标题栏）" : "直接全屏，无边框");
+                                    HorizontalLayout {
+                                        width: 100%;
+                                        spacing: 6px;
+                                        Chip { text: "窗口"; active: root.cfg-window-mode == "window"; clicked => { root.cfg-window-mode = "window"; root.cfg-changed(); } }
+                                        Chip { text: "最大化"; active: root.cfg-window-mode == "maximized"; clicked => { root.cfg-window-mode = "maximized"; root.cfg-changed(); } }
+                                        Chip { text: "全屏"; active: root.cfg-window-mode == "fullscreen"; clicked => { root.cfg-window-mode = "fullscreen"; root.cfg-changed(); } }
+                                    }
+                                }
+                                FieldRow {
+                                    label: "窗口大小";
+                                    desc: "宽 × 高（像素），仅「窗口」模式生效。";
+                                    visible: root.cfg-window-mode == "window";
+                                    HorizontalLayout {
+                                        width: 100%;
+                                        spacing: 8px;
+                                        InsInput { value <=> root.cfg-win-w; placeholder: "宽"; width: 86px; horizontal-stretch: 0; }
+                                        Text { text: "×"; color: #61708a; font-size: 12px; vertical-alignment: center; }
+                                        InsInput { value <=> root.cfg-win-h; placeholder: "高"; width: 86px; horizontal-stretch: 0; }
+                                    }
                                 }
                                 FieldRow {
                                     label: "JVM 优化参数";
