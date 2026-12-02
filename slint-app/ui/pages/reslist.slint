@@ -1,0 +1,168 @@
+//! 资源列表页：搜索、分类、数据源切换与结果卡片
+
+import { ResItem } from "../types.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Ico, IconButton, GhostButton, PrimaryButton, DangerButton, QuickCard, Panel, SearchBox, Chip, InsInput, Switch, FieldRow, VersionRow, DlRow, HeadAvatar, ResVerRow, ResCard } from "../components.slint";
+
+export component ResListPage inherits Rectangle {
+    // ---- 输入 ----
+    in property <string> res-state;
+    in property <string> res-mc-label;
+    in property <string> res-loader-label;
+    in property <string> res-sort-label;
+    in property <[ResItem]> res-items;
+    in property <string> res-cat-name;
+    // ---- 页面内可写（双向） ----
+    in-out property <int> page;
+    in-out property <string> res-detail;
+    in-out property <int> res-src;
+    in-out property <int> res-cat;
+    in-out property <string> res-q;
+    // ---- 动作（父级转发到 AppWindow） ----
+    callback res-src-set(int);
+    callback res-search();
+    callback pick-pack();
+    callback res-mc-toggle();
+    callback res-loader-cycle();
+    callback res-sort-cycle();
+    callback res-open(string);
+
+    // ---- 视图 ----
+    Rectangle {
+                    VerticalLayout {
+                        visible: root.page == 2 && root.res-detail == "";
+                        width: parent.width;
+                        height: parent.height;
+                        padding: 14px;
+                        spacing: 12px;
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 8px;
+                            Rectangle {
+                                background: #ffffff08;
+                                border-width: 1px;
+                                border-color: #ffffff10;
+                                border-radius: 10px;
+                                HorizontalLayout {
+                                    padding: 3px;
+                                    spacing: 3px;
+                                    for src[index] in ["Modrinth", "CurseForge"] : Rectangle {
+                                        width: 92px;
+                                        height: 26px;
+                                        border-radius: 8px;
+                                        background: root.res-src == index ? #6ea8fe33 : transparent;
+                                        Text {
+                                            text: src;
+                                            color: root.res-src == index ? #eaf4ff : #8996aa;
+                                            font-size: 12px;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                        src-tab := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.res-src-set(index); }
+                                        }
+                                    }
+                                }
+                            }
+                            Rectangle { }
+                            Text {
+                                text: root.res-src == 1 ? "CurseForge（经自建服务转发）" : "Modrinth 官方接口";
+                                color: #47556b;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+                        }
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 6px;
+                            for cat[index] in ["模组", "整合包", "数据包", "资源包", "光影包"] : Rectangle {
+                                min-width: 66px;
+                                height: 30px;
+                                border-radius: 9px;
+                                background: root.res-cat == index ? #5ea8fe29 : (res-tab.has-hover ? #ffffff14 : #ffffff08);
+                                border-width: 1px;
+                                border-color: root.res-cat == index ? #6ea8fe59 : #ffffff10;
+                                Text {
+                                    text: cat;
+                                    color: root.res-cat == index ? #eaf4ff : #8996aa;
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                res-tab := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.res-cat = index; root.res-search(); }
+                                }
+                            }
+                            Rectangle { }
+                            Text {
+                                text: root.res-state;
+                                color: #61708a;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                                horizontal-alignment: right;
+                                min-width: 120px;
+                            }
+                            if root.res-cat == 1 : GhostButton {
+                                text: "导入 .mrpack";
+                                clicked => { root.pick-pack(); }
+                            }
+                        }
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 8px;
+                            SearchBox {
+                                width: 280px;
+                                placeholder: "搜索名称、作者或关键词…";
+                                text <=> root.res-q;
+                                accepted => { root.res-search(); }
+                            }
+                            GhostButton { text: "搜索"; width: 72px; clicked => { root.res-search(); } }
+                            Chip { text: root.res-mc-label; clicked => { root.res-mc-toggle(); } }
+                            // 加载器只对模组 / 整合包有意义，其他分类不显示这个筛选器
+                            if root.res-cat == 0 || root.res-cat == 1 : Chip {
+                                text: root.res-loader-label;
+                                clicked => { root.res-loader-cycle(); }
+                            }
+                            Chip { text: root.res-sort-label; clicked => { root.res-sort-cycle(); } }
+                            Rectangle { }
+                        }
+                        Panel {
+                            vertical-stretch: 1;
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 8px;
+                                if root.res-items.length == 0 : Text {
+                                    text: root.res-cat-name + "：输入关键词回车搜索，或直接点分类看热门";
+                                    color: #47556b;
+                                    font-size: 11.5px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    vertical-stretch: 1;
+                                }
+                                ScrollView {
+                                    width: 100%;
+                                    vertical-stretch: 1;
+                                    VerticalLayout {
+                                        width: 100%;
+                                        spacing: 8px;
+                                        for it in root.res-items : ResCard {
+                                            title: it.title;
+                                            sub: it.sub;
+                                            tags: it.tags;
+                                            author: it.author;
+                                            desc: it.desc;
+                                            meta: it.meta;
+                                            state: it.state;
+                                            has-icon: it.has-icon;
+                                            icon: it.icon;
+                                            open-clicked => { root.res-open(it.id); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+    }
+}
