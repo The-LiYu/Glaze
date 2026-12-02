@@ -208,6 +208,13 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
     let required = merged.required_java();
     let component = merged.java_version.as_ref().map(|j| j.component.clone()).unwrap_or_default();
 
+    // 启动前自检：共享的 libraries / assets 被清过（或底座是从缓存里只恢复了 json+jar），
+    // classpath 就会指向不存在的 jar，游戏起来直接 ClassNotFound。缺什么先补齐再启动。
+    if install::missing_files(version) > 0 {
+        let fix = Progress::new("补齐缺失的游戏文件");
+        install::install(app.as_ref(), settings, version, version, &fix).await?;
+    }
+
     let prog = Progress::new("准备启动环境");
     let stop = prog.spawn_reporter(app.clone(), "launch-progress");
     let java_exe = crate::java::ensure(app.as_ref(), settings, required, &component, &prog).await?;
