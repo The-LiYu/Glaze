@@ -82,7 +82,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 let res = rt.block_on(mc::loader::versions(&mirror, kind, &mc_id));
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(u) = weak.upgrade() else { return };
-                    if u.get_ip_kind() != idx || u.get_ip_mc().to_string() != mc_id {
+                    if u.get_ip_kind() != idx || u.get_ip_mc() != mc_id {
                         return;
                     }
                     match res {
@@ -152,7 +152,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             u.set_ip_tip(SharedString::from(format!(
                 "安装位置：{}",
                 paths::versions_dir()
-                    .join(name.to_string())
+                    .join(&name)
                     .to_string_lossy()
             )));
         });

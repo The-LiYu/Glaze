@@ -409,9 +409,9 @@ impl VersionJson {
         match (&mut out.arguments, parent.arguments) {
             (Some(a), Some(p)) => {
                 let mut game = p.game;
-                game.extend(a.game.drain(..));
+                game.append(&mut a.game);
                 let mut jvm = p.jvm;
-                jvm.extend(a.jvm.drain(..));
+                jvm.append(&mut a.jvm);
                 a.game = game;
                 a.jvm = jvm;
             }
