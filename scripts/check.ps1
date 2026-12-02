@@ -1,0 +1,35 @@
+﻿# Glaze 本地回归：编译检查 + 单测。
+# CI 已按需求移除，改成本地一条命令，提交前跑一遍即可。
+#
+#   powershell -NoProfile -File scripts\check.ps1
+#   powershell -NoProfile -File scripts\check.ps1 -Fmt      # 额外检查 rustfmt（全仓尚未统一格式，默认不查）
+#
+# 退出码非 0 表示有一步没通过；每一步的完整输出都在控制台上。
+
+param(
+    [switch]$Fmt
+)
+
+$ErrorActionPreference = 'Stop'
+$slintApp = Join-Path $PSScriptRoot '..\slint-app'
+Push-Location $slintApp
+try {
+    if ($Fmt) {
+        Write-Host '== cargo fmt --check ==' -ForegroundColor Cyan
+        cargo fmt --check
+        if ($LASTEXITCODE -ne 0) { throw 'rustfmt 不通过：先在 slint-app 目录跑 cargo fmt' }
+    }
+
+    Write-Host '== cargo clippy ==' -ForegroundColor Cyan
+    cargo clippy --all-targets --release
+    if ($LASTEXITCODE -ne 0) { throw 'clippy 报错（error 级别），先修掉再看警告' }
+
+    Write-Host '== cargo test ==' -ForegroundColor Cyan
+    cargo test --release
+    if ($LASTEXITCODE -ne 0) { throw '单元测试不通过' }
+
+    Write-Host "`n全部通过。" -ForegroundColor Green
+}
+finally {
+    Pop-Location
+}
