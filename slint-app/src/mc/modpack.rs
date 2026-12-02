@@ -1,16 +1,25 @@
-//! `.mrpack`（Modrinth 整合包）导入
+//! 整合包导入：`.mrpack` / CurseForge `.zip` / 带游戏本体的 `.zip`
 //!
-//! 流程：读 `modrinth.index.json` → 按 `dependencies` 装原版 + 加载器（复用阶段 2）
-//! → 解 `overrides/` 与 `client-overrides/` → 按 `files[]` 下资源 → 回写 `install.json`。
+//! 认包顺序（`sniff`）：
+//! 1. 根目录有 `modrinth.index.json` → Modrinth 包；
+//! 2. 里面套了一个 `.mrpack`（PCL 之类打的二次压缩包）→ 先摊出来再当 mrpack；
+//! 3. 根目录有 `manifest.json` 且 `manifestType = minecraftModpack` → CurseForge 包；
+//! 4. 找到了「同名 json + jar」的版本目录 → 带游戏本体，直接解压成新版本；
+//! 5. 都不像 → 明确报错，不猜。
 //!
-//! 作者没授权分发的文件（`downloads` 为空）不会让整包失败：
-//! 只记进 `files_missing`，同时写一份 `glaze/missing-files.txt` 让人手动放。
+//! 前两种走「装原版 + 加载器 → 下文件」；第三种走 CF 接口逐文件取直链；
+//! 最后一种完全离线，只是解压 + 改名 + 补 `install.json`。
 
-use std::collections::HashMap;
-use std::io::Read;
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use zip::ZipArchive;
+
+use crate::curseforge;
 use crate::report::Emitter;
 
 use super::{install, loader, manifest};
@@ -50,6 +59,44 @@ pub struct PackIndex {
     pub dependencies: HashMap<String, String>,
 }
 
+/// CurseForge 的 `manifest.json`
+#[derive(Deserialize, Debug, Default)]
+#[serde(default)]
+struct CfManifest {
+    #[serde(rename = "manifestType")]
+    manifest_type: String,
+    minecraft: CfMinecraft,
+    name: String,
+    version: String,
+    author: String,
+    files: Vec<CfEntry>,
+    overrides: String,
+}
+
+#[derive(Deserialize, Debug, Default)]
+#[serde(default)]
+struct CfMinecraft {
+    version: String,
+    #[serde(rename = "modLoaders")]
+    mod_loaders: Vec<CfLoader>,
+}
+
+#[derive(Deserialize, Debug, Default)]
+#[serde(default)]
+struct CfLoader {
+    id: String,
+    primary: bool,
+}
+
+#[derive(Deserialize, Debug, Default, Clone)]
+#[serde(default)]
+struct CfEntry {
+    #[serde(rename = "projectID")]
+    project_id: u64,
+    #[serde(rename = "fileID")]
+    file_id: u64,
+}
+
 #[derive(Serialize, Debug)]
 pub struct PackReport {
     pub name: String,
@@ -62,6 +109,24 @@ pub struct PackReport {
     pub files_ok: usize,
     pub files_missing: Vec<String>,
     pub overrides: usize,
+}
+
+/// 认出来的包类型
+#[derive(Debug, PartialEq)]
+pub enum PackKind {
+    Mrpack,
+    /// 套了一层的 mrpack，值是 zip 内的条目名
+    NestedMrpack(String),
+    CurseForge,
+    /// 带游戏本体（同名 json + jar）
+    GameBody,
+}
+
+/// 一个「版本目录」的位置：`prefix` 是目录在包内的相对路径（可能为空），`base` 是文件名主干
+#[derive(Debug, Clone, PartialEq)]
+pub struct GameBody {
+    pub prefix: String,
+    pub base: String,
 }
 
 /// 依赖表 → (加载器种类, 版本)；没有加载器就是纯原版
@@ -77,6 +142,25 @@ pub fn detect_loader(deps: &HashMap<String, String>) -> Option<(loader::Kind, St
         if let Some(v) = deps.get(key) {
             if !v.trim().is_empty() {
                 return Some((kind, v.trim().to_string()));
+            }
+        }
+    }
+    None
+}
+
+/// CurseForge 的 `forge-47.2.0` / `neoforge-21.1.80` / `fabric-0.15.11` → (种类, 版本)
+fn parse_cf_loader(id: &str) -> Option<(loader::Kind, String)> {
+    let lower = id.trim().to_ascii_lowercase();
+    let table = [
+        ("neoforge-", loader::Kind::NeoForge),
+        ("forge-", loader::Kind::Forge),
+        ("fabric-", loader::Kind::Fabric),
+        ("quilt-", loader::Kind::Quilt),
+    ];
+    for (prefix, kind) in table {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if !rest.trim().is_empty() {
+                return Some((kind, rest.trim().to_string()));
             }
         }
     }
@@ -135,6 +219,131 @@ fn safe_join(root: &Path, rel: &str) -> Option<PathBuf> {
     Some(out)
 }
 
+// ---------------------------------------------------------------- 认包
+
+fn entry_names<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Vec<String> {
+    let mut out = Vec::with_capacity(zip.len());
+    for i in 0..zip.len() {
+        if let Ok(e) = zip.by_index_raw(i) {
+            out.push(e.name().replace('\\', "/"));
+        }
+    }
+    out
+}
+
+fn find_entry<R: Read + Seek>(zip: &mut ZipArchive<R>, name: &str) -> Option<String> {
+    entry_names(zip)
+        .into_iter()
+        .find(|n| n.eq_ignore_ascii_case(name) && !n.ends_with('/'))
+}
+
+fn read_entry_text<R: Read + Seek>(zip: &mut ZipArchive<R>, name: &str, cap: u64) -> Option<String> {
+    let mut e = zip.by_name(name).ok()?;
+    if e.size() > cap {
+        return None;
+    }
+    let mut text = String::new();
+    e.read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+/// 版本 json 长什么样：有 id，且有 mainClass / libraries / inheritsFrom 之一
+fn looks_like_version_json(text: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(text) else { return false };
+    let obj = match v.as_object() {
+        Some(o) => o,
+        None => return false,
+    };
+    if !obj.get("id").map(|x| x.is_string()).unwrap_or(false) {
+        return false;
+    }
+    obj.contains_key("mainClass") || obj.contains_key("libraries") || obj.contains_key("inheritsFrom")
+}
+
+/// 在包里找「同名 json + jar」的版本目录；优先挑最像完整客户端的那份
+pub fn find_game_body<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Option<GameBody> {
+    let names = entry_names(zip);
+    let lower: HashSet<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    let mut best: Option<(i32, GameBody)> = None;
+
+    for raw in &names {
+        if raw.ends_with('/') {
+            continue;
+        }
+        let low = raw.to_ascii_lowercase();
+        if !low.ends_with(".json") {
+            continue;
+        }
+        let (dir, file) = match raw.rfind('/') {
+            Some(i) => (&raw[..i], &raw[i + 1..]),
+            None => ("", raw.as_str()),
+        };
+        let base = &file[..file.len() - 5];
+        if base.is_empty() {
+            continue;
+        }
+        let jar = if dir.is_empty() {
+            format!("{base}.jar")
+        } else {
+            format!("{dir}/{base}.jar")
+        };
+        if !lower.contains(&jar.to_ascii_lowercase()) {
+            continue;
+        }
+        // 太大/太小的都不要（版本 json 通常几 KB 到几 MB）
+        let Some(text) = read_entry_text(zip, raw, 8 * 1024 * 1024) else { continue };
+        if !looks_like_version_json(&text) {
+            continue;
+        }
+        let mut score = 0;
+        if text.contains("\"mainClass\"") {
+            score += 2;
+        }
+        if text.contains("\"libraries\"") {
+            score += 1;
+        }
+        if dir.starts_with("versions/") {
+            score += 2;
+        }
+        if dir.is_empty() {
+            score += 1;
+        }
+        let body = GameBody { prefix: dir.to_string(), base: base.to_string() };
+        match &best {
+            Some((s, _)) if *s >= score => {}
+            _ => best = Some((score, body)),
+        }
+    }
+    best.map(|(_, b)| b)
+}
+
+/// 认包：返回类型，认不出就给出能看懂的说明
+pub fn sniff<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<PackKind, String> {
+    if find_entry(zip, "modrinth.index.json").is_some() {
+        return Ok(PackKind::Mrpack);
+    }
+    // 套了一层的 mrpack（里面只有 xxx.mrpack，可能还带个 exe）
+    let nested = entry_names(zip)
+        .into_iter()
+        .find(|n| n.to_ascii_lowercase().ends_with(".mrpack") && !n.ends_with('/'));
+    if let Some(name) = nested {
+        return Ok(PackKind::NestedMrpack(name));
+    }
+    if let Some(text) = read_entry_text(zip, "manifest.json", 4 * 1024 * 1024) {
+        if let Ok(m) = serde_json::from_str::<CfManifest>(&text) {
+            if !m.files.is_empty() || m.manifest_type.eq_ignore_ascii_case("minecraftModpack") {
+                return Ok(PackKind::CurseForge);
+            }
+        }
+    }
+    if find_game_body(zip).is_some() {
+        return Ok(PackKind::GameBody);
+    }
+    Err("认不出这个压缩包：不是 mrpack / CurseForge 包，也没找到游戏本体（版本 json + jar）".into())
+}
+
+// ---------------------------------------------------------------- 入口
+
 pub async fn import(
     app: &Emitter,
     settings: &Settings,
@@ -144,18 +353,60 @@ pub async fn import(
 ) -> Result<PackReport, String> {
     prog.set_label("读取整合包");
     let file = std::fs::File::open(pack_path).map_err(|e| format!("打不开文件：{e}"))?;
-    let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("不是有效的 mrpack / zip：{e}"))?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("不是有效的 zip：{e}"))?;
 
-    let index: PackIndex = {
-        let mut entry = zip
-            .by_name("modrinth.index.json")
-            .map_err(|_| "这个包里没有 modrinth.index.json，可能不是 .mrpack".to_string())?;
-        let mut text = String::new();
-        entry
-            .read_to_string(&mut text)
-            .map_err(|e| format!("读 modrinth.index.json 失败：{e}"))?;
-        serde_json::from_str(&text).map_err(|e| format!("解析 modrinth.index.json 失败：{e}"))?
-    };
+    let kind = sniff(&mut zip)?;
+    match kind {
+        PackKind::Mrpack => import_mrpack(app, settings, &mut zip, name_hint, prog).await,
+        PackKind::NestedMrpack(entry) => {
+            prog.set_label("解开外层压缩包");
+            let tmp = unwrap_mrpack(&mut zip, &entry, pack_path)?;
+            let res = Box::pin(import(app, settings, &tmp, name_hint, prog)).await;
+            let _ = std::fs::remove_file(&tmp);
+            res
+        }
+        PackKind::CurseForge => import_curseforge(app, settings, &mut zip, name_hint, prog).await,
+        PackKind::GameBody => import_game_body(settings, &mut zip, pack_path, name_hint, prog),
+    }
+}
+
+/// 把套在 zip 里的 .mrpack 摊到缓存目录，返回临时文件路径
+fn unwrap_mrpack<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    entry: &str,
+    pack_path: &Path,
+) -> Result<PathBuf, String> {
+    let dir = paths::cache_dir().join("pack");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建缓存目录失败：{e}"))?;
+    let stem = pack_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "pack".into());
+    let clean: String = stem
+        .chars()
+        .map(|c| if "\\/:*?\"<>|".contains(c) || (c as u32) < 0x20 { '_' } else { c })
+        .collect();
+    let out = dir.join(format!("{}-{}.mrpack", clean, std::process::id()));
+    let mut src = zip.by_name(entry).map_err(|e| format!("读 {entry} 失败：{e}"))?;
+    let mut dst = std::fs::File::create(&out).map_err(|e| format!("写临时文件失败：{e}"))?;
+    std::io::copy(&mut src, &mut dst).map_err(|e| format!("解出 {entry} 失败：{e}"))?;
+    Ok(out)
+}
+
+// ---------------------------------------------------------------- Modrinth 包
+
+async fn import_mrpack<R: Read + Seek>(
+    app: &Emitter,
+    settings: &Settings,
+    zip: &mut ZipArchive<R>,
+    name_hint: &str,
+    prog: &Progress,
+) -> Result<PackReport, String> {
+    prog.set_label("读取整合包");
+    let text = read_entry_text(zip, "modrinth.index.json", 16 * 1024 * 1024)
+        .ok_or_else(|| "读 modrinth.index.json 失败".to_string())?;
+    let index: PackIndex =
+        serde_json::from_str(&text).map_err(|e| format!("解析 modrinth.index.json 失败：{e}"))?;
 
     let mc = index
         .dependencies
@@ -172,24 +423,25 @@ pub async fn import(
     match detect_loader(&index.dependencies) {
         Some((kind, ver)) => {
             prog.set_label(&format!("安装 {} {}", kind.label(), mc));
-            loader::install(app_opt(app), settings, kind, &mc, &ver, &name, prog).await?;
+            loader::install(Some(app), settings, kind, &mc, &ver, &name, prog).await?;
             loader_label = kind.label().to_string();
             loader_ver = ver;
         }
         None => {
             prog.set_label(&format!("安装原版 {mc}"));
-            install::install(app_opt(app), settings, &mc, &name, prog).await?;
+            install::install(Some(app), settings, &mc, &name, prog).await?;
             loader_label = "无".into();
             loader_ver = String::new();
         }
     }
+    prog.ensure_not_cancelled()?;
 
     let inst_dir = paths::instance_dir(&name, settings.version_isolation);
     std::fs::create_dir_all(&inst_dir).map_err(|e| format!("创建实例目录失败：{e}"))?;
 
     // 2. overrides / client-overrides
     prog.set_label("解压整合包配置");
-    let overrides = extract_overrides(&mut zip, &inst_dir)?;
+    let overrides = extract_dirs(zip, &inst_dir, &["client-overrides/", "overrides/"])?;
 
     // 3. 资源文件
     let mirror = Mirror::from_settings(settings);
@@ -203,7 +455,8 @@ pub async fn import(
             }
         }
         total += 1;
-        let rel = f.path.replace('\\', "/");        let Some(dest) = safe_join(&inst_dir, &rel) else {
+        let rel = f.path.replace('\\', "/");
+        let Some(dest) = safe_join(&inst_dir, &rel) else {
             missing.push(rel);
             continue;
         };
@@ -219,80 +472,418 @@ pub async fn import(
     prog.set_label("下载整合包文件");
     let tasks_len = tasks.len();
     if tasks_len > 0 {
-        net::download_all(
-            Some(app.clone()),
-            tasks,
-            prog,
-            settings.download_threads as usize,
-        )
-        .await?;
+        net::download_all(Some(app.clone()), tasks, prog, settings.download_threads as usize).await?;
     }
 
-    // 4. 缺文件清单落盘，让人照着放
+    finish_pack(
+        &name,
+        &inst_dir,
+        &PackMeta {
+            pack: index.name.clone(),
+            pack_version: index.version_id.clone(),
+            mc: mc.clone(),
+            loader: loader_label,
+            loader_version: loader_ver,
+        },
+        total,
+        tasks_len,
+        missing,
+        overrides,
+    )
+}
+
+// ---------------------------------------------------------------- CurseForge 包
+
+async fn import_curseforge<R: Read + Seek>(
+    app: &Emitter,
+    settings: &Settings,
+    zip: &mut ZipArchive<R>,
+    name_hint: &str,
+    prog: &Progress,
+) -> Result<PackReport, String> {
+    prog.set_label("读取 manifest.json");
+    let text = read_entry_text(zip, "manifest.json", 8 * 1024 * 1024)
+        .ok_or_else(|| "读 manifest.json 失败".to_string())?;
+    let m: CfManifest =
+        serde_json::from_str(&text).map_err(|e| format!("解析 manifest.json 失败：{e}"))?;
+    let mc = m.minecraft.version.trim().to_string();
+    if mc.is_empty() {
+        return Err("manifest.json 里没写 minecraft.version，不知道该装哪个原版".into());
+    }
+
+    // 加载器：primary 优先，没有 primary 就取第一个能认出来的
+    let picked = m
+        .minecraft
+        .mod_loaders
+        .iter()
+        .find(|l| l.primary)
+        .or_else(|| m.minecraft.mod_loaders.first());
+    let loader_parsed = picked.and_then(|l| parse_cf_loader(&l.id));
+
+    let name = pick_name(name_hint, &m.name);
+    install::validate_name(&name)?;
+
+    let (loader_label, loader_ver);
+    match loader_parsed {
+        Some((kind, ver)) => {
+            prog.set_label(&format!("安装 {} {}", kind.label(), mc));
+            loader::install(Some(app), settings, kind, &mc, &ver, &name, prog).await?;
+            loader_label = kind.label().to_string();
+            loader_ver = ver;
+        }
+        None => {
+            prog.set_label(&format!("安装原版 {mc}"));
+            install::install(Some(app), settings, &mc, &name, prog).await?;
+            loader_label = "无".into();
+            loader_ver = String::new();
+        }
+    }
+    prog.ensure_not_cancelled()?;
+
+    let inst_dir = paths::instance_dir(&name, settings.version_isolation);
+    std::fs::create_dir_all(&inst_dir).map_err(|e| format!("创建实例目录失败：{e}"))?;
+
+    // overrides（CF 包里一般叫 overrides，也可能是空的）
+    let ov = m.overrides.trim().trim_matches('/').to_string();
+    let mut overrides = 0usize;
+    if !ov.is_empty() {
+        prog.set_label("解压整合包配置");
+        overrides = extract_dirs(zip, &inst_dir, &[&format!("{ov}/")])?;
+    }
+
+    // 逐文件问 CF 要直链
+    prog.set_label(&format!("查询整合包文件（0/{}）", m.files.len()));
+    let total = m.files.len();
+    let mirror = Mirror::from_settings(settings);
+    let results: Vec<(usize, Result<Option<DlTask>, String>)> = stream::iter(m.files.iter().cloned())
+        .map(|f| async move {
+            let meta = curseforge::file_meta(f.project_id, f.file_id).await;
+            (meta, f)
+        })
+        .buffer_unordered(6)
+        .enumerate()
+        .map(|(i, (meta, f))| {
+            let res = match meta {
+                Ok(meta) => {
+                    let sub = cf_subdir(meta.class_id);
+                    let file = sanitize_file_name(&meta.file_name);
+                    if file.is_empty() {
+                        Ok(None)
+                    } else {
+                        match &meta.url {
+                            Some(url) if !url.trim().is_empty() => {
+                                let dest = inst_dir.join(sub).join(&file);
+                                Ok(Some(DlTask::new(&mirror, url, dest, None, meta.size)))
+                            }
+                            _ => Ok(None),
+                        }
+                    }
+                }
+                Err(e) => Err(format!("项目 {}/文件 {}：{e}", f.project_id, f.file_id)),
+            };
+            (i, res)
+        })
+        .collect()
+        .await;
+
+    let mut tasks = Vec::new();
+    let mut missing = Vec::new();
+    for (_i, res) in results.into_iter() {
+        match res {
+            Ok(Some(t)) => {
+                if let Some(dir) = t.path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                tasks.push(t);
+            }
+            Ok(None) => missing.push("（作者未授权分发，需要手动下载）".to_string()),
+            Err(e) => missing.push(e),
+        }
+    }
+
+    prog.set_label("下载整合包文件");
+    prog.ensure_not_cancelled()?;
+    let ok = tasks.len();
+    if ok > 0 {
+        net::download_all(Some(app.clone()), tasks, prog, settings.download_threads as usize).await?;
+    }
+
+    finish_pack(
+        &name,
+        &inst_dir,
+        &PackMeta {
+            pack: m.name.clone(),
+            pack_version: m.version.clone(),
+            mc,
+            loader: loader_label,
+            loader_version: loader_ver,
+        },
+        total,
+        ok,
+        missing,
+        overrides,
+    )
+}
+
+fn cf_subdir(class_id: u32) -> &'static str {
+    match class_id {
+        12 => "resourcepacks",
+        6552 => "shaderpacks",
+        6945 => "datapacks",
+        _ => "mods",
+    }
+}
+
+/// CF 给的文件名理论上就是文件名，还是挡一下路径分隔符
+fn sanitize_file_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    base.chars()
+        .map(|c| if "\\/:*?\"<>|".contains(c) || (c as u32) < 0x20 { '_' } else { c })
+        .collect()
+}
+
+// ---------------------------------------------------------------- 带游戏本体
+
+fn import_game_body<R: Read + Seek>(
+    settings: &Settings,
+    zip: &mut ZipArchive<R>,
+    pack_path: &Path,
+    name_hint: &str,
+    prog: &Progress,
+) -> Result<PackReport, String> {
+    prog.set_label("读取游戏本体");
+    let body = find_game_body(zip)
+        .ok_or_else(|| "这个包里没有找到游戏本体（同名版本 json + jar）".to_string())?;
+
+    let vtext = read_entry_text(
+        zip,
+        &if body.prefix.is_empty() {
+            format!("{}.json", body.base)
+        } else {
+            format!("{}/{}.json", body.prefix, body.base)
+        },
+        8 * 1024 * 1024,
+    )
+    .ok_or_else(|| "读版本 json 失败".to_string())?;
+    let vjson: Value = serde_json::from_str(&vtext).map_err(|e| format!("解析版本 json 失败：{e}"))?;
+    let orig_id = vjson.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mc = vjson
+        .get("inheritsFrom")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            vjson
+                .get("clientVersion")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| orig_id.clone());
+    let loader_label = if vjson.get("inheritsFrom").is_some() {
+        orig_id.clone()
+    } else {
+        "无".to_string()
+    };
+
+    let stem = pack_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let name = pick_name(name_hint, if orig_id.is_empty() { &stem } else { &orig_id });
+    install::validate_name(&name)?;
+
+    let inst_root = paths::versions_dir().join(&name);
+    let mut written = 0usize;
+    prog.set_label("解压游戏本体");
+
+    // 版本目录里的文件：摊到 versions/<name>/
+    let prefix = if body.prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", body.prefix)
+    };
+    for i in 0..zip.len() {
+        if prog.cancelled() {
+            let _ = std::fs::remove_dir_all(&inst_root);
+            return Err("已取消".into());
+        }
+        let mut entry = match zip.by_index(i) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let raw = entry.name().replace('\\', "/");
+        let rel = if prefix.is_empty() {
+            raw.clone()
+        } else if let Some(r) = raw.strip_prefix(&prefix) {
+            r.to_string()
+        } else {
+            continue;
+        };
+        let Some(dest) = safe_join(&inst_root, &rel) else { continue };
+        if let Some(dir) = dest.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let mut buf = Vec::new();
+        if entry.read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        if std::fs::write(&dest, &buf).is_ok() {
+            written += 1;
+        }
+    }
+
+    // 包根上如果还带了 mods/ config/ 之类，一并摊进实例目录
+    let inst_dir = paths::instance_dir(&name, settings.version_isolation);
+    let extras = ["mods/", "config/", "resourcepacks/", "shaderpacks/", "scripts/", "defaultconfigs/", "kubejs/"];
+    if !body.prefix.is_empty() && inst_dir != inst_root {
+        let _ = extract_dirs(zip, &inst_dir, &extras);
+    }
+
+    // 改名：launch 只认 versions/<name>/<name>.jar + <name>.json
+    if body.base != name {
+        let from_json = inst_root.join(format!("{}.json", body.base));
+        let to_json = inst_root.join(format!("{}.json", name));
+        if from_json.exists() {
+            let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&from_json).unwrap_or_default())
+                .unwrap_or_else(|_| serde_json::json!({}));
+            v["id"] = Value::String(name.clone());
+            let text = serde_json::to_string_pretty(&v).unwrap_or_default();
+            let _ = std::fs::write(&to_json, text);
+            if from_json != to_json {
+                let _ = std::fs::remove_file(&from_json);
+            }
+        }
+        let from_jar = inst_root.join(format!("{}.jar", body.base));
+        let to_jar = inst_root.join(format!("{}.jar", name));
+        if from_jar.exists() && from_jar != to_jar {
+            let _ = std::fs::rename(&from_jar, &to_jar);
+        }
+    } else {
+        // 名字没变也把 id 对齐目录名，免得列表里显示成别的
+        let p = inst_root.join(format!("{name}.json"));
+        if let Ok(text) = std::fs::read_to_string(&p) {
+            if let Ok(mut v) = serde_json::from_str::<Value>(&text) {
+                if v.get("id").and_then(|x| x.as_str()) != Some(name.as_str()) {
+                    v["id"] = Value::String(name.clone());
+                    let _ = std::fs::write(&p, serde_json::to_string_pretty(&v).unwrap_or_default());
+                }
+            }
+        }
+    }
+
+    // 补 install.json + 备注
+    let mut mf = manifest::load(&name).unwrap_or_default();
+    mf.schema = 1;
+    mf.source = "modpack".into();
+    mf.pack_name = if orig_id.is_empty() { stem.clone() } else { orig_id.clone() };
+    mf.pack_version = String::new();
+    mf.mc_version = mc.clone();
+    mf.base_id = if orig_id.is_empty() { name.clone() } else { orig_id.clone() };
+    mf.installed_at = manifest::now_iso();
+    manifest::write(&name, &mf)?;
+    if install::read_note(&inst_dir).is_empty() && !mf.pack_name.trim().is_empty() {
+        let _ = install::set_note(&name, &mf.pack_name);
+    }
+
+    Ok(PackReport {
+        name,
+        pack: mf.pack_name,
+        pack_version: String::new(),
+        mc,
+        loader: loader_label,
+        loader_version: String::new(),
+        files_total: written,
+        files_ok: written,
+        files_missing: Vec::new(),
+        overrides: 0,
+    })
+}
+
+// ---------------------------------------------------------------- 收尾
+
+struct PackMeta {
+    pack: String,
+    pack_version: String,
+    mc: String,
+    loader: String,
+    loader_version: String,
+}
+
+fn finish_pack(
+    name: &str,
+    inst_dir: &Path,
+    meta: &PackMeta,
+    total: usize,
+    ok: usize,
+    missing: Vec<String>,
+    overrides: usize,
+) -> Result<PackReport, String> {
+    // 缺文件清单落盘，让人照着放
     if !missing.is_empty() {
         let list = paths::versions_dir()
-            .join(&name)
+            .join(name)
             .join("glaze")
             .join("missing-files.txt");
         if let Some(dir) = list.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         let body = format!(
-            "以下文件作者没有授权自动分发，需要自己下载后放到对应位置：\n\n{}\n",
+            "以下文件没能自动下载，需要自己下载后放到对应位置：\n\n{}\n",
             missing.join("\n")
         );
         let _ = std::fs::write(&list, body);
     }
 
-    // 5. 回写 install.json：source 记成 modpack，包名与版本一并留下
-    let mut m = manifest::load(&name).unwrap_or_default();
+    // 回写 install.json：source 记成 modpack，包名与版本一并留下
+    let mut m = manifest::load(name).unwrap_or_default();
     m.schema = 1;
     m.source = "modpack".into();
-    m.pack_name = index.name.clone();
-    m.pack_version = index.version_id.clone();
+    m.pack_name = meta.pack.clone();
+    m.pack_version = meta.pack_version.clone();
     if m.mc_version.trim().is_empty() {
-        m.mc_version = mc.clone();
+        m.mc_version = meta.mc.clone();
     }
     if m.base_id.trim().is_empty() {
-        m.base_id = mc.clone();
+        m.base_id = meta.mc.clone();
     }
     if m.installed_at.trim().is_empty() {
         m.installed_at = manifest::now_iso();
     }
-    manifest::write(&name, &m)?;
+    manifest::write(name, &m)?;
 
-    // 6. 没写过备注的话，用包名当备注，列表里一眼能认出来
-    if install::read_note(&inst_dir).is_empty() && !index.name.trim().is_empty() {
-        let note = if index.version_id.trim().is_empty() {
-            index.name.clone()
+    // 没写过备注的话，用包名当备注，列表里一眼能认出来
+    if install::read_note(inst_dir).is_empty() && !meta.pack.trim().is_empty() {
+        let note = if meta.pack_version.trim().is_empty() {
+            meta.pack.clone()
         } else {
-            format!("{} {}", index.name.trim(), index.version_id.trim())
+            format!("{} {}", meta.pack.trim(), meta.pack_version.trim())
         };
-        let _ = install::set_note(&name, &note);
+        let _ = install::set_note(name, &note);
     }
 
     Ok(PackReport {
-        name,
-        pack: index.name,
-        pack_version: index.version_id,
-        mc,
-        loader: loader_label,
-        loader_version: loader_ver,
+        name: name.to_string(),
+        pack: meta.pack.clone(),
+        pack_version: meta.pack_version.clone(),
+        mc: meta.mc.clone(),
+        loader: meta.loader.clone(),
+        loader_version: meta.loader_version.clone(),
         files_total: total,
-        files_ok: tasks_len,
+        files_ok: ok,
         files_missing: missing,
         overrides,
     })
 }
 
-fn app_opt(app: &Emitter) -> Option<&Emitter> {
-    Some(app)
-}
-
-/// 把 `overrides/` 与 `client-overrides/` 摊到实例目录里，返回写了多少个文件
-fn extract_overrides(
-    zip: &mut zip::ZipArchive<std::fs::File>,
-    inst_dir: &Path,
+/// 把若干前缀目录摊到 `root` 里，返回写了多少个文件
+fn extract_dirs<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    root: &Path,
+    prefixes: &[&str],
 ) -> Result<usize, String> {
     let mut count = 0usize;
     for i in 0..zip.len() {
@@ -304,12 +895,14 @@ fn extract_overrides(
             continue;
         }
         let raw = entry.name().replace('\\', "/");
-        let rel = raw
-            .strip_prefix("client-overrides/")
-            .or_else(|| raw.strip_prefix("overrides/"))
-            .map(|s| s.to_string());
+        let rel = prefixes
+            .iter()
+            .find_map(|p| raw.strip_prefix(*p).map(|s| s.to_string()));
         let Some(rel) = rel else { continue };
-        let Some(dest) = safe_join(inst_dir, &rel) else { continue };
+        if rel.is_empty() {
+            continue;
+        }
+        let Some(dest) = safe_join(root, &rel) else { continue };
         if let Some(dir) = dest.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -327,6 +920,20 @@ fn extract_overrides(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Cursor, Write};
+
+    fn make_zip(entries: &[(&str, &[u8])]) -> ZipArchive<Cursor<Vec<u8>>> {
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (name, data) in entries {
+            w.start_file(*name, opts).unwrap();
+            w.write_all(data).unwrap();
+        }
+        let cur = w.finish().unwrap();
+        ZipArchive::new(Cursor::new(cur.into_inner())).unwrap()
+    }
+
+    const VJSON: &[u8] = br#"{"id":"1.20.1-Forge_47.2.0","mainClass":"cpw.mods.bootstraplauncher.BootstrapLauncher","libraries":[]}"#;
 
     #[test]
     fn index_parses_and_detects_loader() {
@@ -367,5 +974,54 @@ mod tests {
     fn name_is_sanitized() {
         let n = pick_name("", "My/Pack:*?");
         assert_eq!(n, "My_Pack___");
+    }
+
+    #[test]
+    fn sniff_mrpack() {
+        let mut z = make_zip(&[("modrinth.index.json", b"{}")]);
+        assert_eq!(sniff(&mut z).unwrap(), PackKind::Mrpack);
+    }
+
+    #[test]
+    fn sniff_nested_mrpack() {
+        let mut z = make_zip(&[("modpack.mrpack", b"PK.."), ("PCL.exe", b"MZ")]);
+        assert_eq!(
+            sniff(&mut z).unwrap(),
+            PackKind::NestedMrpack("modpack.mrpack".into())
+        );
+    }
+
+    #[test]
+    fn sniff_curseforge_manifest() {
+        let text = br#"{"manifestType":"minecraftModpack","minecraft":{"version":"1.20.1","modLoaders":[{"id":"forge-47.2.0","primary":true}]},"name":"Test","version":"1.0","files":[{"projectID":238222,"fileID":1}]}"#;
+        let mut z = make_zip(&[("manifest.json", text)]);
+        assert_eq!(sniff(&mut z).unwrap(), PackKind::CurseForge);
+    }
+
+    #[test]
+    fn sniff_game_body() {
+        let mut z = make_zip(&[
+            ("versions/客户端/客户端.json", VJSON),
+            ("versions/客户端/客户端.jar", b"PK.."),
+            ("versions/客户端/mods/a.jar", b"PK.."),
+        ]);
+        assert_eq!(sniff(&mut z).unwrap(), PackKind::GameBody);
+        let body = find_game_body(&mut z).unwrap();
+        assert_eq!(body.prefix, "versions/客户端");
+        assert_eq!(body.base, "客户端");
+    }
+
+    #[test]
+    fn sniff_unknown_rejects_mods_only_zip() {
+        let mut z = make_zip(&[("mods/sodium.jar", b"PK.."), ("config/a.toml", b"x")]);
+        assert!(sniff(&mut z).is_err());
+    }
+
+    #[test]
+    fn cf_loader_ids() {
+        assert_eq!(parse_cf_loader("forge-47.2.0").unwrap().1, "47.2.0");
+        assert_eq!(parse_cf_loader("neoforge-21.1.80").unwrap().0, loader::Kind::NeoForge);
+        assert_eq!(parse_cf_loader("fabric-0.15.11").unwrap().0, loader::Kind::Fabric);
+        assert!(parse_cf_loader("").is_none());
     }
 }
