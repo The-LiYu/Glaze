@@ -1,0 +1,103 @@
+//! 皮肤页：正版/离线皮肤切换、上传与 3D 预览
+
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Ico, IconButton, GhostButton, PrimaryButton, DangerButton, QuickCard, Panel, SearchBox, Chip, InsInput, Switch, FieldRow, VersionRow, DlRow, HeadAvatar, ResVerRow, ResCard } from "../components.slint";
+
+export component SkinPage inherits Rectangle {
+    // ---- 输入 ----
+    in property <string> acc-name;
+    in property <string> acc-sub;
+    in property <bool> skin-full-has;
+    in property <image> skin-full;
+    in property <string> skin-model;
+    in property <string> skin-note;
+    in property <bool> skin-has;
+    // ---- 页面内可写（双向） ----
+    in-out property <int> page;
+    // ---- 动作（父级转发到 AppWindow） ----
+    callback nav(int);
+    callback pick-skin();
+    callback clear-skin();
+
+    // ---- 视图 ----
+    Rectangle {
+                    HorizontalLayout {
+                        visible: root.page == 5;
+                        width: parent.width;
+                        height: parent.height;
+                        padding: 14px;
+                        spacing: 14px;
+                        Panel {
+                            width: 100%;
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 12px;
+                                HorizontalLayout {
+                                    width: 100%;
+                                    spacing: 10px;
+                                    GhostButton { text: "← 返回"; width: 78px; clicked => { root.nav(0); } }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        spacing: 2px;
+                                        Text { text: "皮肤"; color: #eaf4ff; font-size: 15px; font-weight: 700; }
+                                        Text { text: root.acc-name + " · " + root.acc-sub; color: #61708a; font-size: 11px; }
+                                    }
+                                    Rectangle { }
+                                }
+                                Rectangle { height: 1px; background: #ffffff10; }
+                                HorizontalLayout {
+                                    width: 100%;
+                                    spacing: 18px;
+                                    vertical-stretch: 1;
+                                    // 左：正面全身预览
+                                    VerticalLayout {
+                                        width: 260px;
+                                        alignment: center;
+                                        Rectangle {
+                                            width: 210px;
+                                            height: 340px;
+                                            border-radius: 14px;
+                                            background: #ffffff06;
+                                            border-width: 1px;
+                                            border-color: #ffffff12;
+                                            if root.skin-full-has : Image {
+                                                source: root.skin-full;
+                                                image-fit: contain;
+                                                x: 8px;
+                                                y: 8px;
+                                                width: parent.width - 16px;
+                                                height: parent.height - 16px;
+                                            }
+                                            if !root.skin-full-has : Text {
+                                                text: "还没有皮肤";
+                                                color: #61708a;
+                                                font-size: 12px;
+                                                width: 100%;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                    Rectangle { width: 1px; background: #ffffff10; }
+                                    // 右：说明与操作
+                                    VerticalLayout {
+                                        vertical-stretch: 1;
+                                        spacing: 8px;
+                                        Text { text: "模型"; color: #61708a; font-size: 10.5px; }
+                                        Text { text: root.skin-model; color: #dbe6f5; font-size: 14px; font-weight: 600; }
+                                        Text { text: root.skin-note; color: #7f8ea6; font-size: 11.5px; wrap: word-wrap; }
+                                        Rectangle { vertical-stretch: 1; }
+                                        HorizontalLayout {
+                                            width: 100%;
+                                            spacing: 8px;
+                                            GhostButton { text: "选择 PNG"; clicked => { root.pick-skin(); } }
+                                            if root.skin-has : GhostButton { text: "清除"; clicked => { root.clear-skin(); } }
+                                            Rectangle { }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+    }
+}

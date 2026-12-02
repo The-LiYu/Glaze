@@ -1,0 +1,143 @@
+//! 版本设置页：选中版本的概览、快捷操作与加载器
+
+import { VersionItem } from "../types.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Ico, IconButton, GhostButton, PrimaryButton, DangerButton, QuickCard, Panel, SearchBox, Chip, InsInput, Switch, FieldRow, VersionRow, DlRow, HeadAvatar, ResVerRow, ResCard } from "../components.slint";
+
+export component VersionPage inherits Rectangle {
+    // ---- 输入 ----
+    in property <int> ver-count;
+    in property <[VersionItem]> versions;
+    in property <string> sel-name;
+    in property <string> sel-sub;
+    in property <string> game-path;
+    in property <string> sel-dir;
+    in property <bool> has-sel;
+    // ---- 页面内可写（双向） ----
+    in-out property <int> page;
+    in-out property <string> sel-loader;
+    in-out property <string> sel-note;
+    in-out property <string> sel-base;
+    in-out property <string> sel-java;
+    in-out property <string> sel-libs;
+    in-out property <string> sel-main;
+    in-out property <int> edit-mode;
+    in-out property <string> edit-title;
+    in-out property <string> edit-value;
+    in-out property <bool> show-edit;
+    in-out property <bool> show-del;
+    // ---- 动作（父级转发到 AppWindow） ----
+    callback version-search(string);
+    callback select-version(string);
+    callback open-dir(int);
+    callback repair-version();
+    callback open-ins();
+
+    // ---- 视图 ----
+    Rectangle {
+                    HorizontalLayout {
+                        visible: root.page == 3;
+                        width: parent.width;
+                        height: parent.height;
+                        padding: 14px;
+                        spacing: 14px;
+                        Panel {
+                            width: 292px;
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 10px;
+                                HorizontalLayout {
+                                    width: 100%;
+                                    spacing: 6px;
+                                    Text { text: "已安装版本"; color: #dbe6f5; font-size: 12.5px; font-weight: 600; vertical-alignment: center; }
+                                    Text { text: root.ver-count; color: #61708a; font-size: 11px; vertical-alignment: center; }
+                                    Rectangle { }
+                                    GhostButton { text: "刷新"; clicked => { root.version-search(""); } }
+                                }
+                                SearchBox { placeholder: "搜索…"; }
+                                VerticalLayout {
+                                    for v in root.versions : VersionRow {
+                                        name: v.name;
+                                        sub: v.sub;
+                                        note: v.note;
+                                        badge: v.loader;
+                                        badge-kind: v.kind;
+                                        active: v.active;
+                                        clicked => { root.select-version(v.name); }
+                                    }
+                                }
+                                Rectangle { }
+                            }
+                        }
+                        Panel {
+                            width: parent.width - 292px - 42px;
+                            VerticalLayout {
+                            ScrollView {
+                                width: 100%;
+                                vertical-stretch: 1;
+                                VerticalLayout {
+                                    padding: 16px;
+                                    spacing: 9px;
+                                Text {
+                                    text: root.sel-name;
+                                    color: #eaf4ff;
+                                    font-size: 18px;
+                                    font-weight: 700;
+                                    overflow: elide;
+                                }
+                                Text { text: root.sel-sub; color: #61708a; font-size: 11.5px; }
+                                Rectangle { height: 1px; background: #ffffff10; }
+                                HorizontalLayout {
+                                    width: 100%;
+                                    spacing: 12px;
+                                    FieldRow { label: "游戏目录"; desc: root.game-path; horizontal-stretch: 1; }
+                                    FieldRow { label: "版本目录"; desc: root.sel-dir; horizontal-stretch: 1; }
+                                }
+                                HorizontalLayout {
+                                    width: 100%;
+                                    spacing: 12px;
+                                    FieldRow { label: "加载器"; desc: root.sel-loader == "" ? "原版" : root.sel-loader; horizontal-stretch: 1; }
+                                    FieldRow { label: "版本备注"; desc: root.sel-note == "" ? "未设置" : root.sel-note; horizontal-stretch: 1; }
+                                }
+                                Rectangle { height: 1px; background: #ffffff10; }
+                                HorizontalLayout {
+                                    width: 100%;
+                                    spacing: 12px;
+                                    FieldRow { label: "版本类型"; desc: root.sel-base == "" ? "—" : root.sel-base; horizontal-stretch: 1; }
+                                    FieldRow { label: "Java 要求"; desc: root.sel-java == "" ? "—" : root.sel-java; horizontal-stretch: 1; }
+                                }
+                                HorizontalLayout {
+                                    width: 100%;
+                                    spacing: 12px;
+                                    FieldRow { label: "库与客户端"; desc: root.sel-libs == "" ? "—" : root.sel-libs; horizontal-stretch: 1; }
+                                    FieldRow { label: "主类"; desc: root.sel-main == "" ? "—" : root.sel-main; horizontal-stretch: 1; }
+                                }
+                                }
+                            }
+                            // 底部操作区（固定，不随内容滚动）
+                            VerticalLayout {
+                                padding-left: 16px;
+                                padding-right: 16px;
+                                padding-top: 6px;
+                                padding-bottom: 14px;
+                                spacing: 8px;
+                                HorizontalLayout {
+                                    width: 100%;
+                                    spacing: 8px;
+                                    GhostButton { text: "打开版本目录"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.open-dir(0); } }
+                                    GhostButton { text: "重命名"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.edit-mode = 0; root.edit-title = "重命名版本"; root.edit-value = root.sel-name; root.show-edit = true; } }
+                                    GhostButton { text: "改备注"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.edit-mode = 1; root.edit-title = "版本备注"; root.edit-value = root.sel-note; root.show-edit = true; } }
+                                }
+                                HorizontalLayout {
+                                    width: 100%;
+                                    spacing: 8px;
+                                    GhostButton { text: "重装修复"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.repair-version(); } }
+                                    GhostButton { text: "实例设置"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.open-ins(); } }
+                                    GhostButton { text: "删除版本"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.show-del = true; } }
+                                }
+                            }
+                            }
+                        }
+                    }
+    }
+}

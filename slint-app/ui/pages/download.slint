@@ -1,0 +1,138 @@
+//! 游戏下载页：版本列表、分类筛选与安装入口
+
+import { DlItem } from "../types.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Ico, IconButton, GhostButton, PrimaryButton, DangerButton, QuickCard, Panel, SearchBox, Chip, InsInput, Switch, FieldRow, VersionRow, DlRow, HeadAvatar, ResVerRow, ResCard } from "../components.slint";
+
+export component DownloadPage inherits Rectangle {
+    // ---- 输入 ----
+    in property <bool> install-busy;
+    in property <string> install-stage;
+    in property <float> install-prog;
+    in property <string> install-speed;
+    in property <int> dl-count;
+    in property <string> mirror-tip;
+    in property <[DlItem]> dl-items;
+    in property <string> install-id;
+    // ---- 页面内可写（双向） ----
+    in-out property <int> page;
+    in-out property <string> dl-filter;
+    // ---- 动作（父级转发到 AppWindow） ----
+    callback dl-search-set(string);
+    callback dl-filter-set(string);
+    callback rescan();
+    callback cancel-install();
+    callback open-install(string);
+
+    // ---- 视图 ----
+    Rectangle {
+                    VerticalLayout {
+                        visible: root.page == 1;
+                        width: parent.width;
+                        height: parent.height;
+                        padding: 14px;
+                        spacing: 12px;
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 8px;
+                            SearchBox {
+                                width: 260px;
+                                placeholder: "搜索版本号，例如 1.21 / 1.8.9";
+                                edited(t) => { root.dl-search-set(t); }
+                            }
+                            Chip { text: "正式版"; active: root.dl-filter == "release"; clicked => { root.dl-filter-set("release"); } }
+                            Chip { text: "预览版"; active: root.dl-filter == "snapshot"; clicked => { root.dl-filter-set("snapshot"); } }
+                            Chip { text: "愚人节版"; active: root.dl-filter == "april_fools"; clicked => { root.dl-filter-set("april_fools"); } }
+                            Chip { text: "全部"; active: root.dl-filter == "all"; clicked => { root.dl-filter-set("all"); } }
+                            Rectangle { }
+                            GhostButton { text: "刷新版本列表"; clicked => { root.rescan(); } }
+                        }
+                        // 安装进度条（独立一行，避免挤在工具栏里把文字压扁）
+                        if root.install-busy : Rectangle {
+                            width: 100%;
+                            height: 40px;
+                            border-radius: 10px;
+                            background: #5ea8fe14;
+                            border-width: 1px;
+                            border-color: #6ea8fe3d;
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 8px;
+                                spacing: 10px;
+                                Text {
+                                    text: root.install-stage;
+                                    color: #7fe6ff;
+                                    font-size: 11.5px;
+                                    width: 190px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                // 6px 的条在 40px 行里同样不会自动居中，套一层
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        height: 6px;
+                                        horizontal-stretch: 1;
+                                        border-radius: 3px;
+                                        background: #ffffff14;
+                                        Rectangle {
+                                            height: 6px;
+                                            border-radius: 3px;
+                                            width: parent.width * root.install-prog;
+                                            background: @linear-gradient(90deg, #4de1ff 0%, #8b5cf6 100%);
+                                        }
+                                    }
+                                }
+                                Text {
+                                    text: Math.round(root.install-prog * 100) + "%";
+                                    color: #8996aa;
+                                    font-size: 11px;
+                                    width: 38px;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                }
+                                if root.install-speed != "" : Text {
+                                    text: root.install-speed;
+                                    color: #61708a;
+                                    font-size: 11px;
+                                    width: 76px;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                }
+                                // 取消按钮也一样，包一层保证和进度条同一条中线
+                                VerticalLayout {
+                                    alignment: center;
+                                    GhostButton { text: "取消"; width: 62px; clicked => { root.cancel-install(); } }
+                                }
+                            }
+                        }
+                        Panel {
+                            vertical-stretch: 1;
+                            VerticalLayout {
+                                padding-top: 12px;
+                                spacing: 6px;
+                                HorizontalLayout {
+                                    width: 100%;
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    spacing: 6px;
+                                    Text { text: "Minecraft 原版"; color: #dbe6f5; font-size: 12.5px; font-weight: 600; vertical-alignment: center; }
+                                    Text { text: root.dl-count; color: #61708a; font-size: 11px; vertical-alignment: center; }
+                                    Rectangle { }
+                                    Text { text: root.mirror-tip; color: #61708a; font-size: 11px; vertical-alignment: center; }
+                                }
+                                ListView {
+                                    vertical-stretch: 1;
+                                    for item in root.dl-items : DlRow {
+                                        ver-id: item.ver-id;
+                                        kind: item.kind;
+                                        date: item.date;
+                                        state: root.install-busy && item.ver-id == root.install-id ? root.install-stage : "";
+                                        clicked => { root.open-install(item.ver-id); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+    }
+}
