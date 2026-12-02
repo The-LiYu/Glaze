@@ -487,6 +487,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let s = state.borrow();
         push_res_labels(&ui, &s);
     }
+    ui.set_ver_text(SharedString::from(concat!("v", env!("CARGO_PKG_VERSION"))));
     ui.set_cfg_mirror(SharedString::from(settings.mirror.as_str()));
     ui.set_cfg_cache(SharedString::from(settings.cache_dir.as_str()));
     ui.set_cfg_java(SharedString::from(settings.java_path.as_str()));
