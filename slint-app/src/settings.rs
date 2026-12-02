@@ -121,7 +121,7 @@ impl Default for Settings {
             last_version: String::new(),
             ms_client_id: String::new(),
             curseforge_key: String::new(),
-            modrinth_ua: "PCLX-R/0.1 (personal launcher)".into(),
+            modrinth_ua: crate::USER_AGENT.into(),
             close_on_launch: false,
             show_snapshots: false,
             accounts: Vec::new(),

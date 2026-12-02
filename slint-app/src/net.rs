@@ -17,7 +17,7 @@ pub fn client() -> &'static Client {
         Client::builder()
             .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(300))
-            .user_agent("PCLX-R/0.1 (personal launcher)")
+            .user_agent(crate::USER_AGENT)
             .pool_max_idle_per_host(32)
             .build()
             .expect("failed to build http client")

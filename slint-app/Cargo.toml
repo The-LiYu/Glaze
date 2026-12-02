@@ -19,11 +19,9 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 png = "0.17"
 # 只用来把 Modrinth 的 webp 图标转成 png（Slint 只认 png/jpeg）
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
-anyhow = "1"
 once_cell = "1"
-regex = "1"
 rfd = { version = "0.15", default-features = false }
-windows-sys = { version = "0.59", features = ["Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_Foundation", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
+windows-sys = { version = "0.59", features = ["Win32_Security", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_Foundation", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
 
 [build-dependencies]
 slint-build = "1"
