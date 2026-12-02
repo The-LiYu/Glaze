@@ -219,16 +219,20 @@ pub(crate) async fn install_forgelike(
     let first = run_installer_async(&java, &installer, &game, prog, label).await;
     drop(guard);
     let mut run = first?;
-    if !run.ok {
-        // 安装器只认“文件存在”，下载被截断也会照用；删掉它用到的输入后重来一次
-        prog.set_label(&format!("{label} 安装器失败，清理中间文件后重试"));
+    // 网络抖动时安装器会因个别库超时直接判失败；清掉半截文件后再来，最多两次
+    let mut attempt = 0;
+    while !run.ok && attempt < 2 {
+        attempt += 1;
+        prog.set_label(&format!("{label} 安装器失败，清理中间文件后重试（第 {attempt} 次）"));
         let removed = drop_broken_inputs(&game, &installer);
-        if removed > 0 {
-            let guard = ProfileGuard::new(&game)?;
-            let retry = run_installer_async(&java, &installer, &game, prog, label).await;
-            drop(guard);
-            run = retry?;
+        if removed == 0 {
+            break;
         }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let guard = ProfileGuard::new(&game)?;
+        let retry = run_installer_async(&java, &installer, &game, prog, label).await;
+        drop(guard);
+        run = retry?;
     }
     creep.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = std::fs::remove_file(installer_log_path(&game, &installer));
