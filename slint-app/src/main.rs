@@ -283,8 +283,13 @@ fn main() -> Result<(), slint::PlatformError> {
     if let Ok(state) = std::env::var("GLAZE_UI") {
         match state.as_str() {
             "roots" => ui.set_show_roots(true),
-            "prog" => {
-                // 调试用：只看下载页那条安装进度卡片（GLAZE_PROG 指定百分比）
+            "launching" => {
+                // 调试用：只看启动遮罩的淡入与徽标呼吸（GLAZE_UI=launching）
+                ui.set_sel_name(SharedString::from("故宫"));
+                ui.set_launch_stage(SharedString::from("检测 Java 环境"));
+                ui.set_launching(true);
+            }
+            "prog" => {                // 调试用：只看下载页那条安装进度卡片（GLAZE_PROG 指定百分比）
                 ui.set_page(1);
                 let p: f32 = std::env::var("GLAZE_PROG")
                     .ok()
