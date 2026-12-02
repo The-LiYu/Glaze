@@ -544,5 +544,6 @@ fn main() -> Result<(), slint::PlatformError> {
 
     ui.show()?;
     apply_window_icon();
+    apply_rounded_corners();
     ui.run()
 }

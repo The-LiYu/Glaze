@@ -134,6 +134,66 @@ pub(crate) fn apply_window_icon() {
 }
 
 
+/// 窗口圆角：交给 DWM 做，Win11 起才有实际效果（Win10 上调用无副作用）。
+/// 同时把 DWM 自带的一圈亮色描边去掉，避免深色窗口边缘出现白线。
+#[cfg(windows)]
+pub(crate) fn apply_rounded_corners() {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
+        DWMWCP_ROUND,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+    };
+
+    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+    /// 设成功一次就不再轮询。
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != lparam as u32 || IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let pref: i32 = DWMWCP_ROUND as i32;
+        let hr = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            &pref as *const i32 as *const core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+        let none: u32 = DWMWA_COLOR_NONE;
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR as u32,
+            &none as *const u32 as *const core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        if hr == 0 {
+            DONE.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        1
+    }
+
+    // 窗口要等事件循环跑起来才可见，后台线程里最多试 4 秒
+    std::thread::spawn(|| {
+        use std::sync::atomic::Ordering;
+        for _ in 0..25 {
+            if DONE.load(Ordering::Relaxed) {
+                break;
+            }
+            unsafe {
+                EnumWindows(Some(cb), GetCurrentProcessId() as LPARAM);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+    });
+}
+
 #[cfg(not(windows))]
 pub(crate) fn ensure_single_instance() -> bool {
     true
@@ -141,3 +201,6 @@ pub(crate) fn ensure_single_instance() -> bool {
 
 #[cfg(not(windows))]
 pub(crate) fn apply_window_icon() {}
+
+#[cfg(not(windows))]
+pub(crate) fn apply_rounded_corners() {}
