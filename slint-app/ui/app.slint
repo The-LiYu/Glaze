@@ -1113,6 +1113,8 @@ export component AppWindow inherits Window {
     in-out property <bool> cfg-optimize: true;
     in-out property <bool> cfg-isolation: true;
     in-out property <string> cfg-mirror: "official";
+    // 标题栏版本号，启动时由 Rust 按 Cargo.toml 填，避免 UI 里再写死一份
+    in-out property <string> ver-text: "v0.0.0";
     // 启动时的游戏窗口：window（自定义大小）/ maximized / fullscreen
     in-out property <string> cfg-window-mode: "window";
     in-out property <string> cfg-win-w: "1280";
@@ -1191,9 +1193,9 @@ export component AppWindow inherits Window {
     // 背景光晕：CSS 的 radial-gradient 在 Slint 里只能近似成线性渐变，边缘会露出斜切硬边，
     // 所以这里直接去掉，保持纯色底（属于可接受的特效阉割）
 
+    // 根布局直接铺满窗口：不再手写 width/height: parent.*（那样会和 toolbar、content-rect
+    // 形成绑定环，Slint 已标记为「可能运行时 panic」）
     root-layout := VerticalLayout {
-        width: parent.width;
-        height: parent.height;
         // ---------- 标题栏 ----------
         Rectangle {
             width: 100%;
@@ -1223,7 +1225,7 @@ export component AppWindow inherits Window {
                     vertical-alignment: center;
                 }
                 Text {
-                    text: "v0.1.0";
+                    text: root.ver-text;
                     color: #61708a;
                     font-size: 11px;
                     vertical-alignment: center;
@@ -1279,7 +1281,8 @@ export component AppWindow inherits Window {
         // ---------- 主体 ----------
         toolbar := HorizontalLayout {
             width: 100%;
-            height: parent.height - 38px;
+            // 用 stretch 吃掉标题栏之外的高度；写 parent.height - 38px 会和布局互相依赖
+            vertical-stretch: 1;
             // 侧栏
             Rectangle {
                 width: 196px;
@@ -1319,8 +1322,9 @@ export component AppWindow inherits Window {
             // 内容区
             content-rect := Rectangle {
                 clip: true;
-                width: parent.width - 196px;
-                height: parent.height;
+                // 侧栏固定 196px，剩下的横向空间归内容区（同样避免 parent.width - 196px 的绑定环）
+                horizontal-stretch: 1;
+                height: 100%;
                 background: transparent;
 
                 // ===== 主页 =====
@@ -1633,8 +1637,8 @@ export component AppWindow inherits Window {
                                 ScrollView {
                                     width: 100%;
                                     height: 100%;
-                                    viewport-width: self.width - 8px;
-                                    viewport-height: log-txt.preferred-height + 20px;
+                                    content-width: self.width - 8px;
+                                    content-height: log-txt.preferred-height + 20px;
                                     log-txt := Text {
                                         width: parent.width;
                                         x: 10px;
@@ -1780,8 +1784,8 @@ export component AppWindow inherits Window {
                             border-width: 1px;
                             border-color: #ffffff10;
                             border-radius: 10px;
-                            padding: 3px;
                             HorizontalLayout {
+                                padding: 3px;
                                 spacing: 3px;
                                 for src[index] in ["Modrinth", "CurseForge"] : Rectangle {
                                     width: 92px;
@@ -1815,8 +1819,6 @@ export component AppWindow inherits Window {
                         spacing: 6px;
                         for cat[index] in ["模组", "整合包", "数据包", "资源包", "光影包"] : Rectangle {
                             min-width: 66px;
-                            padding-left: 12px;
-                            padding-right: 12px;
                             height: 30px;
                             border-radius: 9px;
                             background: root.res-cat == index ? #5ea8fe29 : (res-tab.has-hover ? #ffffff14 : #ffffff08);
@@ -2945,9 +2947,9 @@ export component AppWindow inherits Window {
                         Text { text: "实例设置"; color: #eaf4ff; font-size: 16px; font-weight: 700; }
                         Text { text: "只对「" + root.ins-name + "」生效，留空即跟随全局设置。"; color: #8996aa; font-size: 11.5px; wrap: word-wrap; }
                         Text { text: "内存上限（MB）"; color: #dbe6f5; font-size: 11.5px; }
-                        InsInput { value: root.ins-mem; placeholder: "留空 = 跟随全局"; }
+                        InsInput { value <=> root.ins-mem; placeholder: "留空 = 跟随全局"; }
                         Text { text: "额外 JVM 参数"; color: #dbe6f5; font-size: 11.5px; }
-                        InsInput { value: root.ins-jvm; placeholder: "留空 = 用全局参数"; }
+                        InsInput { value <=> root.ins-jvm; placeholder: "留空 = 用全局参数"; }
                         Text { text: "Java 路径"; color: #dbe6f5; font-size: 11.5px; }
                         HorizontalLayout {
                             width: 100%;
@@ -2977,9 +2979,9 @@ export component AppWindow inherits Window {
                         HorizontalLayout {
                             width: 100%;
                             spacing: 8px;
-                            InsInput { value: root.ins-w; placeholder: "宽"; }
+                            InsInput { value <=> root.ins-w; placeholder: "宽"; }
                             Text { text: "×"; color: #61708a; font-size: 12px; vertical-alignment: center; }
-                            InsInput { value: root.ins-h; placeholder: "高"; }
+                            InsInput { value <=> root.ins-h; placeholder: "高"; }
                         }
                         HorizontalLayout {
                             width: 100%;
