@@ -495,6 +495,9 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_cfg_memory(settings.memory_mb as i32);
     ui.set_cfg_optimize(settings.optimize_jvm);
     ui.set_cfg_isolation(settings.version_isolation);
+    ui.set_cfg_window_mode(SharedString::from(settings.window_mode.as_str()));
+    ui.set_cfg_win_w(SharedString::from(settings.width.max(320).to_string()));
+    ui.set_cfg_win_h(SharedString::from(settings.height.max(240).to_string()));
     ui.set_mirror_tip(SharedString::from(mirror_tip_text(&settings.mirror)));
     ui.set_java_items(ModelRc::new(VecModel::from(
         javas
@@ -3115,6 +3118,15 @@ fn main() -> Result<(), slint::PlatformError> {
             cfg.optimize_jvm = u.get_cfg_optimize();
             cfg.version_isolation = u.get_cfg_isolation();
             cfg.mirror = u.get_cfg_mirror().to_string();
+            let mode = u.get_cfg_window_mode().to_string();
+            cfg.window_mode =
+                if matches!(mode.as_str(), "window" | "maximized" | "fullscreen") { mode } else { "window".into() };
+            // 宽高允许手输，非法输入就保留原值；上下限防止把窗口开到屏幕外
+            let num = |s: SharedString, old: u32, lo: u32, hi: u32| -> u32 {
+                s.trim().parse::<i64>().ok().map(|v| v.clamp(lo as i64, hi as i64) as u32).unwrap_or(old)
+            };
+            cfg.width = num(u.get_cfg_win_w(), cfg.width.max(320), 320, 7680);
+            cfg.height = num(u.get_cfg_win_h(), cfg.height.max(240), 240, 4320);
             match cfg.save() {
                 Ok(_) => {
                     // 下载页右上角的“下载源：…”要跟着立刻变，不用重启
