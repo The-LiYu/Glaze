@@ -1,0 +1,59 @@
+//! 页面数据结构：Slint 的 struct 必须在使用处 import，集中放这里，避免 app.slint 与页面互相 import。
+
+export struct VersionItem {
+    name: string,
+    sub: string,
+    note: string,
+    loader: string,
+    kind: int,
+    active: bool,
+}
+
+export struct DlItem {
+    ver-id: string,
+    kind: string,
+    date: string,
+    state: string,
+}
+
+export struct RootItem {
+    id: string,
+    name: string,
+    path: string,
+    active: bool,
+}
+
+export struct AccountItem {
+    name: string,
+    kind: string,
+    initial: string,
+    active: bool,
+    has-head: bool,
+    head: image,
+}
+
+export struct JavaItem {
+    path: string,
+    ver: string,
+}
+
+export struct ResItem {
+    id: string,
+    title: string,
+    sub: string,
+    tags: string,
+    author: string,
+    desc: string,
+    meta: string,
+    state: string,
+    has-icon: bool,
+    icon: image,
+}
+
+export struct ResVerItem {
+    num: string,
+    kind: int,
+    meta: string,
+    file: string,
+    state: string,
+}
