@@ -92,15 +92,14 @@ pub(crate) async fn run_installer_async(
         .map_err(|e| format!("安装器线程异常退出：{e}"))?
 }
 
-pub(crate) fn run_installer(
-    java: &Path,
-    installer: &Path,
-    game: &Path,
-    prog: &Progress,
-    label: &str,
-) -> Result<RunOut, String> {
+/// 组装 installer 的启动命令。单独拆出来是为了让单测能盯住那几个 JVM 参数。
+pub(crate) fn installer_command(java: &Path, installer: &Path, game: &Path) -> Command {
     let mut cmd = Command::new(java);
-    cmd.arg("-jar")
+    // 强制只用 IPv4：这台机器（以及不少国内网络）IPv6 是黑洞，Java 会先在 IPv6 上
+    // 等到 Connect timed out（安装器自己的超时只有十几秒），随后整次安装判失败。
+    // 加上这个开关后 Forge / NeoForge 的下载阶段不再出现 SSL 层的 connect/read timeout。
+    cmd.arg("-Djava.net.preferIPv4Stack=true")
+        .arg("-jar")
         .arg(installer)
         .arg("--installClient")
         .arg(game)
@@ -108,6 +107,17 @@ pub(crate) fn run_installer(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    cmd
+}
+
+pub(crate) fn run_installer(
+    java: &Path,
+    installer: &Path,
+    game: &Path,
+    prog: &Progress,
+    label: &str,
+) -> Result<RunOut, String> {
+    let mut cmd = installer_command(java, installer, game);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -224,5 +234,25 @@ pub(crate) struct ProfileGuard {
 pub(crate) struct RunOut {
     pub(crate) ok: bool,
     pub(crate) tail: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installer_command_pins_ipv4() {
+        let cmd = installer_command(
+            Path::new("java.exe"),
+            Path::new("forge-installer.jar"),
+            Path::new("C:/mc"),
+        );
+        let dbg = format!("{cmd:?}");
+        assert!(
+            dbg.contains("-Djava.net.preferIPv4Stack=true"),
+            "安装器必须强制 IPv4，否则国内网络会在 IPv6 上白等到超时：{dbg}"
+        );
+        assert!(dbg.contains("--installClient"), "{dbg}");
+    }
 }
 
