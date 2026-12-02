@@ -1447,23 +1447,17 @@ fn main() -> Result<(), slint::PlatformError> {
             paths::set_game_root(&cfg.active_root_path().to_string_lossy());
             paths::set_cache_dir(&cfg.cache_dir);
             let _ = paths::ensure_dirs();
-            let first;
             {
                 let mut s = st.borrow_mut();
                 s.sel = None;
                 rescan_into(&u, &mut s);
                 refresh_dl(&u, &s);
-                // 换目录后直接选中列表第一个版本，省得用户再点一次
-                first = s.versions.first().map(|v| v.name.clone());
             }
             let gr = paths::game_dir();
             u.set_roots(ModelRc::new(VecModel::from(root_items(&cfg))));
             u.set_root_name(SharedString::from(root_name_of(&cfg, &gr)));
             u.set_game_path(SharedString::from(gr.to_string_lossy().to_string()));
-            match first {
-                Some(name) => u.invoke_select_version(SharedString::from(name.as_str())),
-                None => clear_sel(&u),
-            }
+            clear_sel(&u);
             u.set_toast_text(SharedString::from(format!("已切换到 {label}")));
             u.set_show_toast(true);
         });
