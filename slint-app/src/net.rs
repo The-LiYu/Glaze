@@ -266,6 +266,28 @@ impl DlTask {
     }
 }
 
+/// 半成品文件名：`a.jar` → `a.jar.part`（保留扩展名，避免 `a.jar`/`a.zip` 撞成同一个 `a.part`）
+fn part_path(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(".part");
+    PathBuf::from(s)
+}
+
+/// Windows 上刚写完的文件偶尔被杀软/索引器占住，rename 会短暂报拒绝访问，重试几次
+async fn rename_with_retry(from: &Path, to: &Path) -> Result<(), String> {
+    let mut err = String::new();
+    for attempt in 0..3u64 {
+        match tokio::fs::rename(from, to).await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                err = e.to_string();
+                tokio::time::sleep(Duration::from_millis(200 * (attempt + 1))).await;
+            }
+        }
+    }
+    Err(format!("重命名 {} 失败：{err}", to.display()))
+}
+
 async fn download_one(task: &DlTask, prog: &Progress) -> Result<(), String> {
     if prog.cancelled() {
         return Err("已取消".into());
@@ -298,18 +320,55 @@ async fn download_one(task: &DlTask, prog: &Progress) -> Result<(), String> {
     // 有些任务建的时候不知道大小（installer jar 就没给 size），第一次拿到响应头就把总补上，
     // 否则 bytes_total 一直是 0，进度条永远是 0%
     let mut size_patched = false;
+    // 续传时 .part 里已有的字节要计入进度；只计一次，免得每次重试都重复累加
+    let mut resume_counted = false;
+    let tmp = part_path(&task.path);
     for attempt in 0..4u64 {
         if prog.cancelled() {
             return Err("已取消".into());
+        }
+        // 上一次可能刚好写完、只差改名：直接收尾，别重下
+        if let Ok(meta) = std::fs::metadata(&tmp) {
+            let len = meta.len();
+            let acceptable = match &task.sha1 {
+                Some(expected) => sha1_of(&tmp)
+                    .map(|a| a.eq_ignore_ascii_case(expected))
+                    .unwrap_or(false),
+                None => task.size > 0 && len == task.size,
+            };
+            if acceptable && rename_with_retry(&tmp, &task.path).await.is_ok() {
+                prog.add_done_file();
+                return Ok(());
+            }
         }
         // 偶数次走主地址（镜像），奇数次切备用地址（官方），避免单向失效
         let target = match (attempt % 2, &task.alt_url) {
             (1, Some(alt)) => alt.clone(),
             _ => task.url.clone(),
         };
-        let resp = client().get(&target).send().await;
+        // 有半截文件就带 Range 接着下；比目标还大说明这份 .part 不可信，从头来
+        let have = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+        let resume_at = if have > 0 && (task.size == 0 || have < task.size) {
+            Some(have)
+        } else {
+            if have > 0 {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            None
+        };
+        let mut req = client().get(&target);
+        if let Some(from) = resume_at {
+            req = req.header("Range", format!("bytes={from}-"));
+        }
+        let resp = req.send().await;
         let resp = match resp {
             Ok(r) if r.status().is_success() => r,
+            Ok(r) if r.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && resume_at.is_some() => {
+                // 服务端说范围不合法，丢掉半截文件从头下
+                let _ = tokio::fs::remove_file(&tmp).await;
+                last_err = "续传范围无效，已丢弃半截文件".into();
+                continue;
+            }
             Ok(r) => {
                 let status = r.status();
                 last_err = format!("HTTP {status}");
@@ -324,8 +383,9 @@ async fn download_one(task: &DlTask, prog: &Progress) -> Result<(), String> {
             }
         };
 
-        // 大小未知的任务：按 Content-Length 补齐总量（只补一次，重试不再累加）
-        if task.size == 0 && !size_patched {
+        // 大小未知的任务：按 Content-Length 补齐总量（只补一次，重试不再累加；
+        // 续传时拿到的长度只是剩余部分，不能当总大小）
+        if task.size == 0 && !size_patched && resume_at.is_none() {
             if let Some(len) = resp.content_length() {
                 if len > 0 {
                     prog.add_total_bytes(len);
@@ -334,12 +394,26 @@ async fn download_one(task: &DlTask, prog: &Progress) -> Result<(), String> {
             }
         }
 
-        let tmp = task.path.with_extension("part");
-        let mut file = tokio::fs::File::create(&tmp).await.map_err(|e| format!("写入失败：{e}"))?;
         use tokio::io::AsyncWriteExt;
+        // 206 才说明服务端接受了 Range；200 意味着不支持续传，只能整份重下
+        let append = resume_at.is_some() && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+        let mut file = if append {
+            tokio::fs::OpenOptions::new()
+                .append(true)
+                .open(&tmp)
+                .await
+                .map_err(|e| format!("写入失败：{e}"))?
+        } else {
+            tokio::fs::File::create(&tmp).await.map_err(|e| format!("写入失败：{e}"))?
+        };
+        if append && !resume_counted {
+            if let Some(from) = resume_at {
+                prog.add_bytes(from);
+            }
+            resume_counted = true;
+        }
         let mut stream = resp.bytes_stream();
         let mut ok = true;
-        let mut got = 0u64;
         while let Some(chunk) = stream.next().await {
             if prog.cancelled() {
                 ok = false;
@@ -351,7 +425,6 @@ async fn download_one(task: &DlTask, prog: &Progress) -> Result<(), String> {
                         ok = false;
                         break;
                     }
-                    got += bytes.len() as u64;
                     prog.add_bytes(bytes.len() as u64);
                 }
                 Err(_) => {
@@ -364,41 +437,35 @@ async fn download_one(task: &DlTask, prog: &Progress) -> Result<(), String> {
         drop(file);
 
         if !ok {
-            let _ = tokio::fs::remove_file(&tmp).await;
+            // 断网 / 手动取消：保留 .part，下次从断点接着下
+            if prog.cancelled() {
+                return Err("已取消".into());
+            }
+            last_err = "下载中断，已保留断点".into();
             continue;
+        }
+        // 知道大小就要求长度对得上，短一截说明连接被提前掐断，留着 .part 续传
+        if task.size > 0 {
+            let now = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+            if now != task.size {
+                last_err = format!("大小不符（{now} / {}），已保留断点", task.size);
+                continue;
+            }
         }
         // 校验
         if let Some(expected) = &task.sha1 {
             match sha1_of(&tmp) {
                 Some(actual) if actual.eq_ignore_ascii_case(expected) => {}
                 _ => {
+                    // 内容不对，续传也没意义，整份丢弃
                     let _ = tokio::fs::remove_file(&tmp).await;
                     last_err = "哈希校验失败".into();
                     continue;
                 }
             }
         }
-        // Windows 上刚写完的文件偶尔被杀软/索引器占住，rename 会短暂报拒绝访问，重试几次
-        let mut renamed = false;
-        let mut rename_err = String::new();
-        for attempt in 0..3u64 {
-            match tokio::fs::rename(&tmp, &task.path).await {
-                Ok(()) => {
-                    renamed = true;
-                    break;
-                }
-                Err(e) => {
-                    rename_err = e.to_string();
-                    tokio::time::sleep(Duration::from_millis(200 * (attempt + 1))).await;
-                }
-            }
-        }
-        if !renamed {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(format!("重命名 {} 失败：{rename_err}", task.path.display()));
-        }
+        rename_with_retry(&tmp, &task.path).await?;
         prog.add_done_file();
-        let _ = got;
         return Ok(());
     }
     Err(format!("下载失败 {}：{}", task.path.display(), last_err))
@@ -493,6 +560,147 @@ pub async fn remote_size(mirror: &Mirror, official_url: &str) -> u64 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn part_file_keeps_extension() {
+        // 不能只换成 .part，否则 a.jar 与 a.zip 会共用一个断点文件
+        let p = part_path(Path::new("C:/mc/libraries/a.jar"));
+        assert_eq!(p.file_name().unwrap().to_string_lossy(), "a.jar.part");
+    }
+
+    /// 起一个最小 HTTP 服务：认 `Range: bytes=N-` 就回 206 + 剩余部分，否则回 200 全文
+    async fn spawn_range_server(data: Vec<u8>, support_range: bool) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let data = data.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                    let from = if support_range {
+                        req.lines()
+                            .find_map(|l| {
+                                l.trim()
+                                    .strip_prefix("range: bytes=")
+                                    .map(|v| v.trim_end_matches('-').parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let head = if from > 0 {
+                        format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                            data.len() - from,
+                            from,
+                            data.len() - 1,
+                            data.len()
+                        )
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        )
+                    };
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&data[from..]).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn resumes_from_part_file() {
+        let data: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let sha1 = {
+            let mut h = Sha1::new();
+            h.update(&data);
+            format!("{:x}", h.finalize())
+        };
+        let dir = std::env::temp_dir().join("glaze-resume-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("lib.jar");
+        // 模拟上次下到一半被杀掉
+        let half = data.len() / 2;
+        {
+            let mut f = std::fs::File::create(part_path(&target)).unwrap();
+            f.write_all(&data[..half]).unwrap();
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let port = spawn_range_server(data.clone(), true).await;
+            let mirror = Mirror::new("official", "");
+            let task = DlTask::new(
+                &mirror,
+                &format!("http://127.0.0.1:{port}/lib.jar"),
+                target.clone(),
+                Some(sha1),
+                data.len() as u64,
+            );
+            let prog = Progress::default();
+            download_one(&task, &prog).await.unwrap();
+        });
+
+        assert_eq!(std::fs::read(&target).unwrap(), data, "续传后内容必须完整");
+        assert!(!part_path(&target).exists(), "完成后 .part 要清掉");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restarts_when_server_ignores_range() {
+        // 有的镜像不认 Range，回 200 全文：这时必须整份重下，不能把全文追加到半截文件后面
+        let data: Vec<u8> = (0..3000u32).map(|i| (i % 199) as u8).collect();
+        let sha1 = {
+            let mut h = Sha1::new();
+            h.update(&data);
+            format!("{:x}", h.finalize())
+        };
+        let dir = std::env::temp_dir().join("glaze-resume-test-200");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("lib.jar");
+        {
+            let mut f = std::fs::File::create(part_path(&target)).unwrap();
+            f.write_all(&data[..800]).unwrap();
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let port = spawn_range_server(data.clone(), false).await;
+            let mirror = Mirror::new("official", "");
+            let task = DlTask::new(
+                &mirror,
+                &format!("http://127.0.0.1:{port}/lib.jar"),
+                target.clone(),
+                Some(sha1),
+                data.len() as u64,
+            );
+            let prog = Progress::default();
+            download_one(&task, &prog).await.unwrap();
+        });
+
+        assert_eq!(std::fs::read(&target).unwrap(), data, "不支持续传时要整份重下");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 
