@@ -251,6 +251,10 @@ pub(crate) fn spawn_res_file_download(ui: &AppWindow, job: ResFileJob) {
     ui.set_res_dl_prog(0.0);
     ui.set_res_dl_speed(SharedString::from(""));
     ui.set_res_dl_busy(true);
+    // 进度对象先在这里建好放进槽位，详情页那条「取消」才拿得到它
+    let prog = net::Progress::new(&filename);
+    *res_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(prog.clone());
+    let prog2 = prog.clone();
     std::thread::spawn(move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
             return;
@@ -263,26 +267,37 @@ pub(crate) fn spawn_res_file_download(ui: &AppWindow, job: ResFileJob) {
             tokio::fs::create_dir_all(&dir).await.map_err(|e| format!("创建目录失败：{e}"))?;
             let dest = dir.join(&filename);
             let mirror = net::Mirror::new("official", "");
-            let prog = net::Progress::new(&filename);
             let sha = if sha1.trim().is_empty() { None } else { Some(sha1.clone()) };
             let task = net::DlTask::new(&mirror, &url, dest, sha, size);
-            net::download_all(Some(emitter.clone()), vec![task], &prog, 2).await
+            net::download_all(Some(emitter.clone()), vec![task], &prog2, 2).await
         });
         let _ = slint::invoke_from_event_loop(move || {
             let Some(u) = weak.upgrade() else { return };
+            // 收尾清槽位，否则下次点取消会命中上一轮的残影
+            if let Ok(mut s) = res_slot().lock() {
+                *s = None;
+            }
             u.set_res_dl_busy(false);
             let ok = res.is_ok();
+            let cancelled = matches!(&res, Err(e) if e.contains("取消"));
             if let Some(i) = ver_idx {
                 {
                     let mut store = res_vers().lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(v) = store.get_mut(i) {
-                        v.state = if ok { "已下载".into() } else { "失败".into() };
+                        v.state = if ok {
+                            "已下载".into()
+                        } else if cancelled {
+                            String::new()
+                        } else {
+                            "失败".into()
+                        };
                     }
                 }
                 u.set_res_d_vers(ModelRc::new(VecModel::from(res_ver_items())));
             }
             match res {
                 Ok(()) => u.set_toast_text(SharedString::from(format!("已下载到 {dir_name}\\{filename}"))),
+                Err(e) if e.contains("取消") => u.set_toast_text(SharedString::from("已取消下载")),
                 Err(e) => u.set_toast_text(SharedString::from(format!("下载失败：{e}"))),
             }
             u.set_show_toast(true);
