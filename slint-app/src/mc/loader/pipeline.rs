@@ -110,6 +110,7 @@ pub(crate) async fn install_profile(
         }
     };
 
+    prog.ensure_not_cancelled()?;
     prog.set_label(&format!("获取 {} 安装信息", kind.label()));
     let url = format!("{base}/{mc}/{ver}/profile/json");
     let mut json: VersionJson = net::get_json(&mirror, &url).await?;
@@ -170,6 +171,7 @@ pub(crate) async fn install_forgelike(
     let mirror = Mirror::from_settings(settings);
     let game = paths::game_dir();
     let label = kind.label();
+    prog.ensure_not_cancelled()?;
 
     // 1. installer
     let (installer_name, url) = match kind {
@@ -218,10 +220,20 @@ pub(crate) async fn install_forgelike(
     prog.set_label(&format!("运行 {label} 安装器"));
     let first = run_installer_async(&java, &installer, &game, prog, label).await;
     drop(guard);
+    if prog.cancelled() {
+        // 安装器是被我们杀掉的，它已经往 versions/ 里塞了半成品，先清掉再退出
+        creep.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::fs::remove_file(installer_log_path(&game, &installer));
+        cleanup_new_dirs(&versions_dir, &before);
+        return Err("已取消".into());
+    }
     let mut run = first?;
     // 网络抖动时安装器会因个别库超时直接判失败；清掉半截文件后再来，最多两次
     let mut attempt = 0;
     while !run.ok && attempt < 2 {
+        if prog.cancelled() {
+            break;
+        }
         attempt += 1;
         prog.set_label(&format!("{label} 安装器失败，清理中间文件后重试（第 {attempt} 次）"));
         let removed = drop_broken_inputs(&game, &installer);
@@ -236,6 +248,10 @@ pub(crate) async fn install_forgelike(
     }
     creep.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = std::fs::remove_file(installer_log_path(&game, &installer));
+    if prog.cancelled() {
+        cleanup_new_dirs(&versions_dir, &before);
+        return Err("已取消".into());
+    }
     if !run.ok {
         // 本次留下的半成品会挡住下次安装
         cleanup_new_dirs(&versions_dir, &before);

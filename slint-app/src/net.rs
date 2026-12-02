@@ -155,7 +155,8 @@ impl Progress {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_millis(1000)).await;
-                if stop2.load(Ordering::Relaxed) {
+                // 取消后别再偷偷把进度往上推，否则界面上看着像还在干活
+                if stop2.load(Ordering::Relaxed) || me.cancelled() {
                     break;
                 }
                 let cur = me.percent().unwrap_or(0.0);
@@ -185,6 +186,16 @@ impl Progress {
 
     pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// 每个阶段开头调一次：用户点了「取消」就在这里直接退出，
+    /// 别让解压 / 安装器 / 归位这些不经过下载队列的步骤继续跑完。
+    pub fn ensure_not_cancelled(&self) -> Result<(), String> {
+        if self.cancelled() {
+            Err("已取消".into())
+        } else {
+            Ok(())
+        }
     }
 
     pub fn snapshot(&self, speed: u64) -> ProgressPayload {

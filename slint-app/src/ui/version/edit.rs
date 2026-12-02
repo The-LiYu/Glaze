@@ -200,6 +200,9 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 let res = rt.block_on(mc::install::install(Some(&emitter), &cfg, &id, &id, &prog));
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(u) = weak.upgrade() else { return };
+                    if let Ok(mut s) = install_slot().lock() {
+                        *s = None;
+                    }
                     u.set_install_busy(false);
                     match res {
                         Ok(_) => {
@@ -207,12 +210,23 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                             u.set_toast_text(SharedString::from(format!("{id} 安装完成")));
                         }
                         Err(e) => {
+                            let cancelled = e.contains("取消");
                             // 取消后如果这个版本目录原本不存在，清掉半成品
-                            if e.contains("取消") && fresh {
+                            if cancelled && fresh {
                                 let _ = std::fs::remove_dir_all(paths::versions_dir().join(&id2));
                             }
-                            push_log(&u, &format!("[Glaze] {id} 安装失败：{e}"));
-                            u.set_toast_text(SharedString::from(format!("安装失败：{e}")));
+                            push_log(
+                                &u,
+                                &format!(
+                                    "[Glaze] {id} {}：{e}",
+                                    if cancelled { "已取消安装" } else { "安装失败" }
+                                ),
+                            );
+                            u.set_toast_text(SharedString::from(if cancelled {
+                                "已取消安装".to_string()
+                            } else {
+                                format!("安装失败：{e}")
+                            }));
                         }
                     }
                     u.set_show_toast(true);
@@ -259,6 +273,9 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 let res = rt.block_on(mc::modpack::import(&emitter, &cfg, &path, "", &prog));
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(u) = weak.upgrade() else { return };
+                    if let Ok(mut s) = install_slot().lock() {
+                        *s = None;
+                    }
                     u.set_install_busy(false);
                     match res {
                         Ok(r) => {
@@ -266,8 +283,19 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                             u.set_toast_text(SharedString::from(format!("已导入 {}", r.name)));
                         }
                         Err(e) => {
-                            push_log(&u, &format!("[Glaze] 整合包导入失败：{e}"));
-                            u.set_toast_text(SharedString::from(format!("导入失败：{e}")));
+                            let cancelled = e.contains("取消");
+                            push_log(
+                                &u,
+                                &format!(
+                                    "[Glaze] 整合包导入{}：{e}",
+                                    if cancelled { "已取消" } else { "失败" }
+                                ),
+                            );
+                            u.set_toast_text(SharedString::from(if cancelled {
+                                "已取消导入".to_string()
+                            } else {
+                                format!("导入失败：{e}")
+                            }));
                         }
                     }
                     u.set_show_toast(true);

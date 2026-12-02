@@ -258,6 +258,7 @@ pub async fn install(
 ) -> Result<(), String> {
     // 整段安装常驻上报：中途有不开下载的阶段（Java、安装器），没有它界面就收不到进度
     let _keep = prog.keep_reporting(app.cloned(), "install-progress");
+    prog.ensure_not_cancelled()?;
     let target = if target.trim().is_empty() { id } else { target.trim() };
     let mirror = Mirror::from_settings(settings);
     let vdir = paths::versions_dir().join(target);
@@ -402,6 +403,8 @@ pub async fn install(
     let tasks_len = tasks.len();
     net::download_all(app.cloned(), tasks, prog, settings.download_threads as usize).await?;
     let _ = tasks_len;
+    // 下载是最后一个能感知取消的地方，后面解压/写清单都是本地活，取消就别往下走了
+    prog.ensure_not_cancelled()?;
 
     // 7. 解压 natives
     if !native_jobs.is_empty() {
