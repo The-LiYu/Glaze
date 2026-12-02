@@ -21,7 +21,7 @@ export component VersionPage inherits Rectangle {
     in-out property <string> sel-java;
     in-out property <string> sel-libs;
     in-out property <string> sel-main;
-    in-out property <int> edit-mode;
+    in-out property <bool> edit-note;
     in-out property <string> edit-title;
     in-out property <string> edit-value;
     in-out property <bool> show-edit;
@@ -128,8 +128,8 @@ export component VersionPage inherits Rectangle {
                                     width: 100%;
                                     spacing: 8px;
                                     GhostButton { text: "打开版本目录"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.open-dir(0); } }
-                                    GhostButton { text: "重命名"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.edit-mode = 0; root.edit-title = "重命名版本"; root.edit-value = root.sel-name; root.show-edit = true; } }
-                                    GhostButton { text: "改备注"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.edit-mode = 1; root.edit-title = "版本备注"; root.edit-value = root.sel-note; root.show-edit = true; } }
+                                    GhostButton { text: "重命名"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.edit-note = false; root.edit-title = "重命名版本"; root.edit-value = root.sel-name; root.show-edit = true; } }
+                                    GhostButton { text: "改备注"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.edit-note = true; root.edit-title = "版本备注"; root.edit-value = root.sel-note; root.show-edit = true; } }
                                 }
                                 HorizontalLayout {
                                     width: 100%;

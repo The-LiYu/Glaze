@@ -3,45 +3,14 @@
 use crate::prelude::*;
 
 pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
-    // 版本管理：重命名 / 改备注（同一个输入弹窗，按 edit-mode 分流）
+    // 版本管理：重命名 / 改备注（同一个输入弹窗，按 edit-note 分流）
     {
         let u = ui.as_weak();
         let st = state.clone();
         ui.on_edit_confirm(move || {
             let Some(u) = u.upgrade() else { return };
-            let mode = u.get_edit_mode();
+            let note = u.get_edit_note();
             let val = u.get_edit_value().trim().to_string();
-            // mode 2 是给游戏目录改名，不依赖版本选中
-            if mode == 2 {
-                let id = u.get_edit_root_id().to_string();
-                let mut cfg = settings::Settings::load();
-                if val.is_empty() {
-                    u.set_toast_text(SharedString::from("名字不能为空"));
-                    u.set_show_toast(true);
-                    return;
-                }
-                let Some(root) = cfg.game_roots.iter_mut().find(|r| r.id == id) else {
-                    u.set_show_edit(false);
-                    u.set_toast_text(SharedString::from("目录已经不存在了"));
-                    u.set_show_toast(true);
-                    return;
-                };
-                root.name = val.clone();
-                match cfg.save() {
-                    Ok(_) => {
-                        u.set_show_edit(false);
-                        u.set_roots(ModelRc::new(VecModel::from(root_items(&cfg))));
-                        let gr = paths::game_dir();
-                        u.set_root_name(SharedString::from(root_name_of(&cfg, &gr)));
-                        u.set_toast_text(SharedString::from(format!("目录已改名为 {val}")));
-                    }
-                    Err(e) => {
-                        u.set_toast_text(SharedString::from(format!("保存失败：{e}")));
-                    }
-                }
-                u.set_show_toast(true);
-                return;
-            }
             let cur = {
                 let s = st.borrow();
                 s.sel.and_then(|i| s.versions.get(i).map(|v| v.name.clone()))
@@ -52,7 +21,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 u.set_show_toast(true);
                 return;
             };
-            if mode == 0 {
+            if !note {
                 if val == name {
                     u.set_show_edit(false);
                     return;
@@ -97,6 +66,41 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     Err(e) => {
                         u.set_toast_text(SharedString::from(format!("保存备注失败：{e}")));
                     }
+                }
+            }
+            u.set_show_toast(true);
+        });
+    }
+    // 游戏目录：重命名（自己一套状态，不跟版本重命名共用 edit-*）
+    {
+        let u = ui.as_weak();
+        ui.on_confirm_root_edit(move || {
+            let Some(u) = u.upgrade() else { return };
+            let id = u.get_root_edit_id().to_string();
+            let val = u.get_root_edit_value().trim().to_string();
+            let mut cfg = settings::Settings::load();
+            if val.is_empty() {
+                u.set_toast_text(SharedString::from("名字不能为空"));
+                u.set_show_toast(true);
+                return;
+            }
+            let Some(root) = cfg.game_roots.iter_mut().find(|r| r.id == id) else {
+                u.set_show_root_edit(false);
+                u.set_toast_text(SharedString::from("目录已经不存在了"));
+                u.set_show_toast(true);
+                return;
+            };
+            root.name = val.clone();
+            match cfg.save() {
+                Ok(_) => {
+                    u.set_show_root_edit(false);
+                    u.set_roots(ModelRc::new(VecModel::from(root_items(&cfg))));
+                    let gr = paths::game_dir();
+                    u.set_root_name(SharedString::from(root_name_of(&cfg, &gr)));
+                    u.set_toast_text(SharedString::from(format!("目录已改名为 {val}")));
+                }
+                Err(e) => {
+                    u.set_toast_text(SharedString::from(format!("保存失败：{e}")));
                 }
             }
             u.set_show_toast(true);

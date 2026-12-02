@@ -311,12 +311,18 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             "account" => ui.set_show_account(true),
             "edit" => {
-                ui.set_edit_mode(0);
+                ui.set_edit_note(false);
                 ui.set_edit_title(SharedString::from("重命名版本"));
                 ui.set_edit_value(SharedString::from("故宫"));
                 ui.set_show_edit(true);
             }
             "del" => ui.set_show_del(true),
+            "rootedit" => {
+                // 调试用：游戏目录改名弹窗（GLAZE_UI=rootedit）
+                ui.set_root_edit_id(SharedString::from("r1796044389407"));
+                ui.set_root_edit_value(SharedString::from("原版"));
+                ui.set_show_root_edit(true);
+            }
             "clean" => {
                 // 调试用：设置页 + 清理缓存确认弹窗（GLAZE_UI=clean）
                 ui.set_page(4);
