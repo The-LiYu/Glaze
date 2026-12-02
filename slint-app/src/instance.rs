@@ -128,15 +128,19 @@ mod tests {
 
     #[test]
     fn merge_keeps_global_for_missing_fields() {
-        let mut base = Settings::default();
-        base.memory_mb = 4096;
-        base.auto_memory = true;
-        base.width = 1280;
-        base.height = 720;
+        let base = Settings {
+            memory_mb: 4096,
+            auto_memory: true,
+            width: 1280,
+            height: 720,
+            ..Default::default()
+        };
 
-        let mut ins = InstanceSettings::default();
-        ins.memory_mb = Some(8192);
-        ins.auto_memory = Some(false);
+        let ins = InstanceSettings {
+            memory_mb: Some(8192),
+            auto_memory: Some(false),
+            ..Default::default()
+        };
 
         let merged = merge(&base, &ins);
         assert_eq!(merged.memory_mb, 8192);
@@ -148,9 +152,11 @@ mod tests {
 
     #[test]
     fn empty_override_changes_nothing() {
-        let mut base = Settings::default();
-        base.width = 1600;
-        base.fullscreen = true;
+        let base = Settings {
+            width: 1600,
+            fullscreen: true,
+            ..Default::default()
+        };
         let merged = merge(&base, &InstanceSettings::default());
         assert_eq!(merged.width, 1600);
         assert!(merged.fullscreen);
