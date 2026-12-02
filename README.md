@@ -76,10 +76,11 @@ information is in [docs/application.md](docs/application.md).
 
 ## Build
 
-Requires the MSVC toolchain (Rust `x86_64-pc-windows-msvc`) and a Windows SDK.
+Requires the MSVC toolchain (Rust `x86_64-pc-windows-msvc`) and a Windows SDK. On this machine the
+toolchain lives in `E:\Env` and `RUSTUP_HOME` / `CARGO_HOME` / MSVC + SDK paths are already persisted
+in the user environment variables (see `E:\Env\README.md`), so a fresh terminal builds directly:
 
 ```powershell
-$env:RUSTUP_HOME='D:\Rust\rustup'; $env:CARGO_HOME='D:\Rust\cargo'
 cd slint-app
 cargo build --release
 ```
@@ -87,6 +88,13 @@ cargo build --release
 Output: `slint-app\target\release\glaze-slint.exe`. Copy it to the project root as `Glaze.exe` (the
 launcher resolves its data directories relative to wherever the exe sits, which is why the release
 build keeps the game data out of `target`).
+
+There is no CI; run the local regression script before committing (clippy + unit tests, add `-Fmt`
+to also check rustfmt):
+
+```powershell
+powershell -NoProfile -File scripts\check.ps1
+```
 
 The UI is a single `.slint` file compiled at build time:
 
@@ -227,6 +235,12 @@ cargo build --release
 
 产物是 `slint-app\target\release\glaze-slint.exe`，复制到项目根改名 `Glaze.exe` 即可运行。启动器
 按 exe 所在位置推导数据目录，所以发布版把游戏数据留在 `target` 外面。
+
+仓库不放 CI，提交前跑一遍本地回归脚本（clippy + 单测；加 `-Fmt` 顺带检查 rustfmt）：
+
+```powershell
+powershell -NoProfile -File scripts\check.ps1
+```
 
 界面只有一个 `.slint` 文件，编译期生成代码：
 
