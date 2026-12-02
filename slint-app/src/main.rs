@@ -29,6 +29,77 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+/// 所有对外请求统一用这一条 UA：产品名 + 版本号，避免改版后各处残留旧名字
+pub const USER_AGENT: &str = concat!("Glaze/", env!("CARGO_PKG_VERSION"), " (personal launcher)");
+
+/// release 用的是 `panic = "abort"`，panic 之后进程直接消失、什么都不留。
+/// 这个 hook 会在 abort 之前把消息、位置、线程和调用栈写进 logs\crash.log。
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "未知 panic（payload 不是字符串）".to_string()
+        };
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "未知位置".into());
+        let thread = std::thread::current().name().unwrap_or("未命名线程").to_string();
+        let text = format!(
+            "===== Glaze {} 崩溃 =====\n时间戳: {}\n线程: {thread}\n位置: {loc}\n消息: {msg}\n\n{}\n",
+            env!("CARGO_PKG_VERSION"),
+            unix_now(),
+            std::backtrace::Backtrace::force_capture()
+        );
+        let dir = paths::logs_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.log")) {
+            let _ = f.write_all(text.as_bytes());
+        }
+        eprintln!("{text}");
+        // 保留默认行为（控制台输出）
+        previous(info);
+    }));
+}
+
+/// 只允许一个实例：两个窗口同时改 config.json 会互相覆盖（保存是整体重写）。
+/// 已有实例时把它的窗口拉到前台，然后直接退出。
+#[cfg(windows)]
+fn ensure_single_instance() -> bool {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE};
+
+    let name: Vec<u16> = "Local\\GlazeLauncher\0".encode_utf16().collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        // 互斥体都建不出来（权限异常等）就别拦着用户，正常运行
+        return true;
+    }
+    if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+        return true;
+    }
+    let title: Vec<u16> = "Glaze\0".encode_utf16().collect();
+    let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+    if !hwnd.is_null() {
+        unsafe {
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn ensure_single_instance() -> bool {
+    true
+}
+
 struct RawVersion {
     name: String,
     mc: String,
@@ -384,7 +455,11 @@ fn detect_java(root: &Path) -> Vec<(String, String)> {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    if !ensure_single_instance() {
+        return Ok(());
+    }
     let root = paths::init();
+    install_panic_hook();
     let settings = settings::Settings::load();
     paths::set_game_root(&settings.active_root_path().to_string_lossy());
     paths::set_cache_dir(&settings.cache_dir);
@@ -4511,7 +4586,7 @@ fn res_title_of(id: &str) -> String {
 fn modrinth_ua(cfg: &settings::Settings) -> String {
     let ua = cfg.modrinth_ua.trim();
     if ua.is_empty() {
-        "PCLX-R/0.1 (personal launcher)".to_string()
+        crate::USER_AGENT.to_string()
     } else {
         ua.to_string()
     }

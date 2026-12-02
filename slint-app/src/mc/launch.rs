@@ -14,7 +14,8 @@ use super::install;
 use super::model::*;
 
 const LAUNCHER_NAME: &str = "Glaze";
-const LAUNCHER_VERSION: &str = "0.1.0";
+/// 版本号只认 Cargo.toml，避免升版本时漏改
+const LAUNCHER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Serialize, Clone)]
 pub struct GameLog {
