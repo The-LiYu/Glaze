@@ -117,7 +117,6 @@ pub struct Progress {
     pub bytes_total: Arc<AtomicU64>,
     pub bytes_done: Arc<AtomicU64>,
     pub cancel: Arc<AtomicBool>,
-    finished: Arc<AtomicBool>,
 }
 
 impl Progress {
@@ -130,13 +129,6 @@ impl Progress {
     pub fn set_label(&self, text: &str) {
         if let Ok(mut l) = self.label.lock() {
             *l = text.to_string();
-        }
-    }
-
-    /// 直接给一个百分比（installer 阶段用）；`None` 交回计数驱动的进度
-    pub fn set_percent(&self, value: Option<f64>) {
-        if let Ok(mut p) = self.percent.lock() {
-            *p = value.map(|v| v.clamp(0.0, 100.0));
         }
     }
 
@@ -479,14 +471,6 @@ pub async fn get_json<T: serde::de::DeserializeOwned>(mirror: &Mirror, official_
         }
     }
     Err(format!("请求失败 {official_url}：{last}"))
-}
-
-pub async fn get_text(url: &str) -> Result<String, String> {
-    let resp = client().get(url).send().await.map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status()));
-    }
-    resp.text().await.map_err(|e| e.to_string())
 }
 
 /// 探一下远端文件大小（HEAD，拿不到就返回 0）。

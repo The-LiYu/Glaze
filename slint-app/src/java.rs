@@ -219,15 +219,6 @@ pub fn compatible(java_major: u32, required: u32) -> bool {
     }
 }
 
-pub fn pick(java_list: &[JavaInfo], required: u32) -> Option<JavaInfo> {
-    java_list
-        .iter()
-        .find(|j| j.major == required)
-        .or_else(|| java_list.iter().find(|j| compatible(j.major, required)))
-        .or_else(|| java_list.iter().max_by_key(|j| if compatible(j.major, required) { 1 } else { 0 }))
-        .cloned()
-}
-
 /// 确保有可用的 Java，返回 java.exe 路径
 pub async fn ensure(
         app: Option<&Emitter>,

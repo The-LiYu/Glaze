@@ -1,3 +1,7 @@
+//! 微软登录链路与离线账号：Xbox Live → XSTS → Minecraft Services。
+// 官方接口的响应模型按文档保留完整字段，暂时没全部用上
+#![allow(dead_code)]
+
 use md5::{Digest as Md5Digest, Md5};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

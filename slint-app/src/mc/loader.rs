@@ -43,16 +43,6 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "forge" => Some(Kind::Forge),
-            "neoforge" | "neo" => Some(Kind::NeoForge),
-            "fabric" => Some(Kind::Fabric),
-            "quilt" => Some(Kind::Quilt),
-            _ => None,
-        }
-    }
-
     pub fn name(&self) -> &'static str {
         match self {
             Kind::Forge => "forge",
@@ -71,10 +61,6 @@ impl Kind {
         }
     }
 
-    /// Forge / NeoForge 共用 installer 管道
-    pub fn is_forgelike(&self) -> bool {
-        matches!(self, Kind::Forge | Kind::NeoForge)
-    }
 }
 
 /// 默认实例名：`1.20.1-Forge_47.4.29`
@@ -1096,6 +1082,8 @@ fn inline_base_json(mc: &str, name: &str) -> Result<bool, String> {
 ///
 /// 只合并 json，不碰底座目录（底座可能是用户自己装的，删不删由用户决定）。
 /// 合并之后底座就只是普通原版版本，删掉也不会让加载器实例起不来。
+/// 目前没有调用点：新版安装流程产出的 json 已经是自包含的，这里留给仍在用旧实例的用户手动接入。
+#[allow(dead_code)]
 pub fn migrate_inherited_instances() -> usize {
     let Ok(entries) = std::fs::read_dir(paths::versions_dir()) else {
         return 0;

@@ -135,38 +135,9 @@ struct AppState {
     res_src: i32,
 }
 
-fn launcher_root() -> PathBuf {
-    if let Ok(p) = std::env::var("GLAZE_ROOT") {
-        return PathBuf::from(p);
-    }
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
 fn read_json(p: &Path) -> Option<Value> {
     let text = std::fs::read_to_string(p).ok()?;
     serde_json::from_str(&text).ok()
-}
-
-fn game_root(root: &Path) -> PathBuf {
-    let cfg = read_json(&root.join("config.json"));
-    let Some(cfg) = cfg else {
-        return root.join(".minecraft");
-    };
-    let roots = cfg.get("game_roots").and_then(|v| v.as_array());
-    let active = cfg.get("active_root").and_then(|v| v.as_str()).unwrap_or("");
-    if let Some(list) = roots {
-        for r in list {
-            if r.get("id").and_then(|v| v.as_str()) == Some(active) {
-                if let Some(p) = r.get("path").and_then(|v| v.as_str()) {
-                    return PathBuf::from(p);
-                }
-            }
-        }
-    }
-    root.join(".minecraft")
 }
 
 fn scan_versions(gr: &Path, manifest: &[(String, String, String)]) -> Vec<RawVersion> {
@@ -3943,7 +3914,7 @@ fn start_skin_upload(u: &AppWindow) {
 
     let client_id = auth::resolve_client_id(&cfg.ms_client_id);
     let idx = cfg.selected_account;
-    let mut acc = acc;
+    let acc = acc;
     let weak = u.as_weak();
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
