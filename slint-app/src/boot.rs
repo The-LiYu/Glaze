@@ -136,21 +136,25 @@ pub(crate) fn apply_window_icon() {
 
 /// 窗口圆角：交给 DWM 做，Win11 起才有实际效果（Win10 上调用无副作用）。
 /// 同时把 DWM 自带的一圈亮色描边去掉，避免深色窗口边缘出现白线。
+///
+/// 注意：进程里同时存在 Slint 的辅助小窗口和真正的窗口，且真正的窗口要过一会儿
+/// 才可见，所以不能"设成功一次就收工"——必须一直轮询到**主窗口**真的变成圆角为止。
 #[cfg(windows)]
 pub(crate) fn apply_rounded_corners() {
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
     use windows_sys::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
-        DWMWCP_ROUND,
+        DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+        EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
     };
 
     const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+    /// 宽度超过这个值才当作主窗口（辅助窗口只有几十像素）
+    const MAIN_WIDTH: i32 = 600;
 
-    /// 设成功一次就不再轮询。
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -159,37 +163,55 @@ pub(crate) fn apply_rounded_corners() {
         if pid != lparam as u32 || IsWindowVisible(hwnd) == 0 {
             return 1;
         }
-        let pref: i32 = DWMWCP_ROUND as i32;
-        let hr = DwmSetWindowAttribute(
+        let mut rect: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return 1;
+        }
+        let width = rect.right - rect.left;
+
+        let mut cur: i32 = -1;
+        let hr = DwmGetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-            &pref as *const i32 as *const core::ffi::c_void,
+            &mut cur as *mut i32 as *mut core::ffi::c_void,
             std::mem::size_of::<i32>() as u32,
         );
-        let none: u32 = DWMWA_COLOR_NONE;
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR as u32,
-            &none as *const u32 as *const core::ffi::c_void,
-            std::mem::size_of::<u32>() as u32,
-        );
-        if hr == 0 {
+        if hr != 0 || cur != DWMWCP_ROUND as i32 {
+            let pref: i32 = DWMWCP_ROUND as i32;
+            if DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                &pref as *const i32 as *const core::ffi::c_void,
+                std::mem::size_of::<i32>() as u32,
+            ) == 0
+            {
+                let none: u32 = DWMWA_COLOR_NONE;
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_BORDER_COLOR as u32,
+                    &none as *const u32 as *const core::ffi::c_void,
+                    std::mem::size_of::<u32>() as u32,
+                );
+                cur = pref;
+            }
+        }
+        if width >= MAIN_WIDTH && cur == DWMWCP_ROUND as i32 {
             DONE.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         1
     }
 
-    // 窗口要等事件循环跑起来才可见，后台线程里最多试 4 秒
+    // 最多轮询 8 秒，主窗口一旦确认是圆角就停
     std::thread::spawn(|| {
         use std::sync::atomic::Ordering;
-        for _ in 0..25 {
+        for _ in 0..80 {
             if DONE.load(Ordering::Relaxed) {
                 break;
             }
             unsafe {
                 EnumWindows(Some(cb), GetCurrentProcessId() as LPARAM);
             }
-            std::thread::sleep(std::time::Duration::from_millis(150));
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
     });
 }
