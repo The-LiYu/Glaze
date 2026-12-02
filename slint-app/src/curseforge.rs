@@ -220,6 +220,15 @@ impl CfFile {
 struct Page<T> {
     #[serde(default)]
     data: Vec<T>,
+    #[serde(default)]
+    pagination: Pagination,
+}
+
+/// CF 分页信息，只用到总数（算页数）
+#[derive(Deserialize, Default)]
+struct Pagination {
+    #[serde(rename = "totalCount", default)]
+    total_count: u32,
 }
 
 #[derive(Deserialize)]
@@ -306,11 +315,11 @@ fn to_hit(m: Mod) -> crate::modrinth::Hit {
     }
 }
 
-async fn search_raw(q: &Query, limit: u32) -> Result<Vec<Mod>, String> {
+async fn search_raw(q: &Query, limit: u32, offset: u32) -> Result<(Vec<Mod>, u32), String> {
     let mut params: Vec<(String, String)> = vec![
         ("gameId".into(), GAME_ID.to_string()),
         ("classId".into(), class_id(q.cat).to_string()),
-        ("index".into(), "0".into()),
+        ("index".into(), offset.to_string()),
         ("pageSize".into(), limit.clamp(1, 50).to_string()),
         // 1 推荐 / 2 热度 / 3 最近更新 / 6 总下载
         ("sortField".into(), match q.sort { 1 => "6", 2 => "3", _ => "2" }.into()),
@@ -329,30 +338,45 @@ async fn search_raw(q: &Query, limit: u32) -> Result<Vec<Mod>, String> {
         }
     }
     let page: Page<Mod> = fetch("/mods/search", params).await?;
-    Ok(page.data)
+    let total = page.pagination.total_count;
+    Ok((page.data, total))
 }
 
 /// 搜索。中文先按本地词表翻成英文项目名再查，查完用中文名兜底过滤
 pub async fn search(q: &Query, limit: u32) -> Result<Vec<crate::modrinth::Hit>, String> {
+    Ok(search_page(q, limit, 0).await?.0)
+}
+
+/// 带分页的搜索：返回 (本页结果, 总条数)。中文词表合并后的总数不可信，给 None。
+pub async fn search_page(
+    q: &Query,
+    limit: u32,
+    offset: u32,
+) -> Result<(Vec<crate::modrinth::Hit>, Option<u32>), String> {
     if !crate::localize::is_cn(&q.text) {
-        let list = search_raw(q, limit).await?;
-        return Ok(list.into_iter().map(to_hit).collect());
+        let (list, total) = search_raw(q, limit, offset).await?;
+        return Ok((list.into_iter().map(to_hit).collect(), Some(total)));
     }
     let hints = crate::localize::search_hints(&q.text);
     if hints.is_empty() {
-        let list = search_raw(q, limit).await?;
-        return Ok(list
-            .into_iter()
-            .map(to_hit)
-            .filter(|h| crate::localize::matches_zh(&h.slug, &h.title, &q.text))
-            .collect());
+        let (list, total) = search_raw(q, limit, offset).await?;
+        return Ok((
+            list
+                .into_iter()
+                .map(to_hit)
+                .filter(|h| crate::localize::matches_zh(&h.slug, &h.title, &q.text))
+                .collect(),
+            Some(total),
+        ));
     }
+    // 合并多词表时要取到 offset+limit 才能切出这一页
+    let need = offset.saturating_add(limit).clamp(1, 50);
     let mut all: Vec<Mod> = Vec::new();
     for hint in hints {
         let mut sub = q.clone();
         // CF 的搜索是按名字模糊匹配，slug 里的连字符换成空格命中率更高
         sub.text = hint.replace('-', " ");
-        if let Ok(list) = search_raw(&sub, 5).await {
+        if let Ok((list, _)) = search_raw(&sub, need, 0).await {
             for m in list {
                 if !all.iter().any(|x| x.id == m.id) {
                     all.push(m);
@@ -361,8 +385,13 @@ pub async fn search(q: &Query, limit: u32) -> Result<Vec<crate::modrinth::Hit>, 
         }
     }
     all.sort_by_key(|m| std::cmp::Reverse(m.download_count));
-    all.truncate(limit as usize);
-    Ok(all.into_iter().map(to_hit).collect())
+    let page: Vec<crate::modrinth::Hit> = all
+        .into_iter()
+        .skip(offset as usize)
+        .take(limit as usize)
+        .map(to_hit)
+        .collect();
+    Ok((page, None))
 }
 
 /// 项目详情
