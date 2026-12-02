@@ -1,0 +1,299 @@
+//! loader 的子模块：pipeline
+
+use super::*;
+
+/// 原版 json 是 installer / 合并的前提；缺了就先按原 id 装一份原版。
+///
+/// 返回 true 表示这份底座是本次顺带装的（用户自己的原版目录不会被当成可删的底座）。
+pub(crate) async fn ensure_vanilla(
+    app: Option<&Emitter>,
+    settings: &Settings,
+    mc: &str,
+    prog: &Progress,
+) -> Result<bool, String> {
+    let json = install::version_json_path(mc);
+    let jar = paths::versions_dir().join(mc).join(format!("{mc}.jar"));
+    let mut restored = false;
+    if json.exists() && jar.exists() {
+        // json 与 jar 在，但共享目录可能被清过（例如手动删了 .minecraft）：只补 json/jar
+        // 是不够的，库和资源还缺着，装出来的实例一启动就 ClassNotFound。这里先做个完整性判断。
+        if install::missing_files(mc) == 0 {
+            return Ok(false);
+        }
+    } else {
+        // 上次合并安装后删掉的底座，从缓存里恢复：json / jar 有缓存，libraries 与 assets 本该在共享目录
+        let cache = vanilla_cache_dir(mc);
+        let cached_json = cache.join(format!("{mc}.json"));
+        let cached_jar = cache.join(format!("{mc}.jar"));
+        let dir = paths::versions_dir().join(mc);
+        if cached_json.exists() && cached_jar.exists() {
+            prog.set_label(&format!("恢复原版 {mc}"));
+            std::fs::create_dir_all(&dir).map_err(|e| format!("创建原版目录失败：{e}"))?;
+            std::fs::copy(&cached_json, &json).map_err(|e| format!("还原原版 json 失败：{e}"))?;
+            std::fs::copy(&cached_jar, &jar).map_err(|e| format!("还原原版 jar 失败：{e}"))?;
+            restored = true;
+        }
+    }
+
+    // 库 / 资源缺了就按原版完整装一遍（已存在的文件会被 sha1 校验后跳过，不会重下）
+    if json.exists() && jar.exists() {
+        if install::missing_files(mc) == 0 {
+            return Ok(restored);
+        }
+        prog.set_label(&format!("补齐原版 {mc} 的依赖库与资源"));
+        install::install(app, settings, mc, mc, prog).await?;
+        let _ = write_vanilla_cache(mc);
+        return Ok(true);
+    }
+
+    prog.set_label(&format!("先安装原版 {mc}"));
+    install::install(app, settings, mc, mc, prog).await?;
+    if !json.exists() {
+        return Err(format!("原版 {mc} 的 json 仍不存在，加载器无法安装"));
+    }
+    let _ = write_vanilla_cache(mc);
+    Ok(true)
+}
+
+pub(crate) fn vanilla_cache_dir(mc: &str) -> PathBuf {
+    paths::cache_dir().join("vanilla").join(mc)
+}
+
+/// 把底座的原版 json 与客户端 jar 留一份在缓存里（失败不影响安装）
+pub(crate) fn write_vanilla_cache(mc: &str) -> Option<()> {
+    let dir = vanilla_cache_dir(mc);
+    std::fs::create_dir_all(&dir).ok()?;
+    let src_dir = paths::versions_dir().join(mc);
+    std::fs::copy(src_dir.join(format!("{mc}.json")), dir.join(format!("{mc}.json"))).ok()?;
+    std::fs::copy(src_dir.join(format!("{mc}.jar")), dir.join(format!("{mc}.jar"))).ok()?;
+    Some(())
+}
+
+/// 把原版客户端 jar 复制进实例目录，命名成 `<实例名>.jar`。
+///
+/// Forge 1.20.1 的 bootstrap 用 `ignoreList` 里的 `${version_name}.jar` 把游戏本体排除在
+/// 自动生成的模块之外；如果 classpath 里还是 `1.20.1.jar`，同一个包会以 `_1._20._1` 和
+/// `minecraft` 两个模块出现，启动直接撞 `module.ResolutionException`。PCL 的实例也是这个结构。
+pub(crate) fn copy_client_jar(name: &str, mc: &str) -> Result<manifest::ManifestFile, String> {
+    let src = paths::versions_dir().join(mc).join(format!("{mc}.jar"));
+    let dst = paths::versions_dir().join(name).join(format!("{name}.jar"));
+    if !src.exists() {
+        return Err(format!("原版客户端 jar 不存在：{}", src.display()));
+    }
+    if !dst.exists() {
+        std::fs::copy(&src, &dst).map_err(|e| format!("复制客户端 jar 失败：{e}"))?;
+    }
+    let size = std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+    Ok(manifest::ManifestFile {
+        path: manifest::rel_path(&dst),
+        sha1: String::new(),
+        size,
+    })
+}
+
+// ---------------------------------------------------------------- Fabric / Quilt
+pub(crate) async fn install_profile(
+    app: Option<&Emitter>,
+    settings: &Settings,
+    kind: Kind,
+    mc: &str,
+    ver: &str,
+    name: &str,
+    prog: &Progress,
+) -> Result<(), String> {
+    let mirror = Mirror::from_settings(settings);
+    let base = match kind {
+        Kind::Fabric => FABRIC_META,
+        Kind::Quilt => QUILT_META,
+        Kind::Forge | Kind::NeoForge => {
+            return Err(format!("{} 不走 profile 接口", kind.label()))
+        }
+    };
+
+    prog.set_label(&format!("获取 {} 安装信息", kind.label()));
+    let url = format!("{base}/{mc}/{ver}/profile/json");
+    let mut json: VersionJson = net::get_json(&mirror, &url).await?;
+    json.id = name.to_string();
+    json.inherits_from = Some(mc.to_string());
+
+    let dir = paths::versions_dir().join(name);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建实例目录失败：{e}"))?;
+    let json_path = dir.join(format!("{name}.json"));
+    std::fs::write(&json_path, serde_json::to_string_pretty(&json).unwrap_or_default())
+        .map_err(|e| format!("写入版本 json 失败：{e}"))?;
+
+    // 加载器自己的库（原版的库由 ensure_vanilla 负责）
+    let features: HashMap<String, bool> = HashMap::new();
+    let mut tasks: Vec<DlTask> = Vec::new();
+    let mut files: Vec<manifest::ManifestFile> = vec![copy_client_jar(name, mc)?];
+    for lib in &json.libraries {
+        if !rules_allow(&lib.rules, &features) {
+            continue;
+        }
+        let Some(art) = lib.artifact() else { continue };
+        let rel = art.path.clone().unwrap_or_else(|| Library::maven_path(&lib.name));
+        let abs = paths::libraries_dir().join(&rel);
+        files.push(manifest::ManifestFile {
+            path: manifest::rel_path(&abs),
+            sha1: art.sha1.clone().unwrap_or_default(),
+            size: art.size.unwrap_or(0),
+        });
+        tasks.push(DlTask::new(
+            &mirror,
+            &art.url,
+            abs,
+            art.sha1.clone(),
+            art.size.unwrap_or(0),
+        ));
+    }
+    prog.set_label(&format!("下载 {} 依赖库", kind.label()));
+    let threads = settings.download_threads.max(1) as usize;
+    net::download_all(app.cloned(), tasks, prog, threads).await?;
+
+    write_manifest(name, kind, ver, mc, files)
+}
+
+/// Forge / NeoForge 共用：下载 installer → 在游戏根跑 `--installClient` → 归位成实例。
+///
+/// 两者的产物目录名不一样（Forge 是 `<mc>-forge-<ver>`，NeoForge 是 `neoforge-<ver>`，
+/// 1.20.1 的 NeoForge 又退回 `<mc>-forge-<ver>`），所以不硬猜：跑之前给 `versions/`
+/// 拍个快照，跑完取「新出现的、名字里带 forge 的目录」。
+pub(crate) async fn install_forgelike(
+    app: Option<&Emitter>,
+    settings: &Settings,
+    kind: Kind,
+    mc: &str,
+    ver: &str,
+    name: &str,
+    prog: &Progress,
+) -> Result<(), String> {
+    let mirror = Mirror::from_settings(settings);
+    let game = paths::game_dir();
+    let label = kind.label();
+
+    // 1. installer
+    let (installer_name, url) = match kind {
+        Kind::NeoForge => {
+            let (package, _) = neoforge_package(mc);
+            (
+                format!("{package}-{ver}-installer.jar"),
+                format!("{NEOFORGE_MAVEN}/{package}/{ver}/{package}-{ver}-installer.jar"),
+            )
+        }
+        _ => (
+            format!("forge-{mc}-{ver}-installer.jar"),
+            format!(
+                "https://maven.minecraftforge.net/net/minecraftforge/forge/{mc}-{ver}/forge-{mc}-{ver}-installer.jar"
+            ),
+        ),
+    };
+    let installer = paths::cache_dir().join("loaders").join(&installer_name);
+    let usable = std::fs::metadata(&installer).map(|m| m.len() > 1024).unwrap_or(false);
+    if !usable {
+        prog.set_label(&format!("下载 {label} 安装器"));
+        // installer jar 的 profile 里没有 size，先探一下总大小，进度条才有百分比
+        let size = net::remote_size(&mirror, &url).await;
+        net::download_all(app.cloned(), vec![DlTask::new(&mirror, &url, installer.clone(), None, size)], prog, 1)
+            .await?;
+    }
+
+    // 2. Java（installer 与里面跑的 processor 用同一份）
+    let merged = install::load_merged(mc)?;
+    let required = merged.required_java();
+    let component = merged
+        .java_version
+        .as_ref()
+        .map(|j| j.component.clone())
+        .unwrap_or_default();
+    prog.set_label(&format!("准备 Java {required}"));
+    let java = crate::java::ensure(app, settings, required, &component, prog).await?;
+
+    // 3. 跑 installer：临时占用 launcher_profiles.json，出错也会还原
+    let versions_dir = paths::versions_dir();
+    let before = dir_names(&versions_dir);
+    // 这一段没有可靠的下载计数（安装器自己吞了下载），进度条交给安装器输出行 + 兜底蠕动
+    prog.raise_percent(3.0);
+    let creep = prog.spawn_creep(0.35, 92.0);
+    let guard = ProfileGuard::new(&game)?;
+    prog.set_label(&format!("运行 {label} 安装器"));
+    let first = run_installer_async(&java, &installer, &game, prog, label).await;
+    drop(guard);
+    let mut run = first?;
+    if !run.ok {
+        // 安装器只认“文件存在”，下载被截断也会照用；删掉它用到的输入后重来一次
+        prog.set_label(&format!("{label} 安装器失败，清理中间文件后重试"));
+        let removed = drop_broken_inputs(&game, &installer);
+        if removed > 0 {
+            let guard = ProfileGuard::new(&game)?;
+            let retry = run_installer_async(&java, &installer, &game, prog, label).await;
+            drop(guard);
+            run = retry?;
+        }
+    }
+    creep.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::fs::remove_file(installer_log_path(&game, &installer));
+    if !run.ok {
+        // 本次留下的半成品会挡住下次安装
+        cleanup_new_dirs(&versions_dir, &before);
+        let tail = run.tail.join("\n");
+        return Err(format!("{label} 安装器没有成功：\n{tail}"));
+    }
+
+    // 4. 找产物目录
+    let expected = match kind {
+        Kind::NeoForge => format!("neoforge-{ver}"),
+        _ => format!("{mc}-forge-{ver}"),
+    };
+    let produced = if versions_dir.join(&expected).is_dir() {
+        expected
+    } else {
+        dir_names(&versions_dir)
+            .into_iter()
+            .filter(|d| !before.contains(d))
+            .filter(|d| d.to_lowercase().contains("forge"))
+            .max_by_key(|d| d.len())
+            .ok_or_else(|| format!("{label} 安装器说成功了，但没找到新生成的版本目录"))?
+    };
+    let produced_dir = versions_dir.join(&produced);
+
+    // 5. 归位：目录改名 + json 改名 + 改 id
+    let target = versions_dir.join(name);
+    if target.exists() {
+        return Err(format!("已经有一个叫 {name} 的版本了"));
+    }
+    std::fs::rename(&produced_dir, &target).map_err(|e| format!("搬目录失败：{e}"))?;
+    let old_json = target.join(format!("{produced}.json"));
+    let new_json = target.join(format!("{name}.json"));
+    let text = std::fs::read_to_string(&old_json)
+        .map_err(|e| format!("读取 {label} 版本 json 失败：{e}"))?;
+    let mut value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("解析 {label} 版本 json 失败：{e}"))?;
+    value["id"] = serde_json::Value::String(name.to_string());
+    std::fs::write(
+        &new_json,
+        serde_json::to_string_pretty(&value).unwrap_or_default(),
+    )
+    .map_err(|e| format!("写入版本 json 失败：{e}"))?;
+    if old_json != new_json {
+        let _ = std::fs::remove_file(&old_json);
+    }
+
+    // 6. 客户端 jar 也搬进实例（名字必须是 <实例>.jar，见 copy_client_jar 的说明）
+    let mut files: Vec<manifest::ManifestFile> = vec![copy_client_jar(name, mc)?];
+
+    // 7. 清单：记加载器自己的库（原版的库已记在原版清单里）
+    let parsed: VersionJson = serde_json::from_str(&text).unwrap_or_default();
+    for lib in &parsed.libraries {
+        let Some(art) = lib.artifact() else { continue };
+        let rel = art.path.clone().unwrap_or_else(|| Library::maven_path(&lib.name));
+        let abs = paths::libraries_dir().join(&rel);
+        files.push(manifest::ManifestFile {
+            path: manifest::rel_path(&abs),
+            sha1: art.sha1.unwrap_or_default(),
+            size: art.size.unwrap_or(0),
+        });
+    }
+    prog.raise_percent(100.0);
+    write_manifest(name, kind, ver, mc, files)
+}
+

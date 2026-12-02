@@ -1,0 +1,228 @@
+//! loader 的子模块：installer
+
+use super::*;
+
+/// 去掉 installer 输出里的 ANSI 颜色码
+pub(crate) fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // ESC [ ... 字母
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for n in chars.by_ref() {
+                    if n.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+pub(crate) fn short(text: &str, max: usize) -> String {
+    let t = text.trim();
+    if t.chars().count() <= max {
+        return t.to_string();
+    }
+    let cut: String = t.chars().take(max).collect();
+    format!("{cut}…")
+}
+
+/// installer 输出的一行 → 这一阶段该显示的百分比。
+///
+/// 数值照 PCL 的 `ForgelikeInjectorLine` 抄（同一个 installer，阶段名一样），但我们的
+/// 判定是「包含」而不是「完全相等」，因为同一阶段在不同版本里会带路径 / 进度后缀。
+/// 没匹配上的行只更新 label，不倒退百分比。
+pub(crate) fn advance_installer_percent(line: &str, current: f64) -> Option<f64> {
+    let text = line.trim();
+    // installer 会为每个已存在的库打一行校验通过，靠它让下载阶段也有细微推进
+    if text.contains("File exists: Checksum validated") {
+        return Some((current + 0.3).min(99.0));
+    }
+    // 每个库下载一行，在 28%~37% 之间慢慢挪，别让长安装卡死在 28%
+    if text.contains("Downloading library from") {
+        return Some((current + 0.15).min(37.0));
+    }
+    const STEPS: [(&str, f64); 14] = [
+        ("Extracting json", 27.0),
+        ("Downloading libraries", 28.0),
+        ("Building Processors", 38.0),
+        ("Task: DOWNLOAD_MOJMAPS", 40.0),
+        ("Task: MERGE_MAPPING", 50.0),
+        ("Splitting: ", 55.0),
+        ("Parameter Annotations", 60.0),
+        ("Processing Complete", 67.0),
+        ("log: null", 67.0),
+        ("Sorting", 80.0),
+        ("Remapping final jar", 85.0),
+        // 100% 那条要排在 50% 前面判断，别被误匹配
+        ("Remapping jar... 100%", 95.0),
+        ("Remapping jar... 50%", 90.0),
+        ("Injecting profile", 98.0),
+    ];
+    for (needle, pct) in STEPS {
+        if text.contains(needle) {
+            return Some(pct.max(current));
+        }
+    }
+    None
+}
+
+/// 把跑 installer（同步阻塞、狂读 stdout）挪到阻塞线程池，
+/// 否则会把 tokio 的异步 worker 占死，进度上报任务排不上队，界面就卡住不动。
+pub(crate) async fn run_installer_async(
+    java: &Path,
+    installer: &Path,
+    game: &Path,
+    prog: &Progress,
+    label: &str,
+) -> Result<RunOut, String> {
+    let java = java.to_path_buf();
+    let installer = installer.to_path_buf();
+    let game = game.to_path_buf();
+    let prog = prog.clone();
+    let label = label.to_string();
+    tokio::task::spawn_blocking(move || run_installer(&java, &installer, &game, &prog, &label))
+        .await
+        .map_err(|e| format!("安装器线程异常退出：{e}"))?
+}
+
+pub(crate) fn run_installer(
+    java: &Path,
+    installer: &Path,
+    game: &Path,
+    prog: &Progress,
+    label: &str,
+) -> Result<RunOut, String> {
+    let mut cmd = Command::new(java);
+    cmd.arg("-jar")
+        .arg(installer)
+        .arg("--installClient")
+        .arg(game)
+        .current_dir(game)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("启动 {label} 安装器失败：{e}"))?;
+
+    let stderr = child.stderr.take();
+    let err_thread = stderr.map(|st| {
+        std::thread::spawn(move || {
+            let mut lines: Vec<String> = Vec::new();
+            for line in BufReader::new(st).lines().map_while(Result::ok) {
+                lines.push(strip_ansi(&line));
+            }
+            lines
+        })
+    });
+
+    let mut tail: VecDeque<String> = VecDeque::new();
+    let mut pct = prog.percent().unwrap_or(0.0);
+    if let Some(out) = child.stdout.take() {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            let text = strip_ansi(&line);
+            if text.trim().is_empty() {
+                continue;
+            }
+            prog.set_label(&format!("{label} 安装器：{}", short(&text, 48)));
+            if let Some(next) = advance_installer_percent(&text, pct) {
+                if next > pct {
+                    pct = next;
+                    prog.raise_percent(pct);
+                }
+            }
+            tail.push_back(text);
+            if tail.len() > 20 {
+                tail.pop_front();
+            }
+        }
+    }
+
+    let status = child.wait().map_err(|e| format!("等待安装器结束失败：{e}"))?;
+    let mut errs = err_thread
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    for line in errs.drain(..) {
+        if !line.trim().is_empty() {
+            tail.push_back(line);
+            if tail.len() > 20 {
+                tail.pop_front();
+            }
+        }
+    }
+
+    let success_line = tail
+        .iter()
+        .any(|l| l.contains("Successfully installed"));
+    Ok(RunOut {
+        ok: status.success() && success_line,
+        tail: tail.into_iter().collect(),
+    })
+}
+
+pub(crate) fn installer_log_path(game: &Path, installer: &Path) -> PathBuf {
+    let name = installer
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    game.join(format!("{name}.log"))
+}
+
+/// 从安装器日志里抠出处理器用到的输入路径（`Left:` / `Right:` 行）
+pub(crate) fn inputs_from_log(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_start();
+        let Some(rest) = line
+            .strip_prefix("Left:")
+            .or_else(|| line.strip_prefix("Right:"))
+        else {
+            continue;
+        };
+        let path = rest.trim();
+        if !path.is_empty() && !out.iter().any(|p| p == path) {
+            out.push(path.to_string());
+        }
+    }
+    out
+}
+
+/// 安装器自己只检查“文件存在”就跳过下载，网络断一下就会留下截断的 mappings / 中间产物，
+/// 后面 processor 直接崩。这里从它自己的日志里把处理器用到的输入文件捞出来删掉，让它重下。
+pub(crate) fn drop_broken_inputs(game: &Path, installer: &Path) -> usize {
+    let Ok(text) = std::fs::read_to_string(installer_log_path(game, installer)) else {
+        return 0;
+    };
+    let libs = paths::libraries_dir();
+    let mut removed = 0;
+    for path in inputs_from_log(&text) {
+        let p = Path::new(&path);
+        if p.is_file() && p.starts_with(&libs) && std::fs::remove_file(p).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// 安装期间临时占用 `launcher_profiles.json`，离开作用域时还原成原样
+/// （原来没有就删掉，原来有就写回原字节）。installer 会往里塞自己的 profile 条目。
+pub(crate) struct ProfileGuard {
+    pub(crate) path: PathBuf,
+    pub(crate) original: Option<Vec<u8>>,
+}
+
+pub(crate) struct RunOut {
+    pub(crate) ok: bool,
+    pub(crate) tail: Vec<String>,
+}
+
