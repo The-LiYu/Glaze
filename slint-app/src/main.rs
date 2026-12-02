@@ -317,6 +317,11 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_show_edit(true);
             }
             "del" => ui.set_show_del(true),
+            "clean" => {
+                // 调试用：设置页 + 清理缓存确认弹窗（GLAZE_UI=clean）
+                ui.set_page(4);
+                ui.set_show_clean(true);
+            }
             "res" => {
                 // 调试用：直接看资源页搜索结果（GLAZE_RES 指定关键词，GLAZE_RES_CAT 指定分类）
                 ui.set_page(2);
