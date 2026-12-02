@@ -1471,12 +1471,12 @@ fn main() -> Result<(), slint::PlatformError> {
             match kind {
                 0 => {
                     let n = u.get_sel_name().to_string();
-                    let p = if n.is_empty() || n == "未选择版本" {
-                        paths::versions_dir()
-                    } else {
-                        paths::versions_dir().join(n)
-                    };
-                    open_path(&p, false);
+                    if n.trim().is_empty() || n == "未选择版本" {
+                        u.set_toast_text(SharedString::from("先在左边选一个版本"));
+                        u.set_show_toast(true);
+                        return;
+                    }
+                    open_path(&paths::versions_dir().join(n), false);
                 }
                 1 => open_path(&paths::game_dir(), false),
                 2 => open_path(&paths::logs_dir(), false),

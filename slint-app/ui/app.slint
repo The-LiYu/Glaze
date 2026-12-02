@@ -203,14 +203,18 @@ component IconButton inherits Rectangle {
 
 component GhostButton inherits Rectangle {
     in property <string> text: "";
+    /// 未选中版本之类的场景下置 false：变灰且不吃点击
+    in property <bool> clickable: true;
     callback clicked();
     height: 30px;
     min-width: 62px;
     border-radius: 9px;
-    background: ta.has-hover ? #ffffff1c : #ffffff0e;
+    background: (ta.has-hover && root.clickable) ? #ffffff1c : #ffffff0e;
     border-width: 1px;
     border-color: #ffffff14;
+    opacity: root.clickable ? 1.0 : 0.38;
     animate background { duration: 120ms; }
+    animate opacity { duration: 120ms; }
 
     HorizontalLayout {
         width: 100%;
@@ -226,7 +230,8 @@ component GhostButton inherits Rectangle {
         }
     }
     ta := TouchArea {
-        mouse-cursor: pointer;
+        enabled: root.clickable;
+        mouse-cursor: root.clickable ? pointer : default;
         clicked => { root.clicked(); }
     }
 }
@@ -289,13 +294,17 @@ component DangerButton inherits Rectangle {
 component QuickCard inherits Rectangle {
     in property <string> label: "";
     in property <int> kind: 8;
+    /// 依赖选中版本的入口（如「版本目录」）在未选中时置 false
+    in property <bool> clickable: true;
     callback clicked();
     height: 62px;
     border-radius: 10px;
-    background: qc.has-hover ? #ffffff12 : #ffffff09;
+    background: (qc.has-hover && root.clickable) ? #ffffff12 : #ffffff09;
     border-width: 1px;
     border-color: #ffffff10;
+    opacity: root.clickable ? 1.0 : 0.38;
     animate background { duration: 120ms; }
+    animate opacity { duration: 120ms; }
 
     VerticalLayout {
         alignment: center;
@@ -317,7 +326,7 @@ component QuickCard inherits Rectangle {
             overflow: elide;
         }
     }
-    qc := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    qc := TouchArea { enabled: root.clickable; mouse-cursor: root.clickable ? pointer : default; clicked => { root.clicked(); } }
 }
 
 component Panel inherits Rectangle {
@@ -981,6 +990,8 @@ export component AppWindow inherits Window {
     in-out property <string> root-name: ".minecraft";
     in-out property <string> game-path: "";
     in-out property <string> sel-name: "未选择版本";
+    // 有没有真正选中一个版本：依赖选中项的按钮（版本目录 / 重命名 / 删除…）一律看它
+    property <bool> has-sel: root.sel-name != "未选择版本" && root.sel-name != "";
     in-out property <string> sel-sub: "";
     in-out property <string> sel-dir: "";
     in-out property <string> sel-note: "";
@@ -1576,7 +1587,7 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 width: 100%;
                                 spacing: 8px;
-                                QuickCard { label: "版本目录"; kind: 8; clicked => { root.open-dir(0); } }
+                                QuickCard { label: "版本目录"; kind: 8; clickable: root.has-sel; clicked => { root.open-dir(0); } }
                                 QuickCard { label: "游戏根目录"; kind: 9; clicked => { root.open-dir(1); } }
                                 QuickCard { label: "启动器日志"; kind: 10; clicked => { root.open-dir(2); } }
                                 QuickCard { label: "配置文件"; kind: 4; clicked => { root.open-dir(3); } }
@@ -2135,17 +2146,17 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 width: 100%;
                                 spacing: 8px;
-                                GhostButton { text: "打开版本目录"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clicked => { root.open-dir(0); } }
-                                GhostButton { text: "重命名"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clicked => { root.edit-mode = 0; root.edit-title = "重命名版本"; root.edit-value = root.sel-name; root.show-edit = true; } }
-                                GhostButton { text: "改备注"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clicked => { root.edit-mode = 1; root.edit-title = "版本备注"; root.edit-value = root.sel-note; root.show-edit = true; } }
+                                GhostButton { text: "打开版本目录"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.open-dir(0); } }
+                                GhostButton { text: "重命名"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.edit-mode = 0; root.edit-title = "重命名版本"; root.edit-value = root.sel-name; root.show-edit = true; } }
+                                GhostButton { text: "改备注"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.edit-mode = 1; root.edit-title = "版本备注"; root.edit-value = root.sel-note; root.show-edit = true; } }
                             }
                             HorizontalLayout {
                                 width: 100%;
                                 spacing: 8px;
-                                GhostButton { text: "重装修复"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clicked => { root.repair-version(); } }
-                                GhostButton { text: "装加载器"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clicked => { root.open-loader(); } }
-                                GhostButton { text: "实例设置"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clicked => { root.open-ins(); } }
-                                GhostButton { text: "删除版本"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clicked => { root.show-del = true; } }
+                                GhostButton { text: "重装修复"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.repair-version(); } }
+                                GhostButton { text: "装加载器"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.open-loader(); } }
+                                GhostButton { text: "实例设置"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.open-ins(); } }
+                                GhostButton { text: "删除版本"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.show-del = true; } }
                             }
                         }
                         }
