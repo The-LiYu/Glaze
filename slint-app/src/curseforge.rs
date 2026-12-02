@@ -2,6 +2,8 @@
 //!
 //! 官方接口要求 `x-api-key`，key 不能进客户端（仓库是公开的），所以全部请求
 //! 走自建转发服务：服务端补 key、做缓存，客户端只认自己的 CA 和访问令牌。
+// 接口响应模型按官方文档保留完整字段，暂时没全部用上
+#![allow(dead_code)]
 
 use serde::de::DeserializeOwned;
 use serde::Deserialize;

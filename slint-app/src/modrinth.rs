@@ -1,6 +1,8 @@
 //! Modrinth 资源搜索与下载（v2 API）。
 //!
 //! 只做「搜索 → 选一个兼容文件 → 落到对应文件夹」，不解析依赖。
+// 接口响应模型按官方文档保留完整字段，暂时没全部用上
+#![allow(dead_code)]
 
 use serde::Deserialize;
 use std::collections::HashMap;

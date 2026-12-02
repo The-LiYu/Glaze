@@ -10,23 +10,6 @@ use crate::paths;
 
 const MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 
-#[derive(Serialize, Clone)]
-pub struct InstalledVersion {
-    pub id: String,
-    /// 版本 JSON 里的原始 id（自定义命名后与 id 不同）
-    pub base_id: String,
-    pub kind: String,
-    pub loader: String,
-    pub java_major: u32,
-    /// 游戏版本号，例如 1.20.1
-    pub mc_version: String,
-    pub path: String,
-    pub has_jar: bool,
-    pub isolation: bool,
-    pub release_time: String,
-    /// 玩家自己写的备注（存在 PCL/Setup.ini 的 CustomInfo 里，和 PCL 互通）
-    pub note: String,
-}
 
 /// 读实例备注：只认 PCL 的 CustomInfo（用户手写的那条），Info 是 PCL 自动生成的描述，不用
 pub fn read_note(instance_dir: &std::path::Path) -> String {
@@ -38,21 +21,6 @@ pub fn read_note(instance_dir: &std::path::Path) -> String {
         }
     }
     String::new()
-}
-
-/// 兜底：从 PCL 的 Setup.ini 读原版版本号
-pub fn read_vanilla_name(instance_dir: &std::path::Path) -> Option<String> {
-    let ini = instance_dir.join("PCL").join("Setup.ini");
-    let text = std::fs::read_to_string(&ini).ok()?;
-    for line in text.lines() {
-        if line.starts_with("VersionVanillaName:") {
-            let v = line["VersionVanillaName:".len()..].trim();
-            if !v.is_empty() {
-                return Some(v.to_string());
-            }
-        }
-    }
-    None
 }
 
 /// 写实例备注，格式与 PCL 一致（CustomInfo + Info 同步）
@@ -228,79 +196,6 @@ fn detect_loader(id: &str, json: &VersionJson) -> String {
     } else {
         "原版".into()
     }
-}
-
-/// 实例对应的原版版本号：先看 json 自带，再顺着 `inheritsFrom` 追底座，
-/// 底座 json 不在了就直接把 `inheritsFrom` 当原版号，最后才退回自己的 id。
-fn resolve_mc_version(name: &str, json: &VersionJson, depth: u8) -> String {
-    let cv = json.client_version.trim();
-    if !cv.is_empty() {
-        return cv.to_string();
-    }
-    if depth < 4 {
-        if let Some(base) = json
-            .inherits_from
-            .as_deref()
-            .map(str::trim)
-            .filter(|b| !b.is_empty())
-        {
-            if let Ok(raw) = read_local_version(base) {
-                let nested = resolve_mc_version(base, &raw, depth + 1);
-                if !nested.is_empty() {
-                    return nested;
-                }
-            }
-            // 底座没装或已被删，inheritsFrom 本身就是原版号
-            return base.to_string();
-        }
-    }
-    let own = json.id.trim();
-    if !own.is_empty() && own != name {
-        return own.to_string();
-    }
-    String::new()
-}
-
-pub fn scan_installed() -> Vec<InstalledVersion> {
-    let mut out = Vec::new();
-    let dir = paths::versions_dir();
-    let Ok(entries) = std::fs::read_dir(&dir) else { return out };
-    for entry in entries.flatten() {
-        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        let json_path = entry.path().join(format!("{name}.json"));
-        let Ok(text) = std::fs::read_to_string(&json_path) else { continue };
-        let Ok(json) = serde_json::from_str::<VersionJson>(&text) else { continue };
-        let has_jar = entry.path().join(format!("{name}.jar")).exists();
-        let mut java_major = json.required_java();
-        if json.inherits_from.is_some() {
-            if let Ok(merged) = load_merged(&name) {
-                java_major = merged.required_java();
-            }
-        }
-        let mut mc_version = resolve_mc_version(&name, &json, 0);
-        if mc_version.is_empty() {
-            mc_version = read_vanilla_name(&entry.path()).unwrap_or_default();
-        }
-        let base_id = if json.id.trim().is_empty() { name.clone() } else { json.id.clone() };
-        out.push(InstalledVersion {
-            id: name.clone(),
-            base_id,
-            kind: if json.kind.is_empty() { "release".into() } else { json.kind.clone() },
-            loader: detect_loader(&name, &json),
-            java_major,
-            mc_version,
-            path: entry.path().to_string_lossy().to_string(),
-            has_jar,
-            isolation: true,
-            release_time: json.release_time.clone(),
-            note: read_note(&entry.path()),
-        });
-    }
-    out.sort_by(|a, b| b.release_time.cmp(&a.release_time));
-    out
 }
 
 fn natives_dir(id: &str) -> PathBuf {
@@ -594,6 +489,9 @@ pub fn delete_version(id: &str) -> Result<(), String> {
 }
 
 /// 已知的愚人节版本（清单里的 releaseTime 也都在 4 月 1 日，这里是兜底）
+/// 注意：UI 侧的版本分类走 `main.rs::version_kind`（按版本号精确判定，不按发布日期），
+/// 这一组保留给「有一天需要按清单时间兜底」的场景，配套测试仍在跑。
+#[allow(dead_code)]
 const APRIL_FOOLS: [&str; 9] = [
     "2.0",
     "15w14a",
@@ -607,6 +505,7 @@ const APRIL_FOOLS: [&str; 9] = [
 ];
 
 /// 发布时间是否落在 4 月 1 日；兼容 ISO（2025-04-01T15:50:09+00:00）与 MM/DD/YYYY
+#[allow(dead_code)]
 fn is_april_first(release_time: &str) -> bool {
     let rt = release_time.trim();
     if rt.starts_with("04/01/") {
@@ -617,6 +516,7 @@ fn is_april_first(release_time: &str) -> bool {
 }
 
 /// 版本分类：正式版 / 预览版（快照）/ 愚人节版 / 远古版本
+#[allow(dead_code)]
 pub fn category(id: &str, kind: &str, release_time: &str) -> &'static str {
     if kind == "release" {
         "release"
