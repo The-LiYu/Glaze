@@ -1,6 +1,14 @@
 //! 通用组件库：图标、按钮、卡片、输入框、列表行。
 // 全部只依赖自身属性，不引用 AppWindow 的字段。
 
+/// 图标按钮的悬浮提示：组件把文字和锚点写进来，AppWindow 最后一层负责画
+export global Tip {
+    in-out property <string> text: "";
+    /// 锚点：按钮底边中点（窗口绝对坐标）
+    in-out property <length> tx: 0px;
+    in-out property <length> ty: 0px;
+}
+
 export component Ico inherits Rectangle {
     in property <int> kind: 0;
     in property <color> tint: #8996aa;
@@ -185,6 +193,8 @@ export component Ico inherits Rectangle {
 
 export component IconButton inherits Rectangle {
     in property <int> kind: 5;
+    /// 悬停时显示的提示文字（空 = 不提示）
+    in property <string> tip: "";
     /// 鼠标是否正压在这个按钮上（行内操作按钮靠它保持显示，避免挪过去就消失）
     out property <bool> hot: ib.has-hover;
     callback clicked();
@@ -202,7 +212,24 @@ export component IconButton inherits Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
     }
-    ib := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    ib := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        // 悬停就把提示文字挂出去（锚点取按钮底边中点，提示画在按钮下方）
+        changed has-hover => {
+            if (self.has-hover) {
+                if (root.tip != "") {
+                    Tip.text = root.tip;
+                    Tip.tx = root.absolute-position.x + root.width / 2;
+                    Tip.ty = root.absolute-position.y + root.height;
+                }
+            } else {
+                if (Tip.text == root.tip) {
+                    Tip.text = "";
+                }
+            }
+        }
+    }
 }
 
 export component GhostButton inherits Rectangle {

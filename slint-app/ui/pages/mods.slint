@@ -176,9 +176,9 @@ component ModRow inherits Rectangle {
         // 未悬停时保持 35% 可见（不会出现"挪过去就消失、点不到"），悬停/选中变全亮
         opacity: (hover.has-hover || act-zone.has-hover || root.selected || b1.hot || b2.hot || b3.hot) ? 1 : 0.35;
         animate opacity { duration: 120ms; }
-        b1 := IconButton { kind: 13; clicked => { root.detail(); } }
-        b2 := IconButton { kind: 14; clicked => { root.toggle(); } }
-        b3 := IconButton { kind: 15; clicked => { root.remove(); } }
+        b1 := IconButton { kind: 13; tip: "Mod 详情"; clicked => { root.detail(); } }
+        b2 := IconButton { kind: 14; tip: root.disabled ? "启用这个 Mod" : "禁用这个 Mod"; clicked => { root.toggle(); } }
+        b3 := IconButton { kind: 15; tip: "卸载这个 Mod"; clicked => { root.remove(); } }
     }
 
     ModCheck {
