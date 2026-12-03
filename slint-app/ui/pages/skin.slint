@@ -52,15 +52,17 @@ export component SkinPage inherits Rectangle {
                                     width: 100%;
                                     spacing: 18px;
                                     vertical-stretch: 1;
-                                    // 左：正面全身预览（与右栏各占一半，卡片在这半边居中）
+                                    // 左：正面全身预览（与右栏各占一半，卡片在这半边上下左右都居中）
                                     VerticalLayout {
                                         min-width: 260px;
                                         horizontal-stretch: 1;
+                                        vertical-stretch: 1;
+                                        alignment: center;
                                         HorizontalLayout {
                                             alignment: center;
                                             Rectangle {
-                                                width: 210px;
-                                                height: 340px;
+                                                width: 240px;
+                                                height: 388px;
                                                 border-radius: 14px;
                                                 background: #ffffff06;
                                                 border-width: 1px;
