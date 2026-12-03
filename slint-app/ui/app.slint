@@ -323,11 +323,12 @@ export component AppWindow inherits Window {
                 VerticalLayout {
                     width: 18px;
                     alignment: center;
-                    Rectangle {
+                    // 用 exe 里那枚 Glaze 图标（assets/glaze.ico 导出的 png），别再画渐变色块
+                    Image {
                         width: 18px;
                         height: 18px;
-                        border-radius: 6px;
-                        background: @linear-gradient(135deg, #4de1ff 0%, #6ea8fe 45%, #8b5cf6 100%);
+                        source: @image-url("../assets/glaze-logo.png");
+                        image-fit: contain;
                     }
                 }
                 Text {
