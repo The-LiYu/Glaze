@@ -570,8 +570,9 @@ export component VersionRow inherits Rectangle {
     /// 指针落到本行范围内时回报一次（拖拽算落点用）
     callback target-hit(int);
     /// 指针是否落在本行范围内（拖拽时用来算落点）
+    // 行之间在页面上留了 4px 缝，判定范围上下各放宽 4px，指针落在缝里也算挨着这一行
     out property <bool> is-target: root.drag-from >= 0 && root.drag-from != root.idx
-        && root.drag-y >= self.y && root.drag-y < self.y + self.height;
+        && root.drag-y >= self.y - 4px && root.drag-y < self.y + self.height + 4px;
     changed is-target => {
         if (self.is-target) {
             root.target-hit(root.idx);
