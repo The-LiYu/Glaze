@@ -4,6 +4,50 @@ import { VersionItem } from "../types.slint";
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Ico, IconButton, GhostButton, PrimaryButton, DangerButton, QuickCard, Panel, SearchBox, Chip, InsInput, Switch, FieldRow, VersionRow, DlRow, HeadAvatar, ResVerRow, ResCard } from "../components.slint";
 
+// 单个字段：上面字段名、下面值，整体高度固定，不会被外层布局拉长
+component InfoCell inherits Rectangle {
+    in property <string> label: "";
+    in property <string> value: "";
+    background: transparent;
+    height: 44px;
+    VerticalLayout {
+        padding-top: 5px;
+        padding-bottom: 5px;
+        spacing: 4px;
+        alignment: start;
+        Text {
+            text: root.label;
+            color: #dbe6f5;
+            font-size: 12.5px;
+            overflow: elide;
+            vertical-stretch: 0;
+        }
+        Text {
+            text: root.value;
+            color: #61708a;
+            font-size: 11px;
+            overflow: elide;
+            vertical-stretch: 0;
+        }
+    }
+}
+
+// 一行两个字段，两列等宽
+component InfoRow inherits Rectangle {
+    in property <string> a-label: "";
+    in property <string> a-value: "";
+    in property <string> b-label: "";
+    in property <string> b-value: "";
+    background: transparent;
+    height: 44px;
+    HorizontalLayout {
+        width: 100%;
+        spacing: 16px;
+        InfoCell { label: root.a-label; value: root.a-value; horizontal-stretch: 1; }
+        InfoCell { label: root.b-label; value: root.b-value; horizontal-stretch: 1; }
+    }
+}
+
 export component VersionPage inherits Rectangle {
     // ---- 输入 ----
     in property <int> ver-count;
@@ -79,41 +123,46 @@ export component VersionPage inherits Rectangle {
                                 vertical-stretch: 1;
                                 VerticalLayout {
                                     padding: 16px;
-                                    spacing: 9px;
-                                Text {
-                                    text: root.sel-name;
-                                    color: #eaf4ff;
-                                    font-size: 18px;
-                                    font-weight: 700;
-                                    overflow: elide;
-                                }
-                                Text { text: root.sel-sub; color: #61708a; font-size: 11.5px; }
-                                Rectangle { height: 1px; background: #ffffff10; }
-                                HorizontalLayout {
-                                    width: 100%;
                                     spacing: 12px;
-                                    FieldRow { label: "游戏目录"; desc: root.game-path; horizontal-stretch: 1; }
-                                    FieldRow { label: "版本目录"; desc: root.sel-dir; horizontal-stretch: 1; }
-                                }
-                                HorizontalLayout {
-                                    width: 100%;
-                                    spacing: 12px;
-                                    FieldRow { label: "加载器"; desc: root.sel-loader == "" ? "原版" : root.sel-loader; horizontal-stretch: 1; }
-                                    FieldRow { label: "版本备注"; desc: root.sel-note == "" ? "未设置" : root.sel-note; horizontal-stretch: 1; }
-                                }
-                                Rectangle { height: 1px; background: #ffffff10; }
-                                HorizontalLayout {
-                                    width: 100%;
-                                    spacing: 12px;
-                                    FieldRow { label: "版本类型"; desc: root.sel-base == "" ? "—" : root.sel-base; horizontal-stretch: 1; }
-                                    FieldRow { label: "Java 要求"; desc: root.sel-java == "" ? "—" : root.sel-java; horizontal-stretch: 1; }
-                                }
-                                HorizontalLayout {
-                                    width: 100%;
-                                    spacing: 12px;
-                                    FieldRow { label: "库与客户端"; desc: root.sel-libs == "" ? "—" : root.sel-libs; horizontal-stretch: 1; }
-                                    FieldRow { label: "主类"; desc: root.sel-main == "" ? "—" : root.sel-main; horizontal-stretch: 1; }
-                                }
+                                    // 多出来的高度全部丢到最下面，别把各行拉长（拉长会让字段名和值之间空一大截）
+                                    alignment: start;
+
+                                    // 标题区
+                                    VerticalLayout {
+                                        spacing: 4px;
+                                        alignment: start;
+                                        Text {
+                                            text: root.sel-name;
+                                            color: #eaf4ff;
+                                            font-size: 18px;
+                                            font-weight: 700;
+                                            overflow: elide;
+                                        }
+                                        Text { text: root.sel-sub; color: #61708a; font-size: 11.5px; }
+                                    }
+
+                                    Rectangle { height: 1px; background: #ffffff10; }
+
+                                    // 信息区：每组两个字段，行高一致、分隔线一致
+                                    InfoRow {
+                                        a-label: "游戏目录"; a-value: root.game-path;
+                                        b-label: "版本目录"; b-value: root.sel-dir;
+                                    }
+                                    Rectangle { height: 1px; background: #ffffff10; }
+                                    InfoRow {
+                                        a-label: "加载器"; a-value: root.sel-loader == "" ? "原版" : root.sel-loader;
+                                        b-label: "版本备注"; b-value: root.sel-note == "" ? "未设置" : root.sel-note;
+                                    }
+                                    Rectangle { height: 1px; background: #ffffff10; }
+                                    InfoRow {
+                                        a-label: "版本类型"; a-value: root.sel-base == "" ? "—" : root.sel-base;
+                                        b-label: "Java 要求"; b-value: root.sel-java == "" ? "—" : root.sel-java;
+                                    }
+                                    Rectangle { height: 1px; background: #ffffff10; }
+                                    InfoRow {
+                                        a-label: "库与客户端"; a-value: root.sel-libs == "" ? "—" : root.sel-libs;
+                                        b-label: "主类"; b-value: root.sel-main == "" ? "—" : root.sel-main;
+                                    }
                                 }
                             }
                             // 底部操作区（固定，不随内容滚动）

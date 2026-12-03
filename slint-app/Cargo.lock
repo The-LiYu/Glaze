@@ -1619,7 +1619,7 @@ dependencies = [
 
 [[package]]
 name = "glaze-slint"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "futures-util",
  "image",
