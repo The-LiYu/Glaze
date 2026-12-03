@@ -35,6 +35,8 @@ export component AppWindow inherits Window {
     in-out property <int> res-cat: 0;
     // 数据源：0 Modrinth / 1 CurseForge
     in-out property <int> res-src: 0;
+    // CurseForge 的 API Key 是否已填（没填就在资源页顶上给提示）
+    in-out property <bool> cf-key-set: false;
     in-out property <[ResItem]> res-items;
     in-out property <string> res-q: "";
     in-out property <string> res-state: "";
@@ -174,6 +176,8 @@ export component AppWindow inherits Window {
     in-out property <bool> cfg-optimize: true;
     in-out property <bool> cfg-isolation: true;
     in-out property <string> cfg-mirror: "official";
+    // 设置页里填的个人 CurseForge API Key
+    in-out property <string> cfg-cf-key: "";
     // 标题栏版本号，启动时由 Rust 按 Cargo.toml 填，避免 UI 里再写死一份
     in-out property <string> ver-text: "v0.0.0";
     // 启动时的游戏窗口：window（自定义大小）/ maximized / fullscreen
@@ -252,6 +256,8 @@ export component AppWindow inherits Window {
     callback res-replace-confirm();
     callback res-page-go(int);
     callback nav(int);
+    /// 设置页「申请 API Key」：浏览器打开 CurseForge 控制台
+    callback open-cf-console();
     callback select-version(string);
     /// 版本列表长按拖拽后：把 from 那一项挪到 to
     callback ver-reorder(int, int);
@@ -556,6 +562,7 @@ export component AppWindow inherits Window {
                     page <=> root.page;
                     res-detail <=> root.res-detail;
                     res-src <=> root.res-src;
+                    cf-key-set: root.cf-key-set;
                     res-cat <=> root.res-cat;
                     res-q <=> root.res-q;
                     res-page <=> root.res-page;
@@ -648,6 +655,8 @@ export component AppWindow inherits Window {
                     acc-sub: root.acc-sub;
                     page <=> root.page;
                     cfg-mirror <=> root.cfg-mirror;
+                    cfg-cf-key <=> root.cfg-cf-key;
+                    open-cf-console() => { root.open-cf-console(); }
                     cfg-auto-memory <=> root.cfg-auto-memory;
                     cfg-window-mode <=> root.cfg-window-mode;
                     cfg-win-w <=> root.cfg-win-w;

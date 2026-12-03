@@ -12,6 +12,8 @@ export component ResListPage inherits Rectangle {
     in property <string> res-sort-label;
     in property <[ResItem]> res-items;
     in property <string> res-cat-name;
+    // CurseForge 的 API Key 填了没有：没填就在顶上给一条提示
+    in property <bool> cf-key-set: true;
     // ---- 分页 ----
     in-out property <int> res-page: 1;
     in property <int> res-pages: 0;
@@ -76,6 +78,33 @@ export component ResListPage inherits Rectangle {
                                 }
                             }
                             Rectangle { }
+                        }
+                        // 没填个人 API Key 时 CurseForge 源用不了：直接在这提示，省得点了搜索才报错
+                        if root.res-src == 1 && !root.cf-key-set : Rectangle {
+                            width: 100%;
+                            height: 34px;
+                            border-radius: 9px;
+                            background: #f6b45a1a;
+                            border-width: 1px;
+                            border-color: #f6b45a45;
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                spacing: 8px;
+                                Text {
+                                    text: "请填写个人 CurseForge 的 API Key";
+                                    color: #f0c078;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle { }
+                                Text {
+                                    text: "去「设置 → CurseForge 接口」填一下，回来就能搜了";
+                                    color: #9c8763;
+                                    font-size: 11.5px;
+                                    vertical-alignment: center;
+                                }
+                            }
                         }
                         HorizontalLayout {
                             width: 100%;

@@ -1,41 +1,66 @@
 //! CurseForge 资源搜索与下载。
 //!
-//! 官方接口要求 `x-api-key`，key 不能进客户端（仓库是公开的），所以全部请求
-//! 走自建转发服务：服务端补 key、做缓存，客户端只认自己的 CA 和访问令牌。
+//! 直连官方接口 `api.curseforge.com/v1`，鉴权用用户自己在设置页填的个人 API Key
+//! （`x-api-key` 头）。key 只落在本机配置文件里，不编译进二进制。
 // 接口响应模型按官方文档保留完整字段，暂时没全部用上
 #![allow(dead_code)]
 
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
+use std::sync::Mutex;
 use std::time::Duration;
 
-/// 转发服务（Azure，TLS + 私有 CA + Bearer 令牌）
-const ENDPOINT: &str = "https://52.175.120.203:8443/cf";
-/// 服务端 CA，编译进二进制做 pinning（换证书就得重新发版，这是故意的）
-const CA_PEM: &str = include_str!("glaze_cf_ca.pem");
-/// 访问令牌（倒序存放：避免公开仓库里被直接搜到，真要扒还是能扒出来，
-/// 服务端另有按 IP 限流兜底）
-const TOKEN_REV: &[u8] = b"9cf9195145e7837e137009e23c42b14e33522fb8caede848";
+/// 官方接口根地址
+const ENDPOINT: &str = "https://api.curseforge.com/v1";
+
+/// 没填 key 时的统一提示（资源页、详情页、错误分支都用这一句）
+pub const NO_KEY: &str = "请填写个人 CurseForge 的 API Key";
 
 const GAME_ID: u32 = 432; // Minecraft
 
-fn token() -> String {
-    TOKEN_REV.iter().rev().map(|b| *b as char).collect()
+/// 当前生效的 API Key：启动时从配置灌进来，设置页保存后再刷新
+static KEY: once_cell::sync::OnceCell<Mutex<String>> = once_cell::sync::OnceCell::new();
+
+fn key_slot() -> &'static Mutex<String> {
+    KEY.get_or_init(|| Mutex::new(String::new()))
+}
+
+/// 设置页保存后调用：key 立刻生效，不用重启
+pub fn set_key(k: &str) {
+    let mut slot = key_slot().lock().unwrap_or_else(|e| e.into_inner());
+    *slot = k.trim().to_string();
+}
+
+/// 取当前 key；进程里还没有就回落到配置文件（调试钩子、改配置后直接重开也靠这条）
+pub fn api_key() -> String {
+    let cached = {
+        let slot = key_slot().lock().unwrap_or_else(|e| e.into_inner());
+        slot.clone()
+    };
+    if !cached.is_empty() {
+        return cached;
+    }
+    let from_cfg = crate::settings::Settings::load().curseforge_key.trim().to_string();
+    if !from_cfg.is_empty() {
+        set_key(&from_cfg);
+    }
+    from_cfg
+}
+
+pub fn has_key() -> bool {
+    !api_key().is_empty()
 }
 
 pub fn client() -> &'static reqwest::Client {
     static C: once_cell::sync::OnceCell<reqwest::Client> = once_cell::sync::OnceCell::new();
     C.get_or_init(|| {
-        let mut b = reqwest::Client::builder()
+        reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(12))
             .timeout(Duration::from_secs(30))
-            // 服务端会把响应 gzip：链路带宽小，压缩后传输时间差一个数量级
             .gzip(true)
-            .user_agent("Glaze/1.0 (personal launcher)");
-        if let Ok(cert) = reqwest::Certificate::from_pem(CA_PEM.as_bytes()) {
-            b = b.add_root_certificate(cert);
-        }
-        b.build().expect("failed to build curseforge client")
+            .user_agent("Glaze/1.0 (personal launcher)")
+            .build()
+            .expect("failed to build curseforge client")
     })
 }
 
@@ -248,16 +273,22 @@ pub struct Query {
 }
 
 async fn fetch<T: DeserializeOwned>(path: &str, params: Vec<(String, String)>) -> Result<T, String> {
+    // 没填 key 就不发请求：官方接口必然 401，直接给能看懂的提示
+    let key = api_key();
+    if key.is_empty() {
+        return Err(NO_KEY.to_string());
+    }
     let mut req = client()
         .get(format!("{ENDPOINT}{path}"))
-        .bearer_auth(token());
+        .header("x-api-key", key)
+        .header("accept", "application/json");
     if !params.is_empty() {
         req = req.query(&params);
     }
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("连不上 CurseForge 转发服务：{e}"))?;
+        .map_err(|e| format!("连不上 CurseForge：{e}"))?;
     let code = resp.status().as_u16();
     if !resp.status().is_success() {
         let body = resp.text().await.unwrap_or_default();
@@ -272,10 +303,10 @@ async fn fetch<T: DeserializeOwned>(path: &str, params: Vec<(String, String)>) -
             })
             .unwrap_or_default();
         return Err(match code {
-            401 => "转发服务鉴权失败".to_string(),
+            401 => "CurseForge API Key 无效（401），去设置页重新填一次".to_string(),
+            403 => "这个 CurseForge API Key 没权限（403）".to_string(),
+            404 => "CurseForge 没找到这个项目（404）".to_string(),
             429 => "请求太频繁了，等十几秒再点一次".to_string(),
-            502 => "转发服务取不到上游内容，稍后再试".to_string(),
-            503 => "转发服务还没配置 CurseForge API Key".to_string(),
             _ if detail.is_empty() => format!("CurseForge 返回 HTTP {code}"),
             _ => detail,
         });
@@ -457,25 +488,9 @@ pub async fn file_meta(project_id: u64, file_id: u64) -> Result<FileMeta, String
     })
 }
 
-/// 图标也走转发服务：国内直连 forgecdn 只有几 KB/s，服务器上取完还带缓存
+/// 图标直接从 forgecdn 取（不再经转发服务），缓存命名沿用 cf-<id>
 pub async fn icon(url: &str, key: &str) -> Option<std::path::PathBuf> {
-    let path = crate::modrinth::icon_cache_path(key);
-    if let Some(p) = crate::modrinth::cached_icon(&path) {
-        return Some(p);
-    }
-    let resp = client()
-        .get(format!("{ENDPOINT}/icon"))
-        .query(&[("u", url)])
-        .bearer_auth(token())
-        .timeout(Duration::from_secs(20))
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let bytes = resp.bytes().await.ok()?;
-    crate::modrinth::save_icon_bytes(&bytes, key)
+    crate::modrinth::fetch_icon(url, key).await
 }
 
 /// 项目主页（CF 网站，按分类拼路径）
