@@ -78,6 +78,32 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             }
         });
     }
+    // 版本列表拖拽排序：把 from 挪到 to，记进配置，下次启动照这个顺序
+    {
+        let u = ui.as_weak();
+        let st = state.clone();
+        ui.on_ver_reorder(move |from, to| {
+            let Some(u) = u.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            let from = from.max(0) as usize;
+            let to = to.max(0) as usize;
+            if from >= s.versions.len() || to >= s.versions.len() || from == to {
+                return;
+            }
+            // 记住选中的是哪个版本，挪完按名字找回来
+            let keep = s.sel.and_then(|i| s.versions.get(i)).map(|v| v.name.clone());
+            let item = s.versions.remove(from);
+            s.versions.insert(to, item);
+            s.sel = keep.and_then(|n| s.versions.iter().position(|v| v.name == n));
+            u.set_versions(ModelRc::new(VecModel::from(version_items(
+                &s.versions,
+                s.sel,
+            ))));
+            let mut cfg = settings::Settings::load();
+            cfg.version_order = s.versions.iter().map(|v| v.name.clone()).collect();
+            let _ = cfg.save();
+        });
+    }
     // 选版本
     {
         let u = ui.as_weak();

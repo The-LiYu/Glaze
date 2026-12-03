@@ -30,12 +30,24 @@ export component HomePage inherits Rectangle {
     in-out property <int> page;
     in-out property <bool> show-roots;
     in-out property <bool> show-roots-manage;
+    // ---- 版本列表长按拖拽排序 ----
+    in-out property <int> drag-from: -1;
+    in-out property <length> drag-y: 0px;
+    in-out property <int> drag-over: -1;
+    // 刚拖完那一下不要当成点击去切版本
+    property <bool> just-dragged: false;
+    Timer {
+        interval: 260ms;
+        running: root.just-dragged;
+        triggered => { root.just-dragged = false; }
+    }
     // ---- 动作（父级转发到 AppWindow） ----
     callback rescan();
     callback nav(int);
     callback version-search(string);
     callback switch-root(string);
     callback select-version(string);
+    callback ver-reorder(int, int);
     callback open-dir(int);
     callback open-account();
     callback launch();
@@ -147,14 +159,42 @@ export component HomePage inherits Rectangle {
                                     vertical-stretch: 1;
                                     VerticalLayout {
                                         width: 100%;
-                                        for v in root.versions : VersionRow {
+                                        for v[index] in root.versions : VersionRow {
                                             name: v.name;
                                             sub: v.sub;
                                             note: v.note;
                                             badge: v.loader;
                                             badge-kind: v.kind;
                                             active: v.active;
-                                            clicked => { root.select-version(v.name); }
+                                            idx: index;
+                                            drag-from: root.drag-from;
+                                            drag-y: root.drag-y;
+                                            clicked => {
+                                                if (!root.just-dragged) {
+                                                    root.select-version(v.name);
+                                                }
+                                            }
+                                            long-press(i) => {
+                                                root.drag-from = i;
+                                                root.drag-over = i;
+                                                root.drag-y = self.y + 1px;
+                                            }
+                                            drag-move(y) => {
+                                                root.drag-y = y;
+                                            }
+                                            // 哪一行被指针压住，就记哪一行为落点
+                                            target-hit(i) => {
+                                                root.drag-over = i;
+                                            }
+                                            drag-end() => {
+                                                if (root.drag-from >= 0 && root.drag-over >= 0
+                                                    && root.drag-over != root.drag-from) {
+                                                    root.ver-reorder(root.drag-from, root.drag-over);
+                                                    root.just-dragged = true;
+                                                }
+                                                root.drag-from = -1;
+                                                root.drag-over = -1;
+                                            }
                                         }
                                     }
                                 }

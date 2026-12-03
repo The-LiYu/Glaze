@@ -246,6 +246,8 @@ export component AppWindow inherits Window {
     callback res-page-go(int);
     callback nav(int);
     callback select-version(string);
+    /// 版本列表长按拖拽后：把 from 那一项挪到 to
+    callback ver-reorder(int, int);
     callback minimize();
     callback toggle-max();
     callback quit();
@@ -463,6 +465,7 @@ export component AppWindow inherits Window {
                     version-search(a) => { root.version-search(a); }
                     switch-root(a) => { root.switch-root(a); }
                     select-version(a) => { root.select-version(a); }
+                    ver-reorder(a, b) => { root.ver-reorder(a, b); }
                     open-dir(a) => { root.open-dir(a); }
                     open-account() => { root.open-account(); }
                     launch() => { root.launch(); }

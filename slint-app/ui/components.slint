@@ -556,11 +556,62 @@ export component VersionRow inherits Rectangle {
     in property <string> badge: "";
     in property <int> badge-kind: 0;
     in property <bool> active: false;
+    // ---- 长按拖拽排序 ----
+    /// 自己在列表里的下标
+    in property <int> idx: 0;
+    /// 正在被拖动的那一行下标（-1 = 没在拖）
+    in property <int> drag-from: -1;
+    /// 指针在列表内容坐标系里的 y
+    in property <length> drag-y: 0px;
     callback clicked();
+    callback long-press(int);
+    callback drag-move(length);
+    callback drag-end();
+    /// 指针落到本行范围内时回报一次（拖拽算落点用）
+    callback target-hit(int);
+    /// 指针是否落在本行范围内（拖拽时用来算落点）
+    out property <bool> is-target: root.drag-from >= 0 && root.drag-from != root.idx
+        && root.drag-y >= self.y && root.drag-y < self.y + self.height;
+    changed is-target => {
+        if (self.is-target) {
+            root.target-hit(root.idx);
+        }
+    }
+    out property <bool> is-dragging: root.drag-from == root.idx;
+    // 还没到长按时长就滑走了 → 当滚动，不当拖拽
+    property <bool> armed: false;
+    property <length> press-y: 0px;
+
     height: root.note == "" ? 56px : 70px;
     border-radius: 10px;
-    background: root.active ? #5ea8fe1f : (ta.has-hover ? #ffffff0d : transparent);
+    background: root.is-dragging ? #5ea8fe2e : (root.is-target ? #ffffff17 : (root.active ? #5ea8fe1f : (ta.has-hover ? #ffffff0d : transparent)));
+    border-width: root.is-target ? 1px : 0px;
+    border-color: #6ea8fea6;
     animate background { duration: 120ms; }
+
+    // 左侧拖拽把手：悬停 / 拖动时露出来
+    Path {
+        x: 5px;
+        y: (parent.height - 12px) / 2;
+        width: 4px;
+        height: 12px;
+        viewbox-width: 4;
+        viewbox-height: 12;
+        commands: "M0 1 L4 1 M0 6 L4 6 M0 11 L4 11";
+        stroke: root.is-dragging ? #8ec5ff : #ffffff33;
+        stroke-width: 1px;
+        visible: ta.has-hover || root.is-dragging;
+    }
+
+    // 长按计时：按住 320ms 没滑走就进入拖拽
+    Timer {
+        interval: 320ms;
+        running: ta.pressed && root.armed;
+        triggered => {
+            root.armed = false;
+            root.long-press(root.idx);
+        }
+    }
 
     Rectangle {
         x: 0px;
@@ -622,6 +673,26 @@ export component VersionRow inherits Rectangle {
     }
     ta := TouchArea {
         mouse-cursor: pointer;
+        changed pressed => {
+            if (self.pressed) {
+                root.armed = true;
+                root.press-y = self.mouse-y;
+            } else {
+                root.armed = false;
+                root.drag-end();
+            }
+        }
+        moved => {
+            if (root.is-dragging) {
+                // 行内 y + 本行在列表里的 y = 列表内容坐标
+                root.drag-move(root.y + self.mouse-y);
+            } else if (root.armed) {
+                // 还没到长按时长就滑走了 → 当滚动，别当拖拽
+                if (self.mouse-y < root.press-y - 6px || self.mouse-y > root.press-y + 6px) {
+                    root.armed = false;
+                }
+            }
+        }
         clicked => { root.clicked(); }
     }
 }
