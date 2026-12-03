@@ -15,6 +15,8 @@ export component SettingsPage inherits Rectangle {
     // ---- 页面内可写（双向） ----
     in-out property <int> page;
     in-out property <string> cfg-mirror;
+    // 个人 CurseForge API Key（只写进本机配置文件）
+    in-out property <string> cfg-cf-key;
     in-out property <bool> cfg-auto-memory;
     in-out property <string> cfg-window-mode;
     in-out property <string> cfg-win-w;
@@ -32,6 +34,7 @@ export component SettingsPage inherits Rectangle {
     callback pick-java();
     callback reset-java();
     callback open-account();
+    callback open-cf-console();
 
     // ---- 视图 ----
     Rectangle {
@@ -71,6 +74,29 @@ export component SettingsPage inherits Rectangle {
                                 VerticalLayout {
                                     padding: 16px;
                                     spacing: 4px;
+                                    Text { text: "CurseForge 接口"; color: #eaf4ff; font-size: 13.5px; font-weight: 600; }
+                                    FieldRow {
+                                        label: "个人 API Key";
+                                        desc: root.cfg-cf-key == "" ? "在 console.curseforge.com 免费申请。留空则资源页的 CurseForge 源不可用，Modrinth 不受影响。" : "已填写，点「保存」后立即生效；只存在本机配置文件。";
+                                        HorizontalLayout {
+                                            width: 100%;
+                                            spacing: 8px;
+                                            InsInput {
+                                                value <=> root.cfg-cf-key;
+                                                placeholder: "粘贴 CurseForge API Key";
+                                                width: 320px;
+                                                horizontal-stretch: 0;
+                                            }
+                                            GhostButton { text: "保存"; clicked => { root.cfg-changed(); } }
+                                            GhostButton { text: "申请"; clicked => { root.open-cf-console(); } }
+                                        }
+                                    }
+                                }
+                            }
+                            Panel {
+                                VerticalLayout {
+                                    padding: 16px;
+                                    spacing: 4px;
                                     Text { text: "启动"; color: #eaf4ff; font-size: 13.5px; font-weight: 600; }
                                     FieldRow {
                                         label: "内存分配";
@@ -88,10 +114,10 @@ export component SettingsPage inherits Rectangle {
                                             Chip { text: "全屏"; active: root.cfg-window-mode == "fullscreen"; clicked => { root.cfg-window-mode = "fullscreen"; root.cfg-changed(); } }
                                         }
                                     }
-                                    FieldRow {
+                                    // 只用条件渲染：visible:false 在 Slint 里还占着行高，会留出一大块空档
+                                    if root.cfg-window-mode == "window" : FieldRow {
                                         label: "窗口大小";
                                         desc: "宽 × 高（像素），仅「窗口」模式生效。";
-                                        visible: root.cfg-window-mode == "window";
                                         HorizontalLayout {
                                             width: 100%;
                                             spacing: 8px;

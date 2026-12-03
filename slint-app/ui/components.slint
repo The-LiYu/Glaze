@@ -526,12 +526,14 @@ export component InsInput inherits Rectangle {
     background: #05080dcc;
     border-width: 1px;
     border-color: #ffffff12;
+    // 长内容（比如 API Key）只在框内滚动，别画到框外压住旁边的按钮
+    clip: true;
     HorizontalLayout {
         padding-left: 10px;
         padding-right: 10px;
         spacing: 6px;
         TextInput {
-            width: 100%;
+            horizontal-stretch: 1;
             text <=> root.value;
             color: #dbe6f5;
             font-size: 12px;

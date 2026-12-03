@@ -150,6 +150,10 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     ui.set_ver_text(SharedString::from(concat!("v", env!("CARGO_PKG_VERSION"))));
     ui.set_cfg_mirror(SharedString::from(settings.mirror.as_str()));
+    // CurseForge 用配置里用户自己的 key：灌进全局，界面同时记一份「填没填」
+    curseforge::set_key(&settings.curseforge_key);
+    ui.set_cfg_cf_key(SharedString::from(settings.curseforge_key.as_str()));
+    ui.set_cf_key_set(curseforge::has_key());
     ui.set_cfg_cache(SharedString::from(settings.cache_dir.as_str()));
     ui.set_cfg_java(SharedString::from(settings.java_path.as_str()));
     ui.set_cfg_threads(settings.download_threads as i32);

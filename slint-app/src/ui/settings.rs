@@ -51,6 +51,8 @@ fn clear_cache() -> u64 {
 pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
     // 进设置页就把缓存占用算出来（磁盘遍历很快，不值得开线程）
     ui.set_cfg_cache_size(SharedString::from(cache_size_text()));
+    // 设置页「申请」按钮：浏览器打开 CurseForge 控制台（key 就在那页生成）
+    ui.on_open_cf_console(|| open_url("https://console.curseforge.com/"));
     // 游戏目录：添加（原生选目录）
     {
         let u = ui.as_weak();
@@ -264,6 +266,8 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             cfg.optimize_jvm = u.get_cfg_optimize();
             cfg.version_isolation = u.get_cfg_isolation();
             cfg.mirror = u.get_cfg_mirror().to_string();
+            // CurseForge key：去掉粘贴时带进来的空白，空串表示不限（资源页会给提示）
+            cfg.curseforge_key = u.get_cfg_cf_key().trim().to_string();
             let mode = u.get_cfg_window_mode().to_string();
             cfg.window_mode =
                 if matches!(mode.as_str(), "window" | "maximized" | "fullscreen") { mode } else { "window".into() };
@@ -275,6 +279,9 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             cfg.height = num(u.get_cfg_win_h(), cfg.height.max(240), 240, 4320);
             match cfg.save() {
                 Ok(_) => {
+                    // key 立刻生效：资源页提示条、详情页请求都用新值，不用重启
+                    curseforge::set_key(&cfg.curseforge_key);
+                    u.set_cf_key_set(!cfg.curseforge_key.is_empty());
                     // 下载页右上角的“下载源：…”要跟着立刻变，不用重启
                     u.set_mirror_tip(SharedString::from(mirror_tip_text(&cfg.mirror)));
                     u.set_toast_text(SharedString::from("设置已保存"));
