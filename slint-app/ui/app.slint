@@ -273,6 +273,8 @@ export component AppWindow inherits Window {
     callback delete-version();
     callback ms-login();
     callback open-ms-url();
+    /// 把文本写进系统剪贴板（微软验证码等）
+    callback copy-text(string);
     callback confirm-acc-del();
     callback add-root();
     callback remove-root(string);
@@ -1002,6 +1004,7 @@ export component AppWindow inherits Window {
                             spacing: 8px;
                             if !root.ms-busy : GhostButton { text: "微软正版登录"; clicked => { root.ms-login(); } }
                             if root.ms-busy : GhostButton { text: "打开浏览器"; width: 96px; clicked => { root.open-ms-url(); } }
+                            if root.ms-busy && root.ms-code != "" : GhostButton { text: "复制代码"; width: 84px; clicked => { root.copy-text(root.ms-code); } }
                             Rectangle { }
                             PrimaryButton { text: "完成"; clicked => { root.show-account = false; } }
                         }
