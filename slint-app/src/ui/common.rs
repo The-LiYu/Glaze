@@ -157,6 +157,7 @@ pub(crate) fn rescan_into(ui: &AppWindow, st: &mut AppState) {
     // 清单可能在异步拉取后更新了，先同步一份，版本类型标签才不会错
     st.manifest = manifest_snapshot();
     st.versions = scan_versions(&gr, &st.manifest);
+    apply_version_order(&mut st.versions, &settings::Settings::load().version_order);
     if let Some(i) = st.sel {
         if i >= st.versions.len() {
             st.sel = None;

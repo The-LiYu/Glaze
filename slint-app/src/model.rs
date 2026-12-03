@@ -162,6 +162,15 @@ pub(crate) fn manifest_snapshot() -> Vec<(String, String, String)> {
     manifest_cell().read().map(|g| g.clone()).unwrap_or_default()
 }
 
+/// 按用户拖出来的顺序排一下；没记录过的版本保持扫描顺序，排在有记录之后
+pub(crate) fn apply_version_order(versions: &mut [RawVersion], order: &[String]) {
+    if order.is_empty() || versions.len() < 2 {
+        return;
+    }
+    let rank = |name: &str| order.iter().position(|n| n == name).unwrap_or(usize::MAX);
+    versions.sort_by_key(|v| rank(&v.name));
+}
+
 pub(crate) fn load_manifest(_root: &Path) -> Vec<(String, String, String)> {
     // 跟着「缓存目录」配置走：改过缓存目录或整体挪动启动器后都能读到
     let Some(v) = read_json(&paths::cache_dir().join("version_manifest_v2.json")) else {
