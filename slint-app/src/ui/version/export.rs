@@ -219,13 +219,23 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 toast(&u, "整合包名称不能为空");
                 return;
             }
-            let file_name = format!("{}-{}.mrpack", name.trim(), if ver.trim().is_empty() { "1.0.0" } else { ver.trim() });
-            let Some(out) = rfd::FileDialog::new()
-                .set_title("保存整合包")
-                .add_filter("Modrinth 整合包", &["mrpack"])
-                .set_file_name(&file_name)
-                .save_file()
-            else {
+            // 带启动器时是「外层 zip + 内层 mrpack」，后缀跟勾选走，免得对话框骗人
+            let with_launcher = u.get_exp_launcher();
+            let ext = if with_launcher { "zip" } else { "mrpack" };
+            let file_name = format!(
+                "{}-{}.{ext}",
+                name.trim(),
+                if ver.trim().is_empty() { "1.0.0" } else { ver.trim() }
+            );
+            let dialog = rfd::FileDialog::new()
+                .set_title(if with_launcher { "保存整合包（含启动器）" } else { "保存整合包" })
+                .set_file_name(&file_name);
+            let dialog = if with_launcher {
+                dialog.add_filter("压缩包（含 Glaze 启动器）", &["zip"])
+            } else {
+                dialog.add_filter("Modrinth 整合包", &["mrpack"])
+            };
+            let Some(out) = dialog.save_file() else {
                 return;
             };
             let pack_only = if u.get_exp_packs() {

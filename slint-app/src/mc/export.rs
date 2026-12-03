@@ -485,12 +485,6 @@ pub async fn run_at(dir: &Path, mf: &manifest::InstallManifest, opts: &Options, 
     if let Some(parent) = opts.out.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let tmp = opts.out.with_extension("part");
-    let _ = std::fs::remove_file(&tmp);
-    let zip_file = std::fs::File::create(&tmp).map_err(|e| format!("创建导出文件失败：{e}"))?;
-    let mut zip = ZipWriter::new(zip_file);
-    let opt = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-
     let launcher_path = if opts.launcher { std::env::current_exe().ok() } else { None };
     let launcher_size = launcher_path
         .as_ref()
@@ -498,8 +492,17 @@ pub async fn run_at(dir: &Path, mf: &manifest::InstallManifest, opts: &Options, 
         .map(|m| m.len())
         .unwrap_or(0);
 
+    // 带启动器时外面套一层普通 zip：解压就能双击 Glaze.exe，也不用改后缀
+    let outer = launcher_path.is_some();
+    let final_path = if outer { opts.out.with_extension("zip") } else { opts.out.clone() };
+    let pack_name = final_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "整合包".to_string());
+    let tmp = final_path.with_extension("part");
+
     let total_bytes: u64 = over.iter().map(|(_, _, s)| *s).sum::<u64>() + launcher_size;
-    let total_files = over.len() + if launcher_path.is_some() { 1 } else { 0 };
+    let total_files = over.len() + if outer { 3 } else { 0 };
     prog.files_total.store(total_files as u64, Ordering::Relaxed);
     prog.bytes_total.store(total_bytes, Ordering::Relaxed);
     prog.files_done.store(0, Ordering::Relaxed);
@@ -510,6 +513,10 @@ pub async fn run_at(dir: &Path, mf: &manifest::InstallManifest, opts: &Options, 
         let _ = std::fs::remove_file(tmp);
         Err("已取消".to_string())
     };
+
+    let zip_file = std::fs::File::create(&tmp).map_err(|e| format!("创建导出文件失败：{e}"))?;
+    let mut zip = ZipWriter::new(zip_file);
+    let opt = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
     zip.start_file("modrinth.index.json", opt).map_err(|e| format!("写 index 失败：{e}"))?;
     zip.write_all(index_text.as_bytes()).map_err(|e| format!("写 index 失败：{e}"))?;
@@ -525,33 +532,74 @@ pub async fn run_at(dir: &Path, mf: &manifest::InstallManifest, opts: &Options, 
         prog.bytes_done.fetch_add(*size, Ordering::Relaxed);
         prog.files_done.fetch_add(1, Ordering::Relaxed);
     }
+    zip.finish().map_err(|e| format!("收尾失败：{e}"))?;
 
-    if let Some(p) = launcher_path {
+    if outer {
+        // 内层 .mrpack 已经写完，再把它和 Glaze.exe 一起装进外层 zip
+        let exe = launcher_path.clone().unwrap_or_default();
         if prog.cancel.load(Ordering::Relaxed) {
             return bail(&tmp);
         }
         prog.set_label("正在打包 Glaze.exe…");
-        zip.start_file("Glaze.exe", opt).map_err(|e| format!("写 Glaze.exe 失败：{e}"))?;
-        let bytes = std::fs::read(&p).map_err(|e| format!("读 Glaze.exe 失败：{e}"))?;
-        zip.write_all(&bytes).map_err(|e| format!("写 Glaze.exe 失败：{e}"))?;
-        zip.start_file("使用说明.txt", opt).map_err(|e| format!("写说明失败：{e}"))?;
-        zip.write_all(
-            "本包由 Glaze 导出。\n\
-             用法一：直接把这个压缩包拖进 Glaze 的「导入整合包」，启动器会自动装游戏与加载器。\n\
-             用法二：解压后把 Glaze.exe 放到任意目录运行，再把 overrides 里的内容拷进对应游戏目录。\n"
-                .as_bytes(),
-        )
-        .map_err(|e| format!("写说明失败：{e}"))?;
+        let pack_bytes = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+        prog.bytes_total.fetch_add(pack_bytes, Ordering::Relaxed);
+
+        let wrapped = final_path.with_extension("zip.part");
+        let _ = std::fs::remove_file(&wrapped);
+        let wf = std::fs::File::create(&wrapped).map_err(|e| format!("创建导出文件失败：{e}"))?;
+        let mut wz = ZipWriter::new(wf);
+        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+
+        wz.start_file(format!("{pack_name}.mrpack"), stored)
+            .map_err(|e| format!("写内层整合包失败：{e}"))?;
+        {
+            use std::io::Read;
+            let mut src = std::fs::File::open(&tmp).map_err(|e| format!("读内层整合包失败：{e}"))?;
+            let mut buf = vec![0u8; 1 << 20];
+            loop {
+                let n = src.read(&mut buf).map_err(|e| format!("读内层整合包失败：{e}"))?;
+                if n == 0 {
+                    break;
+                }
+                wz.write_all(&buf[..n]).map_err(|e| format!("写内层整合包失败：{e}"))?;
+                prog.bytes_done.fetch_add(n as u64, Ordering::Relaxed);
+            }
+        }
+
+        if prog.cancel.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_file(&wrapped);
+            return bail(&tmp);
+        }
+        wz.start_file("Glaze.exe", stored).map_err(|e| format!("写 Glaze.exe 失败：{e}"))?;
+        let bytes = std::fs::read(&exe).map_err(|e| format!("读 Glaze.exe 失败：{e}"))?;
+        wz.write_all(&bytes).map_err(|e| format!("写 Glaze.exe 失败：{e}"))?;
         prog.bytes_done.fetch_add(launcher_size, Ordering::Relaxed);
         prog.files_done.fetch_add(1, Ordering::Relaxed);
+
+        wz.start_file("使用说明.txt", opt).map_err(|e| format!("写说明失败：{e}"))?;
+        wz.write_all(
+            format!(
+                "本包由 Glaze 导出。\n\
+                 用法一：解压后双击 Glaze.exe，在「资源下载 / 版本设置」里的「导入整合包」选同目录的 {pack_name}.mrpack。\n\
+                 用法二：不想要包里的启动器，也可以直接把这个 zip 拖进 Glaze（或 PCL）的导入器，会自动认出里面的整合包。\n\
+                 用法三：改后缀成 .zip 用压缩软件打开，把 overrides 里的内容拷进对应游戏目录。\n"
+            )
+            .as_bytes(),
+        )
+        .map_err(|e| format!("写说明失败：{e}"))?;
+        prog.files_done.fetch_add(1, Ordering::Relaxed);
+
+        wz.finish().map_err(|e| format!("收尾失败：{e}"))?;
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::rename(&wrapped, &final_path).map_err(|e| format!("保存失败：{e}"))?;
+    } else {
+        std::fs::rename(&tmp, &final_path).map_err(|e| format!("保存失败：{e}"))?;
     }
 
-    zip.finish().map_err(|e| format!("收尾失败：{e}"))?;
-    std::fs::rename(&tmp, &opts.out).map_err(|e| format!("保存失败：{e}"))?;
-    let bytes = std::fs::metadata(&opts.out).map(|m| m.len()).unwrap_or(0);
+    let bytes = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
     prog.set_label("导出完成");
     Ok(Report {
-        path: opts.out.clone(),
+        path: final_path,
         files: index.files.len(),
         bundled: over.len(),
         bytes,
@@ -749,7 +797,7 @@ mod tests {
     }
 
     #[test]
-    fn launcher_flag_bundles_exe_and_readme() {
+    fn launcher_flag_wraps_zip_with_exe_and_mrpack() {
         let root = temp_dir("launcher");
         let mf = fake_instance(&root);
         let out = root.join("pack.mrpack");
@@ -758,9 +806,23 @@ mod tests {
         let prog = net::Progress::new("test");
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let rep = rt.block_on(run_at(&root, &mf, &o, &prog)).unwrap();
+        assert_eq!(rep.path.extension().and_then(|e| e.to_str()), Some("zip"), "带启动器时应输出 zip");
         let names = list_zip(&rep.path).unwrap();
-        assert!(names.contains(&"Glaze.exe".to_string()), "包根应带 Glaze.exe");
-        assert!(names.contains(&"使用说明.txt".to_string()), "包根应带使用说明");
+        assert!(names.contains(&"Glaze.exe".to_string()), "外层应带 Glaze.exe");
+        assert!(names.contains(&"使用说明.txt".to_string()), "外层应带使用说明");
+        assert!(names.contains(&"pack.mrpack".to_string()), "外层应套一层正式 mrpack");
+        // 内层 mrpack 还是标准的：index + overrides
+        let mut zf = std::fs::File::open(&rep.path).unwrap();
+        let mut z = zip::ZipArchive::new(&mut zf).unwrap();
+        let nested = {
+            use std::io::Read;
+            let mut e = z.by_name("pack.mrpack").unwrap();
+            let mut buf = Vec::new();
+            e.read_to_end(&mut buf).unwrap();
+            buf
+        };
+        let mut inner = zip::ZipArchive::new(std::io::Cursor::new(nested)).unwrap();
+        assert!(inner.by_name("modrinth.index.json").is_ok());
         let _ = std::fs::remove_dir_all(&root);
     }
 

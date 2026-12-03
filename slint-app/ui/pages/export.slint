@@ -364,7 +364,7 @@ export component ExportPage inherits Rectangle {
                     }
                     ExpCheck {
                         label: "附带 Glaze 启动器";
-                        sub: "把 Glaze.exe 打进包里，没有启动器的人拿到就能直接用";
+                        sub: "勾上导出成 zip：解压双击 Glaze.exe 就能用，里面还带一份 .mrpack";
                         checked: root.exp-launcher;
                         toggled => { root.toggle("launcher"); }
                     }
