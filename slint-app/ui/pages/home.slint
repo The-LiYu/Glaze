@@ -210,6 +210,7 @@ export component HomePage inherits Rectangle {
                                         }
                                     }
                                     Rectangle { }
+                                    GhostButton { text: "Mod 管理"; clickable: root.has-sel; clicked => { root.nav(6); } }
                                     GhostButton { text: "版本设置"; clicked => { root.nav(3); } }
                                 }
                                 // 账号
