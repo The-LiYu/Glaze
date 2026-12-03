@@ -43,8 +43,15 @@ component InfoRow inherits Rectangle {
     HorizontalLayout {
         width: 100%;
         spacing: 16px;
-        InfoCell { label: root.a-label; value: root.a-value; horizontal-stretch: 1; }
-        InfoCell { label: root.b-label; value: root.b-value; horizontal-stretch: 1; }
+        // preferred-width 归零：两列严格各占一半，不会因为某一格文字长短不同把列宽挤歪
+        InfoCell {
+            label: root.a-label; value: root.a-value;
+            min-width: 0px; preferred-width: 0px; horizontal-stretch: 1;
+        }
+        InfoCell {
+            label: root.b-label; value: root.b-value;
+            min-width: 0px; preferred-width: 0px; horizontal-stretch: 1;
+        }
     }
 }
 
