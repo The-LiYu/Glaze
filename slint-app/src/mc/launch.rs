@@ -1,9 +1,10 @@
 use serde::Serialize;
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use crate::report::Emitter;
 
 use crate::net::Progress;
@@ -30,6 +31,14 @@ pub struct GameRunInfo {
 }
 
 static GAME: Mutex<Option<GameRunInfo>> = Mutex::new(None);
+
+/// 最近一次启动实际用的游戏目录（版本隔离时是 versions/<版本名>），崩溃定位得找这里
+static LAST_DIR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+/// 最近一次启动的游戏目录：崩溃定位据此找 logs / crash-reports
+pub fn last_game_dir() -> Option<std::path::PathBuf> {
+    LAST_DIR.lock().ok().and_then(|d| d.clone())
+}
 
 pub fn game_info() -> Option<GameRunInfo> {
     GAME.lock().ok().and_then(|g| g.clone())
@@ -443,9 +452,11 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
     // 日志配置
     if let Some(logging) = &merged.logging {
         if let Some(client) = &logging.client {
-            let name = client.file.path.clone().unwrap_or_default();
+            // 版本 json 的 logging.file 通常只有 id 没有 path，装的时候是按「版本名.xml」落盘的，
+            // 这里必须用同一套命名；给空串会退化成 log_configs 目录本身，log4j 打开目录失败后再抛 NPE
+            let name = client.file.path.clone().unwrap_or_else(|| format!("{version}.xml"));
             let cfg = paths::assets_dir().join("log_configs").join(&name);
-            if cfg.exists() {
+            if cfg.is_file() {
                 jvm.push(format!("-Dlog4j.configurationFile={}", cfg.to_string_lossy()));
             }
         }
@@ -531,6 +542,9 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
 
     let mut child = cmd.spawn().map_err(|e| format!("启动进程失败：{e}"))?;
     let pid = child.id();
+    if let Ok(mut d) = LAST_DIR.lock() {
+        *d = Some(game_dir.clone());
+    }
     prog.set_label("游戏进程已启动");
     if settings.window_mode == "maximized" {
         spawn_maximize(pid);
@@ -539,19 +553,32 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
         *g = Some(GameRunInfo { pid, version: version.to_string() });
     }
 
-    // 输出转发
-    let log_path = game_dir.join("logs").join("launcher-output.log");
+    // 输出转发：logs 目录不一定存在（新建的根目录、游戏没起来就崩），先建出来再写
+    let log_dir = game_dir.join("logs");
+    let _ = std::fs::create_dir_all(&log_dir);
+    let log_path = log_dir.join("launcher-output.log");
+    // 每次启动清空，崩溃定位只认这一次的输出，别把上一次的残留当证据
+    let _ = std::fs::write(&log_path, "");
+
+    // 面板优先跟 logs/latest.log：那是纯文本（[时间] [线程/级别]: 内容），跟玩家自己打开看到的一样；
+    // 游戏装了 log4j 配置后 stdout 走的是 LegacyXMLLayout，直接贴面板全是 XML 标签。
+    // 只有在 latest.log 一直没出现（游戏没活到写日志就崩）时，才退回显示原始 stdout。
+    let use_latest = Arc::new(AtomicBool::new(false));
     if let Some(out) = child.stdout.take() {
         let app2 = app.clone();
         let lp = log_path.clone();
+        let flag = use_latest.clone();
         std::thread::spawn(move || {
-            use std::io::Write;
             let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&lp).ok();
             let reader = BufReader::new(out);
             for line in reader.lines().map_while(Result::ok) {
-                if let Some(a) = &app2 { a.emit("game-log", GameLog { line: line.clone() }); }
                 if let Some(f) = file.as_mut() {
                     let _ = writeln!(f, "{line}");
+                }
+                if !flag.load(Ordering::Relaxed) {
+                    if let Some(a) = &app2 {
+                        a.emit("game-log", GameLog { line: line.clone() });
+                    }
                 }
             }
         });
@@ -559,17 +586,31 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
     if let Some(err) = child.stderr.take() {
         let app2 = app.clone();
         let lp = log_path.clone();
+        let flag = use_latest.clone();
         std::thread::spawn(move || {
-            use std::io::Write;
             let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&lp).ok();
             let reader = BufReader::new(err);
             for line in reader.lines().map_while(Result::ok) {
-                if let Some(a) = &app2 { a.emit("game-log", GameLog { line: line.clone() }); }
                 if let Some(f) = file.as_mut() {
                     let _ = writeln!(f, "{line}");
                 }
+                if !flag.load(Ordering::Relaxed) {
+                    if let Some(a) = &app2 {
+                        a.emit("game-log", GameLog { line: line.clone() });
+                    }
+                }
             }
         });
+    }
+    let tail_stop = Arc::new(AtomicBool::new(false));
+    let tail_done = Arc::new(AtomicBool::new(false));
+    {
+        let app2 = app.clone();
+        let flag = use_latest.clone();
+        let latest = log_dir.join("latest.log");
+        let stop = tail_stop.clone();
+        let done = tail_done.clone();
+        std::thread::spawn(move || tail_latest_log(&latest, app2, flag, stop, done));
     }
 
     let app3 = app.clone();
@@ -579,6 +620,17 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
             Ok(s) => s.code().unwrap_or(-1),
             Err(_) => -1,
         };
+        // 输出转发线程可能还在把最后的堆栈写进文件，等一小会儿再让 UI 去读
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        // 先把跟日志的线程收掉，不然它会在「游戏已退出 / 崩溃定位」之后再把尾巴贴上来，
+        // 结论又被顶到面板外
+        tail_stop.store(true, Ordering::Relaxed);
+        for _ in 0..100 {
+            if tail_done.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         if let Ok(mut g) = GAME.lock() {
             if g.as_ref().map(|i| i.pid) == Some(pid) {
                 *g = None;
@@ -588,6 +640,69 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
     });
 
     Ok(LaunchResult { pid, command: display.join(" ") })
+}
+
+/// 跟着 logs/latest.log 读：文件一出现就切到它，游戏退出后把最后几行读完再收工。
+/// latest.log 是纯文本，面板显示它比显示 stdout 的 XML 干净得多。
+fn tail_latest_log(
+    path: &Path,
+    app: Option<Emitter>,
+    flag: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+) {
+    // 最多等 8 秒；等不到就说明游戏没活到写日志，继续用 stdout 那条链路
+    for _ in 0..32 {
+        if path.is_file() {
+            break;
+        }
+        if stop.load(Ordering::Relaxed) {
+            done.store(true, Ordering::Relaxed);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    if !path.is_file() {
+        done.store(true, Ordering::Relaxed);
+        return;
+    }
+    flag.store(true, Ordering::Relaxed);
+
+    // 上一次留下的 latest.log 可能还在，先记下长度：等游戏把它截断/重建再从 0 读，
+    // 免得把上一局的日志当成这一局的
+    let mut pos = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let mut rest = String::new();
+    loop {
+        if let Ok(mut f) = std::fs::File::open(path) {
+            if let Ok(meta) = f.metadata() {
+                let len = meta.len();
+                if len < pos {
+                    // 文件被截断了：这一局从头开始
+                    pos = 0;
+                }
+                if len > pos && f.seek(SeekFrom::Start(pos)).is_ok() {
+                    let mut buf = Vec::new();
+                    if f.read_to_end(&mut buf).is_ok() {
+                        pos = len;
+                        rest.push_str(&String::from_utf8_lossy(&buf));
+                        while let Some(i) = rest.find('\n') {
+                            let line: String = rest.drain(..=i).collect();
+                            let line = line.trim_end_matches(['\n', '\r']).to_string();
+                            if let Some(a) = &app {
+                                a.emit("game-log", GameLog { line });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 进程退出后由退出线程打招呼：把剩下的读完就收工，让结论排在最后
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    }
+    done.store(true, Ordering::Relaxed);
 }
 
 #[allow(dead_code)]

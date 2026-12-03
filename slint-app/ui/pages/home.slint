@@ -385,7 +385,7 @@ export component HomePage inherits Rectangle {
                                     QuickCard { label: "存档目录"; kind: 11; clickable: root.has-sel; clicked => { root.open-dir(4); } }
                                     QuickCard { label: "截图目录"; kind: 12; clickable: root.has-sel; clicked => { root.open-dir(5); } }
                                 }
-                                // 日志（超长可滚动，不再溢出面板）
+                                // 日志：文字底对齐，永远露出最新几行（退出/崩溃定位就在最后）
                                 Rectangle {
                                     height: 104px;
                                     border-radius: 10px;
@@ -393,21 +393,16 @@ export component HomePage inherits Rectangle {
                                     border-width: 1px;
                                     border-color: #ffffff0d;
                                     clip: true;
-                                    ScrollView {
-                                        width: 100%;
-                                        height: 100%;
-                                        content-width: self.width - 8px;
-                                        content-height: log-txt.preferred-height + 20px;
-                                        log-txt := Text {
-                                            width: parent.width;
-                                            x: 10px;
-                                            y: 10px;
-                                            text: root.log-text;
-                                            color: #7f8ea6;
-                                            font-size: 11px;
-                                            wrap: word-wrap;
-                                            vertical-alignment: top;
-                                        }
+                                    log-txt := Text {
+                                        width: parent.width - 20px;
+                                        x: 10px;
+                                        // 内容比面板高时 y 为负，顶部被裁掉，留下的就是末尾
+                                        y: parent.height - self.height - 10px;
+                                        text: root.log-text;
+                                        color: #7f8ea6;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                        vertical-alignment: top;
                                     }
                                 }
                             }
