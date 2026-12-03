@@ -9,6 +9,7 @@ slint::include_modules!();
 
 mod auth;
 mod boot;
+mod crash;
 mod curseforge;
 mod instance;
 mod java;

@@ -91,11 +91,41 @@ pub(crate) fn make_emitter(weak: slint::Weak<AppWindow>) -> report::Emitter {
                     u.set_game_running(false);
                     u.set_game_time(SharedString::from("00:00"));
                     push_log(&u, &format!("[Glaze] 游戏已退出（code={code}）"));
+                    if code != 0 {
+                        report_crash(&u, code);
+                    }
                 }
                 _ => {}
             }
         });
     })
+}
+
+/// 游戏非正常退出时扫日志定位原因：把结论、关键行、建议、出处贴进日志面板，并弹一条 toast
+fn report_crash(u: &AppWindow, code: i64) {
+    let dir = paths::game_dir();
+    match crash::analyze(&dir) {
+        Some((hit, from)) => {
+            push_log(u, "");
+            push_log(u, &format!("[崩溃定位] {}", hit.title));
+            if !hit.detail.is_empty() {
+                push_log(u, &format!("  {}", hit.detail));
+            }
+            push_log(u, &format!("  建议：{}", hit.hint));
+            push_log(u, &format!("  出处：{}", from.display()));
+            u.set_toast_text(SharedString::from(format!("游戏异常退出：{}", hit.title)));
+            u.set_show_toast(true);
+        }
+        None => {
+            push_log(
+                u,
+                &format!(
+                    "[崩溃定位] 日志里没找到明显异常（code={code}），可以翻 {} 的末尾几行",
+                    dir.join("logs").join("latest.log").display()
+                ),
+            );
+        }
+    }
 }
 
 /// 把检测到的 Java 转成 UI 行
