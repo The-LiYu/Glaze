@@ -145,8 +145,26 @@ pub(crate) fn scan_versions(gr: &Path, manifest: &[(String, String, String)]) ->
     out
 }
 
-pub(crate) fn load_manifest(root: &Path) -> Vec<(String, String, String)> {
-    let Some(v) = read_json(&root.join("cache").join("version_manifest_v2.json")) else {
+/// 版本清单快照：启动时从缓存读，拉取成功后异步刷新，各页统一从这里取
+static MANIFEST: OnceLock<std::sync::RwLock<Vec<(String, String, String)>>> = OnceLock::new();
+
+fn manifest_cell() -> &'static std::sync::RwLock<Vec<(String, String, String)>> {
+    MANIFEST.get_or_init(|| std::sync::RwLock::new(Vec::new()))
+}
+
+pub(crate) fn set_manifest(list: Vec<(String, String, String)>) {
+    if let Ok(mut g) = manifest_cell().write() {
+        *g = list;
+    }
+}
+
+pub(crate) fn manifest_snapshot() -> Vec<(String, String, String)> {
+    manifest_cell().read().map(|g| g.clone()).unwrap_or_default()
+}
+
+pub(crate) fn load_manifest(_root: &Path) -> Vec<(String, String, String)> {
+    // 跟着「缓存目录」配置走：改过缓存目录或整体挪动启动器后都能读到
+    let Some(v) = read_json(&paths::cache_dir().join("version_manifest_v2.json")) else {
         return Vec::new();
     };
     let mut out = Vec::new();
