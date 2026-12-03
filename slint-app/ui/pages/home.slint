@@ -87,9 +87,9 @@ export component HomePage inherits Rectangle {
                                         vertical-alignment: center;
                                     }
                                     Rectangle { }
-                                    IconButton { kind: 5; clicked => { root.show-roots = !root.show-roots; } }
-                                    IconButton { kind: 6; clicked => { root.rescan(); } }
-                                    IconButton { kind: 7; clicked => { root.nav(1); } }
+                                    IconButton { kind: 5; tip: "切换游戏目录"; clicked => { root.show-roots = !root.show-roots; } }
+                                    IconButton { kind: 6; tip: "重新扫描版本"; clicked => { root.rescan(); } }
+                                    IconButton { kind: 7; tip: "去下载页安装新版本"; clicked => { root.nav(1); } }
                                 }
                                 SearchBox {
                                     placeholder: "搜索已安装版本…";

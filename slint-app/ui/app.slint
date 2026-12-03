@@ -16,7 +16,7 @@ import { HomePage } from "pages/home.slint";
 // ---------- 基础控件 ----------
 
 // 图标：全部用 Path 在 16×16 的 viewbox 里画，绕开字体缺字形的问题
-import { Ico, IconButton, GhostButton, PrimaryButton, DangerButton, QuickCard, Panel, NavItem, SearchBox, Chip, InsInput, Switch, FieldRow, VersionRow, DlRow, HeadAvatar, ResVerRow, ResCard } from "components.slint";
+import { Ico, IconButton, GhostButton, PrimaryButton, DangerButton, QuickCard, Panel, NavItem, SearchBox, Chip, InsInput, Switch, FieldRow, VersionRow, DlRow, HeadAvatar, ResVerRow, ResCard, Tip } from "components.slint";
 
 export component AppWindow inherits Window {
     preferred-width: 1280px;
@@ -348,7 +348,19 @@ export component AppWindow inherits Window {
                         y: (parent.height - self.height) / 2;
                         background: #b8c4d6;
                     }
-                    m1 := TouchArea { mouse-cursor: pointer; clicked => { root.minimize(); } }
+                    m1 := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.minimize(); }
+                        changed has-hover => {
+                            if (self.has-hover) {
+                                Tip.text = "最小化";
+                                Tip.tx = win-min.absolute-position.x + win-min.width / 2;
+                                Tip.ty = win-min.absolute-position.y + win-min.height;
+                            } else if (Tip.text == "最小化") {
+                                Tip.text = "";
+                            }
+                        }
+                    }
                 }
                 win-max := Rectangle {
                     width: 46px;
@@ -363,7 +375,19 @@ export component AppWindow inherits Window {
                         border-width: 1px;
                         border-color: #b8c4d6;
                     }
-                    m2 := TouchArea { mouse-cursor: pointer; clicked => { root.toggle-max(); } }
+                    m2 := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.toggle-max(); }
+                        changed has-hover => {
+                            if (self.has-hover) {
+                                Tip.text = "最大化 / 还原";
+                                Tip.tx = win-max.absolute-position.x + win-max.width / 2;
+                                Tip.ty = win-max.absolute-position.y + win-max.height;
+                            } else if (Tip.text == "最大化 / 还原") {
+                                Tip.text = "";
+                            }
+                        }
+                    }
                 }
                 win-close := Rectangle {
                     width: 46px;
@@ -379,7 +403,19 @@ export component AppWindow inherits Window {
                         stroke-width: 1.2px;
                         fill: transparent;
                     }
-                    m3 := TouchArea { mouse-cursor: pointer; clicked => { root.quit(); } }
+                    m3 := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.quit(); }
+                        changed has-hover => {
+                            if (self.has-hover) {
+                                Tip.text = "关闭";
+                                Tip.tx = win-close.absolute-position.x + win-close.width / 2;
+                                Tip.ty = win-close.absolute-position.y + win-close.height;
+                            } else if (Tip.text == "关闭") {
+                                Tip.text = "";
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1667,6 +1703,26 @@ export component AppWindow inherits Window {
     }
 
     property <string> res-cat-name: root.res-cat == 0 ? "模组" : (root.res-cat == 1 ? "整合包" : (root.res-cat == 2 ? "数据包" : (root.res-cat == 3 ? "资源包" : "光影包")));
+
+    // ---------- 图标按钮的悬浮提示（放最后一层，压在所有内容之上） ----------
+    if Tip.text != "" : Rectangle {
+        width: tip-label.preferred-width + 20px;
+        height: 24px;
+        x: min(max(Tip.tx - (tip-label.preferred-width + 20px) / 2, 6px), max(root.width - tip-label.preferred-width - 26px, 6px));
+        y: min(Tip.ty + 8px, root.height - 30px);
+        border-radius: 7px;
+        background: #0a101af2;
+        border-width: 1px;
+        border-color: #ffffff26;
+        tip-label := Text {
+            text: Tip.text;
+            color: #cfd9e8;
+            font-size: 11px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            width: 100%;
+        }
+    }
 }
 
 
