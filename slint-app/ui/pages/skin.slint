@@ -52,38 +52,42 @@ export component SkinPage inherits Rectangle {
                                     width: 100%;
                                     spacing: 18px;
                                     vertical-stretch: 1;
-                                    // 左：正面全身预览
+                                    // 左：正面全身预览（与右栏各占一半，卡片在这半边居中）
                                     VerticalLayout {
-                                        width: 260px;
-                                        alignment: center;
-                                        Rectangle {
-                                            width: 210px;
-                                            height: 340px;
-                                            border-radius: 14px;
-                                            background: #ffffff06;
-                                            border-width: 1px;
-                                            border-color: #ffffff12;
-                                            if root.skin-full-has : Image {
-                                                source: root.skin-full;
-                                                image-fit: contain;
-                                                x: 8px;
-                                                y: 8px;
-                                                width: parent.width - 16px;
-                                                height: parent.height - 16px;
-                                            }
-                                            if !root.skin-full-has : Text {
-                                                text: "还没有皮肤";
-                                                color: #61708a;
-                                                font-size: 12px;
-                                                width: 100%;
-                                                horizontal-alignment: center;
-                                                vertical-alignment: center;
+                                        min-width: 260px;
+                                        horizontal-stretch: 1;
+                                        HorizontalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                width: 210px;
+                                                height: 340px;
+                                                border-radius: 14px;
+                                                background: #ffffff06;
+                                                border-width: 1px;
+                                                border-color: #ffffff12;
+                                                if root.skin-full-has : Image {
+                                                    source: root.skin-full;
+                                                    image-fit: contain;
+                                                    x: 8px;
+                                                    y: 8px;
+                                                    width: parent.width - 16px;
+                                                    height: parent.height - 16px;
+                                                }
+                                                if !root.skin-full-has : Text {
+                                                    text: "还没有皮肤";
+                                                    color: #61708a;
+                                                    font-size: 12px;
+                                                    width: 100%;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
                                             }
                                         }
                                     }
                                     Rectangle { width: 1px; background: #ffffff10; }
                                     // 右：说明与操作
                                     VerticalLayout {
+                                        horizontal-stretch: 1;
                                         vertical-stretch: 1;
                                         spacing: 8px;
                                         Text { text: "模型"; color: #61708a; font-size: 10.5px; }
