@@ -1,0 +1,408 @@
+//! 导出整合包面板（覆盖层）：内容清单 + 高级选项 + 进度
+//!
+//! 结构对齐 PCL 的「版本设置 → 导出」，但只出一个标准 `.mrpack`：
+//! 能下到出处的 jar 只写下载地址，查不到出处的原样塞进 overrides。
+
+import { ExportItem } from "../types.slint";
+import { ScrollView } from "std-widgets.slint";
+import { GhostButton, PrimaryButton, InsInput, Panel } from "../components.slint";
+
+// 勾选框：16×16，勾上时蓝底打勾
+component Tick inherits Rectangle {
+    in property <bool> checked: true;
+    callback toggled();
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    background: root.checked ? #5ea8fe : #ffffff0a;
+    border-width: 1px;
+    border-color: root.checked ? #8fc2ff8c : #ffffff18;
+    Text {
+        text: "✓";
+        color: #0a1420;
+        font-size: 11px;
+        font-weight: 700;
+        width: 100%;
+        height: 100%;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        visible: root.checked;
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+}
+
+// 一行可勾选项：主项（level 0）与子项（level 1）只差缩进和字号
+component ExpCheck inherits Rectangle {
+    in property <bool> checked: true;
+    in property <string> label: "";
+    in property <string> sub: "";
+    in property <int> level: 0;
+    callback toggled();
+    height: 30px;
+    HorizontalLayout {
+        padding-left: root.level == 0 ? 6px : 34px;
+        padding-right: 6px;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            Tick {
+                checked: root.checked;
+                toggled => { root.toggled(); }
+            }
+        }
+        Text {
+            text: root.label;
+            color: root.level == 0 ? #dbe6f5 : #a9b8cc;
+            font-size: root.level == 0 ? 12.5px : 11.5px;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.sub;
+            color: #5d6c80;
+            font-size: 10.5px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    ta := TouchArea {
+        clicked => { root.toggled(); }
+    }
+}
+
+// 子项里的具体文件：名字 + 体积
+component ExpFile inherits Rectangle {
+    in property <bool> checked: true;
+    in property <string> name: "";
+    in property <string> size: "";
+    callback toggled();
+    height: 26px;
+    HorizontalLayout {
+        padding-left: 56px;
+        padding-right: 6px;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            Tick {
+                checked: root.checked;
+                toggled => { root.toggled(); }
+            }
+        }
+        Text {
+            text: root.name;
+            color: #9fb1c7;
+            font-size: 11px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Rectangle { horizontal-stretch: 1; }
+        Text {
+            text: root.size;
+            color: #4f5d70;
+            font-size: 10.5px;
+            vertical-alignment: center;
+        }
+    }
+    ta := TouchArea {
+        clicked => { root.toggled(); }
+    }
+}
+
+export component ExportPage inherits Rectangle {
+    // ---- 输入（只读，用来显示当前版本信息） ----
+    in property <bool> open: false;
+    in property <string> ver-name: "";
+    in property <string> mc-text: "";
+    in property <string> mods-sub: "";
+    in property <string> packs-sub: "";
+    in property <string> shaders-sub: "";
+    in property <string> shots-sub: "";
+    in property <string> saves-sub: "";
+    in property <bool> has-options: true;
+    in property <bool> has-personal: false;
+    in property <bool> has-config: true;
+    in property <bool> has-servers: false;
+    in property <bool> busy: false;
+    in property <int> percent: 0;
+    in property <string> prog-label: "";
+    in property <string> note: "";
+    // ---- 页面内可写 ----
+    in-out property <string> exp-name: "";
+    in-out property <string> exp-ver: "";
+    in-out property <bool> exp-game: true;
+    in-out property <bool> exp-game-opt: true;
+    in-out property <bool> exp-game-personal: false;
+    in-out property <bool> exp-mods: true;
+    in-out property <bool> exp-mod-cfg: true;
+    in-out property <bool> exp-packs: true;
+    in-out property <bool> exp-shaders: true;
+    in-out property <bool> exp-shader-cfg: true;
+    in-out property <bool> exp-shots: false;
+    in-out property <bool> exp-schem: false;
+    in-out property <bool> exp-saves: false;
+    in-out property <bool> exp-servers: false;
+    in-out property <bool> exp-launcher: true;
+    in-out property <bool> exp-bundle: false;
+    in-out property <[ExportItem]> pack-items;
+    in-out property <[ExportItem]> shader-items;
+    // ---- 动作 ----
+    callback close();
+    callback start();
+    callback cancel();
+    callback open-dir();
+    /// key 形如 "game_body" / "pack:<文件名>"，Rust 侧按 key 翻转勾选
+    callback toggle(string);
+
+    visible: root.open;
+    // 底层页面的点击先被这层吃掉，避免隔着蒙层点穿
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: #04070bcc;
+        TouchArea { }
+    }
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 34px;
+        width: 880px;
+        height: parent.height - 68px;
+        border-radius: 14px;
+        background: #0b111b;
+        border-width: 1px;
+        border-color: #ffffff14;
+        VerticalLayout {
+            padding: 18px;
+            spacing: 10px;
+
+            // 标题
+            HorizontalLayout {
+                spacing: 10px;
+                Text {
+                    text: "导出整合包";
+                    color: #eaf4ff;
+                    font-size: 16px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.ver-name;
+                    color: #61708a;
+                    font-size: 11.5px;
+                    vertical-alignment: center;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Rectangle {
+                    width: 30px;
+                    height: 30px;
+                    border-radius: 8px;
+                    background: close-btn.has-hover ? #ffffff16 : transparent;
+                    Text {
+                        text: "×";
+                        color: #93a6bf;
+                        font-size: 15px;
+                        width: 100%;
+                        height: 100%;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    close-btn := TouchArea {
+                        x: 0px;
+                        y: 0px;
+                        width: 100%;
+                        height: 100%;
+                        mouse-cursor: pointer;
+                        clicked => { root.close(); }
+                    }
+                }
+            }
+
+            // 名称 / 版本号
+            HorizontalLayout {
+                spacing: 10px;
+                Text { text: "整合包名称"; color: #cfdaea; font-size: 11.5px; vertical-alignment: center; }
+                InsInput { value <=> root.exp-name; placeholder: "整合包名称"; width: 300px; horizontal-stretch: 0; }
+                Text { text: "整合包版本"; color: #cfdaea; font-size: 11.5px; vertical-alignment: center; }
+                InsInput { value <=> root.exp-ver; placeholder: "1.0.0"; width: 110px; horizontal-stretch: 0; }
+                Rectangle { horizontal-stretch: 1; }
+            }
+
+            // 内容清单
+            Panel {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 2px;
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 18px;
+                        spacing: 6px;
+                        Text { text: "导出内容"; color: #8fa3bb; font-size: 11px; vertical-alignment: center; }
+                        Rectangle { horizontal-stretch: 1; }
+                        Text { text: "点一行即可勾选/取消"; color: #3f4c5e; font-size: 10px; vertical-alignment: center; }
+                    }
+                    ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            spacing: 1px;
+                            ExpCheck {
+                                label: "游戏本体";
+                                sub: root.mc-text;
+                                checked: root.exp-game;
+                                toggled => { root.toggle("game_body"); }
+                            }
+                            if root.has-options : ExpCheck {
+                                level: 1;
+                                label: "游戏本体设置";
+                                sub: "键位、音量、视频设置（options.txt）";
+                                checked: root.exp-game-opt;
+                                toggled => { root.toggle("game_opt"); }
+                            }
+                            if root.has-personal : ExpCheck {
+                                level: 1;
+                                label: "个人信息";
+                                sub: "命令历史";
+                                checked: root.exp-game-personal;
+                                toggled => { root.toggle("game_personal"); }
+                            }
+                            Rectangle { height: 1px; background: #ffffff10; }
+                            ExpCheck {
+                                label: "Mod";
+                                sub: root.mods-sub;
+                                checked: root.exp-mods;
+                                toggled => { root.toggle("mods"); }
+                            }
+                            if root.has-config : ExpCheck {
+                                level: 1;
+                                label: "Mod 设置";
+                                sub: "config 目录（模组配置文件）";
+                                checked: root.exp-mod-cfg;
+                                toggled => { root.toggle("mod_cfg"); }
+                            }
+                            Rectangle { height: 1px; background: #ffffff10; }
+                            ExpCheck {
+                                label: "资源包";
+                                sub: root.packs-sub;
+                                checked: root.exp-packs;
+                                toggled => { root.toggle("packs"); }
+                            }
+                            for item[index] in root.pack-items : ExpFile {
+                                name: item.name;
+                                size: item.size;
+                                checked: item.checked;
+                                toggled => { root.toggle("pack:" + index); }
+                            }
+                            Rectangle { height: 1px; background: #ffffff10; }
+                            ExpCheck {
+                                label: "光影包";
+                                sub: root.shaders-sub;
+                                checked: root.exp-shaders;
+                                toggled => { root.toggle("shaders"); }
+                            }
+                            ExpCheck {
+                                level: 1;
+                                label: "光影包设置";
+                                sub: "已选光影的自定义参数";
+                                checked: root.exp-shader-cfg;
+                                toggled => { root.toggle("shader_cfg"); }
+                            }
+                            for item[index] in root.shader-items : ExpFile {
+                                name: item.name;
+                                size: item.size;
+                                checked: item.checked;
+                                toggled => { root.toggle("shader:" + index); }
+                            }
+                            Rectangle { height: 1px; background: #ffffff10; }
+                            ExpCheck {
+                                label: "截图";
+                                sub: root.shots-sub;
+                                checked: root.exp-shots;
+                                toggled => { root.toggle("shots"); }
+                            }
+                            ExpCheck {
+                                label: "结构文件";
+                                sub: "schematics 文件夹";
+                                checked: root.exp-schem;
+                                toggled => { root.toggle("schem"); }
+                            }
+                            ExpCheck {
+                                label: "单人游戏存档";
+                                sub: root.saves-sub;
+                                checked: root.exp-saves;
+                                toggled => { root.toggle("saves"); }
+                            }
+                            if root.has-servers : ExpCheck {
+                                label: "多人游戏服务器列表";
+                                sub: "servers.dat";
+                                checked: root.exp-servers;
+                                toggled => { root.toggle("servers"); }
+                            }
+                            Rectangle { height: 1px; background: #ffffff10; }
+                            ExpCheck {
+                                label: "附带 Glaze 启动器";
+                                sub: "把 Glaze.exe 打进包里，没有启动器的人拿到就能用";
+                                checked: root.exp-launcher;
+                                toggled => { root.toggle("launcher"); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 高级选项
+            Panel {
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 2px;
+                    Text { text: "高级选项"; color: #8fa3bb; font-size: 11px; }
+                    ExpCheck {
+                        label: "打包资源文件";
+                        sub: "勾上：jar 与资源包本体都放进包里（离线可用，体积大）；不勾：能查到出处的只写下载地址";
+                        checked: root.exp-bundle;
+                        toggled => { root.toggle("bundle"); }
+                    }
+                }
+            }
+
+            // 进度 / 结果
+            if root.busy || root.note != "" : VerticalLayout {
+                spacing: 6px;
+                Text { text: root.busy ? root.prog-label : root.note; color: root.busy ? #9fb1c7 : #7ee0a8; font-size: 11.5px; }
+                if root.busy : Rectangle {
+                    height: 6px;
+                    border-radius: 3px;
+                    background: #ffffff12;
+                    Rectangle {
+                        x: 1px;
+                        y: 1px;
+                        height: parent.height - 2px;
+                        width: (parent.width - 2px) * root.percent / 100;
+                        border-radius: 3px;
+                        background: #5ea8fe;
+                    }
+                }
+            }
+
+            // 底部按钮
+            HorizontalLayout {
+                spacing: 8px;
+                Rectangle { horizontal-stretch: 1; }
+                if root.busy : GhostButton {
+                    text: "取消导出";
+                    clicked => { root.cancel(); }
+                }
+                if root.note != "" && !root.busy : GhostButton {
+                    text: "打开所在文件夹";
+                    clicked => { root.open-dir(); }
+                }
+                PrimaryButton {
+                    text: root.busy ? "正在导出…" : "开始导出";
+                    clicked => { root.start(); }
+                }
+            }
+        }
+    }
+}

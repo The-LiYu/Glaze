@@ -3,12 +3,13 @@
 
 import { ListView, ScrollView } from "std-widgets.slint";
 
-import { VersionItem, DlItem, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ResDepItem, ModItem } from "types.slint";
+import { VersionItem, DlItem, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ResDepItem, ModItem, ExportItem } from "types.slint";
 
 import { SkinPage } from "pages/skin.slint";
 import { ModsPage } from "pages/mods.slint";
 import { SettingsPage } from "pages/settings.slint";
 import { VersionPage } from "pages/version.slint";
+import { ExportPage } from "pages/export.slint";
 import { DetailPage } from "pages/detail.slint";
 import { ResListPage } from "pages/reslist.slint";
 import { DownloadPage } from "pages/download.slint";
@@ -198,6 +199,42 @@ export component AppWindow inherits Window {
     out property <length> dbg-root: root-layout.width;
     out property <length> dbg-tb: toolbar.width;
 
+    // ---- 导出整合包 ----
+    in-out property <bool> exp-open: false;
+    in-out property <string> exp-name: "";
+    in-out property <string> exp-ver: "";
+    in-out property <string> exp-ver-name: "";
+    in-out property <string> exp-mc-text: "";
+    in-out property <string> exp-mods-sub: "";
+    in-out property <string> exp-packs-sub: "";
+    in-out property <string> exp-shaders-sub: "";
+    in-out property <string> exp-shots-sub: "";
+    in-out property <string> exp-saves-sub: "";
+    in-out property <bool> exp-has-options: false;
+    in-out property <bool> exp-has-personal: false;
+    in-out property <bool> exp-has-config: false;
+    in-out property <bool> exp-has-servers: false;
+    in-out property <bool> exp-game: true;
+    in-out property <bool> exp-game-opt: true;
+    in-out property <bool> exp-game-personal: false;
+    in-out property <bool> exp-mods: true;
+    in-out property <bool> exp-mod-cfg: true;
+    in-out property <bool> exp-packs: true;
+    in-out property <bool> exp-shaders: true;
+    in-out property <bool> exp-shader-cfg: true;
+    in-out property <bool> exp-shots: false;
+    in-out property <bool> exp-schem: false;
+    in-out property <bool> exp-saves: false;
+    in-out property <bool> exp-servers: false;
+    in-out property <bool> exp-launcher: true;
+    in-out property <bool> exp-bundle: false;
+    in-out property <[ExportItem]> exp-pack-items;
+    in-out property <[ExportItem]> exp-shader-items;
+    in-out property <bool> exp-busy: false;
+    in-out property <int> exp-percent: 0;
+    in-out property <string> exp-prog-label: "";
+    in-out property <string> exp-note: "";
+
     // ---- Mod 管理 ----
     in-out property <[ModItem]> mod-items;
     in-out property <string> mod-q: "";
@@ -258,6 +295,14 @@ export component AppWindow inherits Window {
     callback nav(int);
     /// 设置页「申请 API Key」：浏览器打开 CurseForge 控制台
     callback open-cf-console();
+    /// 版本页「导出整合包」
+    callback open-export();
+    callback exp-close();
+    callback exp-start();
+    callback exp-cancel();
+    callback exp-open-dir();
+    /// key 形如 "mods" / "pack:3"，Rust 侧按 key 翻转勾选
+    callback exp-toggle(string);
     callback select-version(string);
     /// 版本列表长按拖拽后：把 from 那一项挪到 to
     callback ver-reorder(int, int);
@@ -639,6 +684,7 @@ export component AppWindow inherits Window {
                     open-dir(a) => { root.open-dir(a); }
                     repair-version() => { root.repair-version(); }
                     open-ins() => { root.open-ins(); }
+                    export-pack() => { root.open-export(); }
                 }
 
                 // ===== 设置 =====
@@ -726,6 +772,51 @@ export component AppWindow inherits Window {
                 }
             }
         }
+    }
+
+    // ---------- 导出整合包（整窗覆盖层） ----------
+    ExportPage {
+        width: 100%;
+        height: 100%;
+        open: root.exp-open;
+        ver-name: root.exp-ver-name;
+        mc-text: root.exp-mc-text;
+        mods-sub: root.exp-mods-sub;
+        packs-sub: root.exp-packs-sub;
+        shaders-sub: root.exp-shaders-sub;
+        shots-sub: root.exp-shots-sub;
+        saves-sub: root.exp-saves-sub;
+        has-options: root.exp-has-options;
+        has-personal: root.exp-has-personal;
+        has-config: root.exp-has-config;
+        has-servers: root.exp-has-servers;
+        busy: root.exp-busy;
+        percent: root.exp-percent;
+        prog-label: root.exp-prog-label;
+        note: root.exp-note;
+        exp-name <=> root.exp-name;
+        exp-ver <=> root.exp-ver;
+        exp-game <=> root.exp-game;
+        exp-game-opt <=> root.exp-game-opt;
+        exp-game-personal <=> root.exp-game-personal;
+        exp-mods <=> root.exp-mods;
+        exp-mod-cfg <=> root.exp-mod-cfg;
+        exp-packs <=> root.exp-packs;
+        exp-shaders <=> root.exp-shaders;
+        exp-shader-cfg <=> root.exp-shader-cfg;
+        exp-shots <=> root.exp-shots;
+        exp-schem <=> root.exp-schem;
+        exp-saves <=> root.exp-saves;
+        exp-servers <=> root.exp-servers;
+        exp-launcher <=> root.exp-launcher;
+        exp-bundle <=> root.exp-bundle;
+        pack-items <=> root.exp-pack-items;
+        shader-items <=> root.exp-shader-items;
+        close => { root.exp-close(); }
+        start => { root.exp-start(); }
+        cancel => { root.exp-cancel(); }
+        open-dir => { root.exp-open-dir(); }
+        toggle(a) => { root.exp-toggle(a); }
     }
 
     // ---------- 重命名 / 备注 输入弹窗 ----------
