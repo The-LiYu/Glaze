@@ -1,0 +1,854 @@
+//! 版本导出：把实例打成标准 Modrinth `.mrpack`
+//!
+//! 导出策略（与 PCL 的导出内容清单对齐）：
+//! - jar 能通过 sha1 在 Modrinth 查到出处的 → 写进 `files[]`，只存下载地址，包体小；
+//! - 查不到出处的（本地手动拖进来的）→ 原样塞进 `overrides/mods/`，保证导回去不缺文件；
+//! - 资源包 / 光影包 / 配置 / 存档 / 截图等一律进 `overrides/`（体积可控，也不需要出处）；
+//! - `bundle = true` 时不做归因，所有 jar 都进 `overrides/`，得到离线可用的包。
+//!
+//! 进度与取消复用 `net::Progress`；取消时删掉半成品，不留垃圾文件。
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::Write;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
+#[cfg(test)]
+use zip::ZipArchive;
+
+use super::manifest;
+use crate::net;
+use crate::prelude::*;
+
+/// 一个可勾选的文件/目录条目（UI 列表用）
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub name: String,
+    pub bytes: u64,
+}
+
+/// 导出面板打开时的盘点结果
+#[derive(Clone, Debug, Default)]
+pub struct Survey {
+    pub pack_name: String,
+    pub pack_version: String,
+    pub mc: String,
+    pub loader_kind: String,
+    pub loader_ver: String,
+    pub mods: Vec<Item>,
+    pub packs: Vec<Item>,
+    pub shaders: Vec<Item>,
+    pub shader_cfg: Vec<Item>,
+    pub screenshots: Vec<Item>,
+    pub schematics: Vec<Item>,
+    pub saves: Vec<Item>,
+    pub has_options: bool,
+    pub has_personal: bool,
+    pub has_config: bool,
+    pub has_servers: bool,
+}
+
+impl Survey {
+    pub fn mods_bytes(&self) -> u64 {
+        self.mods.iter().map(|i| i.bytes).sum()
+    }
+}
+
+/// 导出选项：哪些内容进包、要不要打包资源本体
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub name: String,
+    pub version: String,
+    pub summary: String,
+    /// 写进 `dependencies`（游戏本体）
+    pub game_body: bool,
+    pub game_options: bool,
+    pub game_personal: bool,
+    pub mods: bool,
+    pub mod_cfg: bool,
+    pub packs: bool,
+    /// `None` = 资源包全选；`Some` = 只导这些文件名
+    pub pack_only: Option<Vec<String>>,
+    pub pack_cfg: bool,
+    pub shaders: bool,
+    pub shader_cfg: bool,
+    /// `None` = 光影全选
+    pub shader_only: Option<Vec<String>>,
+    pub screenshots: bool,
+    pub schematics: bool,
+    pub saves: bool,
+    pub servers: bool,
+    /// 附带 Glaze.exe（打包成"下了就能用"的整包）
+    pub launcher: bool,
+    /// 打包资源本体（离线包）：所有 jar / 资源包都进 overrides
+    pub bundle: bool,
+    pub out: PathBuf,
+}
+
+/// 导出结果
+#[derive(Clone, Debug, Default)]
+pub struct Report {
+    pub path: PathBuf,
+    pub files: usize,
+    /// 原样打包的文件数（overrides）
+    pub bundled: usize,
+    pub bytes: u64,
+}
+
+/// 实例目录：版本隔离时在 versions/<id>，否则就是游戏根
+pub fn instance_dir(id: &str) -> PathBuf {
+    let cfg = settings::Settings::load();
+    let eff = instance::effective(&cfg, id);
+    paths::instance_dir(id, eff.version_isolation)
+}
+
+/// 游戏版本 + 加载器：清单优先，没清单就照版本 json 猜
+/// （PCL 之类装的实例没有 `glaze/install.json`，但 json 的 libraries 里写着加载器）
+fn game_meta(dir: &Path, mf: &manifest::InstallManifest) -> (String, String, String) {
+    let mut mc = mf.mc_version.trim().to_string();
+    let mut kind = mf.loader.as_ref().map(|l| l.kind.clone()).unwrap_or_default();
+    let mut ver = mf.loader.as_ref().map(|l| l.version.clone()).unwrap_or_default();
+    if !mc.is_empty() && !kind.is_empty() && !ver.is_empty() {
+        return (mc, kind, ver);
+    }
+
+    let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let json = std::fs::read_to_string(dir.join(format!("{name}.json")))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    let Some(json) = json else { return (mc, kind, ver) };
+
+    if mc.is_empty() {
+        mc = json
+            .get("inheritsFrom")
+            .and_then(|v| v.as_str())
+            .or_else(|| json.get("clientVersion").and_then(|v| v.as_str()))
+            .or_else(|| json.get("id").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+    }
+    if kind.is_empty() || ver.is_empty() {
+        if let Some(libs) = json.get("libraries").and_then(|v| v.as_array()) {
+            for l in libs {
+                let n = l.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let k = if n.contains("fabric-loader") {
+                    "fabric"
+                } else if n.contains("quilt-loader") {
+                    "quilt"
+                } else if n.contains("neoforge") {
+                    "neoforge"
+                } else if n.contains("minecraftforge") || n.contains("forge:") {
+                    "forge"
+                } else {
+                    continue;
+                };
+                kind = k.to_string();
+                ver = n.rsplit(':').next().unwrap_or("").to_string();
+                break;
+            }
+        }
+    }
+    (mc, kind, ver)
+}
+
+/// 扫一遍实例，给导出面板填清单
+pub fn survey_at(dir: &Path, mf: &manifest::InstallManifest) -> Survey {
+    let (mc, kind, ver) = game_meta(dir, mf);
+    let mut s = Survey {
+        pack_name: mf.pack_name.clone(),
+        pack_version: mf.pack_version.clone(),
+        mc,
+        loader_kind: kind,
+        loader_ver: ver,
+        ..Default::default()
+    };
+    s.mods = plain_files(&dir.join("mods"), &["jar"], false);
+    s.packs = plain_files(&dir.join("resourcepacks"), &["zip"], false);
+    s.shaders = plain_files(&dir.join("shaderpacks"), &["zip"], false);
+    s.shader_cfg = plain_files(&dir.join("shaderpacks"), &["txt"], true);
+    s.screenshots = plain_files(&dir.join("screenshots"), &["png", "jpg", "jpeg"], true);
+    s.schematics = plain_files(&dir.join("schematics"), &["schem", "schematic", "nbt", "litematic"], true);
+    s.saves = top_dirs(&dir.join("saves"));
+    s.has_options = dir.join("options.txt").is_file();
+    s.has_personal = dir.join("command_history.txt").is_file();
+    s.has_config = dir.join("config").is_dir();
+    s.has_servers = dir.join("servers.dat").is_file();
+    s
+}
+
+pub fn survey(id: &str) -> Survey {
+    let dir = instance_dir(id);
+    let mf = manifest::load(id).unwrap_or_default();
+    survey_at(&dir, &mf)
+}
+
+/// 目录下指定扩展名的文件（`recursive` 时递归）
+fn plain_files(dir: &Path, exts: &[&str], recursive: bool) -> Vec<Item> {
+    let mut out = Vec::new();
+    collect(dir, exts, recursive, &mut out);
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn collect(dir: &Path, exts: &[&str], recursive: bool, out: &mut Vec<Item>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        let Ok(meta) = e.metadata() else { continue };
+        if meta.is_dir() {
+            if recursive {
+                collect(&p, exts, true, out);
+            }
+            continue;
+        }
+        let ext = p.extension().map(|x| x.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        if !exts.contains(&ext.as_str()) {
+            continue;
+        }
+        out.push(Item {
+            name: e.file_name().to_string_lossy().to_string(),
+            bytes: meta.len(),
+        });
+    }
+}
+
+/// 目录下的一级子目录（存档按世界算，一个世界一条）
+fn top_dirs(dir: &Path) -> Vec<Item> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else { return out };
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        out.push(Item { name: e.file_name().to_string_lossy().to_string(), bytes: dir_bytes(&p) });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn dir_bytes(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    let mut n = 0;
+    for e in rd.flatten() {
+        let Ok(meta) = e.metadata() else { continue };
+        if meta.is_dir() {
+            n += dir_bytes(&e.path());
+        } else {
+            n += meta.len();
+        }
+    }
+    n
+}
+
+/// 递归列出目录下所有文件（相对路径用 /）
+fn walk_rel(dir: &Path, base: &Path, out: &mut Vec<(String, PathBuf, u64)>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        let Ok(meta) = e.metadata() else { continue };
+        if meta.is_dir() {
+            walk_rel(&p, base, out);
+            continue;
+        }
+        let Ok(rel) = p.strip_prefix(base) else { continue };
+        out.push((rel.to_string_lossy().replace('\\', "/"), p.clone(), meta.len()));
+    }
+}
+
+/// 写进 index 的一条文件（下载型）
+#[derive(Serialize, Debug, Clone)]
+struct OutFile {
+    path: String,
+    hashes: BTreeMap<String, String>,
+    downloads: Vec<String>,
+    #[serde(rename = "fileSize")]
+    file_size: u64,
+}
+
+#[derive(Serialize)]
+struct Index {
+    #[serde(rename = "formatVersion")]
+    format_version: u32,
+    game: String,
+    #[serde(rename = "versionId")]
+    version_id: String,
+    name: String,
+    summary: String,
+    files: Vec<OutFile>,
+    dependencies: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize, Debug, Default)]
+#[serde(default)]
+struct MrFile {
+    url: String,
+    filename: String,
+    size: u64,
+    primary: bool,
+    hashes: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize, Debug, Default)]
+#[serde(default)]
+struct MrVersion {
+    files: Vec<MrFile>,
+}
+
+/// 用 sha1 去 Modrinth 反查出处；查不到（404 / 超时 / 非 Modrinth 来源）就返回 None
+async fn lookup(sha1: &str, ua: &str) -> Option<OutFile> {
+    let resp = net::client()
+        .get(format!("https://api.modrinth.com/v2/version_file/{sha1}?algorithm=sha1"))
+        .header("user-agent", ua)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let v: MrVersion = resp.json().await.ok()?;
+    let f = v.files.iter().find(|f| f.primary).or_else(|| v.files.first())?;
+    if f.url.trim().is_empty() {
+        return None;
+    }
+    let mut hashes = BTreeMap::new();
+    if let Some(s) = f.hashes.get("sha1") {
+        hashes.insert("sha1".to_string(), s.clone());
+    }
+    if let Some(s) = f.hashes.get("sha512") {
+        hashes.insert("sha512".to_string(), s.clone());
+    }
+    if hashes.is_empty() {
+        return None;
+    }
+    let _ = &f.filename;
+    Some(OutFile {
+        path: String::new(), // 由调用方按本地文件名填
+        hashes,
+        downloads: vec![f.url.clone()],
+        file_size: f.size,
+    })
+}
+
+/// 导出。`dir` 是实例目录（隔离时 versions/<id>），`mf` 是 install.json。
+pub async fn run_at(dir: &Path, mf: &manifest::InstallManifest, opts: &Options, prog: &net::Progress) -> Result<Report, String> {
+    if !dir.is_dir() {
+        return Err("实例目录不存在，先选中一个已安装的版本".to_string());
+    }
+    if !opts.mods && !opts.packs && !opts.shaders && !opts.game_body && !opts.saves
+        && !opts.screenshots && !opts.schematics && !opts.servers && !opts.game_options
+        && !opts.mod_cfg && !opts.shader_cfg
+    {
+        return Err("什么都没选，至少勾一项再导出".to_string());
+    }
+
+    // ---- 1. 收集要写进包里的东西 ----
+    let mut files: Vec<OutFile> = Vec::new();
+    // (包内相对路径, 源文件, 字节数)
+    let mut over: Vec<(String, PathBuf, u64)> = Vec::new();
+
+    if opts.mods {
+        let only_jars = plain_paths(&dir.join("mods"), &["jar"]);
+        for (name, path, size) in only_jars {
+            if opts.bundle {
+                over.push((format!("mods/{name}"), path, size));
+                continue;
+            }
+            let sha1 = net::sha1_of(&path).unwrap_or_default();
+            let hit = if sha1.is_empty() {
+                None
+            } else {
+                lookup(&sha1, &ua_of(mf)).await
+            };
+            match hit {
+                Some(mut f) => {
+                    f.path = format!("mods/{name}");
+                    files.push(f);
+                }
+                None => over.push((format!("mods/{name}"), path, size)),
+            }
+            if prog.cancel.load(Ordering::Relaxed) {
+                return Err("已取消".into());
+            }
+        }
+    }
+
+    if opts.mod_cfg {
+        let mut list = Vec::new();
+        walk_rel(&dir.join("config"), dir, &mut list);
+        for (rel, path, size) in list {
+            over.push((rel, path, size));
+        }
+    }
+
+    if opts.packs {
+        for (name, path, size) in plain_paths(&dir.join("resourcepacks"), &["zip"]) {
+            if want(opts.pack_only.as_deref(), &name) {
+                over.push((format!("resourcepacks/{name}"), path, size));
+            }
+        }
+    }
+    if opts.pack_cfg {
+        for (name, path, size) in plain_paths(&dir.join("resourcepacks"), &["txt"]) {
+            if want(opts.pack_only.as_deref(), &name) {
+                over.push((format!("resourcepacks/{name}"), path, size));
+            }
+        }
+    }
+
+    if opts.shaders {
+        for (name, path, size) in plain_paths(&dir.join("shaderpacks"), &["zip"]) {
+            if want(opts.shader_only.as_deref(), &name) {
+                over.push((format!("shaderpacks/{name}"), path, size));
+            }
+        }
+    }
+    if opts.shader_cfg {
+        for (name, path, size) in plain_paths(&dir.join("shaderpacks"), &["txt"]) {
+            if want(opts.shader_only.as_deref(), &name) {
+                over.push((format!("shaderpacks/{name}"), path, size));
+            }
+        }
+    }
+
+    if opts.game_options {
+        let p = dir.join("options.txt");
+        if let Ok(meta) = std::fs::metadata(&p) {
+            over.push(("options.txt".into(), p, meta.len()));
+        }
+    }
+    if opts.game_personal {
+        let p = dir.join("command_history.txt");
+        if let Ok(meta) = std::fs::metadata(&p) {
+            over.push(("command_history.txt".into(), p, meta.len()));
+        }
+    }
+    if opts.servers {
+        let p = dir.join("servers.dat");
+        if let Ok(meta) = std::fs::metadata(&p) {
+            over.push(("servers.dat".into(), p, meta.len()));
+        }
+    }
+    if opts.schematics {
+        let mut list = Vec::new();
+        walk_rel(&dir.join("schematics"), dir, &mut list);
+        for (rel, path, size) in list {
+            over.push((rel, path, size));
+        }
+    }
+    if opts.screenshots {
+        for (name, path, size) in plain_paths(&dir.join("screenshots"), &["png", "jpg", "jpeg"]) {
+            over.push((format!("screenshots/{name}"), path, size));
+        }
+    }
+    if opts.saves {
+        let mut list = Vec::new();
+        walk_rel(&dir.join("saves"), dir, &mut list);
+        for (rel, path, size) in list {
+            over.push((rel, path, size));
+        }
+    }
+
+    // ---- 2. 组装 index ----
+    // 没清单的实例（PCL 装的老版本）从版本 json 里认游戏版本与加载器，否则导回去没人知道该装什么
+    let (mc, kind, ver) = game_meta(dir, mf);
+    let mut deps = BTreeMap::new();
+    if opts.game_body {
+        if !mc.trim().is_empty() {
+            deps.insert("minecraft".to_string(), mc.trim().to_string());
+        }
+        let key = match kind.as_str() {
+            "fabric" => "fabric-loader",
+            "quilt" => "quilt-loader",
+            "forge" => "forge",
+            "neoforge" => "neoforge",
+            _ => "",
+        };
+        if !key.is_empty() && !ver.trim().is_empty() {
+            deps.insert(key.to_string(), ver.trim().to_string());
+        }
+    }
+    let index = Index {
+        format_version: 1,
+        game: "minecraft".to_string(),
+        version_id: opts.version.trim().to_string(),
+        name: opts.name.trim().to_string(),
+        summary: opts.summary.trim().to_string(),
+        files,
+        dependencies: deps,
+    };
+    let index_text = serde_json::to_string_pretty(&index).map_err(|e| format!("生成 index 失败：{e}"))?;
+
+    // ---- 3. 写包（先写临时文件，成功后再改名） ----
+    if let Some(parent) = opts.out.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = opts.out.with_extension("part");
+    let _ = std::fs::remove_file(&tmp);
+    let zip_file = std::fs::File::create(&tmp).map_err(|e| format!("创建导出文件失败：{e}"))?;
+    let mut zip = ZipWriter::new(zip_file);
+    let opt = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    let launcher_path = if opts.launcher { std::env::current_exe().ok() } else { None };
+    let launcher_size = launcher_path
+        .as_ref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
+
+    let total_bytes: u64 = over.iter().map(|(_, _, s)| *s).sum::<u64>() + launcher_size;
+    let total_files = over.len() + if launcher_path.is_some() { 1 } else { 0 };
+    prog.files_total.store(total_files as u64, Ordering::Relaxed);
+    prog.bytes_total.store(total_bytes, Ordering::Relaxed);
+    prog.files_done.store(0, Ordering::Relaxed);
+    prog.bytes_done.store(0, Ordering::Relaxed);
+    prog.set_label("正在写整合包…");
+
+    let bail = |tmp: &Path| -> Result<Report, String> {
+        let _ = std::fs::remove_file(tmp);
+        Err("已取消".to_string())
+    };
+
+    zip.start_file("modrinth.index.json", opt).map_err(|e| format!("写 index 失败：{e}"))?;
+    zip.write_all(index_text.as_bytes()).map_err(|e| format!("写 index 失败：{e}"))?;
+
+    for (rel, src, size) in &over {
+        if prog.cancel.load(Ordering::Relaxed) {
+            return bail(&tmp);
+        }
+        zip.start_file(format!("overrides/{rel}"), opt)
+            .map_err(|e| format!("写 {rel} 失败：{e}"))?;
+        let bytes = std::fs::read(src).map_err(|e| format!("读 {rel} 失败：{e}"))?;
+        zip.write_all(&bytes).map_err(|e| format!("写 {rel} 失败：{e}"))?;
+        prog.bytes_done.fetch_add(*size, Ordering::Relaxed);
+        prog.files_done.fetch_add(1, Ordering::Relaxed);
+    }
+
+    if let Some(p) = launcher_path {
+        if prog.cancel.load(Ordering::Relaxed) {
+            return bail(&tmp);
+        }
+        prog.set_label("正在打包 Glaze.exe…");
+        zip.start_file("Glaze.exe", opt).map_err(|e| format!("写 Glaze.exe 失败：{e}"))?;
+        let bytes = std::fs::read(&p).map_err(|e| format!("读 Glaze.exe 失败：{e}"))?;
+        zip.write_all(&bytes).map_err(|e| format!("写 Glaze.exe 失败：{e}"))?;
+        zip.start_file("使用说明.txt", opt).map_err(|e| format!("写说明失败：{e}"))?;
+        zip.write_all(
+            "本包由 Glaze 导出。\n\
+             用法一：直接把这个压缩包拖进 Glaze 的「导入整合包」，启动器会自动装游戏与加载器。\n\
+             用法二：解压后把 Glaze.exe 放到任意目录运行，再把 overrides 里的内容拷进对应游戏目录。\n"
+                .as_bytes(),
+        )
+        .map_err(|e| format!("写说明失败：{e}"))?;
+        prog.bytes_done.fetch_add(launcher_size, Ordering::Relaxed);
+        prog.files_done.fetch_add(1, Ordering::Relaxed);
+    }
+
+    zip.finish().map_err(|e| format!("收尾失败：{e}"))?;
+    std::fs::rename(&tmp, &opts.out).map_err(|e| format!("保存失败：{e}"))?;
+    let bytes = std::fs::metadata(&opts.out).map(|m| m.len()).unwrap_or(0);
+    prog.set_label("导出完成");
+    Ok(Report {
+        path: opts.out.clone(),
+        files: index.files.len(),
+        bundled: over.len(),
+        bytes,
+    })
+}
+
+/// 打包结果的 zip 内条目名（测试用）
+#[cfg(test)]
+pub fn list_zip(path: &Path) -> Result<Vec<String>, String> {
+    let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut z = ZipArchive::new(f).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for i in 0..z.len() {
+        if let Ok(e) = z.by_index(i) {
+            out.push(e.name().to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn ua_of(mf: &manifest::InstallManifest) -> String {
+    let _ = mf;
+    let cfg = settings::Settings::load();
+    if cfg.modrinth_ua.trim().is_empty() {
+        crate::USER_AGENT.to_string()
+    } else {
+        cfg.modrinth_ua.trim().to_string()
+    }
+}
+
+fn plain_paths(dir: &Path, exts: &[&str]) -> Vec<(String, PathBuf, u64)> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else { return out };
+    for e in rd.flatten() {
+        let p = e.path();
+        let Ok(meta) = e.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let ext = p.extension().map(|x| x.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        if !exts.contains(&ext.as_str()) {
+            continue;
+        }
+        out.push((e.file_name().to_string_lossy().to_string(), p, meta.len()));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// `only` 为 None 表示全选；Some 时按文件名过滤
+fn want(only: Option<&[String]>, name: &str) -> bool {
+    match only {
+        None => true,
+        Some(list) => list.iter().any(|n| n == name),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mc::manifest::{InstallManifest, LoaderInfo};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("glaze-export-test-{tag}"));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn touch(p: &Path, bytes: usize) {
+        if let Some(dir) = p.parent() {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(p, vec![7u8; bytes]).unwrap();
+    }
+
+    fn fake_instance(root: &Path) -> InstallManifest {
+        touch(&root.join("mods/sodium.jar"), 2048);
+        touch(&root.join("mods/hand-made.jar"), 1024);
+        touch(&root.join("resourcepacks/中式.zip"), 512);
+        touch(&root.join("shaderpacks/photon.zip"), 256);
+        touch(&root.join("shaderpacks/photon.txt"), 32);
+        touch(&root.join("config/iris.properties"), 64);
+        touch(&root.join("options.txt"), 128);
+        touch(&root.join("saves/世界/level.dat"), 4096);
+        touch(&root.join("screenshots/a.png"), 1024);
+        touch(&root.join("schematics/a.schem"), 256);
+        touch(&root.join("servers.dat"), 64);
+        InstallManifest {
+            schema: 1,
+            source: "modpack".into(),
+            loader: Some(LoaderInfo { kind: "fabric".into(), version: "0.20.1".into() }),
+            mc_version: "26.3".into(),
+            pack_name: "新春".into(),
+            pack_version: "1.0.0".into(),
+            ..Default::default()
+        }
+    }
+
+    fn opts(out: PathBuf) -> Options {
+        Options {
+            name: "新春".into(),
+            version: "1.0.0".into(),
+            summary: String::new(),
+            game_body: true,
+            game_options: true,
+            game_personal: false,
+            mods: true,
+            mod_cfg: true,
+            packs: true,
+            pack_only: None,
+            pack_cfg: false,
+            shaders: true,
+            shader_cfg: true,
+            shader_only: None,
+            screenshots: false,
+            schematics: false,
+            saves: true,
+            servers: true,
+            launcher: false,
+            bundle: true,
+            out,
+        }
+    }
+
+    #[test]
+    fn bundled_export_contains_index_and_overrides() {
+        let root = temp_dir("bundled");
+        let mf = fake_instance(&root);
+        let out = root.join("out/pack.mrpack");
+        let prog = net::Progress::new("test");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rep = rt.block_on(run_at(&root, &mf, &opts(out.clone()), &prog)).unwrap();
+
+        assert!(rep.path.is_file());
+        assert_eq!(rep.files, 0, "bundle 模式不应有任何下载型文件");
+        let names = list_zip(&rep.path).unwrap();
+        assert!(names.contains(&"modrinth.index.json".to_string()));
+        assert!(names.contains(&"overrides/mods/sodium.jar".to_string()));
+        assert!(names.contains(&"overrides/mods/hand-made.jar".to_string()));
+        assert!(names.contains(&"overrides/resourcepacks/中式.zip".to_string()));
+        assert!(names.contains(&"overrides/shaderpacks/photon.zip".to_string()));
+        assert!(names.contains(&"overrides/shaderpacks/photon.txt".to_string()));
+        assert!(names.contains(&"overrides/config/iris.properties".to_string()));
+        assert!(names.contains(&"overrides/options.txt".to_string()));
+        assert!(names.contains(&"overrides/servers.dat".to_string()));
+        assert!(names.contains(&"overrides/saves/世界/level.dat".to_string()));
+        // 没勾的两项不能出现
+        assert!(!names.contains(&"overrides/screenshots/a.png".to_string()));
+        assert!(!names.contains(&"overrides/schematics/a.schem".to_string()));
+
+        // index 里的依赖与包信息
+        let f = std::fs::File::open(&rep.path).unwrap();
+        let mut z = ZipArchive::new(f).unwrap();
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut z.by_name("modrinth.index.json").unwrap(), &mut text).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["formatVersion"], 1);
+        assert_eq!(v["game"], "minecraft");
+        assert_eq!(v["versionId"], "1.0.0");
+        assert_eq!(v["name"], "新春");
+        assert_eq!(v["dependencies"]["minecraft"], "26.3");
+        assert_eq!(v["dependencies"]["fabric-loader"], "0.20.1");
+        assert_eq!(v["files"].as_array().unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unchecked_groups_are_skipped() {
+        let root = temp_dir("skip");
+        let mf = fake_instance(&root);
+        let out = root.join("pack.mrpack");
+        let mut o = opts(out.clone());
+        o.packs = false;
+        o.shaders = false;
+        o.shader_cfg = false;
+        o.saves = false;
+        o.game_body = false;
+        let prog = net::Progress::new("test");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(run_at(&root, &mf, &o, &prog)).unwrap();
+        let names = list_zip(&out).unwrap();
+        for name in &names {
+            assert!(!name.contains("resourcepacks"), "资源包不该进包：{name}");
+            assert!(!name.contains("shaderpacks"), "光影包不该进包：{name}");
+            assert!(!name.contains("saves/"), "存档不该进包：{name}");
+        }
+        let f = std::fs::File::open(&out).unwrap();
+        let mut z = ZipArchive::new(f).unwrap();
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut z.by_name("modrinth.index.json").unwrap(), &mut text).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(v["dependencies"].as_object().map(|m| m.is_empty()).unwrap_or(true), "不勾游戏本体就不该写 dependencies");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn launcher_flag_bundles_exe_and_readme() {
+        let root = temp_dir("launcher");
+        let mf = fake_instance(&root);
+        let out = root.join("pack.mrpack");
+        let mut o = opts(out.clone());
+        o.launcher = true;
+        let prog = net::Progress::new("test");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rep = rt.block_on(run_at(&root, &mf, &o, &prog)).unwrap();
+        let names = list_zip(&rep.path).unwrap();
+        assert!(names.contains(&"Glaze.exe".to_string()), "包根应带 Glaze.exe");
+        assert!(names.contains(&"使用说明.txt".to_string()), "包根应带使用说明");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 真机自检：拿本机已装实例真导一次（`cargo test --release real_instance_export -- --ignored --nocapture`）
+    #[test]
+    #[ignore]
+    fn real_instance_export() {
+        // 测试进程的 exe 不在 Glaze 目录里，先指到真启动器目录，配置（游戏根、实例列表）才对得上
+        let root = std::env::var("GLAZE_ROOT").unwrap_or_else(|_| "D:/Glaze".into());
+        std::env::set_var("GLAZE_ROOT", &root);
+        crate::paths::init();
+        let id = std::env::var("GLAZE_EXPORT_ID").unwrap_or_else(|_| "catkingdom".into());
+        let cfg = settings::Settings::load();
+        if let Some(r) = cfg.game_roots.iter().find(|r| r.id == cfg.active_root) {
+            crate::paths::set_game_root(&r.path);
+        }
+        let dir = instance_dir(&id);
+        eprintln!(
+            "[real] root={} cfg_path={} active_root={} game_dir={} dir={} exists={}",
+            crate::paths::root().display(),
+            cfg.config_path.display(),
+            cfg.active_root,
+            crate::paths::game_dir().display(),
+            dir.display(),
+            dir.is_dir()
+        );
+        let mf = manifest::load(&id).unwrap_or_default();
+        let sv = survey_at(&dir, &mf);
+        let out = PathBuf::from(
+            std::env::var("GLAZE_EXPORT_OUT").unwrap_or_else(|_| format!("D:/Projects/Launcher/Temp/{id}.mrpack")),
+        );
+        let o = Options {
+            name: if sv.pack_name.trim().is_empty() { id.clone() } else { sv.pack_name.clone() },
+            version: "1.0.0".into(),
+            summary: String::new(),
+            game_body: true,
+            game_options: sv.has_options,
+            game_personal: sv.has_personal,
+            mods: true,
+            mod_cfg: sv.has_config,
+            packs: true,
+            pack_only: None,
+            pack_cfg: false,
+            shaders: true,
+            shader_cfg: true,
+            shader_only: None,
+            screenshots: sv.has_options,
+            schematics: true,
+            saves: true,
+            servers: sv.has_servers,
+            launcher: true,
+            bundle: false,
+            out: out.clone(),
+        };
+        let prog = net::Progress::new("真机导出");
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let rep = rt.block_on(run_at(&dir, &mf, &o, &prog)).unwrap();
+        eprintln!(
+            "[real] dir={} out={} files={} bundled={} bytes={}",
+            dir.display(),
+            rep.path.display(),
+            rep.files,
+            rep.bundled,
+            rep.bytes
+        );
+        for n in list_zip(&rep.path).unwrap() {
+            eprintln!("[real] entry {n}");
+        }
+    }
+
+    #[test]
+    fn empty_selection_is_rejected() {
+        let root = temp_dir("empty");
+        let mf = fake_instance(&root);
+        let mut o = opts(root.join("pack.mrpack"));
+        o.game_body = false;
+        o.game_options = false;
+        o.mods = false;
+        o.mod_cfg = false;
+        o.packs = false;
+        o.shaders = false;
+        o.shader_cfg = false;
+        o.saves = false;
+        o.servers = false;
+        let prog = net::Progress::new("test");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let err = rt.block_on(run_at(&root, &mf, &o, &prog)).unwrap_err();
+        assert!(err.contains("什么都没选"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

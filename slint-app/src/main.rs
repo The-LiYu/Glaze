@@ -327,6 +327,13 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.invoke_dl_filter_set(SharedString::from(f));
             }
             "account" => ui.set_show_account(true),
+            "export" => {
+                // 调试用：直接开导出面板（GLAZE_UI=export，GLAZE_VER 指定版本名）
+                ui.set_page(3);
+                let name = std::env::var("GLAZE_VER").unwrap_or_else(|_| "catkingdom".into());
+                ui.invoke_select_version(SharedString::from(name));
+                ui.invoke_open_export();
+            }
             "edit" => {
                 ui.set_edit_note(false);
                 ui.set_edit_title(SharedString::from("重命名版本"));
