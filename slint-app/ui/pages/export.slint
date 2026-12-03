@@ -246,7 +246,7 @@ export component ExportPage inherits Rectangle {
                         spacing: 6px;
                         Text { text: "导出内容"; color: #8fa3bb; font-size: 11px; vertical-alignment: center; }
                         Rectangle { horizontal-stretch: 1; }
-                        Text { text: "点一行即可勾选/取消"; color: #3f4c5e; font-size: 10px; vertical-alignment: center; }
+                        Text { text: "点一行勾选/取消 · 列表可滚动"; color: #3f4c5e; font-size: 10px; vertical-alignment: center; }
                     }
                     ScrollView {
                         vertical-stretch: 1;
@@ -345,12 +345,6 @@ export component ExportPage inherits Rectangle {
                                 toggled => { root.toggle("servers"); }
                             }
                             Rectangle { height: 1px; background: #ffffff10; }
-                            ExpCheck {
-                                label: "附带 Glaze 启动器";
-                                sub: "把 Glaze.exe 打进包里，没有启动器的人拿到就能用";
-                                checked: root.exp-launcher;
-                                toggled => { root.toggle("launcher"); }
-                            }
                         }
                     }
                 }
@@ -367,6 +361,12 @@ export component ExportPage inherits Rectangle {
                         sub: "勾上：jar 与资源包本体都放进包里（离线可用，体积大）；不勾：能查到出处的只写下载地址";
                         checked: root.exp-bundle;
                         toggled => { root.toggle("bundle"); }
+                    }
+                    ExpCheck {
+                        label: "附带 Glaze 启动器";
+                        sub: "把 Glaze.exe 打进包里，没有启动器的人拿到就能直接用";
+                        checked: root.exp-launcher;
+                        toggled => { root.toggle("launcher"); }
                     }
                 }
             }
