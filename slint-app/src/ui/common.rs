@@ -103,8 +103,9 @@ pub(crate) fn make_emitter(weak: slint::Weak<AppWindow>) -> report::Emitter {
 
 /// 游戏非正常退出时扫日志定位原因：把结论、关键行、建议、出处贴进日志面板，并弹一条 toast
 fn report_crash(u: &AppWindow, code: i64) {
-    let dir = paths::game_dir();
-    match crash::analyze(&dir) {
+    // 版本隔离时游戏目录是 versions/<版本名>，日志也在那里；用启动时记下的真实目录
+    let dir = crate::mc::launch::last_game_dir().unwrap_or_else(paths::game_dir);
+    match crash::analyze(&dir, code) {
         Some((hit, from)) => {
             push_log(u, "");
             push_log(u, &format!("[崩溃定位] {}", hit.title));
@@ -117,13 +118,25 @@ fn report_crash(u: &AppWindow, code: i64) {
             u.set_show_toast(true);
         }
         None => {
-            push_log(
-                u,
-                &format!(
-                    "[崩溃定位] 日志里没找到明显异常（code={code}），可以翻 {} 的末尾几行",
-                    dir.join("logs").join("latest.log").display()
-                ),
-            );
+            let why = crash::decode_exit(code);
+            let out = dir.join("logs").join("launcher-output.log");
+            let has_output = std::fs::metadata(&out).map(|m| m.len() > 0).unwrap_or(false);
+            if has_output {
+                // 日志抓到了，只是没有能对上号的异常：多半是进程被外部干掉或原生层直接崩
+                push_log(u, "[崩溃定位] 日志抓到了，但里面没有能对上的异常");
+                if why.is_empty() {
+                    push_log(u, &format!("  退出码 {code}：没有对应的已知含义"));
+                } else {
+                    push_log(u, &format!("  退出码 {code}：{why}"));
+                }
+                push_log(u, "  下一步：翻上面面板的最后几十行，或用「日志」按钮打开目录看 latest.log");
+            } else {
+                push_log(u, "[崩溃定位] 没抓到游戏输出（游戏没活到写日志就退了）");
+                if !why.is_empty() {
+                    push_log(u, &format!("  退出码 {code}：{why}"));
+                }
+                push_log(u, &format!("  线索：{}", out.display()));
+            }
         }
     }
 }

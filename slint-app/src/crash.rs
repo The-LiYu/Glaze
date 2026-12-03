@@ -19,22 +19,62 @@ pub(crate) struct CrashHit {
     pub hint: String,
 }
 
-/// 扫目录下的崩溃报告与最新日志，返回（定位结果，命中的文件）
-pub(crate) fn analyze(game_dir: &Path) -> Option<(CrashHit, std::path::PathBuf)> {
-    // 优先看 crash-reports 里最新的那份（游戏硬崩时才会写），没有再退回 latest.log
+/// 扫目录下的崩溃报告与日志，返回（定位结果，命中的文件）
+///
+/// 顺序：crash-reports（游戏硬崩才写）→ logs/latest.log（游戏正常跑起来才有）
+/// → logs/launcher-output.log（启动器自己转发的 stdout/stderr，游戏没活到写日志时的唯一线索）
+pub(crate) fn analyze(game_dir: &Path, code: i64) -> Option<(CrashHit, std::path::PathBuf)> {
     if let Some(path) = newest_crash_report_path(game_dir) {
-        if let Some(text) = std::fs::read(&path)
-            .ok()
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-        {
-            if let Some(hit) = analyze_text(&text) {
+        if let Some(text) = read_text(&path) {
+            if let Some(hit) = analyze_text(&text, code) {
                 return Some((hit, path));
             }
         }
     }
-    let log = game_dir.join("logs").join("latest.log");
-    let text = std::fs::read(&log).ok()?;
-    analyze_text(&String::from_utf8_lossy(&text)).map(|hit| (hit, log))
+    // latest.log 是游戏自己的日志，有它就以它为准：
+    // launcher-output.log 里是 stdout 的 XML 事件流，同一条 WARN 会被拆成好几行，
+    // 级别信息丢了之后很容易把模组探测可选类的提示当成崩溃原因。
+    let has_game_log = game_dir
+        .join("logs")
+        .join("latest.log")
+        .metadata()
+        .map(|m| m.len() > 0)
+        .unwrap_or(false);
+    let sources: &[&str] = if has_game_log {
+        &["latest.log"]
+    } else {
+        &["latest.log", "launcher-output.log"]
+    };
+    for name in sources {
+        let path = game_dir.join("logs").join(name);
+        if let Some(text) = read_text(&path) {
+            if let Some(hit) = analyze_text(&text, code) {
+                return Some((hit, path));
+            }
+        }
+    }
+    None
+}
+
+fn read_text(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// 退出码翻译：这些是进程被系统/JVM 直接干掉时才会出现的码
+pub(crate) fn decode_exit(code: i64) -> &'static str {
+    match code as i32 {
+        -805306369 => "JVM 异常终止（0xCFFFFFFF），常见于 Java 版本和游戏 / LWJGL 不匹配，或启动参数把 JVM 弄崩了",
+        -1073741819 => "进程访问冲突（0xC0000005），常见于显卡驱动、模组里的原生库或内存问题",
+        -1073741571 => "栈溢出（0xC00000FD），多半是某个模组递归太深",
+        -1073740791 => "栈缓冲溢出（0xC0000409），常见于原生库崩溃",
+        1 => "游戏自己退出的（多半是报错后退出，或者被结束进程）",
+        -1 => "进程没有返回退出码（被系统或杀毒直接结束）",
+        _ => "",
+    }
 }
 
 /// crash-reports 里最新的报告路径
@@ -59,7 +99,7 @@ fn newest_crash_report_path(game_dir: &Path) -> Option<std::path::PathBuf> {
 type Rule = (&'static str, fn(&str, u32) -> CrashHit);
 
 /// 纯文本版本的定位（便于单测，不碰文件系统）
-pub(crate) fn analyze_text(raw: &str) -> Option<CrashHit> {
+pub(crate) fn analyze_text(raw: &str, code: i64) -> Option<CrashHit> {
     let text = strip_ansi(raw);
     if text.trim().is_empty() {
         return None;
@@ -75,6 +115,27 @@ pub(crate) fn analyze_text(raw: &str) -> Option<CrashHit> {
                 "当前分配 {mem} MB。到设置里把内存调大（建议 4～8 GB，且别超过物理内存一半），\
                  或者减少模组 / 光影再试。"
             ),
+        }),
+        // LWJGL 报 JNI 版本不支持：几乎都是 Java 太旧（游戏用高版本编译的原生库）
+        ("Unsupported JNI version", |_, _| CrashHit {
+            title: "Java 版本太旧，LWJGL 起不来".into(),
+            detail: String::new(),
+            hint: "这个版本的原生库需要更高的 Java（1.17+ 用 Java 17，1.20.5+ 用 21）。\
+                   到设置里换成对应大版本的 Java 再启动。"
+                .into(),
+        }),
+        // JVM 直接崩溃会在工作目录留 hs_err_pid*.log
+        ("A fatal error has been detected by the Java Runtime Environment", |_, _| CrashHit {
+            title: "JVM 自身崩溃（不是游戏代码的错）".into(),
+            detail: String::new(),
+            hint: "看游戏目录里的 hs_err_pid*.log，头部会写 SIGSEGV/EXCEPTION_ACCESS_VIOLATION \
+                   以及出问题的模块；常见是显卡驱动、内存超频或模组里的原生库。"
+                .into(),
+        }),
+        ("Could not reserve enough space", |_, mem| CrashHit {
+            title: "内存参数超过系统能给的上限".into(),
+            detail: String::new(),
+            hint: format!("当前设置 {mem} MB，可能超过系统可用内存或 32 位 Java 的上限，把它调小再试。"),
         }),
         ("UnsupportedClassVersionError", |line, _| CrashHit {
             title: "Java 版本太低".into(),
@@ -161,7 +222,12 @@ pub(crate) fn analyze_text(raw: &str) -> Option<CrashHit> {
     ];
 
     for (needle, build) in rules.iter().copied() {
-        if let Some((idx, line)) = find_line(&text, needle) {
+        // "Unsupported JNI version" 这行几乎每局都会打（有的模组自带老 JNI 库），
+        // 只有退出码正好是 JVM 异常终止（0xCFFFFFFF）时才把它当根因
+        if needle == "Unsupported JNI version" && code as i32 != -805306369 {
+            continue;
+        }
+        if let Some((idx, line)) = find_line_clean(&text, needle) {
             let mut hit = build(line, memory);
             // 结论来自 Description 时，detail 用那一行；其余规则用命中的原始行
             if hit.detail.is_empty() {
@@ -180,22 +246,77 @@ pub(crate) fn analyze_text(raw: &str) -> Option<CrashHit> {
         });
     }
 
-    // 没命中具体规则：只要日志里有异常，就把最后一条 Caused by 抬出来当结论
-    if let Some((idx, line)) = last_line_with(&text, "Caused by: ") {
+    // 没命中具体规则：只在日志尾部找异常。
+    // 崩溃原因几乎总在最后几行，开头那些 FileNotFoundException / StatusLogger 之类是无害噪音，
+    // 不加这道限制就会把它们当成崩溃原因报出去。
+    if let Some((idx, line)) = tail_line_with(&text, "Caused by: ") {
         return Some(CrashHit {
             title: "游戏抛出异常后退出".into(),
             detail: format!("第 {idx} 行：{}", truncate(line.trim(), 160)),
             hint: "按这条 Caused by 里的类名去搜模组名，多半就是它。".into(),
         });
     }
-    if let Some((idx, line)) = find_line(&text, "Exception") {
+    if let Some((idx, line)) = tail_line_with(&text, "Exception") {
+        // 异常本身可能只是「in is null」这种没营养的话，但紧跟着的堆栈第一帧通常写着是哪个模组
+        let blame = mod_from_frames(&text, idx);
+        let title = match &blame {
+            Some(m) => format!("模组 {m} 抛出异常，游戏没能起来"),
+            None => "游戏抛出异常后退出".into(),
+        };
         return Some(CrashHit {
-            title: "游戏抛出异常后退出".into(),
+            title,
             detail: format!("第 {idx} 行：{}", truncate(line.trim(), 160)),
-            hint: "把这条异常和它下面几行一起看，通常能看出是哪个模组。".into(),
+            hint: match &blame {
+                Some(m) => format!(
+                    "先把这个模组从 mods 里挪走再启动，能起来就说明是它的问题；\
+                     再去查 {m} 和当前 MC / 加载器版本对不对得上。"
+                ),
+                None => "把这条异常和它下面几行一起看，通常能看出是哪个模组。".into(),
+            },
         });
     }
     None
+}
+
+/// 从异常后面的堆栈里认出模组名：Forge 的帧长这样 `at TRANSFORMER/iceandfire@2.1.13/...`
+fn mod_from_frames(text: &str, exception_line: usize) -> Option<String> {
+    text.lines()
+        .skip(exception_line)
+        .take(15)
+        .find_map(|l| {
+            let t = l.trim_start().strip_prefix("at ")?.strip_prefix("TRANSFORMER/")?;
+            let id = t.split('@').next().unwrap_or("").trim();
+            (!id.is_empty()).then(|| id.to_string())
+        })
+}
+
+/// 只在日志最后四分之一里往回找关键字，跳过日志框架自己的噪音行
+fn tail_line_with<'a>(text: &'a str, needle: &str) -> Option<(usize, &'a str)> {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let start = lines.len() * 3 / 4;
+    lines
+        .iter()
+        .enumerate()
+        .skip(start)
+        .rev()
+        .filter(|(_, l)| l.contains(needle) && !is_noise_line(l) && !is_soft_line(l))
+        .map(|(i, l)| (i + 1, *l))
+        .next()
+}
+
+/// 这些行的「异常」是日志组件自己的抱怨，跟游戏为什么退出无关
+fn is_noise_line(line: &str) -> bool {
+    const NOISE: &[&str] = &[
+        "StatusLogger",
+        "log4j",
+        "Log4j",
+        "Failed to parse value",
+        "log_configs",
+    ];
+    NOISE.iter().any(|n| line.contains(n))
 }
 
 /// 去掉 ANSI 颜色控制符（MC 日志里偶尔带）
@@ -227,12 +348,21 @@ fn find_line<'a>(text: &'a str, needle: &str) -> Option<(usize, &'a str)> {
         .map(|(i, l)| (i + 1, l))
 }
 
-fn last_line_with<'a>(text: &'a str, needle: &str) -> Option<(usize, &'a str)> {
+/// 只在「不是 WARN/INFO 那种试探性日志」的行里找关键字。
+/// 模组经常在 INFO/WARN 级别顺手打印一串 ClassNotFoundException / NullPointerException
+/// （mixin 探测可选类、跳过坏语言文件），照着它定位只会把玩家带到沟里。
+fn find_line_clean<'a>(text: &'a str, needle: &str) -> Option<(usize, &'a str)> {
     text.lines()
         .enumerate()
-        .filter(|(_, l)| l.contains(needle))
-        .last()
+        .find(|(_, l)| l.contains(needle) && !is_soft_line(l))
         .map(|(i, l)| (i + 1, l))
+}
+
+/// 这些级别只是「提一句」，不代表游戏因此退出
+fn is_soft_line(line: &str) -> bool {
+    ["/WARN]", "/INFO]", "/DEBUG]", "/TRACE]"]
+        .iter()
+        .any(|lv| line.contains(lv))
 }
 
 fn after<'a>(line: &'a str, key: &str) -> &'a str {
@@ -301,7 +431,7 @@ mod tests {
     #[test]
     fn oom_wins_over_generic_exception() {
         let text = "java.lang.OutOfMemoryError: Java heap space\n\tat net.minecraft.Foo\nException in thread main";
-        let hit = analyze_text(text).unwrap();
+        let hit = analyze_text(text, 0).unwrap();
         assert!(hit.title.contains("内存不足"), "{}", hit.title);
         assert!(hit.detail.contains("第 1 行"));
     }
@@ -309,20 +439,80 @@ mod tests {
     #[test]
     fn missing_dependency_extracts_mod_id() {
         let text = "Missing or unsupported mandatory dependencies: Mod ID: 'cloth-config', Requested by: 'sodium-extra', Expected range: '[11,)', Actual version: '[MISSING]'";
-        let hit = analyze_text(text).unwrap();
+        let hit = analyze_text(text, 0).unwrap();
         assert!(hit.title.contains("cloth-config"), "{}", hit.title);
         assert!(hit.hint.contains("sodium-extra"), "{}", hit.hint);
     }
 
     #[test]
     fn plain_log_without_error_returns_none() {
-        assert!(analyze_text("[12:00:00] [main/INFO]: Loading Minecraft\n[12:00:01] [main/INFO]: Done").is_none());
+        assert!(analyze_text("[12:00:00] [main/INFO]: Loading Minecraft\n[12:00:01] [main/INFO]: Done", 0).is_none());
     }
 
     #[test]
     fn falls_back_to_caused_by() {
         let text = "java.lang.RuntimeException: boom\nCaused by: java.lang.IllegalStateException: detail";
-        let hit = analyze_text(text).unwrap();
+        let hit = analyze_text(text, 0).unwrap();
         assert!(hit.detail.contains("Caused by"), "{}", hit.detail);
+    }
+
+    #[test]
+    fn early_benign_exception_is_not_reported_as_cause() {
+        // 真实场景：日志开头是 log4j 找不到 log_configs 的 FileNotFoundException，游戏随后正常跑了几十行
+        let mut text = String::from(
+            "ERROR StatusLogger Cannot locate file /D:/x/assets/log_configs/\n\
+             java.io.FileNotFoundException: D:\\x\\assets\\log_configs (拒绝访问。)\n\
+             \tat java.base/java.io.FileInputStream.open0(Native Method)\n",
+        );
+        for i in 0..40 {
+            text.push_str(&format!("[Render thread/INFO] {i}: loading mod stuff\n"));
+        }
+        assert!(analyze_text(&text, 0).is_none());
+    }
+
+    #[test]
+    fn tail_exception_is_reported() {
+        let mut text = String::new();
+        for i in 0..40 {
+            text.push_str(&format!("[main/INFO] {i}: init\n"));
+        }
+        text.push_str("java.lang.IllegalStateException: mod blew up\n\tat a.b.C.d(C.java:1)\n");
+        let hit = analyze_text(&text, 0).unwrap();
+        assert!(hit.detail.contains("IllegalStateException"), "{}", hit.detail);
+    }
+
+    #[test]
+    fn warn_level_probe_exceptions_are_ignored() {
+        // 真实场景：mixin 探测可选类、跳过坏语言文件，都会在 WARN 行里塞异常，别当成崩溃原因
+        let text = "[17:25:12] [main/WARN]: Error loading class: shadows/placebo/patreon/TrailsManager \
+                    (java.lang.ClassNotFoundException: shadows.placebo.patreon.TrailsManager)\n\
+                    [17:25:44] [Render thread/WARN]: Skipped language file: x:lang/en_us.json \
+                    (java.lang.NullPointerException: null)\n";
+        assert!(analyze_text(text, 0).is_none());
+    }
+
+    #[test]
+    fn jni_warning_only_counts_as_jvm_abort() {
+        let text = "[LWJGL] [ThreadLocalUtil] Unsupported JNI version detected, this may result in a crash. \
+                    Please inform LWJGL developers.\n\
+                    [17:30:01] [Render thread/INFO]: Backend library: LWJGL version 3.3.1\n";
+        // 被强杀 / 正常退出时这条 JNI 提示只是噪音
+        assert!(analyze_text(text, -1).is_none());
+        // JVM 异常终止（0xCFFFFFFF）时才是根因
+        assert!(analyze_text(text, -805306369).is_some());
+    }
+
+    #[test]
+    fn tail_exception_names_the_mod_from_frames() {
+        let mut text = String::new();
+        for i in 0..40 {
+            text.push_str(&format!("[main/INFO] {i}: init\n"));
+        }
+        text.push_str("java.lang.NullPointerException: in is null\n");
+        text.push_str("\tat java.base/java.util.zip.ZipInputStream.<init>(ZipInputStream.java:132)\n");
+        text.push_str("\tat TRANSFORMER/iceandfire@2.1.13-1.20.1/com.github.alexthe666.T(C.java:36)\n");
+        let hit = analyze_text(&text, 0).unwrap();
+        assert!(hit.title.contains("iceandfire"), "{}", hit.title);
+        assert!(hit.hint.contains("iceandfire"), "{}", hit.hint);
     }
 }
