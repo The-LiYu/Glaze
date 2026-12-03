@@ -642,9 +642,9 @@ export component VersionRow inherits Rectangle {
                 font-size: 10.5px;
                 overflow: elide;
             }
-            Text {
+            // 没有备注就整行不放进来（visible:false 仍会占一行高度，文字就被顶到上面去了）
+            if root.note != "" : Text {
                 text: root.note;
-                visible: root.note != "";
                 color: #7e8ca3;
                 font-size: 10.5px;
                 overflow: elide;
