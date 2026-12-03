@@ -91,10 +91,6 @@ export component HomePage inherits Rectangle {
                                     IconButton { kind: 6; tip: "重新扫描版本"; clicked => { root.rescan(); } }
                                     IconButton { kind: 7; tip: "去下载页安装新版本"; clicked => { root.nav(1); } }
                                 }
-                                SearchBox {
-                                    placeholder: "搜索已安装版本…";
-                                    edited(t) => { root.version-search(t); }
-                                }
                                 // 目录选择（原型只显示当前目录）
                                 Rectangle {
                                     height: root.show-roots ? 34px + root.roots.length * 30px : 34px;

@@ -121,6 +121,8 @@ export component ResListPage inherits Rectangle {
                                 placeholder: "搜索名称、作者或关键词…";
                                 text <=> root.res-q;
                                 accepted => { root.res-search(); }
+                                // 清空后立刻回到未筛选的结果，不用再点一次「搜索」
+                                cleared => { root.res-search(); }
                             }
                             GhostButton { text: "搜索"; width: 72px; clicked => { root.res-search(); } }
                             Chip { text: root.res-mc-label; clicked => { root.res-mc-toggle(); } }

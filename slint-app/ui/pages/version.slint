@@ -57,7 +57,6 @@ export component VersionPage inherits Rectangle {
                                     Rectangle { }
                                     GhostButton { text: "刷新"; clicked => { root.version-search(""); } }
                                 }
-                                SearchBox { placeholder: "搜索…"; }
                                 VerticalLayout {
                                     for v in root.versions : VersionRow {
                                         name: v.name;
