@@ -4,4 +4,5 @@ pub mod loader;
 pub mod manifest;
 pub mod model;
 pub mod modpack;
+pub mod mods;
 
