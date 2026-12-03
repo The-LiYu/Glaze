@@ -1,0 +1,378 @@
+//! Mod 管理页：列出选中实例已安装的 Mod，支持搜索、禁用/启用、卸载、从文件安装。
+
+import { ModItem } from "../types.slint";
+import { ScrollView } from "std-widgets.slint";
+import { Ico, IconButton, GhostButton, DangerButton, Panel, SearchBox, Chip } from "../components.slint";
+
+// 行首的小勾选框
+component ModCheck inherits Rectangle {
+    in property <bool> on: false;
+    callback toggled();
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    background: root.on ? @linear-gradient(135deg, #4de1ff 0%, #8b5cf6 100%) : #ffffff0a;
+    border-width: 1px;
+    border-color: root.on ? transparent : #ffffff26;
+    animate background { duration: 120ms; }
+
+    if root.on : Path {
+        x: 2.5px;
+        y: 2.5px;
+        width: 13px;
+        height: 13px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: "M 3 8.4 L 6.4 11.8 L 13 4.6";
+        fill: transparent;
+        stroke: #071018;
+        stroke-width: 1.9px;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+}
+
+// 列表里的一行：勾选 + 图标 + 名称/ID/版本 + 简介，悬停出右侧三个按钮。
+// 悬停热区铺在内容之上、勾选框与按钮之下，鼠标从行内挪到按钮上时按钮不会消失。
+component ModRow inherits Rectangle {
+    in property <int> idx: 0;
+    in property <string> name: "";
+    in property <string> id: "";
+    in property <string> ver: "";
+    in property <string> desc: "";
+    in property <string> file-name: "";
+    in property <bool> disabled: false;
+    in property <bool> selected: false;
+    in property <bool> has-icon: false;
+    in property <image> icon;
+    callback select-toggled();
+    callback detail();
+    callback toggle();
+    callback remove();
+
+    height: 64px;
+    border-radius: 10px;
+    background: root.selected ? #5ea8fe1c : ((hover.has-hover || act-zone.has-hover) ? #ffffff0b : transparent);
+    animate background { duration: 120ms; }
+
+    HorizontalLayout {
+        width: 100%;
+        // 左边给勾选框让位，右边给三个操作按钮让位
+        padding-left: 38px;
+        padding-right: 106px;
+        spacing: 10px;
+
+        // 图标：没有图标时用渐变底 + 菱形占位
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 40px;
+                height: 40px;
+                border-radius: 9px;
+                clip: true;
+                background: root.has-icon ? transparent : @linear-gradient(135deg, #ffffff16 0%, #ffffff08 100%);
+                if root.has-icon : Image {
+                    width: 100%;
+                    height: 100%;
+                    image-rendering: pixelated;
+                    source: root.icon;
+                }
+                if !root.has-icon : Text {
+                    text: "◆";
+                    color: #ffffff30;
+                    font-size: 17px;
+                    width: 100%;
+                    height: 100%;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 4px;
+            HorizontalLayout {
+                width: 100%;
+                spacing: 7px;
+                Text {
+                    text: root.name;
+                    color: root.disabled ? #9aa8bd : #eaf4ff;
+                    font-size: 12.5px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Text {
+                    text: "|";
+                    color: #3c4a5e;
+                    font-size: 11.5px;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.id;
+                    color: #9fb0c6;
+                    font-size: 11.5px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if root.ver != "" : Text {
+                    text: root.ver;
+                    color: #61708a;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        visible: root.disabled;
+                        width: 44px;
+                        height: 18px;
+                        border-radius: 6px;
+                        background: #ffd28a14;
+                        border-width: 1px;
+                        border-color: #ffd28a3d;
+                        Text {
+                            text: "已禁用";
+                            color: #ffd28a;
+                            font-size: 9.5px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+                Rectangle { }
+            }
+            Text {
+                width: 100%;
+                text: root.desc == "" ? root.file-name : root.desc;
+                color: #8996aa;
+                font-size: 11px;
+                overflow: elide;
+                wrap: no-wrap;
+            }
+        }
+    }
+
+    // 悬停热区：铺满整行，压住内容但不挡勾选框和按钮
+    hover := TouchArea { }
+
+    // 右侧按钮区的热区：补上按钮之间 6px 的缝
+    act-zone := TouchArea {
+        x: parent.width - 116px;
+        y: 12px;
+        width: 108px;
+        height: 40px;
+    }
+
+    HorizontalLayout {
+        x: parent.width - 100px;
+        y: (parent.height - 26px) / 2;
+        spacing: 6px;
+        // 未悬停时保持 35% 可见（不会出现"挪过去就消失、点不到"），悬停/选中变全亮
+        opacity: (hover.has-hover || act-zone.has-hover || root.selected || b1.hot || b2.hot || b3.hot) ? 1 : 0.35;
+        animate opacity { duration: 120ms; }
+        b1 := IconButton { kind: 13; clicked => { root.detail(); } }
+        b2 := IconButton { kind: 14; clicked => { root.toggle(); } }
+        b3 := IconButton { kind: 15; clicked => { root.remove(); } }
+    }
+
+    ModCheck {
+        x: 10px;
+        y: (parent.height - 18px) / 2;
+        on: root.selected;
+        toggled => { root.select-toggled(); }
+    }
+}
+
+export component ModsPage inherits Rectangle {
+    in property <[ModItem]> items;
+    in property <string> ver-name: "";
+    in property <bool> has-sel: false;
+    in property <int> count: 0;
+    in property <int> off-count: 0;
+    in property <int> vis-count: 0;
+    in property <int> sel-count: 0;
+    in property <string> state: "";
+    in-out property <string> q;
+    in-out property <int> filter: 0;
+    in-out property <int> page;
+
+    callback back();
+    callback search(string);
+    callback open-dir();
+    callback pick-file();
+    callback select-all();
+    callback clear-sel();
+    callback select(int);
+    callback filter-set(int);
+    callback detail(int);
+    callback toggle(int);
+    callback remove(int);
+    callback batch(int);
+
+    visible: root.page == 6;
+    opacity: root.page == 6 ? 1 : 0;
+    animate opacity { duration: 160ms; easing: ease-out; }
+
+    VerticalLayout {
+        width: 100%;
+        height: 100%;
+        padding: 14px;
+        spacing: 10px;
+
+        // 标题行
+        HorizontalLayout {
+            width: 100%;
+            spacing: 10px;
+            GhostButton { text: "返回"; clicked => { root.back(); } }
+            Text {
+                text: "Mod 管理";
+                color: #eaf4ff;
+                font-size: 19px;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+            if root.has-sel : Text {
+                text: root.ver-name;
+                color: #8996aa;
+                font-size: 11.5px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Rectangle { }
+            Text {
+                text: root.state;
+                color: #61708a;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+        }
+
+        // 工具栏
+        Panel {
+            height: 52px;
+            VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
+                    width: 100%;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    SearchBox {
+                        placeholder: "搜索 Mod 名称 / ID / 文件名 / 简介";
+                        horizontal-stretch: 1;
+                        text <=> root.q;
+                        edited(t) => { root.search(t); }
+                    }
+                    GhostButton { height: 32px; text: "打开文件夹"; clicked => { root.open-dir(); } }
+                    GhostButton { height: 32px; text: "从文件安装"; clicked => { root.pick-file(); } }
+                    GhostButton {
+                        height: 32px;
+                        text: root.sel-count > 0 && root.sel-count == root.vis-count ? "取消全选" : "全选";
+                        clicked => { root.select-all(); }
+                    }
+                }
+            }
+        }
+
+        // 启用中 / 已禁用 分页
+        HorizontalLayout {
+            width: 100%;
+            spacing: 8px;
+            Chip {
+                text: "全部 (" + root.count + ")";
+                active: root.filter == 0;
+                clicked => { root.filter-set(0); }
+            }
+            Chip {
+                text: "启用中 (" + (root.count - root.off-count) + ")";
+                active: root.filter == 1;
+                clicked => { root.filter-set(1); }
+            }
+            Chip {
+                text: "已禁用 (" + root.off-count + ")";
+                active: root.filter == 2;
+                clicked => { root.filter-set(2); }
+            }
+            Rectangle { }
+        }
+
+        // 批量操作条：有勾选才出现
+        if root.sel-count > 0 : Panel {
+            height: 46px;
+            VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
+                    width: 100%;
+                    padding-left: 14px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    Text {
+                        text: "已选 " + root.sel-count + " 个";
+                        color: #dbe6f5;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { }
+                    GhostButton { height: 32px; text: "启用"; clicked => { root.batch(0); } }
+                    GhostButton { height: 32px; text: "禁用"; clicked => { root.batch(1); } }
+                    DangerButton { text: "卸载"; clicked => { root.batch(2); } }
+                    GhostButton { height: 32px; text: "清除"; clicked => { root.clear-sel(); } }
+                }
+            }
+        }
+
+        // 列表
+        Panel {
+            vertical-stretch: 1;
+
+            // 空状态
+            if root.items.length == 0 : VerticalLayout {
+                alignment: center;
+                spacing: 8px;
+                Text {
+                    text: !root.has-sel ? "先回主页选一个版本" : (root.q != "" ? "没有匹配的 Mod" : (root.filter == 2 ? "没有已禁用的 Mod" : (root.filter == 1 ? "没有启用中的 Mod" : "这个版本还没装 Mod")));
+                    color: #8996aa;
+                    font-size: 13px;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: !root.has-sel ? "" : (root.q != "" ? "换个关键词试试" : (root.filter == 2 ? "在「全部」里点禁用，Mod 会挪到这里，随时能再启用" : (root.filter == 1 ? "切到「已禁用」可以找到被禁用的 Mod" : "点上面的「从文件安装」选一个 .jar，或者去资源下载页装")));
+                    color: #4f5d72;
+                    font-size: 11px;
+                    horizontal-alignment: center;
+                }
+            }
+
+            if root.items.length > 0 : ScrollView {
+                width: 100%;
+                height: 100%;
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 2px;
+                    for it in root.items : ModRow {
+                        idx: it.idx;
+                        name: it.name;
+                        id: it.id;
+                        ver: it.ver;
+                        desc: it.desc;
+                        file-name: it.file-name;
+                        disabled: it.disabled;
+                        selected: it.selected;
+                        has-icon: it.has-icon;
+                        icon: it.icon;
+                        select-toggled => { root.select(it.idx); }
+                        detail => { root.detail(it.idx); }
+                        toggle => { root.toggle(it.idx); }
+                        remove => { root.remove(it.idx); }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -10,3 +10,4 @@ pub mod version;
 pub mod install;
 pub mod shell;
 pub mod pack;
+pub mod mods;

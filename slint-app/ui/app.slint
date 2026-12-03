@@ -3,9 +3,10 @@
 
 import { ListView, ScrollView } from "std-widgets.slint";
 
-import { VersionItem, DlItem, RootItem, AccountItem, JavaItem, ResItem, ResVerItem } from "types.slint";
+import { VersionItem, DlItem, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ModItem } from "types.slint";
 
 import { SkinPage } from "pages/skin.slint";
+import { ModsPage } from "pages/mods.slint";
 import { SettingsPage } from "pages/settings.slint";
 import { VersionPage } from "pages/version.slint";
 import { DetailPage } from "pages/detail.slint";
@@ -187,6 +188,48 @@ export component AppWindow inherits Window {
     out property <length> dbg-body: content-rect.width;
     out property <length> dbg-root: root-layout.width;
     out property <length> dbg-tb: toolbar.width;
+
+    // ---- Mod 管理 ----
+    in-out property <[ModItem]> mod-items;
+    in-out property <string> mod-q: "";
+    in-out property <int> mod-count: 0;
+    in-out property <int> mod-off-count: 0;
+    in-out property <int> mod-vis-count: 0;
+    in-out property <int> mod-filter: 0;
+    in-out property <int> mod-sel-count: 0;
+    in-out property <string> mod-state: "";
+    // 详情弹窗
+    in-out property <bool> show-mod-detail: false;
+    in-out property <image> mod-d-icon;
+    in-out property <bool> mod-d-has-icon: false;
+    in-out property <string> mod-d-name: "";
+    in-out property <string> mod-d-id: "";
+    in-out property <string> mod-d-ver: "";
+    in-out property <string> mod-d-author: "";
+    in-out property <string> mod-d-desc: "";
+    in-out property <string> mod-d-file: "";
+    in-out property <string> mod-d-size: "";
+    in-out property <bool> mod-d-disabled: false;
+    // 卸载确认
+    in-out property <bool> show-mod-del: false;
+    in-out property <string> mod-del-tip: "";
+    /// -1 = 按当前勾选批量卸载，>=0 = 单条
+    in-out property <int> mod-del-idx: -1;
+
+    callback mod-refresh();
+    callback mod-search(string);
+    callback mod-open-dir();
+    callback mod-pick-file();
+    callback mod-select(int);
+    callback mod-select-all();
+    callback mod-clear-sel();
+    callback mod-filter-set(int);
+    callback mod-detail(int);
+    callback mod-detail-folder();
+    callback mod-toggle(int);
+    callback mod-uninstall(int);
+    callback mod-batch(int);
+    callback mod-del-confirm();
 
     callback res-search();
     callback res-mc-toggle();
@@ -589,6 +632,37 @@ export component AppWindow inherits Window {
                     nav(a) => { root.nav(a); }
                     pick-skin() => { root.pick-skin(); }
                     clear-skin() => { root.clear-skin(); }
+                }
+
+                // ===== Mod 管理 =====
+                ModsPage {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    items: root.mod-items;
+                    ver-name: root.sel-name;
+                    has-sel: root.has-sel;
+                    count: root.mod-count;
+                    off-count: root.mod-off-count;
+                    vis-count: root.mod-vis-count;
+                    filter <=> root.mod-filter;
+                    sel-count: root.mod-sel-count;
+                    state: root.mod-state;
+                    page <=> root.page;
+                    q <=> root.mod-q;
+                    back() => { root.nav(0); }
+                    search(a) => { root.mod-search(a); }
+                    open-dir() => { root.mod-open-dir(); }
+                    pick-file() => { root.mod-pick-file(); }
+                    select-all() => { root.mod-select-all(); }
+                    clear-sel() => { root.mod-clear-sel(); }
+                    select(a) => { root.mod-select(a); }
+                    filter-set(a) => { root.mod-filter-set(a); }
+                    detail(a) => { root.mod-detail(a); }
+                    toggle(a) => { root.mod-toggle(a); }
+                    remove(a) => { root.mod-uninstall(a); }
+                    batch(a) => { root.mod-batch(a); }
                 }
             }
         }
@@ -1370,6 +1444,189 @@ export component AppWindow inherits Window {
             Text { text: "正在启动 Minecraft"; color: #eaf4ff; font-size: 16px; font-weight: 600; horizontal-alignment: center; }
             Text { text: root.sel-name; color: #8996aa; font-size: 12px; horizontal-alignment: center; }
             Text { text: root.launch-stage; color: #61708a; font-size: 11px; horizontal-alignment: center; overflow: elide; }
+        }
+    }
+
+    // ---------- Mod 详情 ----------
+    Rectangle {
+        visible: root.show-mod-detail;
+        opacity: root.show-mod-detail ? 1 : 0;
+        animate opacity { duration: 170ms; easing: ease-out; }
+        width: 100%;
+        height: 100%;
+        background: #05080dbc;
+        TouchArea { clicked => { root.show-mod-detail = false; } }
+        VerticalLayout {
+            Rectangle { vertical-stretch: 1; }
+            HorizontalLayout {
+                Rectangle { horizontal-stretch: 1; }
+                Rectangle {
+                    width: 520px;
+                    border-radius: 16px;
+                    background: #111826f7;
+                    border-width: 1px;
+                    border-color: #ffffff17;
+                    TouchArea { }
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 12px;
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Rectangle {
+                                width: 52px;
+                                height: 52px;
+                                border-radius: 11px;
+                                clip: true;
+                                background: root.mod-d-has-icon ? transparent : @linear-gradient(135deg, #ffffff16 0%, #ffffff08 100%);
+                                if root.mod-d-has-icon : Image {
+                                    width: 100%;
+                                    height: 100%;
+                                    image-rendering: pixelated;
+                                    source: root.mod-d-icon;
+                                }
+                                if !root.mod-d-has-icon : Text {
+                                    text: "◆";
+                                    color: #ffffff30;
+                                    font-size: 20px;
+                                    width: 100%;
+                                    height: 100%;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                spacing: 5px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        text: root.mod-d-name;
+                                        color: #eaf4ff;
+                                        font-size: 16px;
+                                        font-weight: 700;
+                                        overflow: elide;
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            visible: root.mod-d-disabled;
+                                            width: 44px;
+                                            height: 18px;
+                                            border-radius: 6px;
+                                            background: #ffd28a14;
+                                            border-width: 1px;
+                                            border-color: #ffd28a3d;
+                                            Text {
+                                                text: "已禁用";
+                                                color: #ffd28a;
+                                                font-size: 9.5px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+                                Text {
+                                    text: root.mod-d-id + " · " + root.mod-d-ver;
+                                    color: #8996aa;
+                                    font-size: 11.5px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                        Rectangle { height: 1px; background: #ffffff10; }
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 12px;
+                            FieldRow { label: "作者"; desc: root.mod-d-author; horizontal-stretch: 1; }
+                            FieldRow { label: "文件"; desc: root.mod-d-file; horizontal-stretch: 1; }
+                        }
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 12px;
+                            FieldRow { label: "大小"; desc: root.mod-d-size; horizontal-stretch: 1; }
+                            FieldRow { label: "状态"; desc: root.mod-d-disabled ? "已禁用（游戏不加载）" : "已启用"; horizontal-stretch: 1; }
+                        }
+                        Rectangle { height: 1px; background: #ffffff10; }
+                        Text { text: "简介"; color: #61708a; font-size: 10.5px; }
+                        Rectangle {
+                            height: 122px;
+                            border-radius: 10px;
+                            background: #05080d80;
+                            border-width: 1px;
+                            border-color: #ffffff10;
+                            ScrollView {
+                                width: 100%;
+                                height: 100%;
+                                VerticalLayout {
+                                    padding: 10px;
+                                    Text {
+                                        text: root.mod-d-desc;
+                                        color: #b7c4d6;
+                                        font-size: 11.5px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 8px;
+                            GhostButton { text: "打开所在文件夹"; clicked => { root.mod-detail-folder(); } }
+                            Rectangle { }
+                            GhostButton { text: "关闭"; width: 86px; clicked => { root.show-mod-detail = false; } }
+                        }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            Rectangle { vertical-stretch: 1; }
+        }
+    }
+
+    // ---------- 卸载 Mod 确认 ----------
+    Rectangle {
+        visible: root.show-mod-del;
+        opacity: root.show-mod-del ? 1 : 0;
+        animate opacity { duration: 170ms; easing: ease-out; }
+        width: 100%;
+        height: 100%;
+        background: #05080dbc;
+        TouchArea { clicked => { root.show-mod-del = false; } }
+        VerticalLayout {
+            Rectangle { vertical-stretch: 1; }
+            HorizontalLayout {
+                Rectangle { horizontal-stretch: 1; }
+                Rectangle {
+                    width: 420px;
+                    border-radius: 16px;
+                    background: #111826f7;
+                    border-width: 1px;
+                    border-color: #ffffff17;
+                    TouchArea { }
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 12px;
+                        Text { text: "卸载 Mod"; color: #eaf4ff; font-size: 16px; font-weight: 700; }
+                        Text {
+                            text: root.mod-del-tip;
+                            color: #8996aa;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 8px;
+                            Rectangle { }
+                            GhostButton { text: "取消"; width: 86px; clicked => { root.show-mod-del = false; } }
+                            DangerButton { text: "卸载"; width: 86px; clicked => { root.mod-del-confirm(); } }
+                        }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            Rectangle { vertical-stretch: 1; }
         }
     }
 
