@@ -13,7 +13,7 @@ pub(crate) use crate::{
 };
 
 // 同级业务模块：各页里直接写 settings:: / paths:: / mc:: 等
-pub(crate) use crate::{auth, curseforge, instance, java, localize, mc, mcmod, modrinth, net, paths, report, settings, skin, skin3d};
+pub(crate) use crate::{auth, crash, curseforge, instance, java, localize, mc, mcmod, modrinth, net, paths, report, settings, skin, skin3d};
 
 pub(crate) use serde_json::Value;
 pub(crate) use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
