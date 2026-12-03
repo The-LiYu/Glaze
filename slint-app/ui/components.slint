@@ -856,6 +856,8 @@ export component ResVerRow inherits Rectangle {
     in property <string> meta: "";
     in property <string> file: "";
     in property <string> state: "";
+    // 当前实例里已经装了这个版本：行内显示浅绿框「已安装」，下载按钮置灰
+    in property <bool> installed: false;
     callback download-clicked();
 
     height: 52px;
@@ -915,6 +917,27 @@ export component ResVerRow inherits Rectangle {
             vertical-alignment: center;
             overflow: elide;
         }
+        // 「已安装」跟在版本号同一行里，跟着具体版本走，不跟着 mod 走
+        if root.installed : VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 54px;
+                height: 19px;
+                border-radius: 5px;
+                background: #7fd3a81a;
+                border-width: 1px;
+                border-color: #7fd3a899;
+                Text {
+                    text: "已安装";
+                    color: #a9e8c5;
+                    font-size: 10px;
+                    width: 100%;
+                    height: 100%;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
         if root.state != "" : Text {
             text: root.state;
             color: root.state == "下载中…" ? #8fc6ff : (root.state == "已下载" ? #7fd3a8 : #e08a8a);
@@ -923,7 +946,12 @@ export component ResVerRow inherits Rectangle {
         }
         VerticalLayout {
             alignment: center;
-            GhostButton { text: "下载"; width: 66px; clicked => { root.download-clicked(); } }
+            GhostButton {
+                text: "下载";
+                width: 66px;
+                clickable: !root.installed;
+                clicked => { root.download-clicked(); }
+            }
         }
     }
 }

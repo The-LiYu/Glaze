@@ -45,6 +45,21 @@ pub(crate) struct ResVer {
     /// CurseForge 的 fileId（Modrinth 侧填 0）：直链缺失时要拿它去换 download-url
     pub(crate) file_id: u64,
     pub(crate) state: String,
+    /// 当前实例的对应目录里已经有这个文件（详情页那一行显示「已安装」）
+    pub(crate) installed: bool,
+}
+
+/// 详情页的一条前置模组（展示成资源卡片，点了跳它的详情页）
+#[derive(Clone)]
+pub(crate) struct ResDep {
+    pub(crate) id: String,
+    /// 0 Modrinth / 1 CurseForge
+    pub(crate) src: i32,
+    pub(crate) title: String,
+    pub(crate) sub: String,
+    pub(crate) desc: String,
+    pub(crate) meta: String,
+    pub(crate) icon: Option<PathBuf>,
 }
 
 /// 详情页当前显示的项目（点外链、复制名称要用）。两个源的结构不一样，分开存
@@ -69,6 +84,23 @@ pub(crate) struct ResRow {
 pub(crate) fn res_vers() -> &'static Mutex<Vec<ResVer>> {
     static S: OnceLock<Mutex<Vec<ResVer>>> = OnceLock::new();
     S.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub(crate) fn res_deps() -> &'static Mutex<Vec<ResDep>> {
+    static S: OnceLock<Mutex<Vec<ResDep>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// 详情页跳转栈：从 mod 详情点前置模组进去，返回时回到上一层而不是直接回列表
+pub(crate) fn res_hist() -> &'static Mutex<Vec<(String, i32)>> {
+    static S: OnceLock<Mutex<Vec<(String, i32)>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// 正在等「卸载并安装」确认的那个版本行下标；None 表示没有待确认的操作
+pub(crate) fn res_pending() -> &'static Mutex<Option<usize>> {
+    static S: OnceLock<Mutex<Option<usize>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(None))
 }
 
 pub(crate) fn res_detail_cur() -> &'static Mutex<Option<ResDetail>> {
