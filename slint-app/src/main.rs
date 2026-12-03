@@ -177,6 +177,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui::account::bind(&ui, state.clone());
     ui::settings::bind(&ui, state.clone());
     ui::version::bind(&ui, state.clone());
+    ui::mods::bind(&ui);
     ui::install::bind(&ui, state.clone());
     ui::shell::bind(&ui, state.clone());
 
