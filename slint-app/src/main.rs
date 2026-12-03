@@ -28,6 +28,7 @@ mod skin;
 mod skin3d;
 mod ui;
 mod util;
+mod window_state;
 
 use prelude::*;
 
@@ -574,5 +575,9 @@ fn main() -> Result<(), slint::PlatformError> {
     crate::ui::pack::bind(&ui);
     apply_window_icon();
     apply_rounded_corners();
+    // 窗口按上次关闭时的尺寸打开，并且每次都摆到屏幕正中
+    window_state::restore(ui.window(), &settings);
+    window_state::restore_deferred(&ui, settings.clone());
+    window_state::watch_close(&ui);
     ui.run()
 }
