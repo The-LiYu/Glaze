@@ -396,8 +396,9 @@ export component HomePage inherits Rectangle {
                                     log-txt := Text {
                                         width: parent.width - 20px;
                                         x: 10px;
-                                        // 内容比面板高时 y 为负，顶部被裁掉，留下的就是末尾
-                                        y: parent.height - self.height - 10px;
+                                        // 内容比面板高时 y 为负，顶部被裁掉，留下的就是末尾；
+                                        // 内容不满一屏时贴顶部显示，不要浮在面板底部
+                                        y: min(10px, parent.height - self.height - 10px);
                                         text: root.log-text;
                                         color: #7f8ea6;
                                         font-size: 11px;
