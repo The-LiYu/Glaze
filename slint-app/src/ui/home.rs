@@ -2,6 +2,51 @@
 
 use crate::prelude::*;
 
+/// 拉官方版本清单：缓存没有、或用户点刷新时调用。
+/// 线程里只做网络，回到 UI 线程再替换快照并重画下载页列表。
+pub(crate) fn fetch_manifest_async(ui: &AppWindow, force: bool) {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let res: Result<(), String> = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt.block_on(async {
+                let cfg = settings::Settings::load();
+                let mirror = net::Mirror::from_settings(&cfg);
+                mc::install::fetch_manifest(&mirror, force).await.map(|_| ())
+            }),
+            Err(e) => Err(e.to_string()),
+        };
+        BUSY.store(false, Ordering::SeqCst);
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(u) = weak.upgrade() else { return };
+            match res {
+                Ok(()) => {
+                    let list = load_manifest(&paths::root());
+                    let n = list.len();
+                    set_manifest(list);
+                    let filter = u.get_dl_filter().to_string();
+                    let q = u.get_dl_search().to_lowercase();
+                    let items = dl_items_of(&manifest_snapshot(), &filter, &q);
+                    u.set_dl_count(items.len() as i32);
+                    u.set_dl_items(ModelRc::new(VecModel::from(items)));
+                    u.set_toast_text(SharedString::from(format!("版本列表已更新：{n} 个版本")));
+                    u.set_show_toast(true);
+                }
+                Err(e) => {
+                    u.set_toast_text(SharedString::from(format!("拉取版本列表失败：{e}")));
+                    u.set_show_toast(true);
+                }
+            }
+        });
+    });
+}
+
 /// 注册本页所有回调；ui 与 state 由 main 传入，回调内部各自 clone。
 pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
     // 导航
@@ -127,12 +172,16 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let st = state.clone();
         ui.on_rescan(move || {
             let Some(u) = u.upgrade() else { return };
-            let mut s = st.borrow_mut();
-            rescan_into(&u, &mut s);
-            refresh_dl(&u, &s);
-            let n = s.versions.len();
-            u.set_toast_text(SharedString::from(format!("已扫描到 {n} 个版本")));
-            u.set_show_toast(true);
+            {
+                let mut s = st.borrow_mut();
+                rescan_into(&u, &mut s);
+                refresh_dl(&u, &s);
+                let n = s.versions.len();
+                u.set_toast_text(SharedString::from(format!("已扫描到 {n} 个版本，正在更新版本表")));
+                u.set_show_toast(true);
+            }
+            // 顺带强制拉一次官方清单：换了位置 / 清过缓存后也能把下载页填回来
+            fetch_manifest_async(&u, true);
         });
     }
     // 切换游戏根目录

@@ -2,8 +2,12 @@
 
 use crate::prelude::*;
 
-pub(crate) fn dl_items(s: &AppState, filter: &str, q: &str) -> Vec<DlItem> {
-    s.manifest
+pub(crate) fn dl_items_of(
+    manifest: &[(String, String, String)],
+    filter: &str,
+    q: &str,
+) -> Vec<DlItem> {
+    manifest
         .iter()
         .filter(|(id, kind, _)| match filter {
             "release" => kind == "正式版",
@@ -23,6 +27,11 @@ pub(crate) fn dl_items(s: &AppState, filter: &str, q: &str) -> Vec<DlItem> {
             }
         })
         .collect()
+}
+
+pub(crate) fn dl_items(s: &AppState, filter: &str, q: &str) -> Vec<DlItem> {
+    let _ = s;
+    dl_items_of(&manifest_snapshot(), filter, q)
 }
 
 /// 往右下角日志面板追加一行，只保留最近 80 行。
@@ -145,6 +154,8 @@ pub(crate) fn version_items(versions: &[RawVersion], sel: Option<usize>) -> Vec<
 
 pub(crate) fn rescan_into(ui: &AppWindow, st: &mut AppState) {
     let gr = paths::game_dir();
+    // 清单可能在异步拉取后更新了，先同步一份，版本类型标签才不会错
+    st.manifest = manifest_snapshot();
     st.versions = scan_versions(&gr, &st.manifest);
     if let Some(i) = st.sel {
         if i >= st.versions.len() {

@@ -46,6 +46,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let gr = paths::game_dir();
 
     let manifest = load_manifest(&root);
+    // 存一份全局快照，下载页列表统一从这里取（异步拉取成功后会被替换）
+    set_manifest(manifest.clone());
     let versions = scan_versions(&gr, &manifest);
     let acc_list: Vec<(String, String)> = settings
         .accounts
@@ -180,6 +182,11 @@ fn main() -> Result<(), slint::PlatformError> {
     ui::mods::bind(&ui);
     ui::install::bind(&ui, state.clone());
     ui::shell::bind(&ui, state.clone());
+
+    // 下载页清单是空的（首次运行、挪了启动器目录、清过缓存）就从官方拉一份补上
+    if state.borrow().manifest.is_empty() {
+        ui::home::fetch_manifest_async(&ui, false);
+    }
 
 
 
