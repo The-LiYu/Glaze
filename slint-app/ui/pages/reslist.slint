@@ -22,6 +22,8 @@ export component ResListPage inherits Rectangle {
     in-out property <int> res-src;
     in-out property <int> res-cat;
     in-out property <string> res-q;
+    // 结果列表的滚动位置：翻页时清零回顶部
+    in-out property <length> res-scroll-y: 0;
     // ---- 动作（父级转发到 AppWindow） ----
     callback res-src-set(int);
     callback res-search();
@@ -74,12 +76,6 @@ export component ResListPage inherits Rectangle {
                                 }
                             }
                             Rectangle { }
-                            Text {
-                                text: root.res-src == 1 ? "CurseForge（经自建服务转发）" : "Modrinth 官方接口";
-                                color: #47556b;
-                                font-size: 11px;
-                                vertical-alignment: center;
-                            }
                         }
                         HorizontalLayout {
                             width: 100%;
@@ -152,6 +148,7 @@ export component ResListPage inherits Rectangle {
                                 ScrollView {
                                     width: 100%;
                                     vertical-stretch: 1;
+                                    content-y <=> root.res-scroll-y;
                                     VerticalLayout {
                                         width: 100%;
                                         spacing: 8px;
@@ -178,13 +175,19 @@ export component ResListPage inherits Rectangle {
                                         text: "上一页";
                                         width: 76px;
                                         clickable: root.res-page > 1;
-                                        clicked => { root.res-page-go(-1); }
+                                        clicked => {
+                                            root.res-page-go(-1);
+                                            root.res-scroll-y = 0;
+                                        }
                                     }
                                     GhostButton {
                                         text: "下一页";
                                         width: 76px;
                                         clickable: root.res-has-next;
-                                        clicked => { root.res-page-go(1); }
+                                        clicked => {
+                                            root.res-page-go(1);
+                                            root.res-scroll-y = 0;
+                                        }
                                     }
                                     Text {
                                         text: root.res-pages > 0 ? "第 \{root.res-page} / \{root.res-pages} 页" : "第 \{root.res-page} 页";
