@@ -85,6 +85,11 @@ pub struct Settings {
     pub fullscreen: bool,
     /// 启动时的游戏窗口：window（自定义大小）| maximized | fullscreen
     pub window_mode: String,
+    /// 启动器窗口上次关闭时的尺寸（物理像素）；0 = 还没记录过
+    pub launcher_w: u32,
+    pub launcher_h: u32,
+    /// 关闭启动器时是不是最大化状态
+    pub launcher_max: bool,
     pub last_version: String,
     pub ms_client_id: String,
     pub curseforge_key: String,
@@ -123,6 +128,9 @@ impl Default for Settings {
             height: 720,
             fullscreen: false,
             window_mode: "window".into(),
+            launcher_w: 0,
+            launcher_h: 0,
+            launcher_max: false,
             last_version: String::new(),
             ms_client_id: String::new(),
             curseforge_key: String::new(),

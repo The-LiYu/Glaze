@@ -27,6 +27,8 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
         let u = ui.as_weak();
         ui.on_quit(move || {
             if let Some(u) = u.upgrade() {
+                // 自绘关闭按钮不会触发系统的 close_requested，尺寸得自己记
+                crate::window_state::capture(u.window());
                 let _ = u.hide();
             }
             let _ = slint::quit_event_loop();
