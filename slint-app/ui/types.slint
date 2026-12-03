@@ -56,6 +56,21 @@ export struct ResVerItem {
     meta: string,
     file: string,
     state: string,
+    // 当前实例的 mods（或对应分类目录）里是否已经有这个文件
+    installed: bool,
+}
+
+// 详情页的前置模组卡片（展示方式与资源列表页的 ResCard 一致）
+export struct ResDepItem {
+    id: string,
+    // 0 Modrinth / 1 CurseForge，点进去时按它切数据源
+    src: int,
+    title: string,
+    sub: string,
+    desc: string,
+    meta: string,
+    has-icon: bool,
+    icon: image,
 }
 
 export struct ModItem {

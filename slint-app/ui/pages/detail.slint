@@ -1,6 +1,6 @@
 //! 资源详情页：图标、标签、描述与版本列表
 
-import { ResVerItem } from "../types.slint";
+import { ResVerItem, ResDepItem } from "../types.slint";
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Ico, IconButton, GhostButton, PrimaryButton, DangerButton, QuickCard, Panel, SearchBox, Chip, InsInput, Switch, FieldRow, VersionRow, DlRow, HeadAvatar, ResVerRow, ResCard } from "../components.slint";
 
@@ -26,6 +26,8 @@ export component DetailPage inherits Rectangle {
     in property <float> res-dl-prog;
     in property <string> res-dl-speed;
     in property <[ResVerItem]> res-d-vers;
+    // 当前版本（最新正式版优先）的必需前置模组
+    in property <[ResDepItem]> res-d-deps;
     // ---- 页面内可写（双向） ----
     in-out property <int> page;
     // ---- 动作（父级转发到 AppWindow） ----
@@ -34,6 +36,7 @@ export component DetailPage inherits Rectangle {
     callback res-copy();
     callback res-dl-ver(int);
     callback res-dl-cancel();
+    callback res-dep-open(string, int);
 
     // ---- 视图 ----
     Rectangle {
@@ -196,6 +199,37 @@ export component DetailPage inherits Rectangle {
                                             }
                                         }
                                     }
+                                    if root.res-d-deps.length > 0 : Text {
+                                        text: "前置模组 · \{root.res-d-deps.length} 个（点卡片查看详情）";
+                                        height: 20px;
+                                        color: #7f8ea6;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                    }
+                                    if root.res-d-deps.length > 0 : Rectangle {
+                                        width: 100%;
+                                        height: min(184px, root.res-d-deps.length * 96px);
+                                        background: transparent;
+                                        ListView {
+                                            width: 100%;
+                                            height: 100%;
+                                            for d in root.res-d-deps : Rectangle {
+                                                height: 96px;
+                                                background: transparent;
+                                                ResCard {
+                                                    width: 100%;
+                                                    height: 88px;
+                                                    title: d.title;
+                                                    sub: d.sub;
+                                                    desc: d.desc;
+                                                    meta: d.meta;
+                                                    has-icon: d.has-icon;
+                                                    icon: d.icon;
+                                                    open-clicked => { root.res-dep-open(d.id, d.src); }
+                                                }
+                                            }
+                                        }
+                                    }
                                     Rectangle { height: 1px; background: #ffffff10; }
                                     Rectangle {
                                         width: 100%;
@@ -210,6 +244,7 @@ export component DetailPage inherits Rectangle {
                                                 meta: v.meta;
                                                 file: v.file;
                                                 state: v.state;
+                                                installed: v.installed;
                                                 download-clicked => { root.res-dl-ver(index); }
                                             }
                                         }

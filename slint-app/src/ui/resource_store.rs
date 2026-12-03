@@ -38,6 +38,7 @@ pub(crate) fn cf_ver_row(f: curseforge::CfFile) -> Option<ResVer> {
         sha1: f.sha1(),
         file_id: f.id,
         state: String::new(),
+        installed: false,
     })
 }
 
@@ -208,9 +209,124 @@ pub(crate) fn res_ver_items() -> Vec<ResVerItem> {
                 meta: SharedString::from(meta),
                 file: SharedString::from(format!("{} · {:.1} MB", v.filename, v.size as f64 / 1_048_576.0)),
                 state: SharedString::from(v.state.as_str()),
+                installed: v.installed,
             }
         })
         .collect()
+}
+
+/// 详情页的前置模组卡片模型（展示方式与资源列表页一致）
+pub(crate) fn res_dep_items() -> Vec<ResDepItem> {
+    let deps: Vec<ResDep> = {
+        let store = res_deps().lock().unwrap_or_else(|e| e.into_inner());
+        store.to_vec()
+    };
+    deps.into_iter()
+        .map(|d| {
+            let (has_icon, img) = match d.icon {
+                Some(p) => match slint::Image::load_from_path(&p) {
+                    Ok(i) if i.size().width > 0 => (true, i),
+                    _ => (false, slint::Image::default()),
+                },
+                None => (false, slint::Image::default()),
+            };
+            ResDepItem {
+                id: SharedString::from(d.id),
+                src: d.src,
+                title: SharedString::from(d.title),
+                sub: SharedString::from(d.sub),
+                desc: SharedString::from(d.desc),
+                meta: SharedString::from(d.meta),
+                has_icon,
+                icon: img,
+            }
+        })
+        .collect()
+}
+
+/// 目标目录里已有的文件名（小写、去掉 .disabled）。用来判断某个版本是否已经装过
+pub(crate) fn installed_names(cat: i32, version: &str, isolation: bool) -> Vec<String> {
+    let dir = modrinth::dest_dir(cat, version, isolation);
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for item in rd.flatten() {
+        if !item.path().is_file() {
+            continue;
+        }
+        let Some(name) = item.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        // 禁用状态只是把后缀改成 .disabled，文件本身还算装着的
+        let stem = lower.strip_suffix(".disabled").unwrap_or(&lower);
+        out.push(stem.to_string());
+    }
+    out
+}
+
+/// 按文件名把「已安装」刷到每个版本行上：文件名和远端一致，所以能精确对上版本。
+/// 整合包常见做法是给文件名加「[中文名] 」前缀，所以按后缀匹配。
+pub(crate) fn refresh_installed(cat: i32, version: &str, isolation: bool) {
+    let names = installed_names(cat, version, isolation);
+    let mut store = res_vers().lock().unwrap_or_else(|e| e.into_inner());
+    for v in store.iter_mut() {
+        let lower = v.filename.to_ascii_lowercase();
+        v.installed = !lower.is_empty() && names.iter().any(|n| *n == lower || n.ends_with(&lower));
+        // 已安装的行不用再显示「已下载」，否则两个标签重复
+        if v.installed {
+            v.state.clear();
+        }
+    }
+}
+
+/// 卸载已安装的版本行：删掉目标目录里的文件（含 .disabled 状态），返回删掉的文件名
+pub(crate) fn remove_installed(cat: i32, version: &str, isolation: bool) -> Result<Vec<String>, String> {
+    let dir = modrinth::dest_dir(cat, version, isolation);
+    let files: Vec<String> = {
+        let store = res_vers().lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .iter()
+            .filter(|v| v.installed)
+            .map(|v| v.filename.to_ascii_lowercase())
+            .collect()
+    };
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    // 先列出磁盘上的真实文件名（可能带「[中文名] 」前缀），再按后缀认领
+    let mut on_disk: Vec<(String, String)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for item in rd.flatten() {
+            if !item.path().is_file() {
+                continue;
+            }
+            let Some(name) = item.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            let stem = lower.strip_suffix(".disabled").unwrap_or(&lower).to_string();
+            on_disk.push((stem, name));
+        }
+    }
+    let mut hits: Vec<String> = Vec::new();
+    for (stem, name) in &on_disk {
+        // 远端文件名落到本地前已经截过路径，这里再兜一次
+        if files
+            .iter()
+            .any(|f| !f.is_empty() && !f.contains('/') && !f.contains('\\') && (stem == f || stem.ends_with(f)))
+        {
+            hits.push(name.clone());
+        }
+    }
+    let mut removed: Vec<String> = Vec::new();
+    for name in hits {
+        let p = dir.join(&name);
+        std::fs::remove_file(&p).map_err(|e| format!("删除 {name} 失败：{e}"))?;
+        removed.push(name);
+    }
+    Ok(removed)
 }
 
 pub(crate) fn set_res_state_of(id: &str, state: &str) {
@@ -292,6 +408,10 @@ pub(crate) fn spawn_res_file_download(ui: &AppWindow, job: ResFileJob) {
                             "失败".into()
                         };
                     }
+                }
+                // 装完了就重新扫一遍目录，让那一行立刻变成「已安装」
+                if ok {
+                    refresh_installed(cat, &version_name, isolation);
                 }
                 u.set_res_d_vers(ModelRc::new(VecModel::from(res_ver_items())));
             }

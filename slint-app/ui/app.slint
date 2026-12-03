@@ -3,7 +3,7 @@
 
 import { ListView, ScrollView } from "std-widgets.slint";
 
-import { VersionItem, DlItem, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ModItem } from "types.slint";
+import { VersionItem, DlItem, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ResDepItem, ModItem } from "types.slint";
 
 import { SkinPage } from "pages/skin.slint";
 import { ModsPage } from "pages/mods.slint";
@@ -53,6 +53,11 @@ export component AppWindow inherits Window {
     in-out property <image> res-d-icon;
     in-out property <bool> res-d-has-icon: false;
     in-out property <[ResVerItem]> res-d-vers;
+    // 详情页的前置模组卡片
+    in-out property <[ResDepItem]> res-d-deps;
+    // 已装某版本又点另一个版本时：确认「先卸载再安装」
+    in-out property <bool> show-res-replace: false;
+    in-out property <string> res-replace-tip: "";
     // 资源下载进度（详情页那一条，和安装进度互不干扰）
     in-out property <int> res-page: 1;
     in-out property <int> res-pages: 0;
@@ -243,6 +248,8 @@ export component AppWindow inherits Window {
     callback res-copy();
     callback res-dl-ver(int);
     callback res-dl-cancel();
+    callback res-dep-open(string, int);
+    callback res-replace-confirm();
     callback res-page-go(int);
     callback nav(int);
     callback select-version(string);
@@ -584,12 +591,14 @@ export component AppWindow inherits Window {
                     res-dl-prog: root.res-dl-prog;
                     res-dl-speed: root.res-dl-speed;
                     res-d-vers: root.res-d-vers;
+                    res-d-deps: root.res-d-deps;
                     page <=> root.page;
                     res-back() => { root.res-back(); }
                     res-link(a) => { root.res-link(a); }
                     res-copy() => { root.res-copy(); }
                     res-dl-ver(a) => { root.res-dl-ver(a); }
                     res-dl-cancel() => { root.res-dl-cancel(); }
+                    res-dep-open(a, b) => { root.res-dep-open(a, b); }
                 }
 
                 // ===== 版本设置 =====
@@ -1663,6 +1672,55 @@ export component AppWindow inherits Window {
                             Rectangle { }
                             GhostButton { text: "取消"; width: 86px; clicked => { root.show-mod-del = false; } }
                             DangerButton { text: "卸载"; width: 86px; clicked => { root.mod-del-confirm(); } }
+                        }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            Rectangle { vertical-stretch: 1; }
+        }
+    }
+
+    // ---------- 换版本：先卸载再安装 ----------
+    Rectangle {
+        visible: root.show-res-replace;
+        opacity: root.show-res-replace ? 1 : 0;
+        animate opacity { duration: 170ms; easing: ease-out; }
+        width: 100%;
+        height: 100%;
+        background: #05080dbc;
+        TouchArea { clicked => { root.show-res-replace = false; } }
+        VerticalLayout {
+            Rectangle { vertical-stretch: 1; }
+            HorizontalLayout {
+                Rectangle { horizontal-stretch: 1; }
+                Rectangle {
+                    width: 440px;
+                    border-radius: 16px;
+                    background: #111826f7;
+                    border-width: 1px;
+                    border-color: #ffffff17;
+                    TouchArea { }
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 12px;
+                        Text { text: "换一个版本安装"; color: #eaf4ff; font-size: 16px; font-weight: 700; }
+                        Text {
+                            text: root.res-replace-tip;
+                            color: #8996aa;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 8px;
+                            Rectangle { }
+                            GhostButton { text: "取消"; width: 86px; clicked => { root.show-res-replace = false; } }
+                            PrimaryButton {
+                                text: "卸载并安装";
+                                width: 112px;
+                                clicked => { root.show-res-replace = false; root.res-replace-confirm(); }
+                            }
                         }
                     }
                 }

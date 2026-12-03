@@ -76,6 +76,19 @@ pub struct File {
     pub primary: bool,
 }
 
+/// 某个版本的依赖声明。`dependency_type`：required / optional / incompatible / embedded
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct Dep {
+    #[serde(default)]
+    pub version_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub dependency_type: String,
+}
+
 #[derive(Deserialize, Clone, Debug, Default)]
 pub struct Version {
     #[serde(default)]
@@ -94,6 +107,8 @@ pub struct Version {
     pub loaders: Vec<String>,
     #[serde(default)]
     pub files: Vec<File>,
+    #[serde(default)]
+    pub dependencies: Vec<Dep>,
 }
 
 /// 详情页顶部要显示的项目信息
@@ -320,6 +335,27 @@ pub async fn project(ua: &str, id: &str) -> Result<Project, String> {
     resp.json::<Project>()
         .await
         .map_err(|e| format!("解析项目信息失败：{e}"))
+}
+
+/// 批量取项目信息（前置模组列表用，一次请求拿完，不打 N 次）
+pub async fn projects_by_ids(ua: &str, ids: &[String]) -> Result<Vec<Project>, String> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let list = serde_json::to_string(ids).unwrap_or_else(|_| "[]".to_string());
+    let resp = crate::net::client()
+        .get(format!("{API}/projects"))
+        .query(&[("ids", list)])
+        .header("User-Agent", ua)
+        .send()
+        .await
+        .map_err(|e| format!("连不上 Modrinth：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Modrinth 返回 HTTP {}", resp.status().as_u16()));
+    }
+    resp.json::<Vec<Project>>()
+        .await
+        .map_err(|e| format!("解析前置项目失败：{e}"))
 }
 
 /// 详情页的版本列表：只取当前 MC 版本 + 当前加载器能用的（与 PCL 列出全部不同）
