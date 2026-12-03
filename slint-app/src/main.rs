@@ -48,7 +48,9 @@ fn main() -> Result<(), slint::PlatformError> {
     let manifest = load_manifest(&root);
     // 存一份全局快照，下载页列表统一从这里取（异步拉取成功后会被替换）
     set_manifest(manifest.clone());
-    let versions = scan_versions(&gr, &manifest);
+    let mut versions = scan_versions(&gr, &manifest);
+    // 上次拖拽排好的顺序优先
+    apply_version_order(&mut versions, &settings.version_order);
     let acc_list: Vec<(String, String)> = settings
         .accounts
         .iter()

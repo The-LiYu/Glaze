@@ -97,6 +97,8 @@ pub struct Settings {
     pub game_roots: Vec<GameRoot>,
     /// 当前选中的根目录 id
     pub active_root: String,
+    /// 版本列表的手动排序（版本名），列表里没出现的版本按扫描顺序排在后面
+    pub version_order: Vec<String>,
     #[serde(skip)]
     pub config_path: PathBuf,
 }
@@ -128,6 +130,7 @@ impl Default for Settings {
             selected_account: -1,
             game_roots: Vec::new(),
             active_root: String::new(),
+            version_order: Vec::new(),
             config_path: PathBuf::new(),
         }
     }
