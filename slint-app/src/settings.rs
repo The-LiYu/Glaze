@@ -97,7 +97,10 @@ pub struct Settings {
     pub game_roots: Vec<GameRoot>,
     /// 当前选中的根目录 id
     pub active_root: String,
-    /// 版本列表的手动排序（版本名），列表里没出现的版本按扫描顺序排在后面
+    /// 每个游戏根目录各自的版本列表手动排序（root id -> 版本名顺序）
+    pub version_orders: std::collections::BTreeMap<String, Vec<String>>,
+    /// 老配置里的全局顺序，只在读配置时用来迁移进 version_orders，不再写回
+    #[serde(default, skip_serializing)]
     pub version_order: Vec<String>,
     #[serde(skip)]
     pub config_path: PathBuf,
@@ -130,6 +133,7 @@ impl Default for Settings {
             selected_account: -1,
             game_roots: Vec::new(),
             active_root: String::new(),
+            version_orders: std::collections::BTreeMap::new(),
             version_order: Vec::new(),
             config_path: PathBuf::new(),
         }
@@ -152,7 +156,28 @@ impl Settings {
             s.window_mode = "window".into();
         }
         s.ensure_roots();
+        // 老配置只有一份全局 version_order，认作当前根目录的顺序
+        if s.version_orders.is_empty() && !s.version_order.is_empty() {
+            let id = s.active_root.clone();
+            let old = std::mem::take(&mut s.version_order);
+            s.version_orders.insert(id, old);
+        }
+        s.version_order = Vec::new();
         s
+    }
+
+    /// 某个游戏根目录保存的版本顺序；没记过就是空
+    pub fn version_order_of(&self, root_id: &str) -> &[String] {
+        self.version_orders.get(root_id).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+
+    /// 记下某个游戏根目录的版本顺序（空列表就顺手删掉这条）
+    pub fn set_version_order(&mut self, root_id: &str, order: Vec<String>) {
+        if order.is_empty() {
+            self.version_orders.remove(root_id);
+        } else {
+            self.version_orders.insert(root_id.to_string(), order);
+        }
     }
 
     /// 保证至少有一个根目录，且 active_root 指向一个存在的条目

@@ -100,7 +100,10 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 s.sel,
             ))));
             let mut cfg = settings::Settings::load();
-            cfg.version_order = s.versions.iter().map(|v| v.name.clone()).collect();
+            // 顺序按根目录各存一份，切目录回来还是自己那套
+            let root = cfg.active_root.clone();
+            let order: Vec<String> = s.versions.iter().map(|v| v.name.clone()).collect();
+            cfg.set_version_order(&root, order);
             let _ = cfg.save();
         });
     }
