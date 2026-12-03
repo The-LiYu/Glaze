@@ -26,6 +26,10 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                         u.invoke_res_search();
                     }
                 }
+                // 进 Mod 管理页：每次都按当前选中版本重扫 mods
+                if p == 6 {
+                    crate::ui::mods::enter(&u);
+                }
             }
         });
     }
