@@ -255,28 +255,48 @@ pub(crate) fn open_url(url: &str) {
     }
 }
 
-/// 把文本塞进剪贴板（cmd /c clip 是 Windows 上最省事的做法）
-pub(crate) fn copy_text(text: &str) {
-    use std::io::Write;
+/// 把文本塞进系统剪贴板（CF_UNICODETEXT，中文也不会乱码），成功返回 true
+pub(crate) fn copy_text(text: &str) -> bool {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const NO_WINDOW: u32 = 0x08000000;
-        if let Ok(mut child) = std::process::Command::new("cmd")
-            .args(["/c", "clip"])
-            .stdin(std::process::Stdio::piped())
-            .creation_flags(NO_WINDOW)
-            .spawn()
-        {
-            if let Some(mut si) = child.stdin.take() {
-                let _ = si.write_all(text.as_bytes());
+        use std::ffi::c_void;
+        use windows_sys::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        };
+        use windows_sys::Win32::System::Memory::{
+            GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+        };
+        const CF_UNICODETEXT: u32 = 13;
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return false;
             }
-            let _ = child.wait();
+            EmptyClipboard();
+            let mut wide: Vec<u16> = text.encode_utf16().collect();
+            wide.push(0);
+            let bytes = wide.len() * std::mem::size_of::<u16>();
+            let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if h.is_null() {
+                CloseClipboard();
+                return false;
+            }
+            let dst = GlobalLock(h);
+            if dst.is_null() {
+                CloseClipboard();
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr() as *const c_void, dst, bytes);
+            GlobalUnlock(h);
+            // 交给系统之后内存归剪贴板所有，不能再自己释放
+            let ok = !SetClipboardData(CF_UNICODETEXT, h).is_null();
+            CloseClipboard();
+            ok
         }
     }
     #[cfg(not(windows))]
     {
         let _ = text;
+        false
     }
 }
 

@@ -96,6 +96,11 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                     let uri = code.verification_uri.clone();
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(u) = w2.upgrade() {
+                            // 拿到码就先替用户复制好，浏览器里直接粘贴
+                            if copy_text(&user_code) {
+                                u.set_toast_text(SharedString::from("验证码已复制，去浏览器粘贴"));
+                                u.set_show_toast(true);
+                            }
                             u.set_ms_code(SharedString::from(user_code.as_str()));
                             u.set_ms_uri(SharedString::from(uri.as_str()));
                             u.set_ms_msg(SharedString::from("等待浏览器中完成授权…"));
@@ -158,6 +163,20 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                     u.set_show_toast(true);
                 });
             });
+        });
+    }
+    // 复制文本（微软验证码）
+    {
+        let u = ui.as_weak();
+        ui.on_copy_text(move |text| {
+            let Some(u) = u.upgrade() else { return };
+            let ok = copy_text(text.as_str());
+            u.set_toast_text(SharedString::from(if ok {
+                "已复制到剪贴板"
+            } else {
+                "复制失败，请手动选中复制"
+            }));
+            u.set_show_toast(true);
         });
     }
     // 打开微软授权页
