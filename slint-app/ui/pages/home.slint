@@ -159,6 +159,8 @@ export component HomePage inherits Rectangle {
                                     vertical-stretch: 1;
                                     VerticalLayout {
                                         width: 100%;
+                                        // 行与行之间留一点缝，别贴在一起
+                                        spacing: 4px;
                                         for v[index] in root.versions : VersionRow {
                                             name: v.name;
                                             sub: v.sub;
