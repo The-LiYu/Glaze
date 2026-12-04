@@ -15,10 +15,13 @@ pub const BMCLAPI: &str = "https://bmclapi2.bangbang93.com";
 fn build_client(pinned: Option<(&str, IpAddr)>) -> Client {
     let mut b = Client::builder()
         .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(300))
-        // 单次读超时：边缘节点抽风时连接会「不动也不报错」，卡满 300s 才重试。
-        // 缩到 25s，坏连接快速失败，交给重试换一条。
-        .read_timeout(Duration::from_secs(25))
+        // 下载没有总时长上限（294MB 在 200KB/s 下要 25 分钟，按总时长掐会把正常下载干掉），
+        // 掐「不动」这件事交给 read_timeout 和分段里的慢速判定。
+        .timeout(Duration::from_secs(1800))
+        // 参考 PCL2：单次读 15~30s 没数据就认作死连接。这里取 8s，坏连接当天就能换掉。
+        .read_timeout(Duration::from_secs(8))
+        // PCL2 全程 HTTP/1.1；实测这条线路的 h2 会握手正常但不出数据，统一降级。
+        .http1_only()
         .user_agent(crate::USER_AGENT)
         .pool_max_idle_per_host(32);
     if let Some((host, ip)) = pinned {
@@ -632,7 +635,7 @@ async fn download_one(task: &DlTask, prog: &Progress) -> Result<(), String> {
         if let Some(from) = resume_at {
             req = req.header("Range", format!("bytes={from}-"));
         }
-        let resp = req.send().await;
+        let resp = req.timeout(Duration::from_secs(20)).send().await;
         let resp = match resp {
             Ok(r) if r.status().is_success() => r,
             Ok(r) if r.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && resume_at.is_some() => {
@@ -686,7 +689,18 @@ async fn download_one(task: &DlTask, prog: &Progress) -> Result<(), String> {
         }
         let mut stream = resp.bytes_stream();
         let mut ok = true;
-        while let Some(chunk) = stream.next().await {
+        // 连接 8 秒没有任何数据就认作死连接：断掉、换节点、续传接着下
+        let mut stalled = false;
+        loop {
+            let next = match tokio::time::timeout(Duration::from_secs(8), stream.next()).await {
+                Ok(v) => v,
+                Err(_) => {
+                    stalled = true;
+                    ok = false;
+                    break;
+                }
+            };
+            let Some(chunk) = next else { break };
             if prog.cancelled() {
                 ok = false;
                 break;
@@ -707,6 +721,9 @@ async fn download_one(task: &DlTask, prog: &Progress) -> Result<(), String> {
         }
         let _ = file.flush().await;
         drop(file);
+        if stalled {
+            invalidate_edge(&target).await;
+        }
 
         if !ok {
             // 断网 / 手动取消：保留 .part，下次从断点接着下
@@ -749,6 +766,15 @@ const SEGMENT_MIN_SIZE: u64 = 8 * 1024 * 1024;
 /// 但也不是越多越好，整条线路就那么多带宽，段数上限和 `download_threads` 一起兜住总连接数。
 const SEGMENT_MAX: u64 = 8;
 
+/// 丢掉某个域名的优选结果：连接反复卡死时用，下次重新探一遍候选
+async fn invalidate_edge(url: &str) {
+    let Some(host) = host_of(url) else { return };
+    if !needs_edge_pick(&host) {
+        return;
+    }
+    edge_cache().lock().await.remove(&host);
+}
+
 /// 下载一段到 `<file>.part.<i>`，返回实际写入字节数
 async fn download_segment(
     task: &DlTask,
@@ -762,6 +788,7 @@ async fn download_segment(
         .await
         .get(&task.url)
         .header("Range", format!("bytes={start}-{end}"))
+        .timeout(Duration::from_secs(15))
         .send()
         .await
         .map_err(|e| e.to_string())?;
@@ -775,10 +802,22 @@ async fn download_segment(
         .map_err(|e| format!("写入失败：{e}"))?;
     let mut written = 0u64;
     let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
+    loop {
+        // 参考 PCL2：一条连接 8 秒不动就认作死连接，断开重来，别把整份文件吊在这里
+        let next = match tokio::time::timeout(Duration::from_secs(8), stream.next()).await {
+            Ok(v) => v,
+            Err(_) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&part).await;
+                prog.discard_bytes(written);
+                return Err("连接无数据（8 秒）".into());
+            }
+        };
+        let Some(chunk) = next else { break };
         if prog.cancelled() {
             drop(file);
             let _ = tokio::fs::remove_file(&part).await;
+            prog.discard_bytes(written);
             return Err("已取消".into());
         }
         match chunk {
@@ -786,6 +825,7 @@ async fn download_segment(
                 if file.write_all(&bytes).await.is_err() {
                     drop(file);
                     let _ = tokio::fs::remove_file(&part).await;
+                    prog.discard_bytes(written);
                     return Err("写入失败".into());
                 }
                 written += bytes.len() as u64;
@@ -794,6 +834,7 @@ async fn download_segment(
             Err(_) => {
                 drop(file);
                 let _ = tokio::fs::remove_file(&part).await;
+                prog.discard_bytes(written);
                 return Err("下载中断".into());
             }
         }
@@ -803,6 +844,7 @@ async fn download_segment(
     let want = end - start + 1;
     if written != want {
         let _ = tokio::fs::remove_file(&part).await;
+        prog.discard_bytes(written);
         return Err(format!("分段长度不符（{written} / {want}）"));
     }
     Ok(written)
@@ -829,12 +871,27 @@ async fn download_segmented(task: &DlTask, prog: &Progress, segs: u64) -> Result
         }
     }
 
-    // 各段并发拉，谁先完成谁先回来
+    // 各段并发拉，谁先完成谁先回来；单段卡死只重试这一段，不牵连整份文件
     let mut futs = FuturesUnordered::new();
     for (i, (start, end)) in ranges.iter().copied().enumerate() {
         let t = task.clone();
         let p = prog.clone();
-        futs.push(async move { download_segment(&t, start, end, i, &p).await });
+        futs.push(async move {
+            let mut last_err = String::new();
+            for attempt in 0..3u64 {
+                match download_segment(&t, start, end, i, &p).await {
+                    Ok(n) => return Ok(n),
+                    Err(e) if e == "已取消" => return Err(e),
+                    Err(e) => {
+                        last_err = e;
+                        // 这条线路上的节点可能整体变差，丢掉优选结果，下一轮重新挑
+                        invalidate_edge(&t.url).await;
+                        tokio::time::sleep(Duration::from_millis(300 * (attempt + 1))).await;
+                    }
+                }
+            }
+            Err(last_err)
+        });
     }
     let mut first_err: Option<String> = None;
     while let Some(res) = futs.next().await {
