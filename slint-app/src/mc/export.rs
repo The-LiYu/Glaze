@@ -130,26 +130,42 @@ fn game_meta(dir: &Path, mf: &manifest::InstallManifest) -> (String, String, Str
     }
     if kind.is_empty() || ver.is_empty() {
         if let Some(libs) = json.get("libraries").and_then(|v| v.as_array()) {
-            for l in libs {
-                let n = l.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let k = if n.contains("fabric-loader") {
-                    "fabric"
-                } else if n.contains("quilt-loader") {
-                    "quilt"
-                } else if n.contains("neoforge") {
-                    "neoforge"
-                } else if n.contains("minecraftforge") || n.contains("forge:") {
-                    "forge"
-                } else {
-                    continue;
-                };
-                kind = k.to_string();
-                ver = n.rsplit(':').next().unwrap_or("").to_string();
-                break;
+            if let Some((k, v)) = loader_from_libraries(libs) {
+                kind = k;
+                ver = v;
             }
         }
     }
     (mc, kind, ver)
+}
+
+/// 从版本 json 的 libraries 里认出加载器及版本。
+///
+/// 必须精确到加载器自己的坐标：同一个 group 下还有 accesstransformers / mergetool /
+/// eventbus 之类的库，用 `contains("minecraftforge")` 会先命中
+/// `net.minecraftforge:accesstransformers:8.0.4`，导出的 `dependencies.forge`
+/// 就成了 8.0.4，别人导入时按 `1.20.1-8.0.4` 拼地址必然 404。
+fn loader_from_libraries(libs: &[serde_json::Value]) -> Option<(String, String)> {
+    for l in libs {
+        let n = l.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let parts: Vec<&str> = n.split(':').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let raw = parts[2];
+        let kind = match (parts[0], parts[1]) {
+            ("net.fabricmc", "fabric-loader") => "fabric",
+            ("org.quiltmc", "quilt-loader") => "quilt",
+            ("net.neoforged", "neoforge") | ("net.neoforged", "forge") => "neoforge",
+            ("net.minecraftforge", "forge") => "forge",
+            _ => continue,
+        };
+        // Forge 的版本段是 `<mc>-<ver>`（1.20.1-47.3.33），清单里只要后半段；
+        // NeoForge 1.20.1 那段也带前缀，之后的版本不带，统一按首个 '-' 切
+        let ver = raw.split_once('-').map(|(_, r)| r).unwrap_or(raw);
+        return Some((kind.to_string(), ver.to_string()));
+    }
+    None
 }
 
 /// 扫一遍实例，给导出面板填清单
@@ -780,6 +796,38 @@ mod tests {
             bundle: true,
             out,
         }
+    }
+
+    #[test]
+    fn loader_is_read_from_exact_coordinate() {
+        // 1.20.1 Forge 实例的 libraries：同组里排在前面的 accesstransformers 不能被当成加载器
+        let libs: Vec<serde_json::Value> = serde_json::from_str(
+            r#"[
+                {"name":"net.minecraftforge:accesstransformers:8.0.4"},
+                {"name":"net.minecraftforge:mergetool:1.1.5:api"},
+                {"name":"cpw.mods:securejarhandler:2.1.10"},
+                {"name":"net.minecraftforge:forge:1.20.1-47.3.33:universal"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            loader_from_libraries(&libs),
+            Some(("forge".to_string(), "47.3.33".to_string()))
+        );
+
+        let neo: Vec<serde_json::Value> =
+            serde_json::from_str(r#"[{"name":"net.neoforged:neoforge:21.1.80"}]"#).unwrap();
+        assert_eq!(
+            loader_from_libraries(&neo),
+            Some(("neoforge".to_string(), "21.1.80".to_string()))
+        );
+
+        let fabric: Vec<serde_json::Value> =
+            serde_json::from_str(r#"[{"name":"net.fabricmc:fabric-loader:0.15.11"}]"#).unwrap();
+        assert_eq!(
+            loader_from_libraries(&fabric),
+            Some(("fabric".to_string(), "0.15.11".to_string()))
+        );
     }
 
     #[test]
