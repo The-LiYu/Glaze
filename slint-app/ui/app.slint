@@ -1135,7 +1135,18 @@ export component AppWindow inherits Window {
                             GhostButton { text: "添加离线账号"; clicked => { root.add-offline(); } }
                         }
                         // 外置登录（皮肤站）：地址 + 账号密码，换回的 token 直接存进账号
-                        Text { text: "外置登录（皮肤站 / 第三方认证）"; color: #8996aa; font-size: 11.5px; }
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 6px;
+                            Text { text: "外置登录（皮肤站 / 第三方认证）"; color: #8996aa; font-size: 11.5px; vertical-alignment: center; }
+                            Rectangle { }
+                            Text {
+                                text: "把皮肤站的登录卡片拖进窗口，地址会自动填入";
+                                color: #4a576b;
+                                font-size: 10.5px;
+                                vertical-alignment: center;
+                            }
+                        }
                         Rectangle {
                             height: 30px;
                             border-radius: 9px;
