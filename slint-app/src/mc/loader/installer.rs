@@ -33,6 +33,48 @@ pub(crate) fn short(text: &str, max: usize) -> String {
     format!("{cut}…")
 }
 
+/// 安装器输出的一行 → 界面上该显示的阶段文案；返回 None 表示这行不值得显示。
+///
+/// 安装器大量输出是参数回显（`Skip: false`、`Side: client`、`Output: ...`），
+/// 直接贴最后一行会让进度条长时间停在「安装器：Skip: false」这种无意义文案上。
+fn stage_text(line: &str) -> Option<&str> {
+    let t = line.trim();
+    if t.is_empty() {
+        return None;
+    }
+    // 参数回显：没有信息的行
+    const NOISE: [&str; 8] = [
+        "Skip:",
+        "Sanitize:",
+        "Format:",
+        "Side:",
+        "Args:",
+        "Cache:",
+        "Validated:",
+        "Missing Jar",
+    ];
+    if NOISE.iter().any(|n| t.starts_with(n)) {
+        return None;
+    }
+    // processor 的任务行才是真正的阶段
+    const STAGE_PREFIX: [&str; 10] = [
+        "Task: ",
+        "Building Processors",
+        "Building Processor",
+        "Downloading libraries",
+        "Downloading Mojang mappings",
+        "Downloaded Mojang mappings",
+        "Splitting:",
+        "Merging:",
+        "Injecting profile",
+        "Successfully installed",
+    ];
+    if STAGE_PREFIX.iter().any(|p| t.starts_with(p)) {
+        return Some(t);
+    }
+    None
+}
+
 /// installer 输出的一行 → 这一阶段该显示的百分比。
 ///
 /// 数值照 PCL 的 `ForgelikeInjectorLine` 抄（同一个 installer，阶段名一样），但我们的
@@ -162,6 +204,19 @@ pub(crate) fn run_installer(
 
     let mut tail: VecDeque<String> = VecDeque::new();
     let mut pct = prog.percent().unwrap_or(0.0);
+    // 安装器某些阶段（MOJMAPS、MERGE_MAPPING、patch）几十秒不出新行。
+    // 阶段名只认真正的阶段行；没有新阶段时，把「当前阶段 + 已用时」写进 label，
+    // 让用户知道还在干活，而不是卡在一句参数回显上。
+    let started = std::time::Instant::now();
+    let mut stage = String::new();
+    let mut label_at = std::time::Instant::now();
+
+    let refresh = |stage: &str, prog: &Progress| {
+        let elapsed = crate::util::fmt_elapsed(started.elapsed().as_secs());
+        let shown = if stage.is_empty() { "处理中" } else { stage };
+        prog.set_label(&format!("{label} 安装器：{shown}（已用 {elapsed}）"));
+    };
+
     loop {
         match rx.recv_timeout(std::time::Duration::from_millis(150)) {
             Ok(text) => {
@@ -172,7 +227,11 @@ pub(crate) fn run_installer(
                 if prog.cancelled() {
                     break;
                 }
-                prog.set_label(&format!("{label} 安装器：{}", short(&text, 48)));
+                if let Some(s) = stage_text(&text) {
+                    stage = short(s, 40);
+                }
+                refresh(&stage, prog);
+                label_at = std::time::Instant::now();
                 if let Some(next) = advance_installer_percent(&text, pct) {
                     if next > pct {
                         pct = next;
@@ -187,6 +246,11 @@ pub(crate) fn run_installer(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if prog.cancelled() {
                     break;
+                }
+                // 安装器长时间没输出：每 5 秒刷新一次已用时
+                if label_at.elapsed() >= std::time::Duration::from_secs(5) {
+                    refresh(&stage, prog);
+                    label_at = std::time::Instant::now();
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -291,6 +355,19 @@ pub(crate) struct RunOut {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_text_filters_noise() {
+        // 参数回显不显示，否则进度条会长期停在「Skip: false」
+        assert_eq!(stage_text("Skip:       false"), None);
+        assert_eq!(stage_text("Side:       client"), None);
+        assert_eq!(stage_text("Output:     D:/x.jar"), None);
+        // 真正的阶段行照常显示
+        assert_eq!(stage_text("Task: DOWNLOAD_MOJMAPS"), Some("Task: DOWNLOAD_MOJMAPS"));
+        assert_eq!(stage_text("Injecting profile"), Some("Injecting profile"));
+        assert_eq!(stage_text("  "), None);
+        assert_eq!(stage_text("Patching net/minecraft/Util 1/1"), None);
+    }
 
     #[test]
     fn installer_command_pins_ipv4() {

@@ -212,6 +212,11 @@ impl Progress {
         self.bytes_done.fetch_add(n, Ordering::Relaxed);
     }
 
+    /// 分段下载失败回退单连接时，把已计入的字节退回去，免得百分比与速度翻倍
+    pub fn discard_bytes(&self, n: u64) {
+        self.bytes_done.fetch_sub(n, Ordering::Relaxed);
+    }
+
     /// 换阶段时把显式百分比清掉，让新阶段自己从低处重新走。
     /// `raise_percent` 只许往上，不先清的话上个阶段留下的 100% 会一直顶着。
     pub fn clear_percent(&self) {
@@ -346,12 +351,38 @@ async fn rename_with_retry(from: &Path, to: &Path) -> Result<(), String> {
     Err(format!("重命名 {} 失败：{err}", to.display()))
 }
 
+/// 这个任务要不要走分段下载；返回要分几段（None = 走单连接）。
+fn segment_plan(task: &DlTask) -> Option<u64> {
+    if task.size < SEGMENT_MIN_SIZE || task.path.exists() || part_path(&task.path).exists() {
+        return None;
+    }
+    Some((task.size / SEGMENT_MIN_SIZE).clamp(2, SEGMENT_MAX))
+}
+
 async fn download_one(task: &DlTask, prog: &Progress) -> Result<(), String> {
     if prog.cancelled() {
         return Err("已取消".into());
     }
     if let Some(parent) = task.path.parent() {
         tokio::fs::create_dir_all(parent).await.map_err(|e| format!("创建目录失败：{e}"))?;
+    }
+    // 大文件先试多连接分段：CDN 单连接常被限到几百 KB/s，开几段能明显变快。
+    // 只在「知道大小、还没有半截文件」时走——有 .part 时续传逻辑已经在手，别弄两套。
+    if let Some(segs) = segment_plan(task) {
+        let before = prog.bytes_done.load(Ordering::Relaxed);
+        match download_segmented(task, prog, segs).await {
+            Ok(()) => return Ok(()),
+            Err(e) if e == "已取消" => return Err(e),
+            Err(e) => {
+                // 服务端不支持 Range / 某段失败：把分段已经计入的字节退回去，交回单连接重下
+                let spent = prog.bytes_done.load(Ordering::Relaxed).saturating_sub(before);
+                prog.discard_bytes(spent);
+                for i in 0..segs as usize {
+                    let _ = tokio::fs::remove_file(seg_part_path(&task.path, i)).await;
+                }
+                eprintln!("[download] 分段下载失败，改用单连接：{e}");
+            }
+        }
     }
     // 已有文件校验
     if task.path.exists() {
@@ -529,6 +560,149 @@ async fn download_one(task: &DlTask, prog: &Progress) -> Result<(), String> {
     Err(format!("下载失败 {}：{}", task.path.display(), last_err))
 }
 
+/// 多大的文件才值得开多连接分段下载。小文件开分段反而更慢（额外握手、服务端限流）。
+const SEGMENT_MIN_SIZE: u64 = 24 * 1024 * 1024;
+/// 单文件最多分几段并发。CDN 一般对单 IP 有总带宽上限，开太多只是把同一条带宽切碎。
+const SEGMENT_MAX: u64 = 4;
+
+/// 下载一段到 `<file>.part.<i>`，返回实际写入字节数
+async fn download_segment(
+    task: &DlTask,
+    start: u64,
+    end: u64,
+    i: usize,
+    prog: &Progress,
+) -> Result<u64, String> {
+    use tokio::io::AsyncWriteExt;
+    let resp = client()
+        .get(&task.url)
+        .header("Range", format!("bytes={start}-{end}"))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    // 服务器不认 Range（回 200）：整份文件当一段处理没有意义，退回去单连接
+    if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err("服务端不支持分段".into());
+    }
+    let part = seg_part_path(&task.path, i);
+    let mut file = tokio::fs::File::create(&part)
+        .await
+        .map_err(|e| format!("写入失败：{e}"))?;
+    let mut written = 0u64;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        if prog.cancelled() {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err("已取消".into());
+        }
+        match chunk {
+            Ok(bytes) => {
+                if file.write_all(&bytes).await.is_err() {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&part).await;
+                    return Err("写入失败".into());
+                }
+                written += bytes.len() as u64;
+                prog.add_bytes(bytes.len() as u64);
+            }
+            Err(_) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&part).await;
+                return Err("下载中断".into());
+            }
+        }
+    }
+    let _ = file.flush().await;
+    drop(file);
+    let want = end - start + 1;
+    if written != want {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(format!("分段长度不符（{written} / {want}）"));
+    }
+    Ok(written)
+}
+
+/// 多连接分段下载。
+///
+/// 前提：知道确切大小、且没有现成的 `.part`（断点续传走 `download_one`，语义简单得多）。
+/// 每段写独立的 `<file>.part.<i>`，全部下完按顺序拼成 `<file>.part`，再走统一的校验 + 改名。
+/// 任何一段失败（含服务端不支持 Range）整体失败，由调用方退回单连接重下。
+async fn download_segmented(task: &DlTask, prog: &Progress, segs: u64) -> Result<(), String> {
+    let tmp = part_path(&task.path);
+    let total = task.size;
+    let seg_size = total.div_ceil(segs.max(1));
+    let ranges: Vec<(u64, u64)> = (0..segs.max(1))
+        .map(|i| (i * seg_size, ((i + 1) * seg_size).min(total) - 1))
+        .collect();
+    let parts: Vec<PathBuf> = (0..ranges.len())
+        .map(|i| seg_part_path(&task.path, i))
+        .collect();
+    async fn cleanup(paths: &[PathBuf]) {
+        for p in paths {
+            let _ = tokio::fs::remove_file(p).await;
+        }
+    }
+
+    // 各段并发拉，谁先完成谁先回来
+    let mut futs = FuturesUnordered::new();
+    for (i, (start, end)) in ranges.iter().copied().enumerate() {
+        let t = task.clone();
+        let p = prog.clone();
+        futs.push(async move { download_segment(&t, start, end, i, &p).await });
+    }
+    let mut first_err: Option<String> = None;
+    while let Some(res) = futs.next().await {
+        if let Err(e) = res {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
+    }
+    if let Some(e) = first_err {
+        cleanup(&parts).await;
+        return Err(e);
+    }
+
+    // 按序号拼成 .part
+    {
+        use tokio::io::AsyncWriteExt;
+        let mut out = tokio::fs::File::create(&tmp)
+            .await
+            .map_err(|e| format!("写入失败：{e}"))?;
+        for p in &parts {
+            let mut src = tokio::fs::File::open(p)
+                .await
+                .map_err(|e| format!("读取分段失败：{e}"))?;
+            tokio::io::copy(&mut src, &mut out)
+                .await
+                .map_err(|e| format!("拼接分段失败：{e}"))?;
+        }
+        let _ = out.flush().await;
+    }
+    cleanup(&parts).await;
+
+    if let Some(expected) = &task.sha1 {
+        let ok = sha1_of(&tmp)
+            .map(|a| a.eq_ignore_ascii_case(expected))
+            .unwrap_or(false);
+        if !ok {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err("哈希校验失败".into());
+        }
+    }
+    rename_with_retry(&tmp, &task.path).await?;
+    prog.add_done_file();
+    Ok(())
+}
+
+/// 分段临时文件：`a.jar` → `a.jar.part.0`、`a.jar.part.1`…
+fn seg_part_path(path: &Path, i: usize) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(format!(".part.{i}"));
+    PathBuf::from(s)
+}
+
 /// 并发下载一组文件
 pub async fn download_all(app: Option<Emitter>, tasks: Vec<DlTask>, prog: &Progress, concurrency: usize) -> Result<(), String> {
     // 这一批从现在开始自己算百分比，先把上一阶段的残留清干净
@@ -659,6 +833,106 @@ mod tests {
         assert_eq!(p.percent(), Some(4.0));
     }
 
+    #[test]
+    fn segment_plan_skips_small_and_existing() {
+        let dir = std::env::temp_dir().join("glaze-segplan-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mirror = Mirror::new("official", "");
+        let f = dir.join("a.jar");
+        // 小文件不分段
+        assert_eq!(segment_plan(&DlTask::new(&mirror, "http://x/a.jar", f.clone(), None, 1024)), None);
+        // 大文件按 24MB 一段，最多 4 段
+        assert_eq!(
+            segment_plan(&DlTask::new(&mirror, "http://x/a.jar", f.clone(), None, 30 * 1024 * 1024)),
+            Some(2)
+        );
+        assert_eq!(
+            segment_plan(&DlTask::new(&mirror, "http://x/a.jar", f.clone(), None, 200 * 1024 * 1024)),
+            Some(4)
+        );
+        // 已经有半成品就不分段（走 .part 续传）
+        std::fs::write(part_path(&f), b"x").unwrap();
+        assert_eq!(segment_plan(&DlTask::new(&mirror, "http://x/a.jar", f.clone(), None, 30 * 1024 * 1024)), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn segmented_download_reassembles_in_order() {
+        // 4 段并发下完，按序号拼回去，内容与哈希都要对
+        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 253) as u8).collect();
+        let sha1 = {
+            let mut h = Sha1::new();
+            h.update(&data);
+            format!("{:x}", h.finalize())
+        };
+        let dir = std::env::temp_dir().join("glaze-segmented-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("big.jar");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let port = spawn_range_server(data.clone(), true).await;
+            let mirror = Mirror::new("official", "");
+            let task = DlTask::new(
+                &mirror,
+                &format!("http://127.0.0.1:{port}/big.jar"),
+                target.clone(),
+                Some(sha1),
+                data.len() as u64,
+            );
+            let prog = Progress::default();
+            // 直接调分段实现（download_one 的 24MB 门槛不适合单测造这么大的数据）
+            download_segmented(&task, &prog, 4).await.unwrap();
+        });
+
+        assert_eq!(std::fs::read(&target).unwrap(), data, "分段拼接后内容必须一致");
+        assert!(!part_path(&target).exists(), "完成后 .part 要清掉");
+        for i in 0..4 {
+            assert!(!seg_part_path(&target, i).exists(), "分段临时文件要清掉");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn segmented_falls_back_when_server_ignores_range() {
+        // 服务端不认 Range：分段必须报错并清掉自己写下的文件，交给单连接重下
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i % 97) as u8).collect();
+        let dir = std::env::temp_dir().join("glaze-segmented-fallback");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("big.jar");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let port = spawn_range_server(data.clone(), false).await;
+            let mirror = Mirror::new("official", "");
+            let task = DlTask::new(
+                &mirror,
+                &format!("http://127.0.0.1:{port}/big.jar"),
+                target.clone(),
+                None,
+                data.len() as u64,
+            );
+            let prog = Progress::default();
+            let err = download_segmented(&task, &prog, 4).await.unwrap_err();
+            assert_eq!(err, "服务端不支持分段");
+        });
+
+        assert!(!target.exists(), "不支持分段时不能留下成品");
+        for i in 0..4 {
+            assert!(!seg_part_path(&target, i).exists(), "分段临时文件要清掉");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 起一个最小 HTTP 服务：认 `Range: bytes=N-` 就回 206 + 剩余部分，否则回 200 全文
     async fn spawn_range_server(data: Vec<u8>, support_range: bool) -> u16 {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -670,23 +944,28 @@ mod tests {
                     let mut buf = vec![0u8; 4096];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]).to_lowercase();
-                    let from = if support_range {
+                    // "range: bytes=100-" 或 "range: bytes=100-199"
+                    let (from, to) = if support_range {
                         req.lines()
-                            .find_map(|l| {
-                                l.trim()
-                                    .strip_prefix("range: bytes=")
-                                    .map(|v| v.trim_end_matches('-').parse::<usize>().unwrap_or(0))
+                            .find_map(|l| l.trim().strip_prefix("range: bytes="))
+                            .map(|v| {
+                                let (a, b) = v.trim().split_once('-').unwrap_or((v.trim(), ""));
+                                (
+                                    a.parse::<usize>().unwrap_or(0),
+                                    b.trim().parse::<usize>().unwrap_or(usize::MAX),
+                                )
                             })
-                            .unwrap_or(0)
+                            .unwrap_or((0, usize::MAX))
                     } else {
-                        0
+                        (0, usize::MAX)
                     };
-                    let head = if from > 0 {
+                    let end = to.min(data.len().saturating_sub(1));
+                    let head = if support_range {
                         format!(
                             "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
-                            data.len() - from,
+                            end + 1 - from,
                             from,
-                            data.len() - 1,
+                            end,
                             data.len()
                         )
                     } else {
@@ -696,7 +975,7 @@ mod tests {
                         )
                     };
                     let _ = sock.write_all(head.as_bytes()).await;
-                    let _ = sock.write_all(&data[from..]).await;
+                    let _ = sock.write_all(&data[from..=end]).await;
                     let _ = sock.flush().await;
                 });
             }
