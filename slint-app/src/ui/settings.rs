@@ -260,12 +260,17 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         ui.on_cfg_changed(move || {
             let Some(u) = u.upgrade() else { return };
             let mut cfg = settings::Settings::load();
-            let parsed_threads = settings::parse_download_threads(&u.get_cfg_threads());
-            let invalid_threads = parsed_threads.is_none();
+            let thread_text = u.get_cfg_threads();
+            let (threads, empty_threads, invalid_threads) =
+                match settings::parse_download_threads(&thread_text) {
+                    settings::DownloadThreadsInput::Empty => (cfg.download_threads, true, false),
+                    settings::DownloadThreadsInput::Valid(threads) => (threads, false, false),
+                    settings::DownloadThreadsInput::Invalid => (32, false, true),
+                };
             if invalid_threads {
                 u.set_cfg_threads(SharedString::from("32"));
             }
-            cfg.download_threads = parsed_threads.unwrap_or(32);
+            cfg.download_threads = threads;
             cfg.auto_memory = u.get_cfg_auto_memory();
             cfg.memory_mb = u.get_cfg_memory().clamp(512, 65536) as u32;
             cfg.optimize_jvm = u.get_cfg_optimize();
@@ -282,24 +287,32 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             };
             cfg.width = num(u.get_cfg_win_w(), cfg.width.max(320), 320, 7680);
             cfg.height = num(u.get_cfg_win_h(), cfg.height.max(240), 240, 4320);
-            match cfg.save() {
+            let show_toast = match cfg.save() {
                 Ok(_) => {
                     // key 立刻生效：资源页提示条、详情页请求都用新值，不用重启
                     curseforge::set_key(&cfg.curseforge_key);
                     u.set_cf_key_set(!cfg.curseforge_key.is_empty());
                     // 下载页右上角的“下载源：…”要跟着立刻变，不用重启
                     u.set_mirror_tip(SharedString::from(mirror_tip_text(&cfg.mirror)));
-                    u.set_toast_text(SharedString::from(if invalid_threads {
-                        "下载并发线程无效，已恢复默认 32"
+                    if empty_threads {
+                        false
                     } else {
-                        "设置已保存"
-                    }));
+                        u.set_toast_text(SharedString::from(if invalid_threads {
+                            "下载并发线程无效，已恢复默认 32"
+                        } else {
+                            "设置已保存"
+                        }));
+                        true
+                    }
                 }
                 Err(e) => {
                     u.set_toast_text(SharedString::from(format!("保存设置失败：{e}")));
+                    true
                 }
+            };
+            if show_toast {
+                u.set_show_toast(true);
             }
-            u.set_show_toast(true);
         });
     }
 }

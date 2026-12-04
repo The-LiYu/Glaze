@@ -3,13 +3,25 @@ use std::path::PathBuf;
 
 use crate::paths;
 
-pub(crate) fn parse_download_threads(value: &str) -> Option<u32> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DownloadThreadsInput {
+    Empty,
+    Valid(u32),
+    Invalid,
+}
+
+pub(crate) fn parse_download_threads(value: &str) -> DownloadThreadsInput {
     let value = value.trim();
-    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
+    if value.is_empty() {
+        return DownloadThreadsInput::Empty;
     }
-    let threads = value.parse::<u32>().ok()?;
-    (1..=64).contains(&threads).then_some(threads)
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return DownloadThreadsInput::Invalid;
+    }
+    match value.parse::<u32>() {
+        Ok(threads) if (1..=64).contains(&threads) => DownloadThreadsInput::Valid(threads),
+        _ => DownloadThreadsInput::Invalid,
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -266,16 +278,18 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_download_threads;
+    use super::{parse_download_threads, DownloadThreadsInput};
 
     #[test]
-    fn download_threads_accept_only_ascii_in_range_integers() {
-        assert_eq!(parse_download_threads("1"), Some(1));
-        assert_eq!(parse_download_threads("32"), Some(32));
-        assert_eq!(parse_download_threads("64"), Some(64));
+    fn download_threads_classify_empty_valid_and_invalid_input() {
+        assert_eq!(parse_download_threads(""), DownloadThreadsInput::Empty);
+        assert_eq!(parse_download_threads("  "), DownloadThreadsInput::Empty);
+        assert_eq!(parse_download_threads("1"), DownloadThreadsInput::Valid(1));
+        assert_eq!(parse_download_threads("32"), DownloadThreadsInput::Valid(32));
+        assert_eq!(parse_download_threads("64"), DownloadThreadsInput::Valid(64));
 
-        for invalid in ["", "0", "65", "1321231", "abc", "１２", "线程"] {
-            assert_eq!(parse_download_threads(invalid), None, "{invalid:?}");
+        for invalid in ["0", "65", "1321231", "abc", "１２", "线程"] {
+            assert_eq!(parse_download_threads(invalid), DownloadThreadsInput::Invalid, "{invalid:?}");
         }
     }
 }
