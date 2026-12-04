@@ -335,6 +335,11 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.invoke_dl_filter_set(SharedString::from(f));
             }
             "account" => ui.set_show_account(true),
+            "syncskin" => {
+                // 调试用：直接触发「从皮肤站同步」（GLAZE_UI=syncskin，配 GLAZE_ACC 指定账号）
+                ui.set_page(5);
+                ui.invoke_sync_skin();
+            }
             "export" => {
                 // 调试用：直接开导出面板（GLAZE_UI=export，GLAZE_VER 指定版本名）
                 ui.set_page(3);

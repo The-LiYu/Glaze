@@ -384,7 +384,7 @@ pub(crate) fn start_skin_upload(u: &AppWindow) {
     let Some(acc) = cfg.current_account().cloned() else { return };
     if acc.kind != "microsoft" {
         let tip = if acc.kind == "authlib" {
-            "已换成本机皮肤（只在预览里生效，皮肤站上的要重新登录才会同步）"
+            "已换成本机皮肤（只用于预览；皮肤站上的皮肤点「从皮肤站同步」可拉回来）"
         } else {
             "皮肤已保存（离线账号只在本机生效）"
         };

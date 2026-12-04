@@ -20,6 +20,8 @@ export component SkinPage inherits Rectangle {
     callback nav(int);
     callback pick-skin();
     callback clear-skin();
+    /// 外置账号：从皮肤站重新拉取皮肤，无需重新登录
+    callback sync-skin();
 
     // ---- 视图 ----
     Rectangle {
@@ -116,7 +118,7 @@ export component SkinPage inherits Rectangle {
                                                 Text {
                                                     text: root.acc-kind == "offline"
                                                         ? "该账号未经正版验证，皮肤仅保存在本机，只有本人可见，其他玩家无法看到。"
-                                                        : "该账号的皮肤由皮肤站统一管理，在启动器内无法修改；如需更换，请前往皮肤站操作，更换后重新登录以同步。";
+                                                        : "该账号的皮肤由皮肤站统一管理，在启动器内无法修改；如需更换，请前往皮肤站操作，更换后点击下方「从皮肤站同步」按钮即可。";
                                                     color: #7f8ea6;
                                                     font-size: 11px;
                                                     wrap: word-wrap;
@@ -130,6 +132,7 @@ export component SkinPage inherits Rectangle {
                                             spacing: 8px;
                                             if root.acc-kind != "authlib" : GhostButton { text: "选择 PNG"; clicked => { root.pick-skin(); } }
                                             if root.acc-kind != "authlib" && root.skin-has : GhostButton { text: "清除"; clicked => { root.clear-skin(); } }
+                                            if root.acc-kind == "authlib" : GhostButton { text: "从皮肤站同步"; clicked => { root.sync-skin(); } }
                                             Rectangle { }
                                         }
                                     }
