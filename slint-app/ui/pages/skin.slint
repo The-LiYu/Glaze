@@ -127,22 +127,22 @@ export component SkinPage inherits Rectangle {
                                             font-size: 11.5px;
                                             wrap: word-wrap;
                                         }
-                                        // 离线 / 外置账号的皮肤行为和正版不一样，就地给一段说明
-                                        if root.acc-kind == "offline" || root.acc-kind == "authlib" : Rectangle {
-                                            // 文案行数不同，卡片高度跟着走，避免留一大片空白
-                                            height: root.acc-kind == "offline" ? 74px : 88px;
+                                        // 三类账号的皮肤规则不同，说明卡统一呈现，只换标题与正文
+                                        Rectangle {
+                                            height: root.acc-kind == "authlib" ? 88px : 74px;
                                             border-radius: 12px;
                                             background: @linear-gradient(135deg, #6ea8fe14 0%, #6ea8fe07 100%);
                                             border-width: 1px;
                                             border-color: #6ea8fe30;
-                                            // 左侧强调条
+                                            // 左侧强调条：颜色跟账号类型走
                                             Rectangle {
                                                 x: 0px;
                                                 y: 13px;
                                                 width: 3px;
                                                 height: parent.height - 26px;
                                                 border-radius: 2px;
-                                                background: root.acc-kind == "offline" ? #8b98ad : #6ea8fe;
+                                                background: root.acc-kind == "microsoft" ? #34d399
+                                                                  : (root.acc-kind == "authlib" ? #6ea8fe : #8b98ad);
                                             }
                                             VerticalLayout {
                                                 padding-left: 18px;
@@ -151,15 +151,19 @@ export component SkinPage inherits Rectangle {
                                                 padding-bottom: 11px;
                                                 spacing: 4px;
                                                 Text {
-                                                    text: root.acc-kind == "offline" ? "离线账号" : "外置账号";
-                                                    color: root.acc-kind == "offline" ? #b6c0d0 : #a9c4e8;
+                                                    text: root.acc-kind == "microsoft" ? "正版账号"
+                                                          : (root.acc-kind == "authlib" ? "外置账号" : "离线账号");
+                                                    color: root.acc-kind == "microsoft" ? #9fdcc0
+                                                           : (root.acc-kind == "authlib" ? #a9c4e8 : #b6c0d0);
                                                     font-size: 11px;
                                                     font-weight: 600;
                                                 }
                                                 Text {
-                                                    text: root.acc-kind == "offline"
-                                                        ? "该账号未经正版验证，皮肤仅保存在本机，只有本人可见，其他玩家无法看到。"
-                                                        : "该账号的皮肤由皮肤站统一管理，在启动器内无法修改；如需更换，请前往皮肤站操作，更换后点击下方「从皮肤站同步」按钮即可。";
+                                                    text: root.acc-kind == "microsoft"
+                                                        ? "皮肤与本账号绑定；在此选择 PNG 会自动上传到 Mojang，游戏内其他玩家可见。"
+                                                        : (root.acc-kind == "authlib"
+                                                            ? "该账号的皮肤由皮肤站统一管理，在启动器内无法修改；如需更换，请前往皮肤站操作，更换后点击下方「从皮肤站同步」按钮即可。"
+                                                            : "该账号未经正版验证，皮肤仅保存在本机，只有本人可见，其他玩家无法看到。");
                                                     color: #8794a9;
                                                     font-size: 11px;
                                                     wrap: word-wrap;
@@ -167,11 +171,11 @@ export component SkinPage inherits Rectangle {
                                             }
                                         }
                                         Rectangle { vertical-stretch: 1; }
-                                        // 外置账号的皮肤源头在皮肤站，本地的选择/清除会与服务器不一致，直接停用
+                                        // 主操作统一用主按钮：正版/离线是「选择 PNG」，外置是「从皮肤站同步」
                                         HorizontalLayout {
                                             width: 100%;
                                             spacing: 8px;
-                                            if root.acc-kind != "authlib" : GhostButton { text: "选择 PNG"; clicked => { root.pick-skin(); } }
+                                            if root.acc-kind != "authlib" : PrimaryButton { text: "选择 PNG"; clicked => { root.pick-skin(); } }
                                             if root.acc-kind != "authlib" && root.skin-has : GhostButton { text: "清除"; clicked => { root.clear-skin(); } }
                                             if root.acc-kind == "authlib" : PrimaryButton { text: "从皮肤站同步"; clicked => { root.sync-skin(); } }
                                             Rectangle { }
