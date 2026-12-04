@@ -71,6 +71,7 @@ export component SettingsPage inherits Rectangle {
                                             InsInput {
                                                 value <=> root.cfg-threads;
                                                 placeholder: "1-64";
+                                                numeric: true;
                                                 width: 100px;
                                                 horizontal-stretch: 0;
                                                 edited => { root.cfg-changed(); }

@@ -519,6 +519,7 @@ export component Chip inherits Rectangle {
 export component InsInput inherits Rectangle {
     in-out property <string> value: "";
     in property <string> placeholder: "";
+    in property <bool> numeric: false;
     callback edited(string);
     horizontal-stretch: 1;
     height: 30px;
@@ -539,6 +540,7 @@ export component InsInput inherits Rectangle {
             font-size: 12px;
             vertical-alignment: center;
             single-line: true;
+            input-type: root.numeric ? number : text;
             edited => { root.edited(self.text); }
         }
     }
