@@ -164,7 +164,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_cf_key_set(curseforge::has_key());
     ui.set_cfg_cache(SharedString::from(settings.cache_dir.as_str()));
     ui.set_cfg_java(SharedString::from(settings.java_path.as_str()));
-    ui.set_cfg_threads(settings.download_threads as i32);
+    ui.set_cfg_threads(SharedString::from(settings.download_threads.to_string()));
     ui.set_cfg_auto_memory(settings.auto_memory);
     ui.set_cfg_memory(settings.memory_mb as i32);
     ui.set_cfg_optimize(settings.optimize_jvm);
