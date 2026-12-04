@@ -41,7 +41,8 @@ impl Mirror {
         Self::new(&s.mirror, &s.custom_mirror)
     }
 
-    fn base(&self) -> Option<String> {
+    /// 镜像基地址；官方源没有镜像，返回 None
+    pub fn base(&self) -> Option<String> {
         match self.kind.as_str() {
             "bmclapi" => Some(BMCLAPI.to_string()),
             "custom" if !self.custom.is_empty() => Some(self.custom.clone()),
@@ -49,10 +50,37 @@ impl Mirror {
         }
     }
 
+    /// 加载器安装专用：设置里选的是官方时也优先 BMCLAPI。
+    ///
+    /// Forge / NeoForge 的库只在 maven 上，官方源在国内经常要几十秒才回一个请求；
+    /// BMCLAPI 实测快一个数量级。官方地址仍作为 `DlTask` 的备用地址保留。
+    pub fn loader_mirror(s: &crate::settings::Settings) -> Self {
+        let m = Self::from_settings(s);
+        if m.base().is_some() {
+            m
+        } else {
+            Self::new("bmclapi", "")
+        }
+    }
+
+    /// 安装器 `--mirror` 要的地址。
+    ///
+    /// 安装器会把库地址整体改写成 `<mirror>/<相对路径>`（`maven.minecraftforge.net/x.jar`
+    /// → `<mirror>/x.jar`），自己不认识 BMCLAPI 那种「所有 maven 都塞在 /maven/ 下」的
+    /// 目录布局，所以基地址必须直接带 `/maven`。
+    pub fn loader_mirror_arg(s: &crate::settings::Settings) -> String {
+        match Self::loader_mirror(s).base() {
+            Some(base) => format!("{}/maven", base.trim_end_matches('/')),
+            None => String::new(),
+        }
+    }
+
     /// 官方地址 -> 镜像地址
     pub fn map(&self, url: &str) -> String {
         let Some(base) = self.base() else { return url.to_string() };
-        let table: [(&str, String); 14] = [
+        let table: [(&str, String); 15] = [
+            // 必须排在 neoforged 通用项前面：官方地址带 `releases/`，BMCLAPI 上没有这一段
+            ("https://maven.neoforged.net/releases", format!("{base}/maven")),
             ("https://launchermeta.mojang.com", base.clone()),
             ("https://piston-meta.mojang.com", base.clone()),
             ("https://piston-data.mojang.com", base.clone()),
@@ -182,6 +210,25 @@ impl Progress {
 
     pub fn add_bytes(&self, n: u64) {
         self.bytes_done.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// 换阶段时把显式百分比清掉，让新阶段自己从低处重新走。
+    /// `raise_percent` 只许往上，不先清的话上个阶段留下的 100% 会一直顶着。
+    pub fn clear_percent(&self) {
+        if let Ok(mut p) = self.percent.lock() {
+            *p = None;
+        }
+    }
+
+    /// 一批下载开始时调一次：清掉上一阶段留下的显式百分比与计数。
+    /// 安装器那种「没有下载计数」的阶段会把 percent 一路推到 100，
+    /// 不清理的话后面真正的下载阶段会一直顶着 100%，看着像卡死。
+    pub fn begin_batch(&self) {
+        self.clear_percent();
+        self.files_total.store(0, Ordering::Relaxed);
+        self.files_done.store(0, Ordering::Relaxed);
+        self.bytes_total.store(0, Ordering::Relaxed);
+        self.bytes_done.store(0, Ordering::Relaxed);
     }
 
     pub fn cancelled(&self) -> bool {
@@ -484,6 +531,8 @@ async fn download_one(task: &DlTask, prog: &Progress) -> Result<(), String> {
 
 /// 并发下载一组文件
 pub async fn download_all(app: Option<Emitter>, tasks: Vec<DlTask>, prog: &Progress, concurrency: usize) -> Result<(), String> {
+    // 这一批从现在开始自己算百分比，先把上一阶段的残留清干净
+    prog.begin_batch();
     for t in &tasks {
         prog.add_total_file();
         // 大小未知的任务（profile json 里没给 size）不计入字节总量，否则百分比会飙到几千万
@@ -532,6 +581,8 @@ pub async fn download_all(app: Option<Emitter>, tasks: Vec<DlTask>, prog: &Progr
     if let Some(e) = first_err {
         return Err(e);
     }
+    // 这一批全下完了，把条推满；调用方随后会收起进度行
+    prog.raise_percent(100.0);
     Ok(())
 }
 
@@ -584,6 +635,28 @@ mod tests {
         // 不能只换成 .part，否则 a.jar 与 a.zip 会共用一个断点文件
         let p = part_path(Path::new("C:/mc/libraries/a.jar"));
         assert_eq!(p.file_name().unwrap().to_string_lossy(), "a.jar.part");
+    }
+
+    #[test]
+    fn begin_batch_clears_previous_phase() {
+        // 上个阶段（安装器蠕动）留下的 100% 与计数不能带进下一批下载，
+        // 否则进度条会一直顶着 100%
+        let p = Progress::new("运行安装器");
+        p.raise_percent(100.0);
+        p.add_total_file();
+        p.add_done_file();
+        p.add_total_bytes(1000);
+        p.add_bytes(1000);
+
+        p.begin_batch();
+        assert_eq!(p.percent(), None);
+        assert_eq!(p.files_total.load(Ordering::Relaxed), 0);
+        assert_eq!(p.files_done.load(Ordering::Relaxed), 0);
+        assert_eq!(p.bytes_total.load(Ordering::Relaxed), 0);
+        assert_eq!(p.bytes_done.load(Ordering::Relaxed), 0);
+        // 清干净后新阶段可以从低处重新往上走
+        p.raise_percent(4.0);
+        assert_eq!(p.percent(), Some(4.0));
     }
 
     /// 起一个最小 HTTP 服务：认 `Range: bytes=N-` 就回 206 + 剩余部分，否则回 200 全文

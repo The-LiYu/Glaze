@@ -441,6 +441,7 @@ async fn import_mrpack<R: Read + Seek>(
 
     // 2. overrides / client-overrides
     prog.set_label("解压整合包配置");
+    prog.clear_percent();
     let overrides = extract_dirs(zip, &inst_dir, &["client-overrides/", "overrides/"])?;
 
     // 3. 资源文件
@@ -547,11 +548,13 @@ async fn import_curseforge<R: Read + Seek>(
     let mut overrides = 0usize;
     if !ov.is_empty() {
         prog.set_label("解压整合包配置");
+        prog.clear_percent();
         overrides = extract_dirs(zip, &inst_dir, &[&format!("{ov}/")])?;
     }
 
     // 逐文件问 CF 要直链
     prog.set_label(&format!("查询整合包文件（0/{}）", m.files.len()));
+    prog.clear_percent();
     let total = m.files.len();
     let mirror = Mirror::from_settings(settings);
     let results: Vec<(usize, Result<Option<DlTask>, String>)> = stream::iter(m.files.iter().cloned())

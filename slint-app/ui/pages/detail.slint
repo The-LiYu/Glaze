@@ -184,7 +184,8 @@ export component DetailPage inherits Rectangle {
                                                 horizontal-alignment: right;
                                                 vertical-alignment: center;
                                             }
-                                            if root.res-dl-speed != "" : Text {
+                                            // 速度位同样固定占宽，避免一出现就把进度条挤短
+                                            Text {
                                                 text: root.res-dl-speed;
                                                 color: #61708a;
                                                 font-size: 11px;

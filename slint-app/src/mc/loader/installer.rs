@@ -79,21 +79,26 @@ pub(crate) async fn run_installer_async(
     java: &Path,
     installer: &Path,
     game: &Path,
+    mirror: &str,
     prog: &Progress,
     label: &str,
 ) -> Result<RunOut, String> {
     let java = java.to_path_buf();
     let installer = installer.to_path_buf();
     let game = game.to_path_buf();
+    let mirror = mirror.to_string();
     let prog = prog.clone();
     let label = label.to_string();
-    tokio::task::spawn_blocking(move || run_installer(&java, &installer, &game, &prog, &label))
+    tokio::task::spawn_blocking(move || run_installer(&java, &installer, &game, &mirror, &prog, &label))
         .await
         .map_err(|e| format!("安装器线程异常退出：{e}"))?
 }
 
 /// 组装 installer 的启动命令。单独拆出来是为了让单测能盯住那几个 JVM 参数。
-pub(crate) fn installer_command(java: &Path, installer: &Path, game: &Path) -> Command {
+///
+/// `mirror` 是安装器 `--mirror` 的基地址：安装器会把所有库的下载地址改写成
+/// `<mirror>/<相对路径>`。官方源在国内很慢，所以默认给 BMCLAPI，见 `Mirror::loader_mirror_arg`。
+pub(crate) fn installer_command(java: &Path, installer: &Path, game: &Path, mirror: &str) -> Command {
     let mut cmd = Command::new(java);
     // 强制只用 IPv4：这台机器（以及不少国内网络）IPv6 是黑洞，Java 会先在 IPv6 上
     // 等到 Connect timed out（安装器自己的超时只有十几秒），随后整次安装判失败。
@@ -107,6 +112,9 @@ pub(crate) fn installer_command(java: &Path, installer: &Path, game: &Path) -> C
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if !mirror.trim().is_empty() {
+        cmd.arg("--mirror").arg(format!("{}/", mirror.trim_end_matches('/')));
+    }
     cmd
 }
 
@@ -114,10 +122,11 @@ pub(crate) fn run_installer(
     java: &Path,
     installer: &Path,
     game: &Path,
+    mirror: &str,
     prog: &Progress,
     label: &str,
 ) -> Result<RunOut, String> {
-    let mut cmd = installer_command(java, installer, game);
+    let mut cmd = installer_command(java, installer, game, mirror);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -289,6 +298,7 @@ mod tests {
             Path::new("java.exe"),
             Path::new("forge-installer.jar"),
             Path::new("C:/mc"),
+            "https://bmclapi2.bangbang93.com/maven",
         );
         let dbg = format!("{cmd:?}");
         assert!(
@@ -296,6 +306,25 @@ mod tests {
             "安装器必须强制 IPv4，否则国内网络会在 IPv6 上白等到超时：{dbg}"
         );
         assert!(dbg.contains("--installClient"), "{dbg}");
+    }
+
+    #[test]
+    fn installer_command_passes_mirror() {
+        // 安装器会把所有库的地址改写成 --mirror 给的基地址；末尾斜杠安装器自己也会补，
+        // 这里统一带上，避免某些版本把最后一个路径段吃掉
+        let cmd = installer_command(
+            Path::new("java.exe"),
+            Path::new("forge-installer.jar"),
+            Path::new("C:/mc"),
+            "https://bmclapi2.bangbang93.com/maven/",
+        );
+        let dbg = format!("{cmd:?}");
+        assert!(
+            dbg.contains("--mirror") && dbg.contains("https://bmclapi2.bangbang93.com/maven/"),
+            "安装器应该拿到镜像基地址：{dbg}"
+        );
+        // 不要拼出双斜杠（`.../maven//`）
+        assert!(!dbg.contains("/maven//"), "{dbg}");
     }
 }
 

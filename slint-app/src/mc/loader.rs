@@ -31,12 +31,14 @@ mod pipeline;
 mod installer;
 mod instance;
 mod meta;
+mod prefetch;
 
 // 四个子模块共享同一份上下文（paths / net / manifest 等），互相调用在 loader 命名空间内放行
 pub(crate) use installer::*;
 pub(crate) use instance::*;
 pub(crate) use meta::*;
 pub(crate) use pipeline::*;
+pub(crate) use prefetch::*;
 
 
 const FORGE_METADATA: &str = "https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml";
