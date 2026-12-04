@@ -215,6 +215,11 @@ pub(crate) async fn install_forgelike(
     //    失败不致命：安装器跑起来后会自己补，只是慢一点。
     let _ = prefetch_installer_libs(app, settings, &installer, &mirror, prog, label).await;
     prog.ensure_not_cancelled()?;
+    // 安装器还会自己直连 Mojang 下一个原版 client jar（20 多 MB，国内几百 KB/s）。
+    // 用镜像链路先备好同一个文件，安装器随后直接命中校验跳过。
+    if let Err(e) = seed_client_jar(app, &merged, mc, &installer, &mirror, prog).await {
+        eprintln!("[loader] 原版 jar 预置跳过：{e}");
+    }
 
     // 4. 跑安装器：临时占用 launcher_profiles.json，出错也会还原
     let versions_dir = paths::versions_dir();
@@ -222,7 +227,7 @@ pub(crate) async fn install_forgelike(
     // 这一段没有可靠的下载计数（安装器自己吞了下载），进度条交给安装器输出行 + 兜底蠕动
     prog.clear_percent();
     prog.raise_percent(3.0);
-    let creep = prog.spawn_creep(0.35, 92.0);
+    let creep = prog.spawn_creep(0.12, 90.0);
     let guard = ProfileGuard::new(&game)?;
     prog.set_label(&format!("运行 {label} 安装器"));
     let mirror_arg = Mirror::loader_mirror_arg(settings);

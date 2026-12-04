@@ -9,6 +9,7 @@
 //! 直接进 processor 阶段。
 
 use super::*;
+use std::fs::File;
 use std::io::Read;
 
 /// 安装器要用的一个库（install_profile / version.json 的 artifact 条目）
@@ -161,6 +162,89 @@ pub(crate) async fn prefetch_installer_libs(
     net::download_all(app.cloned(), tasks, prog, threads).await?;
     prog.ensure_not_cancelled()?;
     Ok(n)
+}
+
+/// 安装器眼里「原版 client jar」的版本号，形如 `1.20.1-20230612.114412`。
+///
+/// 它不以库的形式列在 `libraries` 里，只出现在 processor 的参数
+/// `net.minecraft:client:<ver>:mappings@txt` 中；安装器自己按这个坐标去
+/// `libraries/net/minecraft/client/<ver>/client-<ver>.jar` 找文件，找不到就直连
+/// piston-data 下一个 20 多 MB 的 jar（国内只有几百 KB/s，是冷装第二慢的一段）。
+pub(crate) fn client_lib_version(installer: &Path) -> Option<String> {
+    let mut zip = zip::ZipArchive::new(File::open(installer).ok()?).ok()?;
+    let mut text = String::new();
+    zip.by_name("install_profile.json")
+        .ok()?
+        .read_to_string(&mut text)
+        .ok()?;
+    let key = "net.minecraft:client:";
+    let mut rest = text.as_str();
+    while let Some(i) = rest.find(key) {
+        let tail = &rest[i + key.len()..];
+        let ver: String = tail
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            .collect();
+        if ver.starts_with(|c: char| c.is_ascii_digit()) {
+            return Some(ver);
+        }
+        rest = tail;
+    }
+    None
+}
+
+/// 用启动器自己的镜像链路把原版 client jar 备到安装器期望的位置。
+///
+/// `versions/<mc>/<mc>.jar` 与安装器要的 `libraries/net/minecraft/client/<ver>/client-<ver>.jar`
+/// 是同一个文件，只是落点不同；前者走 BMCLAPI（几 MB/s），后者安装器直连 Mojang。
+pub(crate) async fn seed_client_jar(
+    app: Option<&Emitter>,
+    merged: &VersionJson,
+    mc: &str,
+    installer: &Path,
+    mirror: &Mirror,
+    prog: &Progress,
+) -> Result<(), String> {
+    let Some(lib_ver) = client_lib_version(installer) else {
+        return Ok(());
+    };
+    let target = paths::libraries_dir()
+        .join("net/minecraft/client")
+        .join(&lib_ver)
+        .join(format!("client-{lib_ver}.jar"));
+    if target.exists() {
+        return Ok(());
+    }
+    let vanilla = paths::versions_dir().join(mc).join(format!("{mc}.jar"));
+    if !vanilla.exists() {
+        let Some(client) = merged.downloads.as_ref().and_then(|d| d.client.as_ref()) else {
+            return Ok(());
+        };
+        if client.url.is_empty() {
+            return Ok(());
+        }
+        prog.ensure_not_cancelled()?;
+        prog.set_label(&format!("准备原版 {mc} 游戏本体"));
+        net::download_all(
+            app.cloned(),
+            vec![DlTask::new(
+                mirror,
+                &client.url,
+                vanilla.clone(),
+                client.sha1.clone(),
+                client.size.unwrap_or(0),
+            )],
+            prog,
+            1,
+        )
+        .await?;
+    }
+    if let Some(dir) = target.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建目录失败：{e}"))?;
+    }
+    std::fs::copy(&vanilla, &target).map_err(|e| format!("复制原版 jar 失败：{e}"))?;
+    prog.ensure_not_cancelled()?;
+    Ok(())
 }
 
 #[cfg(test)]
