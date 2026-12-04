@@ -56,10 +56,10 @@ export component SkinPage inherits Rectangle {
                                     width: 100%;
                                     spacing: 18px;
                                     vertical-stretch: 1;
-                                    // 左：正面全身预览（与右栏各占一半，卡片在这半边上下左右都居中）
+                                    // 左：正面全身预览（宽度按比例固定，三类账号版式一致）
                                     VerticalLayout {
-                                        min-width: 260px;
-                                        horizontal-stretch: 1;
+                                        width: 42%;
+                                        min-width: 300px;
                                         vertical-stretch: 1;
                                         alignment: center;
                                         HorizontalLayout {
@@ -107,10 +107,10 @@ export component SkinPage inherits Rectangle {
                                     Rectangle { width: 1px; background: #ffffff10; }
                                     // 右：说明与操作
                                     VerticalLayout {
-                                        horizontal-stretch: 1;
+                                        horizontal-stretch: 6;
+                                        min-width: 0px;
                                         vertical-stretch: 1;
-                                        spacing: 12px;
-                                        // 模型：一行紧凑展示，权重靠字号而不是靠底色
+                                        spacing: 12px;                                        // 模型：一行紧凑展示，权重靠字号而不是靠底色
                                         HorizontalLayout {
                                             width: 100%;
                                             spacing: 8px;
@@ -126,10 +126,12 @@ export component SkinPage inherits Rectangle {
                                                  : (root.acc-kind == "authlib" ? #8fb6e8 : #9aa6b8);
                                             font-size: 11.5px;
                                             wrap: word-wrap;
+                                            min-width: 0px;
                                         }
                                         // 三类账号的皮肤规则不同，说明卡统一呈现，只换标题与正文
                                         Rectangle {
                                             height: root.acc-kind == "authlib" ? 88px : 74px;
+                                            min-width: 0px;
                                             border-radius: 12px;
                                             background: @linear-gradient(135deg, #6ea8fe14 0%, #6ea8fe07 100%);
                                             border-width: 1px;
@@ -145,6 +147,7 @@ export component SkinPage inherits Rectangle {
                                                                   : (root.acc-kind == "authlib" ? #6ea8fe : #8b98ad);
                                             }
                                             VerticalLayout {
+                                                alignment: center;
                                                 padding-left: 18px;
                                                 padding-right: 14px;
                                                 padding-top: 11px;
@@ -167,17 +170,25 @@ export component SkinPage inherits Rectangle {
                                                     color: #8794a9;
                                                     font-size: 11px;
                                                     wrap: word-wrap;
+                                                    min-width: 0px;
                                                 }
                                             }
                                         }
                                         Rectangle { vertical-stretch: 1; }
-                                        // 主操作统一用主按钮：正版/离线是「选择 PNG」，外置是「从皮肤站同步」
+                                        // 主操作统一：仅保留一个主按钮，三类账号同尺寸（120×32）
                                         HorizontalLayout {
                                             width: 100%;
                                             spacing: 8px;
-                                            if root.acc-kind != "authlib" : PrimaryButton { text: "选择 PNG"; clicked => { root.pick-skin(); } }
-                                            if root.acc-kind != "authlib" && root.skin-has : GhostButton { text: "清除"; clicked => { root.clear-skin(); } }
-                                            if root.acc-kind == "authlib" : PrimaryButton { text: "从皮肤站同步"; clicked => { root.sync-skin(); } }
+                                            if root.acc-kind != "authlib" : PrimaryButton {
+                                                text: "选择 PNG";
+                                                width: 120px;
+                                                clicked => { root.pick-skin(); }
+                                            }
+                                            if root.acc-kind == "authlib" : PrimaryButton {
+                                                text: "从皮肤站同步";
+                                                width: 120px;
+                                                clicked => { root.sync-skin(); }
+                                            }
                                             Rectangle { }
                                         }
                                     }
