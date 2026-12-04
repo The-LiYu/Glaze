@@ -260,7 +260,9 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         ui.on_cfg_changed(move || {
             let Some(u) = u.upgrade() else { return };
             let mut cfg = settings::Settings::load();
-            cfg.download_threads = u.get_cfg_threads().clamp(1, 64) as u32;
+            if let Ok(threads) = u.get_cfg_threads().trim().parse::<i64>() {
+                cfg.download_threads = threads.clamp(1, 64) as u32;
+            }
             cfg.auto_memory = u.get_cfg_auto_memory();
             cfg.memory_mb = u.get_cfg_memory().clamp(512, 65536) as u32;
             cfg.optimize_jvm = u.get_cfg_optimize();
