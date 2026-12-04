@@ -110,6 +110,8 @@ export component VersionPage inherits Rectangle {
                                     GhostButton { text: "刷新"; clicked => { root.version-search(""); } }
                                 }
                                 VerticalLayout {
+                                    // 行与行之间留一点缝，别贴在一起
+                                    spacing: 4px;
                                     for v in root.versions : VersionRow {
                                         name: v.name;
                                         sub: v.sub;
