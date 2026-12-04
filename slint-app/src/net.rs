@@ -3,6 +3,7 @@ use once_cell::sync::OnceCell;
 use reqwest::Client;
 use serde::Serialize;
 use sha1::{Digest, Sha1};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,17 +12,199 @@ use crate::report::Emitter;
 
 pub const BMCLAPI: &str = "https://bmclapi2.bangbang93.com";
 
+fn build_client(pinned: Option<(&str, IpAddr)>) -> Client {
+    let mut b = Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(300))
+        // 单次读超时：边缘节点抽风时连接会「不动也不报错」，卡满 300s 才重试。
+        // 缩到 25s，坏连接快速失败，交给重试换一条。
+        .read_timeout(Duration::from_secs(25))
+        .user_agent(crate::USER_AGENT)
+        .pool_max_idle_per_host(32);
+    if let Some((host, ip)) = pinned {
+        b = b.resolve(host, std::net::SocketAddr::new(ip, 443));
+    }
+    b.build().expect("failed to build http client")
+}
+
 pub fn client() -> &'static Client {
     static C: OnceCell<Client> = OnceCell::new();
-    C.get_or_init(|| {
-        Client::builder()
-            .connect_timeout(Duration::from_secs(20))
-            .timeout(Duration::from_secs(300))
-            .user_agent(crate::USER_AGENT)
-            .pool_max_idle_per_host(32)
-            .build()
-            .expect("failed to build http client")
-    })
+    C.get_or_init(|| build_client(None))
+}
+
+// ---------------------------------------------------------------------------
+// CDN 边缘节点优选
+//
+// 同一个 CDN 域名经不同递归解析器会返回不同的边缘 IP，实测差距极大：
+// 系统解析给到的 mediafilez.forgecdn.net 三个 IP 里两个完全不出数据、一个 20KB/s，
+// 换成别的边缘节点后单连接能到 130~210KB/s。所以下载前先探一遍候选 IP，钉住最快的那个。
+// ---------------------------------------------------------------------------
+
+/// 优选结果的存活时间：节点会漂，半小时后重新探。
+const EDGE_TTL: Duration = Duration::from_secs(30 * 60);
+/// 探测时最多读这么多字节就够判断快慢了（2 秒内读不完的节点也不算快）
+const EDGE_PROBE_BYTES: u64 = 512 * 1024;
+/// 低于这个速度视为「这个节点不可用」
+const EDGE_MIN_BYTES: u64 = 32 * 1024;
+
+#[derive(Clone, Copy)]
+struct EdgePick {
+    ip: IpAddr,
+    at: Instant,
+}
+
+fn edge_cache() -> &'static tokio::sync::Mutex<std::collections::HashMap<String, EdgePick>> {
+    static M: OnceCell<tokio::sync::Mutex<std::collections::HashMap<String, EdgePick>>> = OnceCell::new();
+    M.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn pinned_client(host: &str, ip: IpAddr) -> Client {
+    static M: OnceCell<Mutex<std::collections::HashMap<(String, IpAddr), Client>>> = OnceCell::new();
+    let m = M.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut guard = m.lock().unwrap();
+    guard
+        .entry((host.to_string(), ip))
+        .or_insert_with(|| build_client(Some((host, ip))))
+        .clone()
+}
+
+fn host_of(url: &str) -> Option<String> {
+    let rest = url.split("://").nth(1)?;
+    let host = rest.split('/').next()?;
+    let host = host.split(':').next()?;
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
+/// 只有实测存在劣质节点的 CDN 才值得多花几百毫秒去挑；Mojang / BMCLAPI 这些都直连。
+fn needs_edge_pick(host: &str) -> bool {
+    host.ends_with("forgecdn.net")
+}
+
+/// 走 DoH 拿 A 记录（阿里 / DNSPod 的 JSON 接口，国内可达）
+async fn doh_a(base: &str, host: &str) -> Vec<IpAddr> {
+    let url = format!("{base}?name={host}&type=A");
+    let Ok(resp) = client()
+        .get(&url)
+        .header("Accept", "application/dns-json")
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    let Ok(v) = resp.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+    v.get("Answer")
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter(|r| r.get("type").and_then(|t| t.as_u64()) == Some(1))
+                .filter_map(|r| r.get("data").and_then(|d| d.as_str()))
+                .filter_map(|s| s.parse::<IpAddr>().ok())
+                .filter(|ip| ip.is_ipv4())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 探一个 IP：限定范围只读前 512KB，看能读到多少
+async fn probe_edge(host: &str, ip: IpAddr, url: &str) -> u64 {
+    let c = pinned_client(host, ip);
+    let Ok(resp) = c
+        .get(url)
+        .header("Range", format!("bytes=0-{}", EDGE_PROBE_BYTES - 1))
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+    else {
+        return 0;
+    };
+    if !resp.status().is_success() {
+        return 0;
+    }
+    let mut got = 0u64;
+    let mut stream = resp.bytes_stream();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while let Some(Ok(chunk)) = stream.next().await {
+        got += chunk.len() as u64;
+        if got >= EDGE_PROBE_BYTES || Instant::now() >= deadline {
+            break;
+        }
+    }
+    got
+}
+
+/// 下载用的 client：forgecdn 这类域名返回钉了最快 IP 的，其余走全局 client。
+///
+/// 同一个域名只会探一次（持锁期间探测，后来者直接拿缓存），失败则退回默认 client 并在下次重试。
+pub async fn download_client(url: &str) -> Client {
+    let Some(host) = host_of(url) else {
+        return client().clone();
+    };
+    if !needs_edge_pick(&host) {
+        return client().clone();
+    }
+    let mut cache = edge_cache().lock().await;
+    if let Some(p) = cache.get(&host) {
+        if p.at.elapsed() < EDGE_TTL {
+            return pinned_client(&host, p.ip);
+        }
+    }
+
+    let mut cands: Vec<IpAddr> = Vec::new();
+    let mut push = |ip: IpAddr| {
+        if ip.is_ipv4() && !cands.contains(&ip) {
+            cands.push(ip);
+        }
+    };
+    if let Ok(addrs) = tokio::net::lookup_host((host.as_str(), 443u16)).await {
+        for a in addrs {
+            push(a.ip());
+        }
+    }
+    for base in ["https://dns.alidns.com/resolve", "https://doh.pub/dns-query"] {
+        for ip in doh_a(base, &host).await {
+            push(ip);
+        }
+    }
+    if cands.is_empty() {
+        return client().clone();
+    }
+
+    let mut best: Option<(u64, IpAddr)> = None;
+    let mut futs = futures_util::stream::iter(
+        cands
+            .iter()
+            .copied()
+            .map(|ip| {
+                let host = host.clone();
+                let url = url.to_string();
+                async move { (probe_edge(&host, ip, &url).await, ip) }
+            })
+            .collect::<Vec<_>>(),
+    )
+    .buffer_unordered(8);
+    while let Some((got, ip)) = futs.next().await {
+        if got > best.map(|b| b.0).unwrap_or(0) {
+            best = Some((got, ip));
+        }
+    }
+    match best {
+        Some((got, ip)) if got >= EDGE_MIN_BYTES => {
+            eprintln!("[edge] {host} 选定 {ip}（探测 {got} B）");
+            cache.insert(host.clone(), EdgePick { ip, at: Instant::now() });
+            pinned_client(&host, ip)
+        }
+        _ => {
+            eprintln!("[edge] {host} 无可用候选，退回默认解析");
+            client().clone()
+        }
+    }
 }
 
 /// 下载镜像。kind: official / bmclapi / custom
@@ -445,7 +628,7 @@ async fn download_one(task: &DlTask, prog: &Progress) -> Result<(), String> {
             }
             None
         };
-        let mut req = client().get(&target);
+        let mut req = download_client(&target).await.get(&target);
         if let Some(from) = resume_at {
             req = req.header("Range", format!("bytes={from}-"));
         }
@@ -561,9 +744,10 @@ async fn download_one(task: &DlTask, prog: &Progress) -> Result<(), String> {
 }
 
 /// 多大的文件才值得开多连接分段下载。小文件开分段反而更慢（额外握手、服务端限流）。
-const SEGMENT_MIN_SIZE: u64 = 24 * 1024 * 1024;
-/// 单文件最多分几段并发。CDN 一般对单 IP 有总带宽上限，开太多只是把同一条带宽切碎。
-const SEGMENT_MAX: u64 = 4;
+const SEGMENT_MIN_SIZE: u64 = 8 * 1024 * 1024;
+/// 单文件最多分几段并发。CDN 对单连接限速严重，段数太少大文件就是一条慢管子；
+/// 但也不是越多越好，整条线路就那么多带宽，段数上限和 `download_threads` 一起兜住总连接数。
+const SEGMENT_MAX: u64 = 8;
 
 /// 下载一段到 `<file>.part.<i>`，返回实际写入字节数
 async fn download_segment(
@@ -574,7 +758,8 @@ async fn download_segment(
     prog: &Progress,
 ) -> Result<u64, String> {
     use tokio::io::AsyncWriteExt;
-    let resp = client()
+    let resp = download_client(&task.url)
+        .await
         .get(&task.url)
         .header("Range", format!("bytes={start}-{end}"))
         .send()
@@ -842,18 +1027,25 @@ mod tests {
         let f = dir.join("a.jar");
         // 小文件不分段
         assert_eq!(segment_plan(&DlTask::new(&mirror, "http://x/a.jar", f.clone(), None, 1024)), None);
-        // 大文件按 24MB 一段，最多 4 段
+        // 大文件按 SEGMENT_MIN_SIZE 一段，最多 SEGMENT_MAX 段
+        let min = SEGMENT_MIN_SIZE;
         assert_eq!(
-            segment_plan(&DlTask::new(&mirror, "http://x/a.jar", f.clone(), None, 30 * 1024 * 1024)),
+            segment_plan(&DlTask::new(&mirror, "http://x/a.jar", f.clone(), None, min * 2 + 1024)),
             Some(2)
         );
         assert_eq!(
-            segment_plan(&DlTask::new(&mirror, "http://x/a.jar", f.clone(), None, 200 * 1024 * 1024)),
-            Some(4)
+            segment_plan(&DlTask::new(
+                &mirror,
+                "http://x/a.jar",
+                f.clone(),
+                None,
+                min * (SEGMENT_MAX + 4)
+            )),
+            Some(SEGMENT_MAX)
         );
         // 已经有半成品就不分段（走 .part 续传）
         std::fs::write(part_path(&f), b"x").unwrap();
-        assert_eq!(segment_plan(&DlTask::new(&mirror, "http://x/a.jar", f.clone(), None, 30 * 1024 * 1024)), None);
+        assert_eq!(segment_plan(&DlTask::new(&mirror, "http://x/a.jar", f.clone(), None, min * 2)), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1063,6 +1255,43 @@ mod tests {
 
         assert_eq!(std::fs::read(&target).unwrap(), data, "不支持续传时要整份重下");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_of_and_edge_pick_scope() {
+        let host = host_of("https://mediafilez.forgecdn.net/files/1/2/a.jar").unwrap();
+        assert_eq!(host, "mediafilez.forgecdn.net");
+        assert!(needs_edge_pick(&host), "forgecdn 的 CDN 要走边缘优选");
+        assert_eq!(host_of("https://example.com").unwrap(), "example.com");
+        assert!(!needs_edge_pick("piston-data.mojang.com"), "Mojang 直连不做优选");
+        assert!(host_of("not a url").is_none());
+    }
+
+    /// 手动跑：`cargo test --release -- --ignored --nocapture manual_cdn_edge`
+    ///
+    /// 用来核对「系统解析给的边缘节点很慢，优选之后能到多少」，需要联网，不进常规回归。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore]
+    async fn manual_cdn_edge_speed() {
+        let url = "https://mediafilez.forgecdn.net/files/5182/632/The_Undergarden-1.20.1-0.8.14.jar";
+        let t = Instant::now();
+        let c = download_client(url).await;
+        println!("边缘选择耗时 {:?}", t.elapsed());
+        let resp = c.get(url).send().await.unwrap();
+        assert!(resp.status().is_success());
+        let mut got = 0u64;
+        let mut stream = resp.bytes_stream();
+        let t0 = Instant::now();
+        while let Some(Ok(chunk)) = stream.next().await {
+            got += chunk.len() as u64;
+            if t0.elapsed() >= Duration::from_secs(10) {
+                break;
+            }
+        }
+        println!(
+            "10s 单连接 {got} B（{:.0} KB/s）",
+            got as f64 / 1024.0 / 10.0
+        );
     }
 }
 
