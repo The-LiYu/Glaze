@@ -1,6 +1,10 @@
 //! 账号：选择、离线登录、微软登录
 
 use crate::prelude::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// 设备码登录的代号：关闭弹窗时 +1，旧流程的结果不再回写界面
+static MS_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// 注册本页所有回调；ui 与 state 由 main 传入，回调内部各自 clone。
 pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
@@ -57,6 +61,19 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
             u.set_show_toast(true);
         });
     }
+    // 关闭账号弹窗：连同设备码等待状态一起清掉，下次打开就是初始界面
+    {
+        let u = ui.as_weak();
+        ui.on_close_account(move || {
+            let Some(u) = u.upgrade() else { return };
+            MS_GEN.fetch_add(1, Ordering::SeqCst);
+            u.set_show_account(false);
+            u.set_ms_busy(false);
+            u.set_ms_code(SharedString::default());
+            u.set_ms_uri(SharedString::default());
+            u.set_ms_msg(SharedString::default());
+        });
+    }
     // 微软正版登录（设备码流程，参考 Tauri 版 ms_login_start）
     {
         let u = ui.as_weak();
@@ -69,6 +86,7 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
             }
             let cfg = settings::Settings::load();
             let client_id = auth::resolve_client_id(&cfg.ms_client_id);
+            let gen = MS_GEN.fetch_add(1, Ordering::SeqCst) + 1;
             u.set_ms_busy(true);
             u.set_ms_code(SharedString::default());
             u.set_ms_uri(SharedString::default());
@@ -121,6 +139,10 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
 
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(u) = weak.upgrade() else { return };
+                    // 弹窗已被关闭：这一轮的结果不再回写
+                    if MS_GEN.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
                     u.set_ms_busy(false);
                     match res {
                         Ok((p, skin)) => {
@@ -270,6 +292,8 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                             refresh_accounts(&u, &cfg);
                             refresh_skin(&u, &cfg);
                             u.set_ygg_pass(SharedString::default());
+                            // 登录完成就收起输入弹窗，账号列表里已经能看到新条目
+                            u.set_show_ygg(false);
                             let skin_note = if acc.skin_path.is_empty() { "，该角色没设皮肤" } else { "，皮肤已同步" };
                             u.set_ygg_msg(SharedString::from(format!(
                                 "已登录：{}（{}）{}",
