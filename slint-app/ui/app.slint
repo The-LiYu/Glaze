@@ -332,6 +332,8 @@ export component AppWindow inherits Window {
     callback install-version(string);
     callback pick-skin();
     callback clear-skin();
+    /// 外置账号：重新从皮肤站拉一次皮肤，不需要再登录
+    callback sync-skin();
     callback add-offline();
     callback edit-confirm();
     callback confirm-root-edit();
@@ -749,6 +751,7 @@ export component AppWindow inherits Window {
                     nav(a) => { root.nav(a); }
                     pick-skin() => { root.pick-skin(); }
                     clear-skin() => { root.clear-skin(); }
+                    sync-skin() => { root.sync-skin(); }
                 }
 
                 // ===== Mod 管理 =====

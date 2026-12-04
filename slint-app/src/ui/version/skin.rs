@@ -68,6 +68,82 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
             });
         });
     }
+    // 外置账号：从皮肤站重新拉一次，省得为了换皮肤再登录一遍
+    {
+        let u = ui.as_weak();
+        ui.on_sync_skin(move || {
+            let Some(u) = u.upgrade() else { return };
+            let cfg = settings::Settings::load();
+            let Some(acc) = cfg.current_account().cloned() else {
+                u.set_toast_text(SharedString::from("先选择一个账号"));
+                u.set_show_toast(true);
+                return;
+            };
+            if acc.kind != "authlib" {
+                return;
+            }
+            if acc.auth_server.is_empty() || acc.uuid.is_empty() {
+                u.set_toast_text(SharedString::from("这个账号没记录皮肤站地址，请重新登录一次"));
+                u.set_show_toast(true);
+                return;
+            }
+            u.set_toast_text(SharedString::from("正在从皮肤站同步皮肤…"));
+            u.set_show_toast(true);
+            let idx = cfg.selected_account;
+            let weak = u.as_weak();
+            std::thread::spawn(move || {
+                let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(u) = weak.upgrade() {
+                                u.set_toast_text(SharedString::from(format!("无法创建运行时：{e}")));
+                                u.set_show_toast(true);
+                            }
+                        });
+                        return;
+                    }
+                };
+                let res = rt.block_on(async {
+                    let s = auth::fetch_ygg_skin(&acc.auth_server, &acc.uuid).await?;
+                    if s.skin_url.is_empty() {
+                        return Ok::<Option<Vec<u8>>, String>(None);
+                    }
+                    let png = auth::download_png(&s.skin_url).await?;
+                    Ok(Some(png))
+                });
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(u) = weak.upgrade() else { return };
+                    match res {
+                        Ok(Some(png)) => {
+                            let Some((path, variant)) = save_synced_skin(&acc.name, &png) else {
+                                u.set_toast_text(SharedString::from("皮肤图写入失败"));
+                                u.set_show_toast(true);
+                                return;
+                            };
+                            let mut cfg = settings::Settings::load();
+                            if idx >= 0 && (idx as usize) < cfg.accounts.len() {
+                                let a = &mut cfg.accounts[idx as usize];
+                                a.skin_path = path;
+                                a.skin_variant = variant;
+                            }
+                            let _ = cfg.save();
+                            refresh_accounts(&u, &cfg);
+                            refresh_skin(&u, &cfg);
+                            u.set_toast_text(SharedString::from("皮肤已从皮肤站同步"));
+                        }
+                        Ok(None) => {
+                            u.set_toast_text(SharedString::from("皮肤站上这个角色还没有设置皮肤"));
+                        }
+                        Err(e) => {
+                            u.set_toast_text(SharedString::from(format!("同步失败：{e}")));
+                        }
+                    }
+                    u.set_show_toast(true);
+                });
+            });
+        });
+    }
     // 换肤：清除
     {
         let u = ui.as_weak();
