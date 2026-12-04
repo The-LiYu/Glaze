@@ -260,12 +260,12 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         ui.on_cfg_changed(move || {
             let Some(u) = u.upgrade() else { return };
             let mut cfg = settings::Settings::load();
-            let Some(threads) = settings::parse_download_threads(&u.get_cfg_threads()) else {
-                u.set_toast_text(SharedString::from("下载并发线程请输入 1-64 的整数"));
-                u.set_show_toast(true);
-                return;
-            };
-            cfg.download_threads = threads;
+            let parsed_threads = settings::parse_download_threads(&u.get_cfg_threads());
+            let invalid_threads = parsed_threads.is_none();
+            if invalid_threads {
+                u.set_cfg_threads(SharedString::from("32"));
+            }
+            cfg.download_threads = parsed_threads.unwrap_or(32);
             cfg.auto_memory = u.get_cfg_auto_memory();
             cfg.memory_mb = u.get_cfg_memory().clamp(512, 65536) as u32;
             cfg.optimize_jvm = u.get_cfg_optimize();
@@ -289,7 +289,11 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     u.set_cf_key_set(!cfg.curseforge_key.is_empty());
                     // 下载页右上角的“下载源：…”要跟着立刻变，不用重启
                     u.set_mirror_tip(SharedString::from(mirror_tip_text(&cfg.mirror)));
-                    u.set_toast_text(SharedString::from("设置已保存"));
+                    u.set_toast_text(SharedString::from(if invalid_threads {
+                        "下载并发线程无效，已恢复默认 32"
+                    } else {
+                        "设置已保存"
+                    }));
                 }
                 Err(e) => {
                     u.set_toast_text(SharedString::from(format!("保存设置失败：{e}")));
