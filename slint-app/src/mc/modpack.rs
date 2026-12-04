@@ -559,7 +559,7 @@ async fn import_curseforge<R: Read + Seek>(
             let meta = curseforge::file_meta(f.project_id, f.file_id).await;
             (meta, f)
         })
-        .buffer_unordered(settings.download_threads.clamp(1, 16) as usize)
+        .buffer_unordered(settings.download_threads.max(1) as usize)
         .enumerate()
         .map(|(i, (meta, f))| {
             let res = match meta {
