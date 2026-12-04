@@ -326,6 +326,9 @@ pub struct ProgressPayload {
 pub struct Progress {
     label: Arc<Mutex<String>>,
     percent: Arc<Mutex<Option<f64>>>,
+    /// 派生百分比（按 bytes / files 算出来的）的历史峰值；换阶段时归零。
+    /// 单独存一份，否则一旦写进 `percent` 就再也不重算，百分比会永远停在第一个值。
+    peak: Arc<Mutex<f64>>,
     pub files_total: Arc<AtomicU64>,
     pub files_done: Arc<AtomicU64>,
     pub bytes_total: Arc<AtomicU64>,
@@ -409,6 +412,9 @@ impl Progress {
         if let Ok(mut p) = self.percent.lock() {
             *p = None;
         }
+        if let Ok(mut p) = self.peak.lock() {
+            *p = 0.0;
+        }
     }
 
     /// 一批下载开始时调一次：清掉上一阶段留下的显式百分比与计数。
@@ -437,14 +443,45 @@ impl Progress {
     }
 
     pub fn snapshot(&self, speed: u64) -> ProgressPayload {
+        let files_done = self.files_done.load(Ordering::Relaxed);
+        let files_total = self.files_total.load(Ordering::Relaxed);
+        let bytes_done = self.bytes_done.load(Ordering::Relaxed);
+        let bytes_total = self.bytes_total.load(Ordering::Relaxed);
+        // 没有显式百分比时按字节算（再不行按文件数）。这条派生值也要过单调闸门：
+        // 分段下载超时会 discard_bytes 把已计字节退回去重下，字节比例就会掉头，
+        // 界面上表现为进度条回缩、来回蹦。这里只记历史峰值，换阶段
+        // （clear_percent / begin_batch）才归零。
+        let percent = match self.percent() {
+            Some(p) => Some(p),
+            None => {
+                let derived = if bytes_total > 0 {
+                    Some((bytes_done.min(bytes_total) as f64 / bytes_total as f64) * 100.0)
+                } else if files_total > 0 {
+                    Some((files_done.min(files_total) as f64 / files_total as f64) * 100.0)
+                } else {
+                    None
+                };
+                derived.map(|d| {
+                    self.peak
+                        .lock()
+                        .map(|mut peak| {
+                            if d > *peak {
+                                *peak = d;
+                            }
+                            *peak
+                        })
+                        .unwrap_or(d)
+                })
+            }
+        };
         ProgressPayload {
             label: self.label.lock().map(|l| l.clone()).unwrap_or_default(),
-            files_done: self.files_done.load(Ordering::Relaxed),
-            files_total: self.files_total.load(Ordering::Relaxed),
-            bytes_done: self.bytes_done.load(Ordering::Relaxed),
-            bytes_total: self.bytes_total.load(Ordering::Relaxed),
+            files_done,
+            files_total,
+            bytes_done,
+            bytes_total,
             speed,
-            percent: self.percent(),
+            percent,
         }
     }
 
@@ -1073,6 +1110,24 @@ mod tests {
         // 清干净后新阶段可以从低处重新往上走
         p.raise_percent(4.0);
         assert_eq!(p.percent(), Some(4.0));
+    }
+
+    #[test]
+    fn snapshot_percent_never_goes_back() {
+        // 分段下载超时会把已计字节退回去重下；派生百分比只能取峰值，
+        // 否则界面上的进度条会回缩、来回蹦。
+        let p = Progress::new("下载整合包文件");
+        p.begin_batch();
+        p.add_total_bytes(1000);
+        p.add_bytes(400);
+        assert_eq!(p.snapshot(0).percent, Some(40.0));
+        p.discard_bytes(200);
+        assert_eq!(p.snapshot(0).percent, Some(40.0), "重试不能让进度回缩");
+        p.add_bytes(400);
+        assert_eq!(p.snapshot(0).percent, Some(60.0));
+        // 换阶段才允许归零
+        p.begin_batch();
+        assert_eq!(p.percent(), None);
     }
 
     #[test]
