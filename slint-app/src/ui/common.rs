@@ -301,9 +301,9 @@ pub(crate) fn refresh_dl(ui: &AppWindow, st: &AppState) {
 }
 
 pub(crate) fn refresh_accounts(ui: &AppWindow, cfg: &settings::Settings) {
-    let (name, kind) = match cfg.current_account() {
-        Some(a) => (a.name.clone(), acc_label(&a.kind)),
-        None => (String::new(), String::new()),
+    let (name, kind, raw_kind) = match cfg.current_account() {
+        Some(a) => (a.name.clone(), acc_label(&a.kind), a.kind.clone()),
+        None => (String::new(), String::new(), String::new()),
     };
     let shown = if name.is_empty() { "未登录".to_string() } else { name };
     ui.set_acc_name(SharedString::from(shown.as_str()));
@@ -315,6 +315,8 @@ pub(crate) fn refresh_accounts(ui: &AppWindow, cfg: &settings::Settings) {
     } else {
         format!("{kind}账号")
     }));
+    // 皮肤页按账号类型给提示（离线/外置的皮肤行为和正版不一样）
+    ui.set_acc_kind(SharedString::from(raw_kind.as_str()));
     refresh_skin(ui, cfg);
 }
 

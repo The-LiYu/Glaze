@@ -41,7 +41,15 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     let root = paths::init();
     install_panic_hook();
-    let settings = settings::Settings::load();
+    let mut settings = settings::Settings::load();
+    // 调试用：GLAZE_ACC=<序号> 指定当前账号，方便截图不同账号的皮肤页
+    if let Ok(i) = std::env::var("GLAZE_ACC") {
+        if let Ok(i) = i.parse::<i64>() {
+            if i >= 0 && (i as usize) < settings.accounts.len() {
+                settings.selected_account = i;
+            }
+        }
+    }
     paths::set_game_root(&settings.active_root_path().to_string_lossy());
     paths::set_cache_dir(&settings.cache_dir);
     let _ = paths::ensure_dirs();
