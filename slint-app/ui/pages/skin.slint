@@ -64,28 +64,42 @@ export component SkinPage inherits Rectangle {
                                         alignment: center;
                                         HorizontalLayout {
                                             alignment: center;
+                                            // 外层淡色光晕 + 内层渐变卡，避免纯色块显得死板
                                             Rectangle {
-                                                width: 240px;
-                                                height: 388px;
-                                                border-radius: 14px;
-                                                background: #ffffff06;
-                                                border-width: 1px;
-                                                border-color: #ffffff12;
-                                                if root.skin-full-has : Image {
-                                                    source: root.skin-full;
-                                                    image-fit: contain;
-                                                    x: 8px;
-                                                    y: 8px;
-                                                    width: parent.width - 16px;
-                                                    height: parent.height - 16px;
+                                                width: 262px;
+                                                height: 410px;
+                                                background: transparent;
+                                                Rectangle {
+                                                    width: parent.width;
+                                                    height: parent.height;
+                                                    border-radius: 22px;
+                                                    background: #4de1ff07;
                                                 }
-                                                if !root.skin-full-has : Text {
-                                                    text: "还没有皮肤";
-                                                    color: #61708a;
-                                                    font-size: 12px;
-                                                    width: 100%;
-                                                    horizontal-alignment: center;
-                                                    vertical-alignment: center;
+                                                Rectangle {
+                                                    x: 6px;
+                                                    y: 6px;
+                                                    width: parent.width - 12px;
+                                                    height: parent.height - 12px;
+                                                    border-radius: 16px;
+                                                    background: @linear-gradient(180deg, #ffffff0d 0%, #ffffff05 62%, #6ea8fe0d 100%);
+                                                    border-width: 1px;
+                                                    border-color: #ffffff1c;
+                                                    if root.skin-full-has : Image {
+                                                        source: root.skin-full;
+                                                        image-fit: contain;
+                                                        x: 8px;
+                                                        y: 8px;
+                                                        width: parent.width - 16px;
+                                                        height: parent.height - 16px;
+                                                    }
+                                                    if !root.skin-full-has : Text {
+                                                        text: "还没有皮肤";
+                                                        color: #61708a;
+                                                        font-size: 12px;
+                                                        width: 100%;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
                                                 }
                                             }
                                         }
@@ -95,31 +109,58 @@ export component SkinPage inherits Rectangle {
                                     VerticalLayout {
                                         horizontal-stretch: 1;
                                         vertical-stretch: 1;
-                                        spacing: 8px;
-                                        Text { text: "模型"; color: #61708a; font-size: 10.5px; }
-                                        Text { text: root.skin-model; color: #dbe6f5; font-size: 14px; font-weight: 600; }
-                                        Text { text: root.skin-note; color: #7f8ea6; font-size: 11.5px; wrap: word-wrap; }
+                                        spacing: 12px;
+                                        // 模型：一行紧凑展示，权重靠字号而不是靠底色
+                                        HorizontalLayout {
+                                            width: 100%;
+                                            spacing: 8px;
+                                            height: 26px;
+                                            Text { text: "模型"; color: #61708a; font-size: 10.5px; vertical-alignment: center; }
+                                            Text { text: root.skin-model; color: #eaf4ff; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+                                            Rectangle { }
+                                        }
+                                        // 状态：按账号类型上色，和左侧预览的色彩呼应
+                                        Text {
+                                            text: root.skin-note;
+                                            color: root.acc-kind == "microsoft" ? #6fd6a8
+                                                 : (root.acc-kind == "authlib" ? #8fb6e8 : #9aa6b8);
+                                            font-size: 11.5px;
+                                            wrap: word-wrap;
+                                        }
                                         // 离线 / 外置账号的皮肤行为和正版不一样，就地给一段说明
                                         if root.acc-kind == "offline" || root.acc-kind == "authlib" : Rectangle {
-                                            height: 64px;
-                                            border-radius: 10px;
-                                            background: #5ea8fe0a;
+                                            // 文案行数不同，卡片高度跟着走，避免留一大片空白
+                                            height: root.acc-kind == "offline" ? 74px : 88px;
+                                            border-radius: 12px;
+                                            background: @linear-gradient(135deg, #6ea8fe14 0%, #6ea8fe07 100%);
                                             border-width: 1px;
-                                            border-color: #6ea8fe26;
+                                            border-color: #6ea8fe30;
+                                            // 左侧强调条
+                                            Rectangle {
+                                                x: 0px;
+                                                y: 13px;
+                                                width: 3px;
+                                                height: parent.height - 26px;
+                                                border-radius: 2px;
+                                                background: root.acc-kind == "offline" ? #8b98ad : #6ea8fe;
+                                            }
                                             VerticalLayout {
-                                                padding: 10px;
+                                                padding-left: 18px;
+                                                padding-right: 14px;
+                                                padding-top: 11px;
+                                                padding-bottom: 11px;
                                                 spacing: 4px;
                                                 Text {
                                                     text: root.acc-kind == "offline" ? "离线账号" : "外置账号";
-                                                    color: #8fb6e8;
-                                                    font-size: 10.5px;
+                                                    color: root.acc-kind == "offline" ? #b6c0d0 : #a9c4e8;
+                                                    font-size: 11px;
                                                     font-weight: 600;
                                                 }
                                                 Text {
                                                     text: root.acc-kind == "offline"
                                                         ? "该账号未经正版验证，皮肤仅保存在本机，只有本人可见，其他玩家无法看到。"
                                                         : "该账号的皮肤由皮肤站统一管理，在启动器内无法修改；如需更换，请前往皮肤站操作，更换后点击下方「从皮肤站同步」按钮即可。";
-                                                    color: #7f8ea6;
+                                                    color: #8794a9;
                                                     font-size: 11px;
                                                     wrap: word-wrap;
                                                 }
@@ -132,7 +173,7 @@ export component SkinPage inherits Rectangle {
                                             spacing: 8px;
                                             if root.acc-kind != "authlib" : GhostButton { text: "选择 PNG"; clicked => { root.pick-skin(); } }
                                             if root.acc-kind != "authlib" && root.skin-has : GhostButton { text: "清除"; clicked => { root.clear-skin(); } }
-                                            if root.acc-kind == "authlib" : GhostButton { text: "从皮肤站同步"; clicked => { root.sync-skin(); } }
+                                            if root.acc-kind == "authlib" : PrimaryButton { text: "从皮肤站同步"; clicked => { root.sync-skin(); } }
                                             Rectangle { }
                                         }
                                     }
