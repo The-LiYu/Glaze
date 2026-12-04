@@ -3,6 +3,15 @@ use std::path::PathBuf;
 
 use crate::paths;
 
+pub(crate) fn parse_download_threads(value: &str) -> Option<u32> {
+    let value = value.trim();
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let threads = value.parse::<u32>().ok()?;
+    (1..=64).contains(&threads).then_some(threads)
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Account {
     #[serde(default)]
@@ -252,6 +261,22 @@ impl Settings {
             return None;
         }
         self.accounts.get(self.selected_account as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_download_threads;
+
+    #[test]
+    fn download_threads_accept_only_ascii_in_range_integers() {
+        assert_eq!(parse_download_threads("1"), Some(1));
+        assert_eq!(parse_download_threads("32"), Some(32));
+        assert_eq!(parse_download_threads("64"), Some(64));
+
+        for invalid in ["", "0", "65", "1321231", "abc", "１２", "线程"] {
+            assert_eq!(parse_download_threads(invalid), None, "{invalid:?}");
+        }
     }
 }
 

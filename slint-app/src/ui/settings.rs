@@ -260,9 +260,12 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         ui.on_cfg_changed(move || {
             let Some(u) = u.upgrade() else { return };
             let mut cfg = settings::Settings::load();
-            if let Ok(threads) = u.get_cfg_threads().trim().parse::<i64>() {
-                cfg.download_threads = threads.clamp(1, 64) as u32;
-            }
+            let Some(threads) = settings::parse_download_threads(&u.get_cfg_threads()) else {
+                u.set_toast_text(SharedString::from("下载并发线程请输入 1-64 的整数"));
+                u.set_show_toast(true);
+                return;
+            };
+            cfg.download_threads = threads;
             cfg.auto_memory = u.get_cfg_auto_memory();
             cfg.memory_mb = u.get_cfg_memory().clamp(512, 65536) as u32;
             cfg.optimize_jvm = u.get_cfg_optimize();
