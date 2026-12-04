@@ -179,6 +179,8 @@ impl Settings {
         s.config_path = path;
         if s.download_threads == 0 {
             s.download_threads = 32;
+        } else {
+            s.download_threads = s.download_threads.min(64);
         }
         // 老配置里没有这个字段（serde 补成空串），按“窗口”处理
         if !matches!(s.window_mode.as_str(), "window" | "maximized" | "fullscreen") {
