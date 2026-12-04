@@ -580,9 +580,12 @@ pub async fn run_at(dir: &Path, mf: &manifest::InstallManifest, opts: &Options, 
         wz.write_all(
             format!(
                 "本包由 Glaze 导出。\n\
-                 用法一：解压后双击 Glaze.exe，在「资源下载 / 版本设置」里的「导入整合包」选同目录的 {pack_name}.mrpack。\n\
-                 用法二：不想要包里的启动器，也可以直接把这个 zip 拖进 Glaze（或 PCL）的导入器，会自动认出里面的整合包。\n\
-                 用法三：改后缀成 .zip 用压缩软件打开，把 overrides 里的内容拷进对应游戏目录。\n"
+                 \n\
+                 用法一：解压后双击 Glaze.exe，在左侧「资源下载」页点「导入整合包」，选同目录的 {pack_name}.mrpack。\n\
+                 用法二：不想用包里带的启动器，也可以直接把这个 zip 拖进 Glaze（或 PCL）的导入器，会自动认出里面的整合包。\n\
+                 用法三：只想手动装，就用压缩软件打开这个 zip，把 overrides 里的内容拷进对应的游戏目录。\n\
+                 \n\
+                 包内结构：Glaze.exe（启动器）、{pack_name}.mrpack（标准 Modrinth 整合包）、使用说明.txt（本文件）。\n"
             )
             .as_bytes(),
         )
