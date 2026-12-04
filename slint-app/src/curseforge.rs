@@ -473,8 +473,12 @@ pub struct FileMeta {
 }
 
 pub async fn file_meta(project_id: u64, file_id: u64) -> Result<FileMeta, String> {
-    let f: One<CfFile> = fetch(&format!("/mods/{project_id}/files/{file_id}"), Vec::new()).await?;
-    let m: One<Mod> = fetch(&format!("/mods/{project_id}"), Vec::new()).await?;
+    let file_path = format!("/mods/{project_id}/files/{file_id}");
+    let project_path = format!("/mods/{project_id}");
+    let (f, m): (One<CfFile>, One<Mod>) = tokio::try_join!(
+        fetch(&file_path, Vec::new()),
+        fetch(&project_path, Vec::new()),
+    )?;
     let file = f.data;
     let url = match &file.download_url {
         Some(u) if !u.trim().is_empty() => Some(u.clone()),

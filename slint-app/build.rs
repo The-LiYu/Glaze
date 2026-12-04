@@ -10,8 +10,8 @@ fn main() {
         res.set("InternalName", "Glaze");
         res.set("CompanyName", "Glaze");
         res.set("LegalCopyright", "Glaze");
-        res.set("FileVersion", "0.1.0.0");
-        res.set("ProductVersion", "0.1.0");
+        res.set("FileVersion", concat!(env!("CARGO_PKG_VERSION"), ".0"));
+        res.set("ProductVersion", env!("CARGO_PKG_VERSION"));
         if let Err(e) = res.compile() {
             println!("cargo:warning=winres 失败：{e}");
         }

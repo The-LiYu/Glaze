@@ -44,7 +44,8 @@ and it does not bypass any account or ownership check.
   - **CurseForge** is queried through a self-hosted relay (`/cf/...`). The CurseForge API key must
     not be published, so it never ships in the client; the client keeps only a bearer token for the
     relay and pins the relay's CA certificate.
-- **Modpack import** — `.zip` modpacks are parsed and installed into a new instance.
+- **Modpack import** — `.mrpack` and CurseForge `.zip` modpacks are parsed and installed into a
+  new instance; CurseForge file metadata is queried concurrently before downloads begin.
 - **Configurable cache directory** (default `cache` next to the launcher).
 
 ## Authentication details
