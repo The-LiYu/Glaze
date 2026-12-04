@@ -478,3 +478,407 @@ pub fn active_skin_url(profile: &McProfileInfo) -> String {
         .map(|s| s.url.replace("http://", "https://"))
         .unwrap_or_default()
 }
+
+// ---------- 外置登录（authlib-injector / Yggdrasil） ----------
+
+/// 认证服务器地址归一化：补协议、去尾斜杠、剥掉误填的 /authserver 或 /authlib-injector
+///
+/// 用户往往直接粘皮肤站首页（`skin.example.com`）或整条认证地址，
+/// 这里统一收成「API 根地址」，后面拼 `/authserver/...` 才不会变成双份路径。
+pub fn normalize_api_root(raw: &str) -> String {
+    let mut s = raw.trim().trim_end_matches('/').to_string();
+    if s.is_empty() {
+        return s;
+    }
+    if !s.starts_with("http://") && !s.starts_with("https://") {
+        s.insert_str(0, "https://");
+    }
+    for suffix in ["/authserver", "/sessionserver", "/api/profiles/minecraft", "/authlib-injector"] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            s = stripped.trim_end_matches('/').to_string();
+        }
+    }
+    s
+}
+
+#[derive(Clone, Debug)]
+pub struct YggProfile {
+    pub name: String,
+    pub uuid: String,
+    pub access_token: String,
+    /// 归一化后的 API 根地址，存进账号里，启动时喂给 injector
+    pub api_root: String,
+}
+
+/// 外置登录：POST {api}/authserver/authenticate（Yggdrasil 标准）
+pub async fn login_yggdrasil(
+    api_root: &str,
+    username: &str,
+    password: &str,
+) -> Result<YggProfile, String> {
+    let api = normalize_api_root(api_root);
+    if api.is_empty() {
+        return Err("先填认证服务器地址，例如 https://skin.example.com/api/yggdrasil".into());
+    }
+    if username.trim().is_empty() || password.is_empty() {
+        return Err("邮箱/用户名和密码都要填".into());
+    }
+    let url = format!("{api}/authserver/authenticate");
+    let body = serde_json::json!({
+        "agent": { "name": "Minecraft", "version": 1 },
+        "username": username.trim(),
+        "password": password,
+        "requestUser": false,
+    });
+    let resp = net::client()
+        .post(&url)
+        .header("Accept", "application/json")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("连不上认证服务器 {api}：{e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    if !status.is_success() {
+        let msg = v
+            .get("errorMessage")
+            .or_else(|| v.get("message"))
+            .and_then(|m| m.as_str())
+            .unwrap_or("")
+            .to_string();
+        let err = v.get("error").and_then(|m| m.as_str()).unwrap_or("");
+        // 皮肤站对「密码错」常常回 403 + ForbiddenOperationException，不能只看状态码
+        let hint = match err {
+            "ForbiddenOperationException" => "用户名或密码不对",
+            "IllegalArgumentException" => "账号或密码格式不对",
+            _ => match status.as_u16() {
+                401 => "用户名或密码不对",
+                403 => "服务器拒绝登录",
+                _ => "认证失败",
+            },
+        };
+        return Err(if msg.is_empty() {
+            format!("{hint}（HTTP {}）", status.as_u16())
+        } else {
+            format!("{hint}：{msg}")
+        });
+    }
+    let token = v.get("accessToken").and_then(|t| t.as_str()).unwrap_or_default().to_string();
+    if token.is_empty() {
+        return Err(format!("认证服务器没有返回 accessToken：{text}"));
+    }
+    let profile = v.get("selectedProfile").cloned().unwrap_or(serde_json::Value::Null);
+    let name = profile.get("name").and_then(|n| n.as_str()).unwrap_or_default().to_string();
+    let uuid = profile.get("id").and_then(|i| i.as_str()).unwrap_or_default().to_string();
+    if name.is_empty() || uuid.is_empty() {
+        return Err("这个账号在服务器上还没有角色，请先去皮肤站创建角色后再登录".into());
+    }
+    Ok(YggProfile { name, uuid, access_token: token, api_root: api })
+}
+
+/// 外置账号在皮肤站上的皮肤信息
+pub struct YggSkin {
+    /// 皮肤图地址（可能为空：该角色还没设皮肤）
+    pub skin_url: String,
+    /// 披风地址，暂时只记录不展示
+    pub cape_url: String,
+    /// true = Slim（Alex），false = Classic（Steve）
+    pub slim: bool,
+}
+
+/// 从 Yggdrasil 会话服拉角色皮肤：GET {api}/sessionserver/session/minecraft/profile/{uuid}
+///
+/// 返回的 `properties[].name == "textures"` 是一条 base64 的 JSON，
+/// 里面才有 SKIN/CAPE 的真实地址与模型（标准 Yggdrasil 协议，皮肤站都实现了）。
+pub async fn fetch_ygg_skin(api_root: &str, uuid: &str) -> Result<YggSkin, String> {
+    let api = normalize_api_root(api_root);
+    if api.is_empty() {
+        return Err("没有记录认证服务器地址".into());
+    }
+    let id = uuid.replace('-', "");
+    if id.is_empty() {
+        return Err("账号没有 uuid".into());
+    }
+    let url = format!("{api}/sessionserver/session/minecraft/profile/{id}");
+    let v: serde_json::Value = net::client()
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("连不上会话服：{e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("会话服返回不是 JSON：{e}"))?;
+    let encoded = v
+        .get("properties")
+        .and_then(|p| p.as_array())
+        .and_then(|arr| {
+            arr.iter().find_map(|p| {
+                let name = p.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                if name == "textures" {
+                    p.get("value").and_then(|s| s.as_str()).map(str::to_string)
+                } else {
+                    None
+                }
+            })
+        })
+        .ok_or_else(|| "这个角色在服务器上没有皮肤记录".to_string())?;
+    let (skin_url, cape_url, slim) = parse_ygg_textures(&encoded)?;
+    Ok(YggSkin { skin_url, cape_url, slim })
+}
+
+/// 解开 textures 那条 base64 JSON，拿 (皮肤地址, 披风地址, 是否 Slim)
+fn parse_ygg_textures(encoded: &str) -> Result<(String, String, bool), String> {
+    use base64::Engine;
+    let plain = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .map_err(|e| format!("皮肤数据解不开：{e}"))?;
+    let t: serde_json::Value =
+        serde_json::from_slice(&plain).map_err(|e| format!("皮肤数据格式不对：{e}"))?;
+    let tex = t.get("textures").cloned().unwrap_or(serde_json::Value::Null);
+    let skin_url = tex
+        .get("SKIN")
+        .and_then(|s| s.get("url"))
+        .and_then(|u| u.as_str())
+        .unwrap_or("")
+        .replace("http://", "https://");
+    let cape_url = tex
+        .get("CAPE")
+        .and_then(|s| s.get("url"))
+        .and_then(|u| u.as_str())
+        .unwrap_or("")
+        .replace("http://", "https://");
+    let slim = tex
+        .get("SKIN")
+        .and_then(|s| s.get("metadata"))
+        .and_then(|m| m.get("model"))
+        .and_then(|m| m.as_str())
+        .map(|m| m.eq_ignore_ascii_case("slim"))
+        .unwrap_or(false);
+    Ok((skin_url, cape_url, slim))
+}
+
+/// 下载一张皮肤 PNG（皮肤站给的地址常常是 http，统一换 https）
+pub async fn download_png(url: &str) -> Result<Vec<u8>, String> {
+    let url = url.replace("http://", "https://");
+    let bytes = net::client()
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("下载皮肤失败：{e}"))?
+        .bytes()
+        .await
+        .map_err(|e| format!("下载皮肤中断：{e}"))?;
+    if bytes.len() < 8 || &bytes[1..4] != b"PNG" {
+        return Err("下载到的不是 PNG".into());
+    }
+    Ok(bytes.to_vec())
+}
+
+/// 生成 authlib-injector 的启动参数（-javaagent:jar=api_root）；地址空就报错
+pub fn authlib_jvm_arg(api_root: &str, jar: &std::path::Path) -> Result<String, String> {
+    let api = normalize_api_root(api_root);
+    if api.is_empty() {
+        return Err("这个外置账号没记录认证服务器地址，请重新登录一次".into());
+    }
+    Ok(format!("-javaagent:{}={api}", jar.to_string_lossy()))
+}
+
+/// authlib-injector 的 jar 位置（放缓存目录，多个账号/版本共用一份）
+pub fn injector_path() -> std::path::PathBuf {
+    crate::paths::cache_dir().join("authlib-injector.jar")
+}
+
+/// injector 的版本索引：官方站点优先，国内不通时退 BMCLAPI 镜像。
+/// 索引里直接给 download_url 与 sha256，比逐个试 GitHub release 页面稳。
+const INJECTOR_INDEXES: [&str; 2] = [
+    "https://authlib-injector.yushi.moe/artifact/latest.json",
+    "https://bmclapi2.bangbang93.com/mirrors/authlib-injector/artifact/latest.json",
+];
+
+/// 从一条索引里取 (jar 下载地址, sha256)
+async fn injector_from_index(
+    index_url: &str,
+) -> Result<(String, String), String> {
+    let v: serde_json::Value = net::client()
+        .get(index_url)
+        .send()
+        .await
+        .map_err(|e| format!("{index_url} 打不开：{e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("{index_url} 返回不是 JSON：{e}"))?;
+    let url = v
+        .get("download_url")
+        .and_then(|u| u.as_str())
+        .ok_or_else(|| format!("{index_url} 里没有 download_url"))?
+        .to_string();
+    let sha = v
+        .get("checksums")
+        .and_then(|c| c.get("sha256"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_string();
+    Ok((url, sha))
+}
+
+/// 确保 authlib-injector 存在：已有一份够大就直接用，否则下载并校验 sha256
+pub async fn ensure_injector(prog: &net::Progress) -> Result<std::path::PathBuf, String> {
+    let path = injector_path();
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 100 * 1024 {
+            return Ok(path);
+        }
+    }
+    prog.set_label("下载 authlib-injector");
+    let mut last_err = String::from("没有可用的下载源");
+    for index in INJECTOR_INDEXES {
+        let (url, sha) = match injector_from_index(index).await {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+        let bytes = match async {
+            net::client()
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| format!("下载失败 {url}：{e}"))?
+                .bytes()
+                .await
+                .map_err(|e| format!("下载中断 {url}：{e}"))
+        }
+        .await
+        {
+            Ok(b) => b,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+        if bytes.len() < 100 * 1024 {
+            last_err = format!("下到的文件不完整（{} 字节）", bytes.len());
+            continue;
+        }
+        if !sha.is_empty() && sha256_hex(&bytes) != sha.to_lowercase() {
+            last_err = "下载内容校验不通过（sha256 不匹配）".to_string();
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("part");
+        std::fs::write(&tmp, &bytes).map_err(|e| format!("保存 authlib-injector 失败：{e}"))?;
+        std::fs::rename(&tmp, &path).map_err(|e| format!("保存 authlib-injector 失败：{e}"))?;
+        return Ok(path);
+    }
+    Err(format!("authlib-injector 没下成：{last_err}"))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_api_root;
+
+    #[test]
+    fn api_root_strips_suffix_and_adds_scheme() {
+        assert_eq!(
+            normalize_api_root("skin.example.com/api/yggdrasil/"),
+            "https://skin.example.com/api/yggdrasil"
+        );
+        assert_eq!(
+            normalize_api_root("https://a.b/api/yggdrasil/authserver"),
+            "https://a.b/api/yggdrasil"
+        );
+        assert_eq!(
+            normalize_api_root("  https://littleskin.cn/api/yggdrasil  "),
+            "https://littleskin.cn/api/yggdrasil"
+        );
+        assert_eq!(normalize_api_root(""), "");
+    }
+
+    /// -javaagent 参数格式：地址要归一化，空地址直接报错
+    #[test]
+    fn authlib_jvm_arg_normalizes_and_rejects_empty() {
+        let jar = std::path::Path::new(r"C:\Glaze\cache\authlib-injector.jar");
+        assert_eq!(
+            super::authlib_jvm_arg("littleskin.cn/api/yggdrasil/authserver", jar).unwrap(),
+            r"-javaagent:C:\Glaze\cache\authlib-injector.jar=https://littleskin.cn/api/yggdrasil"
+        );
+        assert!(super::authlib_jvm_arg("  ", jar).is_err());
+    }
+
+    /// textures 那条 base64 要能解出皮肤地址 / 披风 / Slim 标记，http 要升成 https
+    #[test]
+    fn textures_property_decodes_skin_and_model() {
+        use base64::Engine;
+        let inner = r#"{"textures":{"SKIN":{"url":"http://skins.example.com/a.png","metadata":{"model":"slim"}},"CAPE":{"url":"http://skins.example.com/c.png"}}}"#;
+        let enc = base64::engine::general_purpose::STANDARD.encode(inner);
+        let (skin, cape, slim) = super::parse_ygg_textures(&enc).unwrap();
+        assert_eq!(skin, "https://skins.example.com/a.png");
+        assert_eq!(cape, "https://skins.example.com/c.png");
+        assert!(slim);
+
+        // 没有 SKIN 的老账号：给空地址，别报错
+        let empty = base64::engine::general_purpose::STANDARD.encode(r#"{"textures":{}}"#);
+        let (skin, cape, slim) = super::parse_ygg_textures(&empty).unwrap();
+        assert!(skin.is_empty() && cape.is_empty() && !slim);
+
+        assert!(super::parse_ygg_textures("not-base64!!").is_err());
+    }
+
+    /// 真机联网：LittleSkin 对错密码回 403 + ForbiddenOperationException，
+    /// 必须映射成「用户名或密码不对」，不能按状态码说成「被禁止登录」
+    #[tokio::test]
+    #[ignore]
+    async fn littleskin_wrong_password_maps_to_credential_error() {
+        let e = super::login_yggdrasil(
+            "https://littleskin.cn/api/yggdrasil",
+            "glaze_probe_nobody",
+            "wrongpass",
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("用户名或密码不对"), "{e}");
+    }
+
+    /// 真机联网：对真实外置角色拉皮肤并下载 PNG（uuid 走 GLAZE_YGG_UUID，避免把账号信息写进仓库）
+    #[tokio::test]
+    #[ignore]
+    async fn fetches_skin_for_real_ygg_account() {
+        let Ok(uuid) = std::env::var("GLAZE_YGG_UUID") else { return };
+        let api = std::env::var("GLAZE_YGG_API")
+            .unwrap_or_else(|_| "https://littleskin.cn/api/yggdrasil".to_string());
+        let s = super::fetch_ygg_skin(&api, &uuid).await.unwrap();
+        assert!(!s.skin_url.is_empty(), "服务器上没有皮肤记录");
+        let png = super::download_png(&s.skin_url).await.unwrap();
+        assert!(png.len() > 500, "皮肤图太小：{}", png.len());
+    }
+
+    /// 真机联网：从镜像索引取 jar 并校验 sha256（>100KB）
+    #[tokio::test]
+    #[ignore]
+    async fn downloads_injector_jar() {
+        // 把启动器根指到 Temp 下，别把 jar 落进工程目录
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("Temp")
+            .join("injector_test");
+        std::env::set_var("GLAZE_ROOT", &base);
+        crate::paths::init();
+        let prog = crate::net::Progress::new("test");
+        let p = super::ensure_injector(&prog).await.unwrap();
+        let len = std::fs::metadata(&p).unwrap().len();
+        assert!(len > 100 * 1024, "{len}");
+        assert!(p.starts_with(&base), "{}", p.display());
+        let _ = std::fs::remove_file(&p);
+    }
+}

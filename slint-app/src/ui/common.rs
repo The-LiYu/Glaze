@@ -318,7 +318,22 @@ pub(crate) fn refresh_accounts(ui: &AppWindow, cfg: &settings::Settings) {
     refresh_skin(ui, cfg);
 }
 
-/// 只刷头像相关的三处：主页账号卡、账号弹窗里每行的小头像、当前账号头像图
+/// 登录时从服务器拉到的皮肤图落到本地 skins 目录，返回 (路径, 模型)
+///
+/// 头像、皮肤页三维预览都读本地文件，所以在线皮肤必须先存一份下来才能显示。
+pub(crate) fn save_synced_skin(name: &str, png: &[u8]) -> Option<(String, String)> {
+    if png.len() < 8 || &png[1..4] != b"PNG" {
+        return None;
+    }
+    let dir = paths::root().join("skins");
+    let _ = std::fs::create_dir_all(&dir);
+    let dst = dir.join(format!("{}.png", sanitize_name(name)));
+    std::fs::write(&dst, png).ok()?;
+    let variant = auth::skin_variant(png).unwrap_or("").to_string();
+    Some((dst.to_string_lossy().to_string(), variant))
+}
+
+/// 先刷头像相关的三处：主页账号卡、账号弹窗里每行的小头像、当前账号头像图
 pub(crate) fn refresh_account_heads(ui: &AppWindow, cfg: &settings::Settings) {
     // 当前账号的头像图（有本地皮肤就画真实皮肤头，没有就退回首字母）
     let cur_head = cfg
@@ -366,7 +381,12 @@ pub(crate) fn start_skin_upload(u: &AppWindow) {
     let cfg = settings::Settings::load();
     let Some(acc) = cfg.current_account().cloned() else { return };
     if acc.kind != "microsoft" {
-        u.set_toast_text(SharedString::from("皮肤已保存（离线账号只在本机生效）"));
+        let tip = if acc.kind == "authlib" {
+            "已换成本机皮肤（只在预览里生效，皮肤站上的要重新登录才会同步）"
+        } else {
+            "皮肤已保存（离线账号只在本机生效）"
+        };
+        u.set_toast_text(SharedString::from(tip));
         u.set_show_toast(true);
         return;
     }
@@ -474,20 +494,26 @@ pub(crate) fn refresh_skin(ui: &AppWindow, cfg: &settings::Settings) {
     };
     let local = PathBuf::from(&a.skin_path);
     let online = a.kind == "microsoft";
+    // 外置账号的皮肤是登录时从皮肤站拉下来的，说法要和「本地上传」区分开
+    let from_site = a.kind == "authlib";
     // 正版账号优先信 Mojang 档案里的模型，本地判定只做兜底
     let model = skin_model_text(&local, &a.skin_variant);
     if local.exists() {
         ui.set_skin_image(slint::Image::load_from_path(&local).unwrap_or_default()); ui.set_skin_has(true);
         ui.set_skin_note(SharedString::from(if online {
             "皮肤已上传"
+        } else if from_site {
+            "已从皮肤站同步"
         } else {
             "仅本机生效"
         }));
         set_skin_full(ui, &local, &model);
     } else {
         ui.set_skin_image(slint::Image::default()); ui.set_skin_has(false);
-        ui.set_skin_note(SharedString::from(if online && !a.skin_url.is_empty() {
+        ui.set_skin_note(SharedString::from(if !a.skin_url.is_empty() {
             "皮肤在服务器上"
+        } else if from_site {
+            "皮肤站上没设皮肤"
         } else {
             "还没有皮肤"
         }));

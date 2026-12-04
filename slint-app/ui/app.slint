@@ -119,6 +119,12 @@ export component AppWindow inherits Window {
     in-out property <string> ms-code: "";
     in-out property <string> ms-uri: "";
     in-out property <string> ms-msg: "";
+    // 外置登录（皮肤站）
+    in-out property <bool> ygg-busy: false;
+    in-out property <string> ygg-server: "";
+    in-out property <string> ygg-user: "";
+    in-out property <string> ygg-pass: "";
+    in-out property <string> ygg-msg: "";
     // 版本管理：重命名 / 改备注 的输入弹窗（edit-note 区分两者）
     in-out property <bool> show-edit: false;
     in-out property <bool> edit-note: false;
@@ -330,6 +336,8 @@ export component AppWindow inherits Window {
     callback repair-version();
     callback delete-version();
     callback ms-login();
+    /// 外置登录（皮肤站）：拿填好的地址与账号密码去认证服务器换 token
+    callback ygg-login();
     callback open-ms-url();
     /// 把文本写进系统剪贴板（微软验证码等）
     callback copy-text(string);
@@ -1119,6 +1127,107 @@ export component AppWindow inherits Window {
                                 }
                             }
                             GhostButton { text: "添加离线账号"; clicked => { root.add-offline(); } }
+                        }
+                        // 外置登录（皮肤站）：地址 + 账号密码，换回的 token 直接存进账号
+                        Text { text: "外置登录（皮肤站 / 第三方认证）"; color: #8996aa; font-size: 11.5px; }
+                        Rectangle {
+                            height: 30px;
+                            border-radius: 9px;
+                            background: #05080dcc;
+                            border-width: 1px;
+                            border-color: #ffffff12;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                TextInput {
+                                    width: 100%;
+                                    text <=> root.ygg-server;
+                                    color: #dbe6f5;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    single-line: true;
+                                }
+                            }
+                            if root.ygg-server == "" : Text {
+                                x: 11px;
+                                y: 7px;
+                                text: "皮肤站地址，如 https://littleskin.cn/api/yggdrasil";
+                                color: #4a576b;
+                                font-size: 12px;
+                                wrap: no-wrap;
+                            }
+                        }
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 8px;
+                            Rectangle {
+                                height: 30px;
+                                border-radius: 9px;
+                                background: #05080dcc;
+                                border-width: 1px;
+                                border-color: #ffffff12;
+                                horizontal-stretch: 1;
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    TextInput {
+                                        width: 100%;
+                                        text <=> root.ygg-user;
+                                        color: #dbe6f5;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        single-line: true;
+                                    }
+                                }
+                                if root.ygg-user == "" : Text {
+                                    x: 11px;
+                                    y: 7px;
+                                    text: "用户名 / 邮箱";
+                                    color: #4a576b;
+                                    font-size: 12px;
+                                    wrap: no-wrap;
+                                }
+                            }
+                            Rectangle {
+                                height: 30px;
+                                border-radius: 9px;
+                                background: #05080dcc;
+                                border-width: 1px;
+                                border-color: #ffffff12;
+                                horizontal-stretch: 1;
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    TextInput {
+                                        width: 100%;
+                                        text <=> root.ygg-pass;
+                                        color: #dbe6f5;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        single-line: true;
+                                        input-type: password;
+                                    }
+                                }
+                                if root.ygg-pass == "" : Text {
+                                    x: 11px;
+                                    y: 7px;
+                                    text: "密码";
+                                    color: #4a576b;
+                                    font-size: 12px;
+                                    wrap: no-wrap;
+                                }
+                            }
+                            GhostButton {
+                                text: root.ygg-busy ? "登录中…" : "外置登录";
+                                width: 88px;
+                                clicked => { root.ygg-login(); }
+                            }
+                        }
+                        if root.ygg-msg != "" : Text {
+                            text: root.ygg-msg;
+                            color: #7f8ea6;
+                            font-size: 10.5px;
+                            wrap: word-wrap;
                         }
                         if root.ms-busy : Rectangle {
                             height: 86px;
