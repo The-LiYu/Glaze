@@ -6,7 +6,7 @@ import { Ico, IconButton, GhostButton, PrimaryButton, DangerButton, QuickCard, P
 
 export component SettingsPage inherits Rectangle {
     // ---- 输入 ----
-    in property <int> cfg-threads;
+    in-out property <int> cfg-threads;
     in property <int> cfg-memory;
     in property <string> java-hint;
     in property <[JavaItem]> java-items;
@@ -65,8 +65,27 @@ export component SettingsPage inherits Rectangle {
                                     }
                                     FieldRow {
                                         label: "下载并发线程";
-                                        desc: "默认 32。网络不稳定时降到 8~16。";
-                                        Text { text: root.cfg-threads + " 线程"; color: #cfdaea; font-size: 12px; vertical-alignment: center; }
+                                        desc: "范围 1-64，默认 32。网络不稳定时可降到 8-16。";
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            GhostButton {
+                                                text: "-";
+                                                clickable: root.cfg-threads > 1;
+                                                clicked => {
+                                                    root.cfg-threads = root.cfg-threads - 1;
+                                                    root.cfg-changed();
+                                                }
+                                            }
+                                            Text { text: root.cfg-threads + " 线程"; color: #cfdaea; font-size: 12px; vertical-alignment: center; }
+                                            GhostButton {
+                                                text: "+";
+                                                clickable: root.cfg-threads < 64;
+                                                clicked => {
+                                                    root.cfg-threads = root.cfg-threads + 1;
+                                                    root.cfg-changed();
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
