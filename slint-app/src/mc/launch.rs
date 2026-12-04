@@ -394,7 +394,16 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
     map.insert("auth_session", format!("token:{}:{}", account.access_token, account.uuid.replace('-', "")));
     map.insert("auth_xuid", account.xuid.clone());
     map.insert("clientid", String::new());
-    map.insert("user_type", if account.kind == "microsoft" { "msa".into() } else { "legacy".into() });
+    map.insert(
+        "user_type",
+        match account.kind.as_str() {
+            "microsoft" => "msa",
+            // 外置登录按 mojang 走：injector 会截住认证请求，identity 由皮肤站签发
+            "authlib" => "mojang",
+            _ => "legacy",
+        }
+        .to_string(),
+    );
     map.insert("user_properties", "{}".into());
     map.insert("user_properties_json", "{}".into());
     map.insert("version_type", if merged.kind.is_empty() { "release".into() } else { merged.kind.clone() });
@@ -426,6 +435,13 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
         format!("-Dorg.lwjgl.system.SharedLibraryExtractPath={}", natives.to_string_lossy()),
         format!("-Dio.netty.native.workdir={}", natives.to_string_lossy()),
     ];
+
+    // 外置登录：把 authlib-injector 挂上去，认证服务器指到账号里存的那个根地址
+    if account.kind == "authlib" {
+        let jar = crate::auth::ensure_injector(&prog).await?;
+        let arg = crate::auth::authlib_jvm_arg(&account.auth_server, &jar)?;
+        jvm.insert(0, arg);
+    }
 
     // 自动优化：G1 + 合理停顿目标 + 去重；参数按堆大小与 Java 版本适配，避免被新版 JVM 拒绝
     if settings.optimize_jvm {

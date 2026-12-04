@@ -28,6 +28,9 @@ pub struct Account {
     /// Mojang 档案给出的模型（CLASSIC / SLIM），有值就以它为准，本地判定只做兜底
     #[serde(default)]
     pub skin_variant: String,
+    /// 外置登录（authlib-injector）用：认证服务器 API 根地址，形如 https://skin.example.com/api/yggdrasil
+    #[serde(default)]
+    pub auth_server: String,
 }
 
 impl Account {
@@ -44,6 +47,24 @@ impl Account {
             skin_path: String::new(),
             skin_url: String::new(),
             skin_variant: String::new(),
+            auth_server: String::new(),
+        }
+    }
+
+    /// 外置登录（皮肤站）：token 由认证服务器签发，启动时靠 authlib-injector 识别
+    pub fn authlib(name: &str, uuid: &str, token: &str, api_root: &str) -> Self {
+        Self {
+            kind: "authlib".into(),
+            name: name.to_string(),
+            uuid: uuid.to_string(),
+            access_token: token.to_string(),
+            refresh_token: String::new(),
+            expires_at: u64::MAX,
+            xuid: String::new(),
+            skin_path: String::new(),
+            skin_url: String::new(),
+            skin_variant: String::new(),
+            auth_server: api_root.to_string(),
         }
     }
 }

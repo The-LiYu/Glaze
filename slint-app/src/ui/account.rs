@@ -109,16 +109,23 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                     let (ms, refresh, exp) =
                         auth::poll_device_token(&client_id, &code.device_code, code.interval, code.expires_in)
                             .await?;
-                    auth::login_with_ms(&ms, &refresh, exp).await
+                    let p = auth::login_with_ms(&ms, &refresh, exp).await?;
+                    // 正版账号也一样：把 Mojang 上的皮肤拉下来本地存一份，头像才有图
+                    let skin = if p.skin_url.is_empty() {
+                        None
+                    } else {
+                        auth::download_png(&p.skin_url).await.ok()
+                    };
+                    Ok::<(auth::MsProfile, Option<Vec<u8>>), String>((p, skin))
                 });
 
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(u) = weak.upgrade() else { return };
                     u.set_ms_busy(false);
                     match res {
-                        Ok(p) => {
+                        Ok((p, skin)) => {
                             let mut cfg = settings::Settings::load();
-                            let acc = settings::Account {
+                            let mut acc = settings::Account {
                                 kind: "microsoft".into(),
                                 name: p.name.clone(),
                                 uuid: p.uuid.clone(),
@@ -129,7 +136,14 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                                 skin_path: String::new(),
                                 skin_url: p.skin_url.clone(),
                                 skin_variant: String::new(),
+                                auth_server: String::new(),
                             };
+                            if let Some(png) = &skin {
+                                if let Some((path, variant)) = save_synced_skin(&p.name, png) {
+                                    acc.skin_path = path;
+                                    acc.skin_variant = variant;
+                                }
+                            }
                             let mut pos = None;
                             for (i, a) in cfg.accounts.iter().enumerate() {
                                 if !a.uuid.is_empty() && a.uuid == acc.uuid {
@@ -158,6 +172,116 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                             push_log(&u, &format!("[Glaze] 微软登录失败：{e}"));
                             u.set_ms_msg(SharedString::from(format!("登录失败：{e}")));
                             u.set_toast_text(SharedString::from(format!("登录失败：{e}")));
+                        }
+                    }
+                    u.set_show_toast(true);
+                });
+            });
+        });
+    }
+    // 外置登录（皮肤站）：地址 + 账号密码 → Yggdrasil authenticate
+    {
+        let u = ui.as_weak();
+        ui.on_ygg_login(move || {
+            let Some(u) = u.upgrade() else { return };
+            if u.get_ygg_busy() {
+                return;
+            }
+            let server = u.get_ygg_server().trim().to_string();
+            let user = u.get_ygg_user().trim().to_string();
+            let pass = u.get_ygg_pass().to_string();
+            if server.is_empty() {
+                u.set_ygg_msg(SharedString::from("先填认证服务器地址，例如 https://skin.example.com/api/yggdrasil"));
+                return;
+            }
+            if user.is_empty() || pass.is_empty() {
+                u.set_ygg_msg(SharedString::from("邮箱/用户名和密码都要填"));
+                return;
+            }
+            u.set_ygg_busy(true);
+            u.set_ygg_msg(SharedString::from("正在连接认证服务器…"));
+            // 只记服务器地址，密码永远不落日志
+            push_log(&u, &format!("[Glaze] 开始外置登录：{server}"));
+
+            let weak = u.as_weak();
+            std::thread::spawn(move || {
+                let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(u) = weak.upgrade() {
+                                u.set_ygg_busy(false);
+                                u.set_ygg_msg(SharedString::from(format!("无法创建运行时：{e}")));
+                            }
+                        });
+                        return;
+                    }
+                };
+                let res = rt.block_on(async {
+                    let p = auth::login_yggdrasil(&server, &user, &pass).await?;
+                    // 登录成功后顺手把皮肤站上的皮肤拉下来（拿不到就当没有，不阻断登录）
+                    let skin = match auth::fetch_ygg_skin(&p.api_root, &p.uuid).await {
+                        Ok(s) if !s.skin_url.is_empty() => auth::download_png(&s.skin_url).await.ok(),
+                        _ => None,
+                    };
+                    Ok::<(auth::YggProfile, Option<Vec<u8>>), String>((p, skin))
+                });
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(u) = weak.upgrade() else { return };
+                    u.set_ygg_busy(false);
+                    match res {
+                        Ok((p, skin)) => {
+                            let mut cfg = settings::Settings::load();
+                            let mut acc = settings::Account::authlib(
+                                &p.name,
+                                &p.uuid,
+                                &p.access_token,
+                                &p.api_root,
+                            );
+                            // 顺手把皮肤落成本地 png，头像/皮肤页立刻就能用
+                            if let Some(png) = &skin {
+                                if let Some((path, variant)) = save_synced_skin(&p.name, png) {
+                                    acc.skin_path = path;
+                                    acc.skin_variant = variant;
+                                }
+                            }
+                            // 同一认证服务器 + 同一角色 → 覆盖旧记录，避免重复条目
+                            let mut pos = None;
+                            for (i, a) in cfg.accounts.iter().enumerate() {
+                                if a.kind == "authlib"
+                                    && a.uuid == acc.uuid
+                                    && a.auth_server == acc.auth_server
+                                {
+                                    pos = Some(i);
+                                    break;
+                                }
+                            }
+                            match pos {
+                                Some(i) => {
+                                    cfg.accounts[i] = acc.clone();
+                                    cfg.selected_account = i as i64;
+                                }
+                                None => {
+                                    cfg.accounts.push(acc.clone());
+                                    cfg.selected_account = cfg.accounts.len() as i64 - 1;
+                                }
+                            }
+                            let _ = cfg.save();
+                            refresh_accounts(&u, &cfg);
+                            refresh_skin(&u, &cfg);
+                            u.set_ygg_pass(SharedString::default());
+                            let skin_note = if acc.skin_path.is_empty() { "，该角色没设皮肤" } else { "，皮肤已同步" };
+                            u.set_ygg_msg(SharedString::from(format!(
+                                "已登录：{}（{}）{}",
+                                acc.name, acc.auth_server, skin_note
+                            )));
+                            push_log(&u, &format!("[Glaze] 外置登录成功：{} @ {}", acc.name, acc.auth_server));
+                            u.set_toast_text(SharedString::from(format!("已登录：{}", acc.name)));
+                        }
+                        Err(e) => {
+                            push_log(&u, &format!("[Glaze] 外置登录失败：{e}"));
+                            u.set_ygg_msg(SharedString::from(format!("登录失败：{e}")));
+                            u.set_toast_text(SharedString::from(format!("外置登录失败：{e}")));
                         }
                     }
                     u.set_show_toast(true);

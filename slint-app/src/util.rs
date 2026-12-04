@@ -6,6 +6,7 @@ pub(crate) fn acc_label(kind: &str) -> String {
     match kind {
         "offline" => "离线登录".into(),
         "microsoft" => "微软正版".into(),
+        "authlib" => "外置登录".into(),
         k => k.to_string(),
     }
 }
