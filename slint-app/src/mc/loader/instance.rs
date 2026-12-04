@@ -24,6 +24,32 @@ pub(crate) fn cleanup_new_dirs(dir: &Path, before: &std::collections::HashSet<St
     }
 }
 
+/// 安装前有哪些版本带 `glaze/install.json`。
+///
+/// 取消/失败时要恢复到安装前的样子：原本没有清单的目录不能被这一次写的清单
+/// “变成”启动器管理的版本（否则界面上会多一个幽灵版本）。
+pub(crate) fn manifest_snapshot(dir: &Path) -> std::collections::HashSet<String> {
+    dir_names(dir)
+        .into_iter()
+        .filter(|id| dir.join(id).join("glaze").join("install.json").exists())
+        .collect()
+}
+
+/// 安装中途取消/失败时的回滚：删掉本次新建的版本目录，并还原安装清单的存在性。
+pub(crate) fn rollback_install(
+    dir: &Path,
+    before_dirs: &std::collections::HashSet<String>,
+    before_manifests: &std::collections::HashSet<String>,
+) {
+    for id in dir_names(dir) {
+        let m = dir.join(&id).join("glaze").join("install.json");
+        if !before_manifests.contains(&id) && m.exists() {
+            let _ = std::fs::remove_file(m);
+        }
+    }
+    cleanup_new_dirs(dir, before_dirs);
+}
+
 /// 装完的收尾：把底座原版 json 内联进实例 json、去掉 `inheritsFrom`，让实例自包含。
 ///
 /// 对齐 PCL 的合并安装——`versions/` 里只留 `<原版>-<加载器>` 一个目录。底座只有在
@@ -262,5 +288,78 @@ pub(crate) fn write_manifest(
         files,
     };
     manifest::write(name, &m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("Temp")
+            .join(format!("glaze-rollback-{tag}"));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// 在 `dir/<id>/glaze/install.json` 写一个最小清单
+    fn touch_manifest(dir: &Path, id: &str) {
+        let p = dir.join(id).join("glaze").join("install.json");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let mut f = std::fs::File::create(p).unwrap();
+        f.write_all(b"{}").unwrap();
+    }
+
+    #[test]
+    fn rollback_removes_new_dirs_and_manifests() {
+        let root = temp_dir("new");
+        // 安装前：有一个用户自己的版本（没有清单）
+        std::fs::create_dir_all(root.join("existing")).unwrap();
+        let before_dirs = dir_names(&root);
+        let before_manifests = manifest_snapshot(&root);
+
+        // 安装中途：新建了带清单的实例 + 顺带装出的底座，还顺手给用户裸目录写了清单
+        std::fs::create_dir_all(root.join("实例")).unwrap();
+        touch_manifest(&root, "实例");
+        std::fs::create_dir_all(root.join("1.20.1")).unwrap();
+        touch_manifest(&root, "1.20.1");
+        touch_manifest(&root, "existing");
+
+        rollback_install(&root, &before_dirs, &before_manifests);
+
+        // 本次新建的目录整个消失
+        assert!(!root.join("实例").exists(), "取消后不能留下半成品实例");
+        assert!(!root.join("1.20.1").exists(), "取消后不能留下底座版本");
+        // 用户原有目录保留，但本次新写的清单要删掉（否则它会被当成已装版本）
+        assert!(root.join("existing").is_dir(), "用户原有目录不能被删");
+        assert!(
+            !root.join("existing").join("glaze").join("install.json").exists(),
+            "原本没有清单的目录不能被这一次写出来"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_keeps_pre_existing_manifests() {
+        let root = temp_dir("keep");
+        std::fs::create_dir_all(root.join("old")).unwrap();
+        touch_manifest(&root, "old");
+        let before_dirs = dir_names(&root);
+        let before_manifests = manifest_snapshot(&root);
+
+        // 安装过程中重新装了一遍 old（清单被覆盖），并新建一个实例
+        touch_manifest(&root, "old");
+        std::fs::create_dir_all(root.join("new")).unwrap();
+        touch_manifest(&root, "new");
+
+        rollback_install(&root, &before_dirs, &before_manifests);
+
+        assert!(root.join("old").join("glaze").join("install.json").exists(), "原有清单不能删");
+        assert!(!root.join("new").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 

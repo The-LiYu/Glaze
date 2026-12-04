@@ -209,15 +209,27 @@ pub async fn install(
         return Err(format!("已经有一个叫 {name} 的版本了"));
     }
 
-    let fresh_base = ensure_vanilla(app, settings, mc, prog).await?;
-
-    match kind {
-        Kind::Forge | Kind::NeoForge => {
-            install_forgelike(app, settings, kind, mc, &ver, &name, prog).await?
+    // 取消时要把这次顺带装出的底座（versions/<mc>）一起清掉，否则列表里会留下一个
+    // 看起来完整的「底层版本」。快照必须在动任何文件之前拍，用户原有的版本不会被动到。
+    let versions_dir = paths::versions_dir();
+    let before_dirs = dir_names(&versions_dir);
+    let before_manifests = manifest_snapshot(&versions_dir);
+    let installed = async {
+        let fresh_base = ensure_vanilla(app, settings, mc, prog).await?;
+        match kind {
+            Kind::Forge | Kind::NeoForge => {
+                install_forgelike(app, settings, kind, mc, &ver, &name, prog).await?
+            }
+            _ => install_profile(app, settings, kind, mc, &ver, &name, prog).await?,
         }
-        _ => install_profile(app, settings, kind, mc, &ver, &name, prog).await?,
+        finalize_instance(mc, &name, fresh_base)
+    };
+    if let Err(e) = installed.await {
+        if e.contains("取消") {
+            rollback_install(&versions_dir, &before_dirs, &before_manifests);
+        }
+        return Err(e);
     }
-    finalize_instance(mc, &name, fresh_base)?;
 
     Ok(LoaderReport {
         name,

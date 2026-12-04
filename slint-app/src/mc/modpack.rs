@@ -356,7 +356,13 @@ pub async fn import(
     let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("不是有效的 zip：{e}"))?;
 
     let kind = sniff(&mut zip)?;
-    match kind {
+    // 取消/失败时把本次新冒出来的版本目录与安装清单一并回滚：装加载器会顺带装一份
+    // 原版底座（versions/<原版>），中途取消如果不清理，界面上就会多出一个「底层版本」。
+    // 快照在装之前拍，用户已有的版本不会被动到。
+    let versions_dir = paths::versions_dir();
+    let before_dirs = loader::dir_names(&versions_dir);
+    let before_manifests = loader::manifest_snapshot(&versions_dir);
+    let res = match kind {
         PackKind::Mrpack => import_mrpack(app, settings, &mut zip, name_hint, prog).await,
         PackKind::NestedMrpack(entry) => {
             prog.set_label("解开外层压缩包");
@@ -367,7 +373,13 @@ pub async fn import(
         }
         PackKind::CurseForge => import_curseforge(app, settings, &mut zip, name_hint, prog).await,
         PackKind::GameBody => import_game_body(settings, &mut zip, pack_path, name_hint, prog),
+    };
+    if let Err(e) = &res {
+        if e.contains("取消") {
+            loader::rollback_install(&versions_dir, &before_dirs, &before_manifests);
+        }
     }
+    res
 }
 
 /// 把套在 zip 里的 .mrpack 摊到缓存目录，返回临时文件路径
