@@ -8,6 +8,16 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
         let u = ui.as_weak();
         ui.on_pick_skin(move || {
             let Some(u) = u.upgrade() else { return };
+            // 外置账号的皮肤来自皮肤站，本机选图会和服务端不一致，直接挡掉
+            let kind = settings::Settings::load()
+                .current_account()
+                .map(|a| a.kind.clone())
+                .unwrap_or_default();
+            if kind == "authlib" {
+                u.set_toast_text(SharedString::from("外置账号的皮肤请在皮肤站修改"));
+                u.set_show_toast(true);
+                return;
+            }
             let weak = u.as_weak();
             std::thread::spawn(move || {
                 let picked = rfd::FileDialog::new()
@@ -66,6 +76,11 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
             let mut cfg = settings::Settings::load();
             let idx = cfg.selected_account;
             if idx < 0 || idx as usize >= cfg.accounts.len() {
+                return;
+            }
+            if cfg.accounts[idx as usize].kind == "authlib" {
+                u.set_toast_text(SharedString::from("外置账号的皮肤请在皮肤站修改"));
+                u.set_show_toast(true);
                 return;
             }
             let p = cfg.accounts[idx as usize].skin_path.clone();

@@ -108,6 +108,8 @@ export component AppWindow inherits Window {
     in-out property <[AccountItem]> accounts;
     in-out property <string> acc-name: "未登录";
     in-out property <string> acc-sub: "登录后才能启动游戏";
+    // 账号原始类型（microsoft / offline / authlib），皮肤页据此给不同提示
+    in-out property <string> acc-kind: "";
     in-out property <string> acc-initial: "?";
     in-out property <bool> acc-has-head: false;
     in-out property <image> acc-head-image;
@@ -737,6 +739,7 @@ export component AppWindow inherits Window {
                     height: parent.height;
                     acc-name: root.acc-name;
                     acc-sub: root.acc-sub;
+                    acc-kind: root.acc-kind;
                     skin-full-has: root.skin-full-has;
                     skin-full: root.skin-full;
                     skin-model: root.skin-model;

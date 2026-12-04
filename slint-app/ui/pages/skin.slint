@@ -7,6 +7,8 @@ export component SkinPage inherits Rectangle {
     // ---- 输入 ----
     in property <string> acc-name;
     in property <string> acc-sub;
+    /// 账号原始类型：offline / authlib / microsoft，用来给不同的皮肤提示
+    in property <string> acc-kind;
     in property <bool> skin-full-has;
     in property <image> skin-full;
     in property <string> skin-model;
@@ -95,12 +97,39 @@ export component SkinPage inherits Rectangle {
                                         Text { text: "模型"; color: #61708a; font-size: 10.5px; }
                                         Text { text: root.skin-model; color: #dbe6f5; font-size: 14px; font-weight: 600; }
                                         Text { text: root.skin-note; color: #7f8ea6; font-size: 11.5px; wrap: word-wrap; }
+                                        // 离线 / 外置账号的皮肤行为和正版不一样，就地给一段说明
+                                        if root.acc-kind == "offline" || root.acc-kind == "authlib" : Rectangle {
+                                            height: 64px;
+                                            border-radius: 10px;
+                                            background: #5ea8fe0a;
+                                            border-width: 1px;
+                                            border-color: #6ea8fe26;
+                                            VerticalLayout {
+                                                padding: 10px;
+                                                spacing: 4px;
+                                                Text {
+                                                    text: root.acc-kind == "offline" ? "离线账号" : "外置账号";
+                                                    color: #8fb6e8;
+                                                    font-size: 10.5px;
+                                                    font-weight: 600;
+                                                }
+                                                Text {
+                                                    text: root.acc-kind == "offline"
+                                                        ? "该账号未经正版验证，皮肤仅保存在本机，只有本人可见，其他玩家无法看到。"
+                                                        : "该账号的皮肤由皮肤站统一管理，在启动器内无法修改；如需更换，请前往皮肤站操作，更换后重新登录以同步。";
+                                                    color: #7f8ea6;
+                                                    font-size: 11px;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                        }
                                         Rectangle { vertical-stretch: 1; }
+                                        // 外置账号的皮肤源头在皮肤站，本地的选择/清除会与服务器不一致，直接停用
                                         HorizontalLayout {
                                             width: 100%;
                                             spacing: 8px;
-                                            GhostButton { text: "选择 PNG"; clicked => { root.pick-skin(); } }
-                                            if root.skin-has : GhostButton { text: "清除"; clicked => { root.clear-skin(); } }
+                                            if root.acc-kind != "authlib" : GhostButton { text: "选择 PNG"; clicked => { root.pick-skin(); } }
+                                            if root.acc-kind != "authlib" && root.skin-has : GhostButton { text: "清除"; clicked => { root.clear-skin(); } }
                                             Rectangle { }
                                         }
                                     }
