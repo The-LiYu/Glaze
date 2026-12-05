@@ -453,8 +453,10 @@ async fn import_mrpack<R: Read + Seek>(
 
     // 2. overrides / client-overrides
     prog.set_label("解压整合包配置");
-    prog.clear_percent();
-    let overrides = extract_dirs(zip, &inst_dir, &["client-overrides/", "overrides/"])?;
+    // 上一阶段（安装加载器）的文件计数停在 100%，不清掉的话派生进度会一直是 100%，
+    // 让解压这一段看着像卡死
+    prog.begin_batch();
+    let overrides = extract_dirs(zip, &inst_dir, &["client-overrides/", "overrides/"], prog)?;
 
     // 3. 资源文件
     let mirror = Mirror::from_settings(settings);
@@ -560,8 +562,8 @@ async fn import_curseforge<R: Read + Seek>(
     let mut overrides = 0usize;
     if !ov.is_empty() {
         prog.set_label("解压整合包配置");
-        prog.clear_percent();
-        overrides = extract_dirs(zip, &inst_dir, &[&format!("{ov}/")])?;
+        prog.begin_batch();
+        overrides = extract_dirs(zip, &inst_dir, &[&format!("{ov}/")], prog)?;
     }
 
     // 逐文件问 CF 要直链
@@ -716,6 +718,8 @@ fn import_game_body<R: Read + Seek>(
     } else {
         format!("{}/", body.prefix)
     };
+    let body_total = count_entries(zip, &[prefix.as_str()]).max(1);
+    let mut body_done = 0usize;
     for i in 0..zip.len() {
         if prog.cancelled() {
             let _ = std::fs::remove_dir_all(&inst_root);
@@ -740,12 +744,15 @@ fn import_game_body<R: Read + Seek>(
         if let Some(dir) = dest.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut buf = Vec::new();
-        if entry.read_to_end(&mut buf).is_err() {
-            continue;
+        if let Ok(mut out) = std::fs::File::create(&dest) {
+            if std::io::copy(&mut entry, &mut out).is_ok() {
+                written += 1;
+            }
         }
-        if std::fs::write(&dest, &buf).is_ok() {
-            written += 1;
+        body_done += 1;
+        if body_done % 16 == 0 || body_done == body_total {
+            prog.set_label(&format!("解压游戏本体 {body_done}/{body_total}"));
+            prog.raise_percent(body_done as f64 / body_total as f64 * 100.0);
         }
     }
 
@@ -753,7 +760,7 @@ fn import_game_body<R: Read + Seek>(
     let inst_dir = paths::instance_dir(&name, settings.version_isolation);
     let extras = ["mods/", "config/", "resourcepacks/", "shaderpacks/", "scripts/", "defaultconfigs/", "kubejs/"];
     if !body.prefix.is_empty() && inst_dir != inst_root {
-        let _ = extract_dirs(zip, &inst_dir, &extras);
+        let _ = extract_dirs(zip, &inst_dir, &extras, prog);
     }
 
     // 改名：launch 只认 versions/<name>/<name>.jar + <name>.json
@@ -884,13 +891,38 @@ fn finish_pack(
 }
 
 /// 把若干前缀目录摊到 `root` 里，返回写了多少个文件
+/// 数一下会被解出来的条目数。只读 zip 中央目录，不解压。
+fn count_entries<R: Read + Seek>(zip: &mut ZipArchive<R>, prefixes: &[&str]) -> usize {
+    let mut total = 0usize;
+    for i in 0..zip.len() {
+        let Ok(entry) = zip.by_index(i) else { continue };
+        if entry.is_dir() {
+            continue;
+        }
+        let raw = entry.name().replace('\\', "/");
+        if prefixes
+            .iter()
+            .any(|p| raw.strip_prefix(*p).map(|s| !s.is_empty()).unwrap_or(false))
+        {
+            total += 1;
+        }
+    }
+    total
+}
+
 fn extract_dirs<R: Read + Seek>(
     zip: &mut ZipArchive<R>,
     root: &Path,
     prefixes: &[&str],
+    prog: &Progress,
 ) -> Result<usize, String> {
+    let total = count_entries(zip, prefixes).max(1);
+    let mut done = 0usize;
     let mut count = 0usize;
     for i in 0..zip.len() {
+        if prog.cancelled() {
+            return Err("已取消".into());
+        }
         let mut entry = match zip.by_index(i) {
             Ok(e) => e,
             Err(_) => continue,
@@ -910,12 +942,16 @@ fn extract_dirs<R: Read + Seek>(
         if let Some(dir) = dest.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut buf = Vec::new();
-        if entry.read_to_end(&mut buf).is_err() {
-            continue;
+        // 流式写，别把每个条目整个读进内存再落盘
+        if let Ok(mut out) = std::fs::File::create(&dest) {
+            if std::io::copy(&mut entry, &mut out).is_ok() {
+                count += 1;
+            }
         }
-        if std::fs::write(&dest, &buf).is_ok() {
-            count += 1;
+        done += 1;
+        if done % 16 == 0 || done == total {
+            prog.set_label(&format!("解压整合包配置 {done}/{total}"));
+            prog.raise_percent(done as f64 / total as f64 * 100.0);
         }
     }
     Ok(count)
