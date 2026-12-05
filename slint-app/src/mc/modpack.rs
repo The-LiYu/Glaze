@@ -13,6 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -405,6 +406,20 @@ fn unwrap_mrpack<R: Read + Seek>(
     Ok(out)
 }
 
+/// 导入各阶段耗时：既打到 stderr，也追加到 `cache/import-timing.log`，
+/// 方便用户直接把数字发回来定位瓶颈。
+fn log_timing(line: String) {
+    eprintln!("{line}");
+    let p = paths::cache_dir().join("import-timing.log");
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+        use std::io::Write;
+        let _ = writeln!(f, "{line}");
+    }
+}
+
 // ---------------------------------------------------------------- Modrinth 包
 
 async fn import_mrpack<R: Read + Seek>(
@@ -414,6 +429,7 @@ async fn import_mrpack<R: Read + Seek>(
     name_hint: &str,
     prog: &Progress,
 ) -> Result<PackReport, String> {
+    let t_start = Instant::now();
     prog.set_label("读取整合包");
     let text = read_entry_text(zip, "modrinth.index.json", 16 * 1024 * 1024)
         .ok_or_else(|| "读 modrinth.index.json 失败".to_string())?;
@@ -431,6 +447,7 @@ async fn import_mrpack<R: Read + Seek>(
     install::validate_name(&name)?;
 
     // 1. 原版 + 加载器
+    let t_loader = Instant::now();
     let (loader_label, loader_ver);
     match detect_loader(&index.dependencies) {
         Some((kind, ver)) => {
@@ -447,7 +464,12 @@ async fn import_mrpack<R: Read + Seek>(
         }
     }
     prog.ensure_not_cancelled()?;
-
+    log_timing(format!(
+        "[import] 读索引+加载器 {}：{:.1}s（包内 {} 个文件）",
+        loader_label,
+        t_loader.elapsed().as_secs_f64(),
+        index.files.len()
+    ));
     let inst_dir = paths::instance_dir(&name, settings.version_isolation);
     std::fs::create_dir_all(&inst_dir).map_err(|e| format!("创建实例目录失败：{e}"))?;
 
@@ -456,7 +478,13 @@ async fn import_mrpack<R: Read + Seek>(
     // 上一阶段（安装加载器）的文件计数停在 100%，不清掉的话派生进度会一直是 100%，
     // 让解压这一段看着像卡死
     prog.begin_batch();
+    let t_extract = Instant::now();
     let overrides = extract_dirs(zip, &inst_dir, &["client-overrides/", "overrides/"], prog)?;
+    log_timing(format!(
+        "[import] 解压配置 {} 个文件：{:.1}s",
+        overrides,
+        t_extract.elapsed().as_secs_f64()
+    ));
 
     // 3. 资源文件
     let mirror = Mirror::from_settings(settings);
@@ -486,9 +514,16 @@ async fn import_mrpack<R: Read + Seek>(
 
     prog.set_label("下载整合包文件");
     let tasks_len = tasks.len();
+    let t_dl = Instant::now();
     if tasks_len > 0 {
         net::download_all(Some(app.clone()), tasks, prog, settings.download_threads as usize).await?;
     }
+    log_timing(format!(
+        "[import] 下载 {} 个文件：{:.1}s",
+        tasks_len,
+        t_dl.elapsed().as_secs_f64()
+    ));
+    log_timing(format!("[import] 导入总耗时：{:.1}s", t_start.elapsed().as_secs_f64()));
 
     finish_pack(
         &name,
