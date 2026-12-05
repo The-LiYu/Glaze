@@ -364,28 +364,6 @@ impl Progress {
         }
     }
 
-    /// 兜底蠕动：真实进度拿不到时（安装器把自己的下载吞掉了），每秒挪一点，别让条看着卡死。
-    /// 返回停止句柄，调用方结束阶段时置 true。
-    pub fn spawn_creep(&self, step: f64, cap: f64) -> Arc<AtomicBool> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop2 = stop.clone();
-        let me = self.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_millis(1000)).await;
-                // 取消后别再偷偷把进度往上推，否则界面上看着像还在干活
-                if stop2.load(Ordering::Relaxed) || me.cancelled() {
-                    break;
-                }
-                let cur = me.percent().unwrap_or(0.0);
-                if cur < cap {
-                    me.raise_percent((cur + step).min(cap));
-                }
-            }
-        });
-        stop
-    }
-
     pub fn add_total_file(&self) {
         self.files_total.fetch_add(1, Ordering::Relaxed);
     }

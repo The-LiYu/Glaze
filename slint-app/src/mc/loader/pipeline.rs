@@ -224,10 +224,8 @@ pub(crate) async fn install_forgelike(
     // 4. 跑安装器：临时占用 launcher_profiles.json，出错也会还原
     let versions_dir = paths::versions_dir();
     let before = dir_names(&versions_dir);
-    // 这一段没有可靠的下载计数（安装器自己吞了下载），进度条交给安装器输出行 + 兜底蠕动
-    prog.clear_percent();
-    prog.raise_percent(3.0);
-    let creep = prog.spawn_creep(0.12, 90.0);
+    // 安装器没有可靠的细分进度；未知耗时的处理阶段用不确定动画，不伪造百分比。
+    prog.begin_batch();
     let guard = ProfileGuard::new(&game)?;
     prog.set_label(&format!("运行 {label} 安装器"));
     let mirror_arg = Mirror::loader_mirror_arg(settings);
@@ -235,7 +233,6 @@ pub(crate) async fn install_forgelike(
     drop(guard);
     if prog.cancelled() {
         // 安装器是被我们杀掉的，它已经往 versions/ 里塞了半成品，先清掉再退出
-        creep.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = std::fs::remove_file(installer_log_path(&game, &installer));
         cleanup_new_dirs(&versions_dir, &before);
         return Err("已取消".into());
@@ -259,7 +256,6 @@ pub(crate) async fn install_forgelike(
         drop(guard);
         run = retry?;
     }
-    creep.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = std::fs::remove_file(installer_log_path(&game, &installer));
     if prog.cancelled() {
         cleanup_new_dirs(&versions_dir, &before);

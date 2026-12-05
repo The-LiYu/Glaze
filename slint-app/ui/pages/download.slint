@@ -9,6 +9,7 @@ export component DownloadPage inherits Rectangle {
     in property <bool> install-busy;
     in property <string> install-stage;
     in property <float> install-prog;
+    in property <bool> install-indeterminate;
     in property <string> install-speed;
     in property <int> dl-count;
     in property <string> mirror-tip;
@@ -23,6 +24,13 @@ export component DownloadPage inherits Rectangle {
     callback rescan();
     callback cancel-install();
     callback open-install(string);
+
+    property <bool> progress-phase: false;
+    Timer {
+        interval: 800ms;
+        running: root.install-busy && root.install-indeterminate;
+        triggered => { root.progress-phase = !root.progress-phase; }
+    }
 
     // ---- 视图 ----
     Rectangle {
@@ -81,13 +89,16 @@ export component DownloadPage inherits Rectangle {
                                         Rectangle {
                                             height: 6px;
                                             border-radius: 3px;
-                                            width: parent.width * root.install-prog;
+                                            x: root.install-indeterminate && root.progress-phase ? parent.width - self.width : 0px;
+                                            width: root.install-indeterminate ? parent.width * 0.24 : parent.width * root.install-prog;
                                             background: @linear-gradient(90deg, #4de1ff 0%, #8b5cf6 100%);
+                                            animate x { duration: 700ms; easing: ease-in-out; }
+                                            animate width { duration: 160ms; easing: ease-out; }
                                         }
                                     }
                                 }
                                 Text {
-                                    text: Math.round(root.install-prog * 100) + "%";
+                                    text: root.install-indeterminate ? "…" : Math.round(root.install-prog * 100) + "%";
                                     color: #8996aa;
                                     font-size: 11px;
                                     width: 38px;

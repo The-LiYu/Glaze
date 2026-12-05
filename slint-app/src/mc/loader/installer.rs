@@ -57,7 +57,7 @@ fn stage_text(line: &str) -> Option<&str> {
         return None;
     }
     // processor 的任务行才是真正的阶段
-    const STAGE_PREFIX: [&str; 10] = [
+    const STAGE_PREFIX: [&str; 11] = [
         "Task: ",
         "Building Processors",
         "Building Processor",
@@ -66,6 +66,7 @@ fn stage_text(line: &str) -> Option<&str> {
         "Downloaded Mojang mappings",
         "Splitting:",
         "Merging:",
+        "Patching",
         "Injecting profile",
         "Successfully installed",
     ];
@@ -73,6 +74,18 @@ fn stage_text(line: &str) -> Option<&str> {
         return Some(t);
     }
     None
+}
+
+fn has_unmeasured_progress(line: &str) -> bool {
+    const STAGES: [&str; 6] = [
+        "Building Processors",
+        "Building Processor",
+        "Task: DOWNLOAD_MOJMAPS",
+        "Task: MERGE_MAPPING",
+        "Merging:",
+        "Patching",
+    ];
+    STAGES.iter().any(|stage| line.contains(stage))
 }
 
 /// installer 输出的一行 → 这一阶段该显示的百分比。
@@ -90,12 +103,9 @@ pub(crate) fn advance_installer_percent(line: &str, current: f64) -> Option<f64>
     if text.contains("Downloading library from") {
         return Some((current + 0.15).min(37.0));
     }
-    const STEPS: [(&str, f64); 14] = [
+    const STEPS: [(&str, f64); 11] = [
         ("Extracting json", 27.0),
         ("Downloading libraries", 28.0),
-        ("Building Processors", 38.0),
-        ("Task: DOWNLOAD_MOJMAPS", 40.0),
-        ("Task: MERGE_MAPPING", 50.0),
         ("Splitting: ", 55.0),
         ("Parameter Annotations", 60.0),
         ("Processing Complete", 67.0),
@@ -232,7 +242,9 @@ pub(crate) fn run_installer(
                 }
                 refresh(&stage, prog);
                 label_at = std::time::Instant::now();
-                if let Some(next) = advance_installer_percent(&text, pct) {
+                if has_unmeasured_progress(&text) {
+                    prog.clear_percent();
+                } else if let Some(next) = advance_installer_percent(&text, pct) {
                     if next > pct {
                         pct = next;
                         prog.raise_percent(pct);
@@ -366,7 +378,18 @@ mod tests {
         assert_eq!(stage_text("Task: DOWNLOAD_MOJMAPS"), Some("Task: DOWNLOAD_MOJMAPS"));
         assert_eq!(stage_text("Injecting profile"), Some("Injecting profile"));
         assert_eq!(stage_text("  "), None);
-        assert_eq!(stage_text("Patching net/minecraft/Util 1/1"), None);
+        assert_eq!(
+            stage_text("Patching net/minecraft/Util 1/1"),
+            Some("Patching net/minecraft/Util 1/1")
+        );
+    }
+
+    #[test]
+    fn installer_long_processor_stages_have_no_fake_percent() {
+        assert!(has_unmeasured_progress("Task: MERGE_MAPPING"));
+        assert!(has_unmeasured_progress("Patching net/minecraft/Util 1/1"));
+        assert!(!has_unmeasured_progress("Splitting: client"));
+        assert_eq!(advance_installer_percent("Task: MERGE_MAPPING", 48.0), None);
     }
 
     #[test]
