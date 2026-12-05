@@ -718,7 +718,8 @@ fn import_game_body<R: Read + Seek>(
     } else {
         format!("{}/", body.prefix)
     };
-    let body_total = count_entries(zip, &[prefix.as_str()]).max(1);
+    let (body_total, _) = count_entries(zip, &[prefix.as_str()]);
+    let body_total = body_total.max(1);
     let mut body_done = 0usize;
     for i in 0..zip.len() {
         if prog.cancelled() {
@@ -891,9 +892,10 @@ fn finish_pack(
 }
 
 /// 把若干前缀目录摊到 `root` 里，返回写了多少个文件
-/// 数一下会被解出来的条目数。只读 zip 中央目录，不解压。
-fn count_entries<R: Read + Seek>(zip: &mut ZipArchive<R>, prefixes: &[&str]) -> usize {
+/// 数一下会被解出来的条目数与解压后总字节数。只读 zip 中央目录，不解压。
+fn count_entries<R: Read + Seek>(zip: &mut ZipArchive<R>, prefixes: &[&str]) -> (usize, u64) {
     let mut total = 0usize;
+    let mut bytes = 0u64;
     for i in 0..zip.len() {
         let Ok(entry) = zip.by_index(i) else { continue };
         if entry.is_dir() {
@@ -905,9 +907,10 @@ fn count_entries<R: Read + Seek>(zip: &mut ZipArchive<R>, prefixes: &[&str]) -> 
             .any(|p| raw.strip_prefix(*p).map(|s| !s.is_empty()).unwrap_or(false))
         {
             total += 1;
+            bytes += entry.size();
         }
     }
-    total
+    (total, bytes)
 }
 
 fn extract_dirs<R: Read + Seek>(
@@ -916,9 +919,15 @@ fn extract_dirs<R: Read + Seek>(
     prefixes: &[&str],
     prog: &Progress,
 ) -> Result<usize, String> {
-    let total = count_entries(zip, prefixes).max(1);
+    let (total, total_bytes) = count_entries(zip, prefixes);
+    let total = total.max(1);
+    let total_bytes = total_bytes.max(1);
+    // 一开始就把总数亮出来，别让条停在「0%」看着像没动
+    prog.set_label(&format!("解压整合包配置 0/{total}"));
     let mut done = 0usize;
     let mut count = 0usize;
+    let mut written_bytes = 0u64;
+    let mut last_pct = 0i32;
     for i in 0..zip.len() {
         if prog.cancelled() {
             return Err("已取消".into());
@@ -944,14 +953,18 @@ fn extract_dirs<R: Read + Seek>(
         }
         // 流式写，别把每个条目整个读进内存再落盘
         if let Ok(mut out) = std::fs::File::create(&dest) {
-            if std::io::copy(&mut entry, &mut out).is_ok() {
+            if let Ok(n) = std::io::copy(&mut entry, &mut out) {
                 count += 1;
+                written_bytes += n;
             }
         }
         done += 1;
-        if done % 16 == 0 || done == total {
+        // 按字节推进度：小文件多、大文件少时，文件数几乎不动，字节数更接近真实进度
+        let pct = (written_bytes as f64 / total_bytes as f64 * 100.0).min(99.0) as i32;
+        if pct > last_pct || done == total {
+            last_pct = pct;
             prog.set_label(&format!("解压整合包配置 {done}/{total}"));
-            prog.raise_percent(done as f64 / total as f64 * 100.0);
+            prog.raise_percent(if done == total { 100.0 } else { pct as f64 });
         }
     }
     Ok(count)
