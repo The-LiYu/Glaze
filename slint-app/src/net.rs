@@ -19,8 +19,8 @@ fn build_client(pinned: Option<(&str, IpAddr)>) -> Client {
         // 下载没有总时长上限（294MB 在 200KB/s 下要 25 分钟，按总时长掐会把正常下载干掉），
         // 掐「不动」这件事交给 read_timeout 和分段里的慢速判定。
         .timeout(Duration::from_secs(1800))
-        // 参考 PCL2：单次读 15~30s 没数据就认作死连接。这里取 8s，坏连接当天就能换掉。
-        .read_timeout(Duration::from_secs(8))
+        // 单次读超时由下载流按失败次数动态控制（15~30s）；底层不能先用更短超时截断。
+        .read_timeout(Duration::from_secs(30))
         // PCL2 全程 HTTP/1.1；实测这条线路的 h2 会握手正常但不出数据，统一降级。
         .http1_only()
         .user_agent(crate::USER_AGENT)
@@ -673,7 +673,7 @@ async fn download_one(task: &DlTask, prog: &Progress) -> Result<(), String> {
         if let Some(from) = resume_at {
             req = req.header("Range", format!("bytes={from}-"));
         }
-        let resp = req.timeout(Duration::from_secs(20)).send().await;
+        let resp = req.send().await;
         let resp = match resp {
             Ok(r) if r.status().is_success() => r,
             Ok(r) if r.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && resume_at.is_some() => {
@@ -860,7 +860,6 @@ async fn download_segment(
         .await
         .get(&task.url)
         .header("Range", format!("bytes={from}-{end}"))
-        .timeout(Duration::from_secs(15))
         .send()
         .await
         .map_err(|e| e.to_string())?;
@@ -1104,8 +1103,8 @@ pub(crate) async fn download_all_v1(app: Option<Emitter>, tasks: Vec<DlTask>, pr
     Ok(())
 }
 
-/// 块大小照 PCL：固定 256 KB。块越小，一次卡顿或断流要重下的量越少。
-const V2_PIECE: u64 = 256 * 1024;
+/// 固定 1 MiB，减少高延迟链路上的 Range 请求往返，同时限制单次失败损失。
+const V2_PIECE: u64 = 1024 * 1024;
 /// 全局连接上限：整批共用，不随文件数放大。
 /// PCL 的默认下载线程是 63 + 1 = 64，这里对齐同一个量级。
 const V2_WORKERS_MAX: usize = 64;
@@ -1162,7 +1161,7 @@ async fn download_all_v2(
     concurrency: usize,
 ) -> Result<(), String> {
     prog.begin_batch();
-    let workers = (concurrency.max(1)).clamp(4, V2_WORKERS_MAX);
+    let workers = concurrency.clamp(1, V2_WORKERS_MAX);
     let mut jobs: Vec<Arc<PieceJob>> = Vec::new();
     let mut no_size: Vec<DlTask> = Vec::new();
 
@@ -1323,16 +1322,16 @@ async fn v2_worker(
                 }
             }
             Err(PieceErr::Failed { written, msg }) => {
+                if fails + 1 >= V2_PIECE_RETRIES {
+                    job.fail(format!("{msg}（块 {off}，已重试 {fails} 次）"));
+                    continue;
+                }
                 // 已经落盘的字节不丢，从 off + written 继续；失败次数记在这块头上
                 if written > 0 {
                     if let Ok(mut q) = queue.lock() {
                         q.push_back((idx, off + written, len - written, fails + 1));
                         continue;
                     }
-                }
-                if fails + 1 >= V2_PIECE_RETRIES {
-                    job.fail(format!("{msg}（块 {off}，已重试 {fails} 次）"));
-                    continue;
                 }
                 if let Ok(mut q) = queue.lock() {
                     // 换到队尾，让别的连接先试
@@ -1381,7 +1380,6 @@ async fn v2_fetch_piece(
         .await
         .get(&target)
         .header("Range", format!("bytes={off}-{end}"))
-        .timeout(Duration::from_secs(20))
         .send()
         .await;
     let resp = match resp {
@@ -1908,7 +1906,7 @@ mod tests {
 
     #[test]
     fn v2_pieces_assemble_from_range_server() {
-        // 3 MB → 6 个 512 KB 块，全部由不同的 Range 请求写进同一个 .part
+        // 3 MB → 3 个 1 MiB 块，全部由不同的 Range 请求写进同一个 .part
         let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
         let sha1 = {
             let mut h = Sha1::new();

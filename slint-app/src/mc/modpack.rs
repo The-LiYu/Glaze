@@ -11,7 +11,7 @@
 //! 最后一种完全离线，只是解压 + 改名 + 补 `install.json`。
 
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -27,6 +27,20 @@ use super::{install, loader, manifest};
 use crate::net::{self, DlTask, Mirror, Progress};
 use crate::paths;
 use crate::settings::Settings;
+
+const COPY_BUFFER_SIZE: usize = 256 * 1024;
+
+fn copy_with_buffer<R: Read, W: Write>(src: &mut R, dest: &mut W, buf: &mut [u8]) -> std::io::Result<u64> {
+    let mut copied = 0u64;
+    loop {
+        let n = src.read(buf)?;
+        if n == 0 {
+            return Ok(copied);
+        }
+        dest.write_all(&buf[..n])?;
+        copied += n as u64;
+    }
+}
 
 #[derive(Deserialize, Debug, Default, Clone)]
 #[serde(default)]
@@ -405,7 +419,8 @@ fn unwrap_mrpack<R: Read + Seek>(
     let out = dir.join(format!("{}-{}.mrpack", clean, std::process::id()));
     let mut src = zip.by_name(entry).map_err(|e| format!("读 {entry} 失败：{e}"))?;
     let mut dst = std::fs::File::create(&out).map_err(|e| format!("写临时文件失败：{e}"))?;
-    std::io::copy(&mut src, &mut dst).map_err(|e| format!("解出 {entry} 失败：{e}"))?;
+    let mut buf = vec![0; COPY_BUFFER_SIZE];
+    copy_with_buffer(&mut src, &mut dst, &mut buf).map_err(|e| format!("解出 {entry} 失败：{e}"))?;
     Ok(out)
 }
 
@@ -759,6 +774,7 @@ fn import_game_body<R: Read + Seek>(
     let (body_total, _) = count_entries(zip, &[prefix.as_str()]);
     let body_total = body_total.max(1);
     let mut body_done = 0usize;
+    let mut copy_buf = vec![0; COPY_BUFFER_SIZE];
     for i in 0..zip.len() {
         if prog.cancelled() {
             let _ = std::fs::remove_dir_all(&inst_root);
@@ -784,7 +800,7 @@ fn import_game_body<R: Read + Seek>(
             let _ = std::fs::create_dir_all(dir);
         }
         if let Ok(mut out) = std::fs::File::create(&dest) {
-            if std::io::copy(&mut entry, &mut out).is_ok() {
+            if copy_with_buffer(&mut entry, &mut out, &mut copy_buf).is_ok() {
                 written += 1;
             }
         }
@@ -966,6 +982,7 @@ fn extract_dirs<R: Read + Seek>(
     let mut count = 0usize;
     let mut written_bytes = 0u64;
     let mut last_pct = 0i32;
+    let mut copy_buf = vec![0; COPY_BUFFER_SIZE];
     for i in 0..zip.len() {
         if prog.cancelled() {
             return Err("已取消".into());
@@ -991,7 +1008,7 @@ fn extract_dirs<R: Read + Seek>(
         }
         // 流式写，别把每个条目整个读进内存再落盘
         if let Ok(mut out) = std::fs::File::create(&dest) {
-            if let Ok(n) = std::io::copy(&mut entry, &mut out) {
+            if let Ok(n) = copy_with_buffer(&mut entry, &mut out, &mut copy_buf) {
                 count += 1;
                 written_bytes += n;
             }
@@ -1087,6 +1104,24 @@ mod tests {
         let text = br#"{"manifestType":"minecraftModpack","minecraft":{"version":"1.20.1","modLoaders":[{"id":"forge-47.2.0","primary":true}]},"name":"Test","version":"1.0","files":[{"projectID":238222,"fileID":1}]}"#;
         let mut z = make_zip(&[("manifest.json", text)]);
         assert_eq!(sniff(&mut z).unwrap(), PackKind::CurseForge);
+    }
+
+    #[test]
+    fn extract_dirs_copies_large_file_in_chunks() {
+        let data: Vec<u8> = (0..COPY_BUFFER_SIZE * 2 + 37)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let mut zip = make_zip(&[("overrides/config/test.bin", &data)]);
+        let root = std::env::temp_dir().join(format!("glaze-modpack-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        assert_eq!(
+            extract_dirs(&mut zip, &root, &["overrides/"], &Progress::default()).unwrap(),
+            1
+        );
+        assert_eq!(std::fs::read(root.join("config/test.bin")).unwrap(), data);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
