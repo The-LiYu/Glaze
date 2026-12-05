@@ -10,9 +10,11 @@
 //! 前两种走「装原版 + 加载器 → 下文件」；第三种走 CF 接口逐文件取直链；
 //! 最后一种完全离线，只是解压 + 改名 + 补 `install.json`。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -363,7 +365,7 @@ pub async fn import(
     let before_dirs = loader::dir_names(&versions_dir);
     let before_manifests = loader::manifest_snapshot(&versions_dir);
     let res = match kind {
-        PackKind::Mrpack => import_mrpack(app, settings, &mut zip, name_hint, prog).await,
+        PackKind::Mrpack => import_mrpack(app, settings, pack_path, &mut zip, name_hint, prog).await,
         PackKind::NestedMrpack(entry) => {
             prog.set_label("解开外层压缩包");
             let tmp = unwrap_mrpack(&mut zip, &entry, pack_path)?;
@@ -371,7 +373,7 @@ pub async fn import(
             let _ = std::fs::remove_file(&tmp);
             res
         }
-        PackKind::CurseForge => import_curseforge(app, settings, &mut zip, name_hint, prog).await,
+        PackKind::CurseForge => import_curseforge(app, settings, pack_path, &mut zip, name_hint, prog).await,
         PackKind::GameBody => import_game_body(settings, &mut zip, pack_path, name_hint, prog),
     };
     if let Err(e) = &res {
@@ -410,6 +412,7 @@ fn unwrap_mrpack<R: Read + Seek>(
 async fn import_mrpack<R: Read + Seek>(
     app: &Emitter,
     settings: &Settings,
+    pack_path: &Path,
     zip: &mut ZipArchive<R>,
     name_hint: &str,
     prog: &Progress,
@@ -456,7 +459,13 @@ async fn import_mrpack<R: Read + Seek>(
     // 上一阶段（安装加载器）的文件计数停在 100%，不清掉的话派生进度会一直是 100%，
     // 让解压这一段看着像卡死
     prog.begin_batch();
-    let overrides = extract_dirs(zip, &inst_dir, &["client-overrides/", "overrides/"], prog)?;
+    let overrides = extract_dirs(
+        pack_path,
+        &inst_dir,
+        &["client-overrides/", "overrides/"],
+        "解压整合包配置",
+        prog,
+    )?;
 
     // 3. 资源文件
     let mirror = Mirror::from_settings(settings);
@@ -511,6 +520,7 @@ async fn import_mrpack<R: Read + Seek>(
 async fn import_curseforge<R: Read + Seek>(
     app: &Emitter,
     settings: &Settings,
+    pack_path: &Path,
     zip: &mut ZipArchive<R>,
     name_hint: &str,
     prog: &Progress,
@@ -563,7 +573,13 @@ async fn import_curseforge<R: Read + Seek>(
     if !ov.is_empty() {
         prog.set_label("解压整合包配置");
         prog.begin_batch();
-        overrides = extract_dirs(zip, &inst_dir, &[&format!("{ov}/")], prog)?;
+        overrides = extract_dirs(
+            pack_path,
+            &inst_dir,
+            &[&format!("{ov}/")],
+            "解压整合包配置",
+            prog,
+        )?;
     }
 
     // 逐文件问 CF 要直链
@@ -760,7 +776,7 @@ fn import_game_body<R: Read + Seek>(
     let inst_dir = paths::instance_dir(&name, settings.version_isolation);
     let extras = ["mods/", "config/", "resourcepacks/", "shaderpacks/", "scripts/", "defaultconfigs/", "kubejs/"];
     if !body.prefix.is_empty() && inst_dir != inst_root {
-        let _ = extract_dirs(zip, &inst_dir, &extras, prog);
+        let _ = extract_dirs(pack_path, &inst_dir, &extras, "解压整合包配置", prog);
     }
 
     // 改名：launch 只认 versions/<name>/<name>.jar + <name>.json
@@ -910,51 +926,126 @@ fn count_entries<R: Read + Seek>(zip: &mut ZipArchive<R>, prefixes: &[&str]) -> 
     total
 }
 
-fn extract_dirs<R: Read + Seek>(
-    zip: &mut ZipArchive<R>,
+fn extract_dirs(
+    pack_path: &Path,
     root: &Path,
     prefixes: &[&str],
+    label: &str,
     prog: &Progress,
 ) -> Result<usize, String> {
-    let total = count_entries(zip, prefixes).max(1);
-    let mut done = 0usize;
-    let mut count = 0usize;
-    for i in 0..zip.len() {
-        if prog.cancelled() {
-            return Err("已取消".into());
-        }
-        let mut entry = match zip.by_index(i) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        if entry.is_dir() {
-            continue;
-        }
-        let raw = entry.name().replace('\\', "/");
-        let rel = prefixes
-            .iter()
-            .find_map(|p| raw.strip_prefix(*p).map(|s| s.to_string()));
-        let Some(rel) = rel else { continue };
-        if rel.is_empty() {
-            continue;
-        }
-        let Some(dest) = safe_join(root, &rel) else { continue };
-        if let Some(dir) = dest.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        // 流式写，别把每个条目整个读进内存再落盘
-        if let Ok(mut out) = std::fs::File::create(&dest) {
-            if std::io::copy(&mut entry, &mut out).is_ok() {
-                count += 1;
+    // 第一遍只读中央目录，列出要解的条目；同名路径保留最后一个，
+    // 和串行时「后写的覆盖先写的」结果一致。
+    let mut by_rel: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    {
+        let file = std::fs::File::open(pack_path).map_err(|e| format!("打不开压缩包：{e}"))?;
+        let mut zip =
+            ZipArchive::new(file).map_err(|e| format!("不是有效的 zip：{e}"))?;
+        for i in 0..zip.len() {
+            let Ok(entry) = zip.by_index(i) else { continue };
+            if entry.is_dir() {
+                continue;
             }
-        }
-        done += 1;
-        if done % 16 == 0 || done == total {
-            prog.set_label(&format!("解压整合包配置 {done}/{total}"));
-            prog.raise_percent(done as f64 / total as f64 * 100.0);
+            let raw = entry.name().replace('\\', "/");
+            let Some(rel) = prefixes
+                .iter()
+                .find_map(|p| raw.strip_prefix(*p).map(|s| s.to_string()))
+            else {
+                continue;
+            };
+            if rel.is_empty() {
+                continue;
+            }
+            by_rel.insert(rel, i);
         }
     }
-    Ok(count)
+    let mut items: Vec<(usize, String)> = by_rel.into_iter().map(|(rel, i)| (i, rel)).collect();
+    items.sort_by_key(|(i, _)| *i);
+    let total = items.len().max(1);
+
+    let queue = Arc::new(Mutex::new(VecDeque::from(items)));
+    let done = Arc::new(AtomicUsize::new(0));
+    let written = Arc::new(AtomicUsize::new(0));
+    let err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+    // 条目少时并行不值当；4 个线程已经能吃掉大部分小文件场景
+    let workers = if queue.lock().map(|q| q.len()).unwrap_or(0) < 200 {
+        1
+    } else {
+        4.min(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4))
+    };
+
+    let mut handles = Vec::new();
+    for _ in 0..workers {
+        let queue = queue.clone();
+        let done = done.clone();
+        let written = written.clone();
+        let err = err.clone();
+        let prog = prog.clone();
+        let root = root.to_path_buf();
+        let pack_path = pack_path.to_path_buf();
+        let label = label.to_string();
+        handles.push(std::thread::spawn(move || {
+            let file = match std::fs::File::open(&pack_path) {
+                Ok(f) => f,
+                Err(e) => {
+                    if let Ok(mut slot) = err.lock() {
+                        *slot = Some(format!("打不开压缩包：{e}"));
+                    }
+                    return;
+                }
+            };
+            let mut zip = match ZipArchive::new(file) {
+                Ok(z) => z,
+                Err(e) => {
+                    if let Ok(mut slot) = err.lock() {
+                        *slot = Some(format!("不是有效的 zip：{e}"));
+                    }
+                    return;
+                }
+            };
+            loop {
+                if prog.cancelled() {
+                    if let Ok(mut slot) = err.lock() {
+                        if slot.is_none() {
+                            *slot = Some("已取消".into());
+                        }
+                    }
+                    return;
+                }
+                if err.lock().map(|g| g.is_some()).unwrap_or(false) {
+                    return;
+                }
+                let next = queue.lock().ok().and_then(|mut q| q.pop_front());
+                let Some((idx, rel)) = next else { return };
+                let Some(dest) = safe_join(&root, &rel) else { continue };
+                if let Some(dir) = dest.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                match zip.by_index(idx) {
+                    Ok(mut entry) => {
+                        if let Ok(mut out) = std::fs::File::create(&dest) {
+                            if std::io::copy(&mut entry, &mut out).is_ok() {
+                                written.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    Err(_) => continue,
+                }
+                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                if n % 16 == 0 || n == total {
+                    prog.set_label(&format!("{label} {n}/{total}"));
+                    prog.raise_percent(n as f64 / total as f64 * 100.0);
+                }
+            }
+        }));
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+    if let Some(e) = err.lock().ok().and_then(|g| g.clone()) {
+        return Err(e);
+    }
+    Ok(written.load(Ordering::Relaxed))
 }
 
 #[cfg(test)]
@@ -1017,6 +1108,36 @@ mod tests {
     }
 
     #[test]
+    fn extract_dirs_parallel_writes_every_entry() {
+        // 300 个条目才会走并行分支
+        let dir = std::env::temp_dir().join("glaze-extract-par");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("pack.zip");
+        {
+            let f = std::fs::File::create(&zip_path).unwrap();
+            let mut w = zip::ZipWriter::new(f);
+            let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default();
+            for i in 0..300 {
+                w.start_file(format!("overrides/cfg/{i}.txt"), opts).unwrap();
+                w.write_all(format!("file-{i}").as_bytes()).unwrap();
+            }
+            w.finish().unwrap();
+        }
+
+        let root = dir.join("out");
+        let prog = Progress::default();
+        let n = extract_dirs(&zip_path, &root, &["overrides/"], "解压整合包配置", &prog).unwrap();
+        assert_eq!(n, 300);
+        for i in 0..300 {
+            let got = std::fs::read_to_string(root.join(format!("cfg/{i}.txt"))).unwrap();
+            assert_eq!(got, format!("file-{i}"));
+        }
+        assert_eq!(prog.percent(), Some(100.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn sniff_mrpack() {
         let mut z = make_zip(&[("modrinth.index.json", b"{}")]);
         assert_eq!(sniff(&mut z).unwrap(), PackKind::Mrpack);
@@ -1065,3 +1186,4 @@ mod tests {
         assert!(parse_cf_loader("").is_none());
     }
 }
+
