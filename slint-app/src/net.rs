@@ -3,9 +3,10 @@ use once_cell::sync::OnceCell;
 use reqwest::Client;
 use serde::Serialize;
 use sha1::{Digest, Sha1};
+use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use crate::report::Emitter;
@@ -1031,8 +1032,16 @@ fn bench_write(path: &str, files: usize, bytes: u64, ok: bool, t0: Instant) {
     }
 }
 
-/// 并发下载一组文件
+/// 下载入口：按设置选引擎（v2 全局块队列 / v1 旧的按文件分段）。
 pub async fn download_all(app: Option<Emitter>, tasks: Vec<DlTask>, prog: &Progress, concurrency: usize) -> Result<(), String> {
+    if crate::settings::Settings::load().download_engine == "v1" {
+        return download_all_v1(app, tasks, prog, concurrency).await;
+    }
+    download_all_v2(app, tasks, prog, concurrency).await
+}
+
+/// v1：并发按文件算，每个大文件再切 8 段。
+pub(crate) async fn download_all_v1(app: Option<Emitter>, tasks: Vec<DlTask>, prog: &Progress, concurrency: usize) -> Result<(), String> {
     // 这一批从现在开始自己算百分比，先把上一阶段的残留清干净
     prog.begin_batch();
     for t in &tasks {
@@ -1092,6 +1101,335 @@ pub async fn download_all(app: Option<Emitter>, tasks: Vec<DlTask>, prog: &Progr
     }
     // 这一批全下完了，把条推满；调用方随后会收起进度行
     prog.raise_percent(100.0);
+    Ok(())
+}
+
+/// v2 分块的最小/最大尺寸。小块的意义是失败代价低：丢一块最多重下这一块。
+const V2_PIECE_MIN: u64 = 512 * 1024;
+const V2_PIECE_MAX: u64 = 2 * 1024 * 1024;
+/// v2 的全局连接上限。连接数按「整批共用」算，不再随文件数放大。
+const V2_WORKERS_MAX: usize = 24;
+
+/// 一个文件在 v2 里的状态
+struct PieceJob {
+    task: DlTask,
+    /// 还没写完的块数
+    left: AtomicUsize,
+    /// 有人已经用单连接兜底下完了（服务端不认 Range 时）
+    done: AtomicBool,
+    /// 兜底只能有一个 worker 做
+    fallback: AtomicBool,
+    err: Mutex<Option<String>>,
+}
+
+impl PieceJob {
+    fn fail(&self, e: String) {
+        if let Ok(mut slot) = self.err.lock() {
+            if slot.is_none() {
+                *slot = Some(e);
+            }
+        }
+    }
+
+    fn failed(&self) -> Option<String> {
+        self.err.lock().ok().and_then(|g| g.clone())
+    }
+}
+
+/// v2 下载引擎：全局连接池 + 固定块队列 + 动态抢块。
+///
+/// 与 v1 的差别：
+/// - 连接数是全局的（`V2_WORKERS_MAX` 与设置的较小值），不再「文件数 × 分段数」；
+/// - 一个文件被切成 512 KB ~ 2 MB 的块，所有 worker 共用一个队列，谁空谁拿，
+///   天然是动态抢块，某块卡住也只影响这一块；
+/// - 单块失败按块重试（最多 3 次），换备用地址并重新优选 CDN 边缘；
+/// - 服务端不认 Range 时，该文件回退到单连接整份下载，其余文件不受影响。
+async fn download_all_v2(
+    app: Option<Emitter>,
+    tasks: Vec<DlTask>,
+    prog: &Progress,
+    concurrency: usize,
+) -> Result<(), String> {
+    prog.begin_batch();
+    let workers = (concurrency.max(1)).clamp(4, V2_WORKERS_MAX);
+    let mut jobs: Vec<Arc<PieceJob>> = Vec::new();
+    let mut no_size: Vec<DlTask> = Vec::new();
+
+    for t in tasks {
+        prog.add_total_file();
+        if t.size > 0 {
+            prog.add_total_bytes(t.size);
+        }
+        if t.size == 0 {
+            // 大小未知（installer jar 之类）交给单连接逻辑，它在拿到响应头后补总量
+            no_size.push(t);
+            continue;
+        }
+        if already_complete(&t) {
+            prog.add_done_file();
+            prog.add_bytes(t.size);
+            continue;
+        }
+        jobs.push(Arc::new(PieceJob {
+            task: t,
+            left: AtomicUsize::new(0),
+            done: AtomicBool::new(false),
+            fallback: AtomicBool::new(false),
+            err: Mutex::new(None),
+        }));
+    }
+
+    let mut queue: VecDeque<(usize, u64, u64)> = VecDeque::new();
+    for (i, job) in jobs.iter().enumerate() {
+        let want = job.task.size;
+        let piece = (want / 48).clamp(V2_PIECE_MIN, V2_PIECE_MAX).min(want);
+        let mut off = 0u64;
+        let mut count = 0usize;
+        while off < want {
+            let len = piece.min(want - off);
+            queue.push_back((i, off, len));
+            off += len;
+            count += 1;
+        }
+        job.left.store(count, Ordering::SeqCst);
+        // v2 按块随便写，旧的 .part 里哪些块已完成无从判断，直接重来
+        let part = part_path(&job.task.path);
+        let _ = std::fs::remove_file(&part);
+        if let Some(dir) = part.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("创建目录失败：{e}"))?;
+        }
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&part)
+            .map_err(|e| format!("创建临时文件失败：{e}"))?;
+        // 先占好大小，多连接各自 seek 写自己的块
+        f.set_len(want).map_err(|e| format!("预分配失败：{e}"))?;
+    }
+
+    let queue = Arc::new(Mutex::new(queue));
+    let jobs = Arc::new(jobs);
+    let mut handles = Vec::new();
+    for _ in 0..workers {
+        let q = queue.clone();
+        let js = jobs.clone();
+        let p = prog.clone();
+        handles.push(tokio::spawn(async move {
+            v2_worker(q, js, p).await;
+        }));
+    }
+    for h in handles {
+        let _ = h.await;
+    }
+
+    if prog.cancelled() {
+        return Err("已取消".into());
+    }
+    if let Some(e) = jobs.iter().find_map(|j| j.failed()) {
+        return Err(e);
+    }
+
+    // 大小未知的任务走单连接，数量很少，限到同样的连接数
+    if !no_size.is_empty() {
+        let mut futs = FuturesUnordered::new();
+        let mut iter = no_size.into_iter();
+        for _ in 0..workers.min(4) {
+            if let Some(t) = iter.next() {
+                let p = prog.clone();
+                futs.push(tokio::spawn(async move { download_one(&t, &p).await }));
+            }
+        }
+        let mut first_err: Option<String> = None;
+        while let Some(res) = futs.next().await {
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e.to_string());
+                    }
+                }
+            }
+            if prog.cancelled() {
+                return Err("已取消".into());
+            }
+            if let Some(t) = iter.next() {
+                let p = prog.clone();
+                futs.push(tokio::spawn(async move { download_one(&t, &p).await }));
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+    }
+
+    prog.raise_percent(100.0);
+    let _ = app; // v2 的进度由调用方的常驻 reporter 上报
+    Ok(())
+}
+
+/// v2 的一个 worker：不断从全局队列领块，直到队列空或出错。
+async fn v2_worker(
+    queue: Arc<Mutex<VecDeque<(usize, u64, u64)>>>,
+    jobs: Arc<Vec<Arc<PieceJob>>>,
+    prog: Progress,
+) {
+    loop {
+        if prog.cancelled() {
+            return;
+        }
+        if jobs.iter().any(|j| j.failed().is_some()) {
+            return;
+        }
+        let next = queue.lock().ok().and_then(|mut q| q.pop_front());
+        let Some((idx, off, len)) = next else { return };
+        let job = jobs[idx].clone();
+        if job.done.load(Ordering::Relaxed) {
+            continue;
+        }
+        match v2_fetch_piece(&job.task, off, len, &prog).await {
+            Ok(()) => {
+                if job.left.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    if let Err(e) = v2_finish(&job, &prog).await {
+                        job.fail(e);
+                    }
+                }
+            }
+            Err(e) if e == "已取消" => return,
+            Err(e) if e == "服务端不支持分段" => {
+                // 这个文件改成单连接整份下；只让一个 worker 做，其余块直接丢弃
+                if !job.fallback.swap(true, Ordering::SeqCst) {
+                    match download_one(&job.task, &prog).await {
+                        Ok(()) => {
+                            job.done.store(true, Ordering::SeqCst);
+                        }
+                        Err(e) => job.fail(e),
+                    }
+                }
+            }
+            Err(e) => job.fail(e),
+        }
+    }
+}
+
+/// v2 里判断文件是不是已经完整（避免重复下载）
+fn already_complete(t: &DlTask) -> bool {
+    let Ok(meta) = std::fs::metadata(&t.path) else { return false };
+    if t.size > 0 && meta.len() != t.size {
+        return false;
+    }
+    match &t.sha1 {
+        Some(expected) => sha1_of(&t.path)
+            .map(|a| a.eq_ignore_ascii_case(expected))
+            .unwrap_or(false),
+        None => t.size > 0 && meta.len() == t.size,
+    }
+}
+
+/// 取一个块写进 `.part` 的指定偏移；失败只影响这一块。
+async fn v2_fetch_piece(task: &DlTask, off: u64, len: u64, prog: &Progress) -> Result<(), String> {
+    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+    let part = part_path(&task.path);
+    let end = off + len - 1;
+    let mut last_err = String::new();
+    for attempt in 0..3u64 {
+        if prog.cancelled() {
+            return Err("已取消".into());
+        }
+        let target = match (attempt % 2, &task.alt_url) {
+            (1, Some(alt)) => alt.clone(),
+            _ => task.url.clone(),
+        };
+        let resp = download_client(&target)
+            .await
+            .get(&target)
+            .header("Range", format!("bytes={off}-{end}"))
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await;
+        let resp = match resp {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = e.to_string();
+                tokio::time::sleep(Duration::from_millis(200 * (attempt + 1))).await;
+                continue;
+            }
+        };
+        if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+            return Err("服务端不支持分段".into());
+        }
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&part)
+            .await
+            .map_err(|e| format!("写入失败：{e}"))?;
+        file.seek(std::io::SeekFrom::Start(off))
+            .await
+            .map_err(|e| format!("定位失败：{e}"))?;
+        let mut written = 0u64;
+        let mut stream = resp.bytes_stream();
+        let limit = read_timeout(attempt);
+        let mut ok = true;
+        while written < len {
+            match tokio::time::timeout(limit, stream.next()).await {
+                Ok(Some(Ok(bytes))) => {
+                    let take = bytes.len().min((len - written) as usize);
+                    if file.write_all(&bytes[..take]).await.is_err() {
+                        ok = false;
+                        break;
+                    }
+                    written += take as u64;
+                    prog.add_bytes(take as u64);
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        let _ = file.flush().await;
+        drop(file);
+        if ok && written == len {
+            return Ok(());
+        }
+        // 这一块没写完：把这次计入的字节退掉，等重试（块很小，回退幅度有限）
+        prog.discard_bytes(written);
+        last_err = format!("分块未完成（{written}/{len}）");
+        invalidate_edge(&task.url).await;
+        tokio::time::sleep(Duration::from_millis(200 * (attempt + 1))).await;
+    }
+    Err(last_err)
+}
+
+/// v2 收尾：校验并改名
+async fn v2_finish(job: &PieceJob, prog: &Progress) -> Result<(), String> {
+    let part = part_path(&job.task.path);
+    let ok = match &job.task.sha1 {
+        Some(expected) => {
+            let p = part.clone();
+            let expected = expected.clone();
+            tokio::task::spawn_blocking(move || {
+                sha1_of(&p)
+                    .map(|a| a.eq_ignore_ascii_case(&expected))
+                    .unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false)
+        }
+        None => std::fs::metadata(&part)
+            .map(|m| m.len() == job.task.size)
+            .unwrap_or(false),
+    };
+    if !ok {
+        let _ = std::fs::remove_file(&part);
+        return Err("哈希校验失败".into());
+    }
+    rename_with_retry(&part, &job.task.path).await?;
+    prog.add_done_file();
     Ok(())
 }
 
@@ -1524,6 +1862,116 @@ mod tests {
     }
 
     #[test]
+    fn v2_pieces_assemble_from_range_server() {
+        // 3 MB → 6 个 512 KB 块，全部由不同的 Range 请求写进同一个 .part
+        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        let sha1 = {
+            let mut h = Sha1::new();
+            h.update(&data);
+            format!("{:x}", h.finalize())
+        };
+        let dir = std::env::temp_dir().join("glaze-v2-pieces");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("big.jar");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let port = spawn_range_server(data.clone(), true).await;
+            let mirror = Mirror::new("official", "");
+            let task = DlTask::new(
+                &mirror,
+                &format!("http://127.0.0.1:{port}/big.jar"),
+                target.clone(),
+                Some(sha1),
+                data.len() as u64,
+            );
+            let prog = Progress::default();
+            download_all_v2(None, vec![task], &prog, 6).await.unwrap();
+        });
+
+        assert_eq!(std::fs::read(&target).unwrap(), data, "所有块拼起来必须和原文一致");
+        assert!(!part_path(&target).exists(), "完成后 .part 要清掉");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_falls_back_when_server_ignores_range() {
+        // 服务端不认 Range：该文件退回单连接整份下载，不能把全文叠到 .part 后面
+        let data: Vec<u8> = (0..2_000_000u32).map(|i| (i % 199) as u8).collect();
+        let sha1 = {
+            let mut h = Sha1::new();
+            h.update(&data);
+            format!("{:x}", h.finalize())
+        };
+        let dir = std::env::temp_dir().join("glaze-v2-fallback");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("big.jar");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let port = spawn_range_server(data.clone(), false).await;
+            let mirror = Mirror::new("official", "");
+            let task = DlTask::new(
+                &mirror,
+                &format!("http://127.0.0.1:{port}/big.jar"),
+                target.clone(),
+                Some(sha1),
+                data.len() as u64,
+            );
+            let prog = Progress::default();
+            download_all_v2(None, vec![task], &prog, 4).await.unwrap();
+        });
+
+        assert_eq!(std::fs::read(&target).unwrap(), data, "兜底下载后内容必须完整");
+        assert!(!part_path(&target).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_skips_files_already_complete() {
+        let data: Vec<u8> = (0..4096u32).map(|i| (i % 97) as u8).collect();
+        let sha1 = {
+            let mut h = Sha1::new();
+            h.update(&data);
+            format!("{:x}", h.finalize())
+        };
+        let dir = std::env::temp_dir().join("glaze-v2-skip");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("lib.jar");
+        std::fs::write(&target, &data).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mirror = Mirror::new("official", "");
+            let task = DlTask::new(
+                &mirror,
+                "http://127.0.0.1:1/unreachable.jar",
+                target.clone(),
+                Some(sha1),
+                data.len() as u64,
+            );
+            let prog = Progress::default();
+            // 地址不可达也不该发请求：文件已完整就直接记账跳过
+            download_all_v2(None, vec![task], &prog, 4).await.unwrap();
+        });
+
+        assert_eq!(std::fs::read(&target).unwrap(), data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn host_of_and_edge_pick_scope() {
         let host = host_of("https://mediafilez.forgecdn.net/files/1/2/a.jar").unwrap();
         assert_eq!(host, "mediafilez.forgecdn.net");
@@ -1536,6 +1984,50 @@ mod tests {
     /// 手动跑：`cargo test --release -- --ignored --nocapture manual_cdn_edge`
     ///
     /// 用来核对「系统解析给的边缘节点很慢，优选之后能到多少」，需要联网，不进常规回归。
+    /// 手动跑：`cargo test --release -- --ignored --nocapture manual_engine_ab`
+    ///
+    /// 同一批真实 CDN 文件分别走 v1 / v2，比较总耗时。需要联网，不进常规回归。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[ignore]
+    async fn manual_engine_ab() {
+        let url = "https://mediafilez.forgecdn.net/files/5182/632/The_Undergarden-1.20.1-0.8.14.jar";
+        let size = 45_084_263u64;
+        let dir = std::env::temp_dir().join("glaze-ab");
+        let mirror = Mirror::new("official", "");
+
+        for engine in ["v1", "v2"] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let tasks: Vec<DlTask> = (0..3)
+                .map(|i| {
+                    DlTask::new(
+                        &mirror,
+                        url,
+                        dir.join(format!("copy{i}.jar")),
+                        None,
+                        size,
+                    )
+                })
+                .collect();
+            let prog = Progress::default();
+            let t = Instant::now();
+            let r = if engine == "v1" {
+                download_all_v1(None, tasks, &prog, 64).await
+            } else {
+                download_all_v2(None, tasks, &prog, 24).await
+            };
+            r.unwrap();
+            let secs = t.elapsed().as_secs_f64();
+            println!(
+                "{engine}: {:.2} s  {:.2} MB/s（{} 个文件）",
+                secs,
+                (size as f64 * 3.0) / 1048576.0 / secs,
+                3
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore]
     async fn manual_cdn_edge_speed() {

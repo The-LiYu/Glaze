@@ -112,6 +112,8 @@ pub struct Settings {
     pub mirror: String,
     pub custom_mirror: String,
     pub download_threads: u32,
+    /// 下载引擎：v2（全局块队列，默认）| v1（旧的分段下载，出问题可切回）
+    pub download_engine: String,
     pub memory_mb: u32,
     /// 自动按物理内存分配 Xmx（开启时忽略 memory_mb）
     pub auto_memory: bool,
@@ -159,6 +161,7 @@ impl Default for Settings {
             mirror: "official".into(),
             custom_mirror: String::new(),
             download_threads: 32,
+            download_engine: "v2".into(),
             memory_mb: 4096,
             auto_memory: true,
             optimize_jvm: true,
@@ -202,6 +205,10 @@ impl Settings {
             s.download_threads = 32;
         } else {
             s.download_threads = s.download_threads.min(64);
+        }
+        // 老配置里没有这个字段（serde 补成空串），按下发默认的 v2 处理
+        if !matches!(s.download_engine.as_str(), "v1" | "v2") {
+            s.download_engine = "v2".into();
         }
         // 老配置里没有这个字段（serde 补成空串），按“窗口”处理
         if !matches!(s.window_mode.as_str(), "window" | "maximized" | "fullscreen") {
