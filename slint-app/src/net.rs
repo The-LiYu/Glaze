@@ -1106,8 +1106,9 @@ pub(crate) async fn download_all_v1(app: Option<Emitter>, tasks: Vec<DlTask>, pr
 
 /// 块大小照 PCL：固定 256 KB。块越小，一次卡顿或断流要重下的量越少。
 const V2_PIECE: u64 = 256 * 1024;
-/// 全局连接上限：整批共用，不随文件数放大
-const V2_WORKERS_MAX: usize = 24;
+/// 全局连接上限：整批共用，不随文件数放大。
+/// PCL 的默认下载线程是 63 + 1 = 64，这里对齐同一个量级。
+const V2_WORKERS_MAX: usize = 64;
 /// 同一块最多重排多少次。PCL 的做法是「重排队让别的线程再试」，不轻易判整批失败。
 const V2_PIECE_RETRIES: u32 = 8;
 
