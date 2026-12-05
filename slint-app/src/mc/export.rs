@@ -156,8 +156,15 @@ fn loader_from_libraries(libs: &[serde_json::Value]) -> Option<(String, String)>
         let kind = match (parts[0], parts[1]) {
             ("net.fabricmc", "fabric-loader") => "fabric",
             ("org.quiltmc", "quilt-loader") => "quilt",
-            ("net.neoforged", "neoforge") | ("net.neoforged", "forge") => "neoforge",
-            ("net.minecraftforge", "forge") => "forge",
+            ("net.neoforged", "neoforge")
+            | ("net.neoforged", "forge")
+            | ("net.neoforged", "fmlloader")
+            | ("net.neoforged", "bootstraplauncher") => "neoforge",
+            // 1.17 之后的 Forge 版本 json 里往往没有 `net.minecraftforge:forge` 这一条，
+            // 只有 fmlloader / fmlearlydisplay；只认 forge 会让这类实例被当成原版导出。
+            ("net.minecraftforge", "forge")
+            | ("net.minecraftforge", "fmlloader")
+            | ("net.minecraftforge", "fmlearlydisplay") => "forge",
             _ => continue,
         };
         // Forge 的版本段是 `<mc>-<ver>`（1.20.1-47.3.33），清单里只要后半段；
@@ -820,6 +827,31 @@ mod tests {
         assert_eq!(
             loader_from_libraries(&neo),
             Some(("neoforge".to_string(), "21.1.80".to_string()))
+        );
+
+        // 真实世界的 1.20.1 Forge 实例：json 里没有 `net.minecraftforge:forge`，
+        // 只有 fmlloader / fmlearlydisplay，必须还能认出 Forge 与版本
+        let forge_modern: Vec<serde_json::Value> = serde_json::from_str(
+            r#"[
+                {"name":"net.minecraftforge:accesstransformers:8.0.4"},
+                {"name":"net.minecraftforge:fmlloader:1.20.1-47.3.33"},
+                {"name":"net.minecraftforge:fmlearlydisplay:1.20.1-47.3.33"},
+                {"name":"net.minecraftforge:JarJarSelector:0.3.19"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            loader_from_libraries(&forge_modern),
+            Some(("forge".to_string(), "47.3.33".to_string()))
+        );
+
+        let neo_modern: Vec<serde_json::Value> = serde_json::from_str(
+            r#"[{"name":"net.neoforged:fmlloader:1.20.1-47.1.106"},{"name":"net.neoforged:bootstraplauncher:1.1.2"}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            loader_from_libraries(&neo_modern),
+            Some(("neoforge".to_string(), "47.1.106".to_string()))
         );
 
         let fabric: Vec<serde_json::Value> =
