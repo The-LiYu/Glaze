@@ -1104,12 +1104,11 @@ pub(crate) async fn download_all_v1(app: Option<Emitter>, tasks: Vec<DlTask>, pr
     Ok(())
 }
 
-/// 块大小照 PCL：固定 256 KB。块越小，一次卡顿或断流要重下的量越少。
-const V2_PIECE: u64 = 256 * 1024;
-/// 全局连接上限：整批共用，不随文件数放大
+/// v2 分块的最小/最大尺寸。小块的意义是失败代价低：丢一块最多重下这一块。
+const V2_PIECE_MIN: u64 = 512 * 1024;
+const V2_PIECE_MAX: u64 = 2 * 1024 * 1024;
+/// v2 的全局连接上限。连接数按「整批共用」算，不再随文件数放大。
 const V2_WORKERS_MAX: usize = 24;
-/// 同一块最多重排多少次。PCL 的做法是「重排队让别的线程再试」，不轻易判整批失败。
-const V2_PIECE_RETRIES: u32 = 8;
 
 /// 一个文件在 v2 里的状态
 struct PieceJob {
@@ -1137,23 +1136,14 @@ impl PieceJob {
     }
 }
 
-/// 一块的结局
-enum PieceErr {
-    /// 用户取消
-    Cancelled,
-    /// 服务端不认 Range（回 200 全文）
-    NoRange,
-    /// 这一次失败，`written` 是已经落盘、可以接着下的字节数
-    Failed { written: u64, msg: String },
-}
-
-/// v2 下载引擎：全局连接池 + 256 KB 块队列 + 动态抢块 + 块内续传。
+/// v2 下载引擎：全局连接池 + 固定块队列 + 动态抢块。
 ///
-/// 这是按 PCL 的下载模型重写的调度层：
-/// - 连接数是全局的，所有线程共用一个块队列，谁空谁领，等价于 PCL 的「慢线程从队尾抢块」；
-/// - 单块失败不丢已下字节：把 `off + written` 之后的剩余部分重新排队，换个源再试；
-/// - 同一块重排 8 次仍失败才判整批失败，不再是「三次不成直接报错」；
-/// - 服务端不认 Range 时，该文件退回单连接整份下载，其余文件不受影响。
+/// 与 v1 的差别：
+/// - 连接数是全局的（`V2_WORKERS_MAX` 与设置的较小值），不再「文件数 × 分段数」；
+/// - 一个文件被切成 512 KB ~ 2 MB 的块，所有 worker 共用一个队列，谁空谁拿，
+///   天然是动态抢块，某块卡住也只影响这一块；
+/// - 单块失败按块重试（最多 3 次），换备用地址并重新优选 CDN 边缘；
+/// - 服务端不认 Range 时，该文件回退到单连接整份下载，其余文件不受影响。
 async fn download_all_v2(
     app: Option<Emitter>,
     tasks: Vec<DlTask>,
@@ -1189,15 +1179,15 @@ async fn download_all_v2(
         }));
     }
 
-    // (文件下标, 起始偏移, 长度, 已失败次数)
-    let mut queue: VecDeque<(usize, u64, u64, u32)> = VecDeque::new();
+    let mut queue: VecDeque<(usize, u64, u64)> = VecDeque::new();
     for (i, job) in jobs.iter().enumerate() {
         let want = job.task.size;
+        let piece = (want / 48).clamp(V2_PIECE_MIN, V2_PIECE_MAX).min(want);
         let mut off = 0u64;
         let mut count = 0usize;
         while off < want {
-            let len = V2_PIECE.min(want - off);
-            queue.push_back((i, off, len, 0));
+            let len = piece.min(want - off);
+            queue.push_back((i, off, len));
             off += len;
             count += 1;
         }
@@ -1282,9 +1272,9 @@ async fn download_all_v2(
     Ok(())
 }
 
-/// v2 的一个 worker：领块 → 下一块，失败就把剩余部分塞回队尾。
+/// v2 的一个 worker：不断从全局队列领块，直到队列空或出错。
 async fn v2_worker(
-    queue: Arc<Mutex<VecDeque<(usize, u64, u64, u32)>>>,
+    queue: Arc<Mutex<VecDeque<(usize, u64, u64)>>>,
     jobs: Arc<Vec<Arc<PieceJob>>>,
     prog: Progress,
 ) {
@@ -1296,12 +1286,12 @@ async fn v2_worker(
             return;
         }
         let next = queue.lock().ok().and_then(|mut q| q.pop_front());
-        let Some((idx, off, len, fails)) = next else { return };
+        let Some((idx, off, len)) = next else { return };
         let job = jobs[idx].clone();
         if job.done.load(Ordering::Relaxed) {
             continue;
         }
-        match v2_fetch_piece(&job.task, off, len, fails, &prog).await {
+        match v2_fetch_piece(&job.task, off, len, &prog).await {
             Ok(()) => {
                 if job.left.fetch_sub(1, Ordering::SeqCst) == 1 {
                     if let Err(e) = v2_finish(&job, &prog).await {
@@ -1309,8 +1299,8 @@ async fn v2_worker(
                     }
                 }
             }
-            Err(PieceErr::Cancelled) => return,
-            Err(PieceErr::NoRange) => {
+            Err(e) if e == "已取消" => return,
+            Err(e) if e == "服务端不支持分段" => {
                 // 这个文件改成单连接整份下；只让一个 worker 做，其余块直接丢弃
                 if !job.fallback.swap(true, Ordering::SeqCst) {
                     match download_one(&job.task, &prog).await {
@@ -1321,24 +1311,7 @@ async fn v2_worker(
                     }
                 }
             }
-            Err(PieceErr::Failed { written, msg }) => {
-                // 已经落盘的字节不丢，从 off + written 继续；失败次数记在这块头上
-                if written > 0 {
-                    if let Ok(mut q) = queue.lock() {
-                        q.push_back((idx, off + written, len - written, fails + 1));
-                        continue;
-                    }
-                }
-                if fails + 1 >= V2_PIECE_RETRIES {
-                    job.fail(format!("{msg}（块 {off}，已重试 {fails} 次）"));
-                    continue;
-                }
-                if let Ok(mut q) = queue.lock() {
-                    // 换到队尾，让别的连接先试
-                    q.push_back((idx, off, len, fails + 1));
-                }
-                tokio::time::sleep(Duration::from_millis(200 * (fails as u64 + 1).min(3))).await;
-            }
+            Err(e) => job.fail(e),
         }
     }
 }
@@ -1357,96 +1330,79 @@ fn already_complete(t: &DlTask) -> bool {
     }
 }
 
-/// 取一块写进 `.part` 的指定偏移。一次调用只发一次请求，失败交给 worker 重排。
-async fn v2_fetch_piece(
-    task: &DlTask,
-    off: u64,
-    len: u64,
-    fails: u32,
-    prog: &Progress,
-) -> Result<(), PieceErr> {
+/// 取一个块写进 `.part` 的指定偏移；失败只影响这一块。
+async fn v2_fetch_piece(task: &DlTask, off: u64, len: u64, prog: &Progress) -> Result<(), String> {
     use tokio::io::{AsyncSeekExt, AsyncWriteExt};
     let part = part_path(&task.path);
     let end = off + len - 1;
-    if prog.cancelled() {
-        return Err(PieceErr::Cancelled);
-    }
-    // 失败过的块轮换备用地址
-    let target = match (fails % 2, &task.alt_url) {
-        (1, Some(alt)) => alt.clone(),
-        _ => task.url.clone(),
-    };
-    let resp = download_client(&target)
-        .await
-        .get(&target)
-        .header("Range", format!("bytes={off}-{end}"))
-        .timeout(Duration::from_secs(20))
-        .send()
-        .await;
-    let resp = match resp {
-        Ok(r) => r,
-        Err(e) => {
-            return Err(PieceErr::Failed {
-                written: 0,
-                msg: e.to_string(),
-            })
+    let mut last_err = String::new();
+    for attempt in 0..3u64 {
+        if prog.cancelled() {
+            return Err("已取消".into());
         }
-    };
-    let status = resp.status();
-    if status == reqwest::StatusCode::OK {
-        return Err(PieceErr::NoRange);
-    }
-    if status != reqwest::StatusCode::PARTIAL_CONTENT {
-        return Err(PieceErr::Failed {
-            written: 0,
-            msg: format!("HTTP {status}"),
-        });
-    }
-
-    let mut file = match tokio::fs::OpenOptions::new().write(true).open(&part).await {
-        Ok(f) => f,
-        Err(e) => {
-            return Err(PieceErr::Failed {
-                written: 0,
-                msg: format!("写入失败：{e}"),
-            })
+        let target = match (attempt % 2, &task.alt_url) {
+            (1, Some(alt)) => alt.clone(),
+            _ => task.url.clone(),
+        };
+        let resp = download_client(&target)
+            .await
+            .get(&target)
+            .header("Range", format!("bytes={off}-{end}"))
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await;
+        let resp = match resp {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = e.to_string();
+                tokio::time::sleep(Duration::from_millis(200 * (attempt + 1))).await;
+                continue;
+            }
+        };
+        if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+            return Err("服务端不支持分段".into());
         }
-    };
-    if let Err(e) = file.seek(std::io::SeekFrom::Start(off)).await {
-        return Err(PieceErr::Failed {
-            written: 0,
-            msg: format!("定位失败：{e}"),
-        });
-    }
-    let mut written = 0u64;
-    let mut stream = resp.bytes_stream();
-    let limit = read_timeout(fails as u64);
-    while written < len {
-        match tokio::time::timeout(limit, stream.next()).await {
-            Ok(Some(Ok(bytes))) => {
-                let take = bytes.len().min((len - written) as usize);
-                if file.write_all(&bytes[..take]).await.is_err() {
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&part)
+            .await
+            .map_err(|e| format!("写入失败：{e}"))?;
+        file.seek(std::io::SeekFrom::Start(off))
+            .await
+            .map_err(|e| format!("定位失败：{e}"))?;
+        let mut written = 0u64;
+        let mut stream = resp.bytes_stream();
+        let limit = read_timeout(attempt);
+        let mut ok = true;
+        while written < len {
+            match tokio::time::timeout(limit, stream.next()).await {
+                Ok(Some(Ok(bytes))) => {
+                    let take = bytes.len().min((len - written) as usize);
+                    if file.write_all(&bytes[..take]).await.is_err() {
+                        ok = false;
+                        break;
+                    }
+                    written += take as u64;
+                    prog.add_bytes(take as u64);
+                }
+                _ => {
+                    ok = false;
                     break;
                 }
-                written += take as u64;
-                prog.add_bytes(take as u64);
             }
-            _ => break,
         }
-    }
-    let _ = file.flush().await;
-    drop(file);
-    if written >= len {
-        return Ok(());
-    }
-    if fails == 0 {
-        // 第一次失败才去重新优选边缘，避免每块失败都探测一遍
+        let _ = file.flush().await;
+        drop(file);
+        if ok && written == len {
+            return Ok(());
+        }
+        // 这一块没写完：把这次计入的字节退掉，等重试（块很小，回退幅度有限）
+        prog.discard_bytes(written);
+        last_err = format!("分块未完成（{written}/{len}）");
         invalidate_edge(&task.url).await;
+        tokio::time::sleep(Duration::from_millis(200 * (attempt + 1))).await;
     }
-    Err(PieceErr::Failed {
-        written,
-        msg: format!("分块未完成（{written}/{len}）"),
-    })
+    Err(last_err)
 }
 
 /// v2 收尾：校验并改名
@@ -2016,93 +1972,6 @@ mod tests {
     }
 
     #[test]
-    fn v2_resumes_piece_after_connection_drop() {
-        // 第一块的第一个请求只发一半就掐断：剩下的一半必须从 off+written 续上，
-        // 不能整块重下，更不能把整批判失败
-        let data: Vec<u8> = (0..1_000_000u32).map(|i| (i % 233) as u8).collect();
-        let sha1 = {
-            let mut h = Sha1::new();
-            h.update(&data);
-            format!("{:x}", h.finalize())
-        };
-        let dir = std::env::temp_dir().join("glaze-v2-piece-resume");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let target = dir.join("big.jar");
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let port = spawn_flaky_server(data.clone()).await;
-            let mirror = Mirror::new("official", "");
-            let task = DlTask::new(
-                &mirror,
-                &format!("http://127.0.0.1:{port}/big.jar"),
-                target.clone(),
-                Some(sha1),
-                data.len() as u64,
-            );
-            let prog = Progress::default();
-            download_all_v2(None, vec![task], &prog, 4).await.unwrap();
-        });
-
-        assert_eq!(std::fs::read(&target).unwrap(), data, "断流后续传必须拼出完整文件");
-        assert!(!part_path(&target).exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 第一次带 Range 的请求只回一半就断开，之后恢复正常
-    async fn spawn_flaky_server(data: Vec<u8>) -> u16 {
-        use std::sync::atomic::AtomicBool;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let first = std::sync::Arc::new(AtomicBool::new(true));
-        tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                let data = data.clone();
-                let first = first.clone();
-                tokio::spawn(async move {
-                    let mut buf = vec![0u8; 4096];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]).to_lowercase();
-                    let (from, to) = req
-                        .lines()
-                        .find_map(|l| l.trim().strip_prefix("range: bytes="))
-                        .map(|v| {
-                            let (a, b) = v.trim().split_once('-').unwrap_or((v.trim(), ""));
-                            (
-                                a.parse::<usize>().unwrap_or(0),
-                                b.trim().parse::<usize>().unwrap_or(usize::MAX),
-                            )
-                        })
-                        .unwrap_or((0, usize::MAX));
-                    let end = to.min(data.len().saturating_sub(1));
-                    let head = format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
-                        end + 1 - from,
-                        from,
-                        end,
-                        data.len()
-                    );
-                    let _ = sock.write_all(head.as_bytes()).await;
-                    let slice = &data[from..=end];
-                    if first.swap(false, Ordering::SeqCst) && slice.len() > 2 {
-                        // 只发一半就关连接，模拟 CDN 断流
-                        let _ = sock.write_all(&slice[..slice.len() / 2]).await;
-                        let _ = sock.flush().await;
-                        return;
-                    }
-                    let _ = sock.write_all(slice).await;
-                    let _ = sock.flush().await;
-                });
-            }
-        });
-        port
-    }
-
-    #[test]
     fn host_of_and_edge_pick_scope() {
         let host = host_of("https://mediafilez.forgecdn.net/files/1/2/a.jar").unwrap();
         assert_eq!(host, "mediafilez.forgecdn.net");
@@ -2126,7 +1995,7 @@ mod tests {
         let dir = std::env::temp_dir().join("glaze-ab");
         let mirror = Mirror::new("official", "");
 
-        for engine in ["v2", "v1"] {
+        for engine in ["v1", "v2"] {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let tasks: Vec<DlTask> = (0..3)
@@ -2147,16 +2016,14 @@ mod tests {
             } else {
                 download_all_v2(None, tasks, &prog, 24).await
             };
+            r.unwrap();
             let secs = t.elapsed().as_secs_f64();
-            match r {
-                Ok(()) => println!(
-                    "{engine}: {:.2} s  {:.2} MB/s（{} 个文件）",
-                    secs,
-                    (size as f64 * 3.0) / 1048576.0 / secs,
-                    3
-                ),
-                Err(e) => println!("{engine}: 失败（{secs:.2} s）{e}"),
-            }
+            println!(
+                "{engine}: {:.2} s  {:.2} MB/s（{} 个文件）",
+                secs,
+                (size as f64 * 3.0) / 1048576.0 / secs,
+                3
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
