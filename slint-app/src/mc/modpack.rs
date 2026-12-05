@@ -353,6 +353,9 @@ pub async fn import(
     prog: &Progress,
 ) -> Result<PackReport, String> {
     prog.set_label("读取整合包");
+    // 整个导入期间常驻上报：解压、下载、归位这些阶段各自不一定有上报任务，
+    // 没有它界面会一直停在上一个阶段的文字和百分比上，看着像卡死。
+    let _report = prog.keep_reporting(Some(app.clone()), "install-progress");
     let file = std::fs::File::open(pack_path).map_err(|e| format!("打不开文件：{e}"))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("不是有效的 zip：{e}"))?;
 
