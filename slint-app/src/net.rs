@@ -7,7 +7,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use crate::report::Emitter;
 
 pub const BMCLAPI: &str = "https://bmclapi2.bangbang93.com";
@@ -726,10 +726,12 @@ async fn download_one(task: &DlTask, prog: &Progress) -> Result<(), String> {
         }
         let mut stream = resp.bytes_stream();
         let mut ok = true;
-        // 连接 8 秒没有任何数据就认作死连接：断掉、换节点、续传接着下
+        // 一条连接超过阈值没有数据就认作死连接；阈值随失败次数放宽（15→30 秒），
+        // 避免把「慢但还在传」的连接判死。断掉后靠 .part 续传接着下。
         let mut stalled = false;
+        let limit = read_timeout(attempt);
         loop {
-            let next = match tokio::time::timeout(Duration::from_secs(8), stream.next()).await {
+            let next = match tokio::time::timeout(limit, stream.next()).await {
                 Ok(v) => v,
                 Err(_) => {
                     stalled = true;
@@ -803,6 +805,24 @@ const SEGMENT_MIN_SIZE: u64 = 8 * 1024 * 1024;
 /// 但也不是越多越好，整条线路就那么多带宽，段数上限和 `download_threads` 一起兜住总连接数。
 const SEGMENT_MAX: u64 = 8;
 
+/// 读超时：起步 15 秒，失败一次放宽 10 秒，封顶 30 秒。
+///
+/// 参考 PCL 的 `max(连接均值, 15s) × (1+失败次数)` 封顶 30 秒。固定 8 秒会把
+/// 「慢但还在传」的连接判死，换到的节点未必更快，还白扔已经下好的数据。
+fn read_timeout(attempt: u64) -> Duration {
+    Duration::from_secs((15 + 10 * attempt).min(30))
+}
+
+/// 段内续传的起点：`want` 是这一段的总长度，`have` 是 `.part.<i>` 已有字节。
+/// 已经写满返回 `None`（不必再发请求）。
+fn seg_resume_start(start: u64, want: u64, have: u64) -> Option<u64> {
+    if have >= want {
+        None
+    } else {
+        Some(start + have)
+    }
+}
+
 /// 丢掉某个域名的优选结果：连接反复卡死时用，下次重新探一遍候选
 async fn invalidate_edge(url: &str) {
     let Some(host) = host_of(url) else { return };
@@ -819,69 +839,80 @@ async fn download_segment(
     end: u64,
     i: usize,
     prog: &Progress,
+    attempt: u64,
 ) -> Result<u64, String> {
     use tokio::io::AsyncWriteExt;
+    let part = seg_part_path(&task.path, i);
+    let want = end - start + 1;
+    // 段内续传：上一次中断留下的部分接着用，不从段首重来。
+    // 旧逻辑一次卡顿就删掉 `.part.<i>` 重下整段，8 MB 一段等于白下 8 MB。
+    let mut have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    if have > want {
+        // 比这一段还长，说明文件被换过，这份半成品不可信
+        let _ = tokio::fs::remove_file(&part).await;
+        have = 0;
+    }
+    let Some(from) = seg_resume_start(start, want, have) else {
+        return Ok(want);
+    };
     let resp = download_client(&task.url)
         .await
         .get(&task.url)
-        .header("Range", format!("bytes={start}-{end}"))
+        .header("Range", format!("bytes={from}-{end}"))
         .timeout(Duration::from_secs(15))
         .send()
         .await
         .map_err(|e| e.to_string())?;
-    // 服务器不认 Range（回 200）：整份文件当一段处理没有意义，退回去单连接
+    // 服务器不认 Range（回 200）或范围无效：整份文件当一段处理没有意义，退回去单连接
     if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        let _ = tokio::fs::remove_file(&part).await;
         return Err("服务端不支持分段".into());
     }
-    let part = seg_part_path(&task.path, i);
-    let mut file = tokio::fs::File::create(&part)
+    let mut file = tokio::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&part)
         .await
         .map_err(|e| format!("写入失败：{e}"))?;
-    let mut written = 0u64;
+    let mut written = have;
     let mut stream = resp.bytes_stream();
+    let limit = read_timeout(attempt);
     loop {
-        // 参考 PCL2：一条连接 8 秒不动就认作死连接，断开重来，别把整份文件吊在这里
-        let next = match tokio::time::timeout(Duration::from_secs(8), stream.next()).await {
+        let next = match tokio::time::timeout(limit, stream.next()).await {
             Ok(v) => v,
             Err(_) => {
+                let _ = file.flush().await;
                 drop(file);
-                let _ = tokio::fs::remove_file(&part).await;
-                prog.discard_bytes(written);
-                return Err("连接无数据（8 秒）".into());
+                // 保留 .part 与已计字节：下一次从断点续，进度不回缩
+                return Err(format!("连接 {} 秒无数据", limit.as_secs()));
             }
         };
         let Some(chunk) = next else { break };
         if prog.cancelled() {
+            let _ = file.flush().await;
             drop(file);
-            let _ = tokio::fs::remove_file(&part).await;
-            prog.discard_bytes(written);
             return Err("已取消".into());
         }
         match chunk {
             Ok(bytes) => {
                 if file.write_all(&bytes).await.is_err() {
+                    let _ = file.flush().await;
                     drop(file);
-                    let _ = tokio::fs::remove_file(&part).await;
-                    prog.discard_bytes(written);
                     return Err("写入失败".into());
                 }
                 written += bytes.len() as u64;
                 prog.add_bytes(bytes.len() as u64);
             }
             Err(_) => {
+                let _ = file.flush().await;
                 drop(file);
-                let _ = tokio::fs::remove_file(&part).await;
-                prog.discard_bytes(written);
                 return Err("下载中断".into());
             }
         }
     }
     let _ = file.flush().await;
     drop(file);
-    let want = end - start + 1;
     if written != want {
-        let _ = tokio::fs::remove_file(&part).await;
-        prog.discard_bytes(written);
         return Err(format!("分段长度不符（{written} / {want}）"));
     }
     Ok(written)
@@ -915,8 +946,8 @@ async fn download_segmented(task: &DlTask, prog: &Progress, segs: u64) -> Result
         let p = prog.clone();
         futs.push(async move {
             let mut last_err = String::new();
-            for attempt in 0..3u64 {
-                match download_segment(&t, start, end, i, &p).await {
+            for attempt in 0..4u64 {
+                match download_segment(&t, start, end, i, &p, attempt).await {
                     Ok(n) => return Ok(n),
                     Err(e) if e == "已取消" => return Err(e),
                     Err(e) => {
@@ -982,6 +1013,24 @@ fn seg_part_path(path: &Path, i: usize) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// 下载批次计时写盘（仅调试用）。
+///
+/// 设了 `GLAZE_DL_BENCH=<文件路径>` 才写，一行一批：
+/// `unix秒  文件数  字节数  耗时秒  平均MB/s  是否成功`。
+/// 用来对比改动前后的真实吞吐，不参与任何业务逻辑，也不记录 URL 与账号信息。
+fn bench_write(path: &str, files: usize, bytes: u64, ok: bool, t0: Instant) {
+    use std::io::Write as _;
+    let secs = t0.elapsed().as_secs_f64().max(0.001);
+    let mbs = bytes as f64 / 1048576.0 / secs;
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{now}\t{files}\t{bytes}\t{secs:.1}\t{mbs:.2}\t{ok}");
+    }
+}
+
 /// 并发下载一组文件
 pub async fn download_all(app: Option<Emitter>, tasks: Vec<DlTask>, prog: &Progress, concurrency: usize) -> Result<(), String> {
     // 这一批从现在开始自己算百分比，先把上一阶段的残留清干净
@@ -994,6 +1043,9 @@ pub async fn download_all(app: Option<Emitter>, tasks: Vec<DlTask>, prog: &Progr
         }
     }
     let stop = prog.spawn_reporter(app.clone(), "install-progress");
+    let bench = std::env::var("GLAZE_DL_BENCH").ok();
+    let bench_t0 = Instant::now();
+    let bench_n = tasks.len();
     let mut futs = FuturesUnordered::new();
     let mut iter = tasks.into_iter();
     let conc = concurrency.max(1);
@@ -1028,6 +1080,10 @@ pub async fn download_all(app: Option<Emitter>, tasks: Vec<DlTask>, prog: &Progr
     }
     stop.store(true, Ordering::Relaxed);
     tokio::time::sleep(Duration::from_millis(260)).await;
+    let bench_bytes = prog.bytes_done.load(Ordering::Relaxed);
+    if let Some(path) = bench.as_deref() {
+        bench_write(path, bench_n, bench_bytes, first_err.is_none(), bench_t0);
+    }
     if prog.cancelled() {
         return Err("已取消".into());
     }
@@ -1110,6 +1166,104 @@ mod tests {
         // 清干净后新阶段可以从低处重新往上走
         p.raise_percent(4.0);
         assert_eq!(p.percent(), Some(4.0));
+    }
+
+    #[test]
+    fn read_timeout_grows_then_caps() {
+        assert_eq!(read_timeout(0).as_secs(), 15);
+        assert_eq!(read_timeout(1).as_secs(), 25);
+        assert_eq!(read_timeout(2).as_secs(), 30);
+        assert_eq!(read_timeout(9).as_secs(), 30);
+    }
+
+    #[test]
+    fn segment_resume_start_skips_finished_bytes() {
+        let start = 8 * 1024 * 1024u64;
+        let want = 4 * 1024 * 1024u64;
+        // 全新一段从段首开始
+        assert_eq!(seg_resume_start(start, want, 0), Some(start));
+        // 上次写了 1 MB，从 start + 1 MB 续
+        assert_eq!(seg_resume_start(start, want, 1024 * 1024), Some(start + 1024 * 1024));
+        // 已经写满（或更长）就不用再发请求
+        assert_eq!(seg_resume_start(start, want, want), None);
+        assert_eq!(seg_resume_start(start, want, want + 1), None);
+    }
+
+    #[test]
+    fn segment_resumes_after_connection_drop() {
+        // 本地假 CDN：第一次只发 64 KB 就掐断，第二次按 Range 把剩下的补齐。
+        // 验证「段内续传」真的从断点接着下，而不是删掉重来。
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        const TOTAL: u64 = 512 * 1024;
+        const FIRST: u64 = 64 * 1024;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for round in 0..2 {
+                let Ok((mut sock, _)) = listener.accept() else { return };
+                let mut buf = [0u8; 4096];
+                let mut req = Vec::new();
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let Ok(n) = sock.read(&mut buf) else { return };
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let text = String::from_utf8_lossy(&req).to_string();
+                let from: u64 = text
+                    .split("bytes=")
+                    .nth(1)
+                    .and_then(|s| s.split('-').next())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let end = TOTAL - 1;
+                let want = end - from + 1;
+                let body_len = if round == 0 { FIRST.min(want) } else { want };
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {want}\r\nContent-Range: bytes {from}-{end}/{TOTAL}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(head.as_bytes());
+                let _ = sock.write_all(&vec![b'x'; body_len as usize]);
+                let _ = sock.flush();
+                // 第一轮故意少发，直接断开，模拟 CDN 掐连接
+                drop(sock);
+            }
+        });
+
+        let dir = std::env::temp_dir().join("glaze-seg-resume-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mods/test.jar");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        let mirror = Mirror::new("official", "");
+        let url = format!("http://{addr}/mods/test.jar");
+        let task = DlTask::new(&mirror, &url, path.clone(), None, TOTAL);
+        let prog = Progress::new("测试");
+        prog.begin_batch();
+        prog.add_total_bytes(TOTAL);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // 第一次必然失败，但已写字节要保留、计数不能退
+        let r1 = rt.block_on(download_segment(&task, 0, TOTAL - 1, 0, &prog, 0));
+        assert!(r1.is_err(), "首个连接被掐断，应当返回错误");
+        let part = seg_part_path(&path, 0);
+        let have = std::fs::metadata(&part).unwrap().len();
+        assert!(have > 0 && have <= FIRST, "断点文件应保留已写字节，实际 {have}");
+        assert_eq!(prog.bytes_done.load(Ordering::Relaxed), have, "已计字节不该被退回");
+
+        // 第二次从断点续，一次补齐
+        let r2 = rt.block_on(download_segment(&task, 0, TOTAL - 1, 0, &prog, 1));
+        assert!(r2.is_ok(), "续传应当成功：{r2:?}");
+        assert_eq!(std::fs::metadata(&part).unwrap().len(), TOTAL);
+        assert_eq!(prog.bytes_done.load(Ordering::Relaxed), TOTAL);
     }
 
     #[test]
