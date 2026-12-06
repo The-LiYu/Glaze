@@ -588,6 +588,7 @@ pub(crate) fn make_progress_emitter(weak: slint::Weak<AppWindow>) -> report::Emi
             return;
         }
         let (label, explicit, pct) = progress_of(&v);
+        let indeterminate = pct.is_none();
         // 百分比由右侧单独显示，这里只在后端给了显式百分比时才拼进文案
         let text = match explicit {
             Some(p) => format!("{label} {p:.0}%"),
@@ -600,6 +601,7 @@ pub(crate) fn make_progress_emitter(weak: slint::Weak<AppWindow>) -> report::Emi
             if let Some(u) = w.upgrade() {
                 u.set_install_stage(SharedString::from(text.as_str()));
                 u.set_install_prog(prog);
+                u.set_install_indeterminate(indeterminate);
                 u.set_install_speed(SharedString::from(speed.as_str()));
             }
         });

@@ -130,26 +130,49 @@ fn game_meta(dir: &Path, mf: &manifest::InstallManifest) -> (String, String, Str
     }
     if kind.is_empty() || ver.is_empty() {
         if let Some(libs) = json.get("libraries").and_then(|v| v.as_array()) {
-            for l in libs {
-                let n = l.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let k = if n.contains("fabric-loader") {
-                    "fabric"
-                } else if n.contains("quilt-loader") {
-                    "quilt"
-                } else if n.contains("neoforge") {
-                    "neoforge"
-                } else if n.contains("minecraftforge") || n.contains("forge:") {
-                    "forge"
-                } else {
-                    continue;
-                };
-                kind = k.to_string();
-                ver = n.rsplit(':').next().unwrap_or("").to_string();
-                break;
+            if let Some((k, v)) = loader_from_libraries(libs) {
+                kind = k;
+                ver = v;
             }
         }
     }
     (mc, kind, ver)
+}
+
+/// 从版本 json 的 libraries 里认出加载器及版本。
+///
+/// 必须精确到加载器自己的坐标：同一个 group 下还有 accesstransformers / mergetool /
+/// eventbus 之类的库，用 `contains("minecraftforge")` 会先命中
+/// `net.minecraftforge:accesstransformers:8.0.4`，导出的 `dependencies.forge`
+/// 就成了 8.0.4，别人导入时按 `1.20.1-8.0.4` 拼地址必然 404。
+fn loader_from_libraries(libs: &[serde_json::Value]) -> Option<(String, String)> {
+    for l in libs {
+        let n = l.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let parts: Vec<&str> = n.split(':').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let raw = parts[2];
+        let kind = match (parts[0], parts[1]) {
+            ("net.fabricmc", "fabric-loader") => "fabric",
+            ("org.quiltmc", "quilt-loader") => "quilt",
+            ("net.neoforged", "neoforge")
+            | ("net.neoforged", "forge")
+            | ("net.neoforged", "fmlloader")
+            | ("net.neoforged", "bootstraplauncher") => "neoforge",
+            // 1.17 之后的 Forge 版本 json 里往往没有 `net.minecraftforge:forge` 这一条，
+            // 只有 fmlloader / fmlearlydisplay；只认 forge 会让这类实例被当成原版导出。
+            ("net.minecraftforge", "forge")
+            | ("net.minecraftforge", "fmlloader")
+            | ("net.minecraftforge", "fmlearlydisplay") => "forge",
+            _ => continue,
+        };
+        // Forge 的版本段是 `<mc>-<ver>`（1.20.1-47.3.33），清单里只要后半段；
+        // NeoForge 1.20.1 那段也带前缀，之后的版本不带，统一按首个 '-' 切
+        let ver = raw.split_once('-').map(|(_, r)| r).unwrap_or(raw);
+        return Some((kind.to_string(), ver.to_string()));
+    }
+    None
 }
 
 /// 扫一遍实例，给导出面板填清单
@@ -296,40 +319,79 @@ struct MrVersion {
     files: Vec<MrFile>,
 }
 
-/// 用 sha1 去 Modrinth 反查出处；查不到（404 / 超时 / 非 Modrinth 来源）就返回 None
-async fn lookup(sha1: &str, ua: &str) -> Option<OutFile> {
-    let resp = net::client()
-        .get(format!("https://api.modrinth.com/v2/version_file/{sha1}?algorithm=sha1"))
-        .header("user-agent", ua)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
+/// 用 sha1 批量去 Modrinth 反查出处。
+///
+/// 逐个文件 GET `version_file/{sha1}` 时，232 个 Mod 就是 232 次往返，
+/// 冷启动要两三分钟且期间进度条一动不动。Modrinth 有批量接口
+/// `POST /v2/version_files`，一次可以带几百个哈希，返回 哈希 → 版本 的映射。
+async fn lookup_bulk(hashes: &[String], ua: &str) -> std::collections::HashMap<String, OutFile> {
+    let mut out = std::collections::HashMap::new();
+    for chunk in hashes.chunks(200) {
+        let body = serde_json::json!({ "algorithm": "sha1", "hashes": chunk });
+        let Ok(resp) = net::client()
+            .post("https://api.modrinth.com/v2/version_files")
+            .header("user-agent", ua)
+            .json(&body)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(map) = resp.json::<std::collections::HashMap<String, MrVersion>>().await else {
+            continue;
+        };
+        for (hash, v) in map {
+            let Some(f) = v.files.iter().find(|f| f.primary).or_else(|| v.files.first()) else {
+                continue;
+            };
+            if f.url.trim().is_empty() {
+                continue;
+            }
+            let mut hashes = BTreeMap::new();
+            if let Some(s) = f.hashes.get("sha1") {
+                hashes.insert("sha1".to_string(), s.clone());
+            }
+            if let Some(s) = f.hashes.get("sha512") {
+                hashes.insert("sha512".to_string(), s.clone());
+            }
+            if hashes.is_empty() {
+                continue;
+            }
+            let _ = &f.filename;
+            out.insert(
+                hash.to_lowercase(),
+                OutFile {
+                    path: String::new(),
+                    hashes,
+                    downloads: vec![f.url.clone()],
+                    file_size: f.size,
+                },
+            );
+        }
     }
-    let v: MrVersion = resp.json().await.ok()?;
-    let f = v.files.iter().find(|f| f.primary).or_else(|| v.files.first())?;
-    if f.url.trim().is_empty() {
-        return None;
+    out
+}
+
+/// 并发算 sha1（读盘是瓶颈，串行算 800MB 要好几十秒）
+async fn sha1_parallel(items: Vec<(String, PathBuf, u64)>) -> Vec<(String, PathBuf, u64, String)> {
+    use futures_util::stream::StreamExt;
+    let mut futs = futures_util::stream::iter(items.into_iter().map(|(name, path, size)| async move {
+        let p = path.clone();
+        let sha1 = tokio::task::spawn_blocking(move || net::sha1_of(&p).unwrap_or_default())
+            .await
+            .unwrap_or_default();
+        (name, path, size, sha1)
+    }))
+    .buffer_unordered(8);
+    let mut out = Vec::new();
+    while let Some(v) = futs.next().await {
+        out.push(v);
     }
-    let mut hashes = BTreeMap::new();
-    if let Some(s) = f.hashes.get("sha1") {
-        hashes.insert("sha1".to_string(), s.clone());
-    }
-    if let Some(s) = f.hashes.get("sha512") {
-        hashes.insert("sha512".to_string(), s.clone());
-    }
-    if hashes.is_empty() {
-        return None;
-    }
-    let _ = &f.filename;
-    Some(OutFile {
-        path: String::new(), // 由调用方按本地文件名填
-        hashes,
-        downloads: vec![f.url.clone()],
-        file_size: f.size,
-    })
+    out
 }
 
 /// 导出。`dir` 是实例目录（隔离时 versions/<id>），`mf` 是 install.json。
@@ -351,26 +413,41 @@ pub async fn run_at(dir: &Path, mf: &manifest::InstallManifest, opts: &Options, 
 
     if opts.mods {
         let only_jars = plain_paths(&dir.join("mods"), &["jar"]);
-        for (name, path, size) in only_jars {
-            if opts.bundle {
+        if opts.bundle {
+            for (name, path, size) in only_jars {
                 over.push((format!("mods/{name}"), path, size));
-                continue;
             }
-            let sha1 = net::sha1_of(&path).unwrap_or_default();
-            let hit = if sha1.is_empty() {
-                None
-            } else {
-                lookup(&sha1, &ua_of(mf)).await
-            };
-            match hit {
-                Some(mut f) => {
-                    f.path = format!("mods/{name}");
-                    files.push(f);
+        } else {
+            // 先把 232 个 jar 的 sha1 并发算完，再一次性批量查 Modrinth：
+            // 串行 GET 每个文件要两三百毫秒，加起来就是好几分钟「正在准备导出」。
+            let n = only_jars.len();
+            prog.set_label(&format!("校验 {n} 个 Mod 的哈希"));
+            prog.clear_percent();
+            let hashed = sha1_parallel(only_jars).await;
+            prog.set_label("查询 Modrinth 出处");
+            let list: Vec<String> = hashed
+                .iter()
+                .map(|(_, _, _, s)| s.clone())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let found = lookup_bulk(&list, &ua_of(mf)).await;
+            let mut done = 0u64;
+            for (name, path, size, sha1) in hashed {
+                let hit = found.get(&sha1.to_lowercase()).cloned();
+                match hit {
+                    Some(mut f) => {
+                        f.path = format!("mods/{name}");
+                        files.push(f);
+                    }
+                    None => over.push((format!("mods/{name}"), path, size)),
                 }
-                None => over.push((format!("mods/{name}"), path, size)),
-            }
-            if prog.cancel.load(Ordering::Relaxed) {
-                return Err("已取消".into());
+                done += 1;
+                if done.is_multiple_of(8) {
+                    prog.set_label(&format!("整理 Mod 清单 {done}/{n}"));
+                }
+                if prog.cancel.load(Ordering::Relaxed) {
+                    return Err("已取消".into());
+                }
             }
         }
     }
@@ -726,6 +803,63 @@ mod tests {
             bundle: true,
             out,
         }
+    }
+
+    #[test]
+    fn loader_is_read_from_exact_coordinate() {
+        // 1.20.1 Forge 实例的 libraries：同组里排在前面的 accesstransformers 不能被当成加载器
+        let libs: Vec<serde_json::Value> = serde_json::from_str(
+            r#"[
+                {"name":"net.minecraftforge:accesstransformers:8.0.4"},
+                {"name":"net.minecraftforge:mergetool:1.1.5:api"},
+                {"name":"cpw.mods:securejarhandler:2.1.10"},
+                {"name":"net.minecraftforge:forge:1.20.1-47.3.33:universal"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            loader_from_libraries(&libs),
+            Some(("forge".to_string(), "47.3.33".to_string()))
+        );
+
+        let neo: Vec<serde_json::Value> =
+            serde_json::from_str(r#"[{"name":"net.neoforged:neoforge:21.1.80"}]"#).unwrap();
+        assert_eq!(
+            loader_from_libraries(&neo),
+            Some(("neoforge".to_string(), "21.1.80".to_string()))
+        );
+
+        // 真实世界的 1.20.1 Forge 实例：json 里没有 `net.minecraftforge:forge`，
+        // 只有 fmlloader / fmlearlydisplay，必须还能认出 Forge 与版本
+        let forge_modern: Vec<serde_json::Value> = serde_json::from_str(
+            r#"[
+                {"name":"net.minecraftforge:accesstransformers:8.0.4"},
+                {"name":"net.minecraftforge:fmlloader:1.20.1-47.3.33"},
+                {"name":"net.minecraftforge:fmlearlydisplay:1.20.1-47.3.33"},
+                {"name":"net.minecraftforge:JarJarSelector:0.3.19"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            loader_from_libraries(&forge_modern),
+            Some(("forge".to_string(), "47.3.33".to_string()))
+        );
+
+        let neo_modern: Vec<serde_json::Value> = serde_json::from_str(
+            r#"[{"name":"net.neoforged:fmlloader:1.20.1-47.1.106"},{"name":"net.neoforged:bootstraplauncher:1.1.2"}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            loader_from_libraries(&neo_modern),
+            Some(("neoforge".to_string(), "47.1.106".to_string()))
+        );
+
+        let fabric: Vec<serde_json::Value> =
+            serde_json::from_str(r#"[{"name":"net.fabricmc:fabric-loader:0.15.11"}]"#).unwrap();
+        assert_eq!(
+            loader_from_libraries(&fabric),
+            Some(("fabric".to_string(), "0.15.11".to_string()))
+        );
     }
 
     #[test]

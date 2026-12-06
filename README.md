@@ -10,11 +10,12 @@ there is no WebView2, no HTML/JS layer and no runtime assets to ship (Windows 10
 
 ## Who it is for
 
-Glaze signs users in with **their own Microsoft account** and launches a Minecraft: Java Edition
-installation **they already own**. Ownership is verified during sign-in: if
+Glaze primarily signs users in with **their own Microsoft account** and launches a Minecraft: Java
+Edition installation **they already own**. Ownership is verified during sign-in: if
 `GET https://api.minecraftservices.com/minecraft/profile` returns 404, the account does not own
 Java Edition and the launcher stops. Glaze does not provide, unlock, patch, or distribute the game,
-and it does not bypass any account or ownership check.
+and it does not bypass any account or ownership check. Optional local/offline and Yggdrasil-compatible
+profiles are also available; they do not create a Microsoft or Minecraft Services session.
 
 ## What it does
 
@@ -41,12 +42,25 @@ and it does not bypass any account or ownership check.
   modpacks, with Chinese names layered on top of the English ones and per-version lists filtered to
   the selected instance's Minecraft version and loader.
   - **Modrinth** is queried directly through its v2 API.
-  - **CurseForge** is queried through a self-hosted relay (`/cf/...`). The CurseForge API key must
-    not be published, so it never ships in the client; the client keeps only a bearer token for the
-    relay and pins the relay's CA certificate.
+  - **CurseForge** is queried directly through its official API. You must provide your own API key
+    in Settings; it is stored in the local `config.json` and sent to CurseForge, never embedded in
+    the executable.
 - **Modpack import** — `.mrpack` and CurseForge `.zip` modpacks are parsed and installed into a
   new instance; CurseForge file metadata is queried concurrently before downloads begin.
 - **Configurable cache directory** (default `cache` next to the launcher).
+
+## First launch
+
+1. Extract the portable ZIP into a folder your Windows account can write to; avoid `Program Files`.
+   Glaze keeps its config and launcher logs beside `Glaze.exe`.
+2. Start `Glaze.exe` and add a Microsoft account in the account panel. Online play requires an
+   account that owns Java Edition.
+3. Choose a Minecraft version and install it. Glaze downloads the matching Java runtime when needed.
+4. Modrinth works without a key. CurseForge requires your own API key, entered in Settings and sent
+   directly to CurseForge.
+
+Glaze does not auto-update. To update, exit it and replace `Glaze.exe` with the new release; keep
+`config.json`, game data, saves, and other user files.
 
 ## Authentication details
 
@@ -60,8 +74,9 @@ Microsoft OAuth 2.0 (device code, authority "consumers", scope "XboxLive.signin 
 
 - Client ID: `580685e9-eb8e-465a-bd4c-917ca73eb643` — public client (no client secret), personal
   Microsoft accounts only, device code flow (no redirect URI required).
-- Glaze never asks for, sees, or stores a password. Authorization happens in the user's browser at
-  `https://microsoft.com/link`.
+- Microsoft sign-in never asks for or handles the user's password; authorization happens in the
+  browser at `https://microsoft.com/link`. If the optional Yggdrasil login is used, its credentials
+  are sent to the authentication server the user configures.
 - Access / refresh tokens stay on the local machine — see [PRIVACY.md](PRIVACY.md).
 
 ## Status: Minecraft Services allow-list
@@ -97,6 +112,20 @@ to also check rustfmt):
 powershell -NoProfile -File scripts\check.ps1
 ```
 
+## Windows release package
+
+For a portable release, build from `slint-app`, then run:
+
+```powershell
+cargo build --release
+powershell -NoProfile -File scripts\package-release.ps1
+```
+
+The script creates a ZIP and SHA-256 file under `dist\`, containing the launcher and its README,
+privacy policy, and license. Extract it to a user-writable folder; the portable launcher stores its
+configuration and logs beside the executable. Review [the release checklist](docs/release-checklist.md)
+before publishing.
+
 The UI is a single `.slint` file compiled at build time:
 
 ```
@@ -120,7 +149,7 @@ slint-app/
     skin.rs         skin parsing + head rendering for account cards
     skin3d.rs       CPU software rasteriser for the 3D skin preview
     modrinth.rs     Modrinth v2 client, icon cache
-    curseforge.rs   CurseForge client through the self-hosted relay
+    curseforge.rs   direct CurseForge API client (user-provided API key)
     localize.rs     Chinese name tables, category translation, Chinese search hints
     mcmod.rs        MC百科 (mcmod.cn) page resolution
     report.rs       progress event plumbing between worker threads and the UI
@@ -175,6 +204,8 @@ GitHub Issues — <https://github.com/The-LiYu/Glaze/issues>
 用**玩家自己的微软账号**登录，启动玩家**已购买**的 Minecraft: Java Edition。登录时会校验
 所有权：`GET https://api.minecraftservices.com/minecraft/profile` 返回 404 即视为未购买，
 启动器直接终止，不提供任何绕过方式。Glaze 不提供、不解锁、不修补、不分发游戏本体。
+另外提供可选的本地离线档案与 Yggdrasil 认证服务器登录；这两种方式不会创建微软或
+Minecraft Services 会话。
 
 ## 现在能做什么
 
@@ -194,10 +225,22 @@ GitHub Issues — <https://github.com/The-LiYu/Glaze/issues>
 - **资源页**：模组 / 资源包 / 光影 / 数据包 / 整合包 的搜索、筛选与下载，中文名分层显示，版本
   列表按所选实例的 MC 版本与加载器过滤。
   - **Modrinth** 直连官方 v2 API。
-  - **CurseForge** 经自建转发服务（`/cf/...`）。CF 的 API Key 不能公开，所以只在服务端保存，
-    客户端只持有转发令牌，并内置该服务的 CA 证书做 pinning。
+  - **CurseForge** 直连官方 API。需要在设置里填写自己的 API Key；它保存在本机 `config.json`
+    并发送给 CurseForge，不会编译进启动器。
 - **整合包导入**：解析 `.zip` 整合包并装成新实例。
 - **缓存目录可自定义**（默认启动器目录下 `cache`）。
+
+## 首次启动
+
+1. 将便携 ZIP 解压到当前 Windows 用户可写的目录，不要放进 `Program Files`；配置和启动器日志
+   会保存在 `Glaze.exe` 同级目录。
+2. 启动 `Glaze.exe`，在账号面板添加微软账号；在线游玩需要已购买 Java 版的账号。
+3. 选择 Minecraft 版本并安装；缺少对应 Java 运行时时启动器会自动下载。
+4. Modrinth 无需 API Key；CurseForge 需要在设置页填写自己的 Key，并由客户端直连发送给
+   CurseForge。
+
+启动器不会自动更新。升级前先退出程序，再用新版替换 `Glaze.exe`；保留 `config.json`、游戏目录、
+存档及其他用户文件。
 
 ## 登录链路
 
@@ -211,7 +254,8 @@ GitHub Issues — <https://github.com/The-LiYu/Glaze/issues>
 
 - Client ID：`580685e9-eb8e-465a-bd4c-917ca73eb643`（公共客户端，无 client secret，
   仅个人微软账号，设备码流程，无需重定向 URI）。
-- 启动器从不索取、也接触不到密码；授权在浏览器 `https://microsoft.com/link` 完成。
+- 微软登录不索取、也接触不到密码；授权在浏览器 `https://microsoft.com/link` 完成。若使用
+  可选的 Yggdrasil 登录，账号密码会发送到用户自行填写的认证服务器。
 - 令牌只保存在本机，见 [PRIVACY.md](PRIVACY.md)。
 
 ## 当前状态：Minecraft Services 白名单
@@ -242,6 +286,19 @@ cargo build --release
 ```powershell
 powershell -NoProfile -File scripts\check.ps1
 ```
+
+### Windows 发布包
+
+在 `slint-app` 下构建后运行：
+
+```powershell
+cargo build --release
+powershell -NoProfile -File scripts\package-release.ps1
+```
+
+脚本会在 `dist\` 生成便携 ZIP 和 SHA-256 校验文件，包内包含启动器、README、隐私说明和许可证。
+请解压到当前用户可写目录；配置与日志保存在 exe 同级。正式发布前按
+[发布检查清单](docs/release-checklist.md)验收。
 
 界面只有一个 `.slint` 文件，编译期生成代码：
 
@@ -276,7 +333,7 @@ D:\Projects\Launcher
       ├─ skin.rs           # 皮肤解析与账号头像
       ├─ skin3d.rs         # 3D 皮肤预览的 CPU 光栅化
       ├─ modrinth.rs       # Modrinth v2 客户端、图标缓存
-      ├─ curseforge.rs     # CurseForge 客户端（经自建转发）
+      ├─ curseforge.rs     # CurseForge 客户端（官方 API，用户自备 Key）
       ├─ localize.rs       # 中文名表、分类翻译、中文搜索提示
       ├─ mcmod.rs          # MC百科 页面解析
       ├─ report.rs         # 工作线程 → 界面的进度事件
@@ -295,6 +352,7 @@ D:\Projects\Launcher
 ## 明确不做的事
 
 - 不做盗版、破解登录、离线认证绕过。
+- 离线档案仅使用本地用户名启动，不提供在线认证或任何所有权绕过。
 - 不分发 Minecraft 客户端 jar、资源文件或其他 Mojang 内容。
 - 不抓取 Mojang / Microsoft 账号数据，无遥测、无广告、无分析、无第三方崩溃上报。
 - 不使用 Mojang 或 Microsoft 的徽标、图标与品牌元素。

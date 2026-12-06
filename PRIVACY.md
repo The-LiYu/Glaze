@@ -1,18 +1,19 @@
 # Privacy Policy — Glaze
 
-Last updated: 2026-11-30
+Last updated: 2026-12-06
 
 Glaze is an unofficial, non-commercial Minecraft: Java Edition launcher. It is a local desktop
-application (Windows 10/11 x64) built with Rust + Tauri 2. This document explains what data the
+application (Windows 10/11 x64) built with Rust + Slint. This document explains what data the
 launcher handles and where it goes.
 
 ## Summary
 
 - **The developer collects nothing.** No telemetry, no analytics, no ads, no crash reporting, no
   account database, no server operated by the developer.
-- Everything the launcher knows is stored **on your own computer**.
-- The only network peers are Microsoft, Xbox Live, Mojang (Minecraft Services / official file
-  manifests), and — if you choose a mirror — a third-party file mirror for game files.
+- Account and settings data are stored **on your own computer**.
+- The launcher connects directly to Microsoft/Xbox/Mojang, Modrinth, CurseForge, MC百科, and
+  download hosts selected by version metadata or the mirror setting. Optional Yggdrasil login
+  connects to the authentication server you configure.
 
 ## Data the launcher handles
 
@@ -20,35 +21,47 @@ launcher handles and where it goes.
 | --- | --- | --- |
 | Microsoft account display name, Minecraft UUID, XUID | `config.json` next to `Glaze.exe` | Show the current account, build the launch command |
 | Minecraft access token, Microsoft refresh token, expiry | `config.json` (plain text) | Keep you signed in; refresh without re-authorising |
+| Yggdrasil account name, access token, authentication server URL | `config.json` (plain text) | Sign in through the server you configured |
 | Settings (mirror, memory, JVM args, window size, paths, custom version names) | `config.json` | Remember your preferences |
-| Optional CurseForge API key (only if you enter one) | `config.json` | Used for CurseForge requests, if that feature is enabled |
-| Game files, logs, caches | `.minecraft\`, `cache\`, `logs\` next to the launcher | Installing and running the game |
-| Launcher output log of a game session | `.minecraft\versions\<version>\logs\launcher-output.log` | Local debugging |
+| Optional CurseForge API key (only if you enter one) | `config.json` (plain text) | Sent directly to the official CurseForge API |
+| Game files and cache | Configured game/cache folders; launcher logs in `logs\` next to the executable | Installing and running the game |
+| Game-session output log | Logs folder inside the configured game instance | Local debugging |
+| Last launch command | `logs\latest-command.txt` next to the executable; auth token/session arguments are redacted | Local debugging |
 
-No password is ever requested, entered, or stored. Authorisation happens in your browser on
-Microsoft's own pages (`https://microsoft.com/link`).
+Microsoft sign-in never asks for or handles your password; authorisation happens in your browser on
+Microsoft's own pages (`https://microsoft.com/link`). If you choose Yggdrasil login, the username
+and password you enter are sent to the authentication server you configured; Glaze does not store
+that password. Minecraft access tokens are stored in plain text in `config.json`. The launch command
+log redacts Minecraft `--accessToken` and `--session` values. Logs from older versions may still
+contain them, so delete an existing `logs\latest-command.txt` when upgrading.
 
 ## Network endpoints contacted
 
 - `login.microsoftonline.com` — OAuth 2.0 device code flow (`XboxLive.signin offline_access`)
 - `user.auth.xboxlive.com`, `xsts.auth.xboxlive.com` — Xbox Live / XSTS tokens
 - `api.minecraftservices.com` — `login_with_xbox`, `minecraft/profile`, entitlement-related reads
-- Mojang launcher metadata and CDN (`piston-meta.mojang.com`, `launchermeta.mojang.com`,
-  `libraries.minecraft.net`, `resources.download.minecraft.net`, `launcher.mojang.com`,
-  `files.minecraftforge.net` etc. as required by the version manifest) — version manifests, client
-  jars, libraries, assets, Java runtimes
+- Minecraft and loader download hosts, including Mojang, Forge, NeoForge, Fabric, Quilt and the
+  configured mirror — client jars, libraries, assets and loader metadata
 - Optional mirror hosts (only when you switch the download source): `bmclapi2.bangbang93.com`, or a
   mirror URL you type yourself
-- `api.modrinth.com`, `api.curseforge.com` — only for the roadmap features (Stage 3), when built
+- `api.modrinth.com` and Modrinth file hosts — resource search, metadata and downloads
+- `api.curseforge.com` and file hosts returned by its API — only when you use CurseForge; the
+  CurseForge API key is sent directly to CurseForge in the `x-api-key` header
+- `search.mcmod.cn` — optional Chinese resource-name lookup
+- `authlib-injector.yushi.moe` or its BMCLAPI mirror — only if Yggdrasil login needs to download
+  the injector
+- The Yggdrasil server URL you enter — only when you use that optional account type
 
-Requests carry only what is needed for that call (for example, your Minecraft access token when
-asking Minecraft Services for your profile). Nothing else is attached.
+Requests carry only the data needed by the selected feature. Glaze has no developer-operated
+account or relay service and sends no telemetry or analytics.
 
 ## Local storage and deletion
 
-All state lives in files next to the executable (`config.json`, `.minecraft\`, `cache\`, `logs\`).
-Deleting `config.json` removes the stored account and tokens; deleting `.minecraft\` removes the
-game installation and data. Uninstalling the launcher means deleting its folder.
+Settings and account tokens live in `config.json` next to the executable; game files and cache live
+in the configured folders; launcher logs live in `logs\` next to the executable. Deleting
+`config.json` removes saved accounts and settings; deleting the configured game folder removes game
+installations and data. Uninstalling the portable launcher means deleting its folder and any
+separately configured game/cache folders.
 
 Note: tokens are stored as plain text in `config.json`, protected only by your Windows user
 account. Do not copy this file to a shared or untrusted location. Revoke access at any time from
@@ -61,9 +74,9 @@ parental consent) are handled by Microsoft during sign-in; the launcher does not
 
 ## Third parties
 
-Microsoft, Xbox Live and Mojang process your account data under their own privacy statements. A
-mirror operator, if you select one, will see your IP address and which game file you download.
-Glaze itself sends nothing to the developer.
+Microsoft, Xbox Live, Mojang, Modrinth, CurseForge, MC百科, any selected mirror, and any configured
+Yggdrasil server process requests under their own privacy statements. These services can see your
+IP address and the requests made to them. Glaze itself sends nothing to the developer.
 
 ## Changes
 
@@ -78,17 +91,17 @@ GitHub Issues — <https://github.com/The-LiYu/Glaze/issues>
 
 # 隐私说明（中文）
 
-最后更新：2026-11-30
+最后更新：2026-12-06
 
 Glaze 是**非官方、非商业**的 Minecraft: Java Edition 启动器，本地桌面程序（Windows 10/11 x64，
-Rust + Tauri 2）。本文说明它处理哪些数据、数据去了哪里。
+Rust + Slint）。本文说明它处理哪些数据、数据去了哪里。
 
 ## 一句话
 
 - **开发者不收集任何数据**：无遥测、无统计、无广告、无崩溃上报、没有账号库、也没有开发者服务器。
-- 启动器知道的一切都只存在**你自己的电脑上**。
-- 联网对象只有：微软 / Xbox Live / Mojang（Minecraft Services 与官方文件清单），以及——如果你
-  主动切换下载源——第三方文件镜像。
+- 账号和设置只存在**你自己的电脑上**。
+- 启动器会直连微软 / Xbox Live / Mojang、Modrinth、CurseForge、MC 百科，以及版本清单或下载源
+  指定的文件服务器；可选的 Yggdrasil 登录会连接你自己填写的认证服务器。
 
 ## 处理的数据
 
@@ -96,33 +109,41 @@ Rust + Tauri 2）。本文说明它处理哪些数据、数据去了哪里。
 | --- | --- | --- |
 | 微软账号显示名、Minecraft UUID、XUID | `Glaze.exe` 同目录的 `config.json` | 显示当前账号、拼启动命令 |
 | Minecraft 访问令牌、微软刷新令牌、过期时间 | `config.json`（明文） | 保持登录、免重复授权 |
+| Yggdrasil 账号名、访问令牌、认证服务器地址 | `config.json`（明文） | 通过用户配置的服务器登录 |
 | 设置项（镜像源、内存、JVM 参数、窗口尺寸、路径、自定义版本名） | `config.json` | 记住偏好 |
-| CurseForge API Key（仅在你主动填写时） | `config.json` | 仅用于 CurseForge 请求 |
-| 游戏文件、日志、缓存 | 同目录 `.minecraft\`、`cache\`、`logs\` | 安装与运行游戏 |
-| 单次游戏的启动器输出日志 | `.minecraft\versions\<版本>\logs\launcher-output.log` | 本地排查 |
+| CurseForge API Key（仅在你主动填写时） | `config.json`（明文） | 直接发送给 CurseForge 官方 API |
+| 游戏文件、缓存 | 配置的游戏/缓存目录；启动器日志在 exe 同目录 `logs\` | 安装与运行游戏 |
+| 游戏输出日志 | 配置的游戏实例目录下的 `logs\` | 本地排查 |
+| 最近一次启动命令 | exe 同目录 `logs\latest-command.txt`；认证 token/session 参数会脱敏 | 本地排查 |
 
-启动器从不索取、记录或保存密码；授权全程在浏览器里、在微软自己的页面上完成
-（`https://microsoft.com/link`）。
+微软登录不会索取或接触密码；授权全程在微软自己的浏览器页面完成
+（`https://microsoft.com/link`）。若选择 Yggdrasil 登录，输入的用户名和密码会发送到用户配置的
+认证服务器；启动器不保存密码。访问令牌以明文保存在 `config.json`。启动命令日志会隐藏
+Minecraft 的 `--accessToken` 和 `--session` 参数；旧版本生成的 `logs\latest-command.txt`
+仍可能包含令牌，升级时请删除该文件。
 
 ## 会访问的网络地址
 
 - `login.microsoftonline.com`：OAuth 2.0 设备码流程（`XboxLive.signin offline_access`）
 - `user.auth.xboxlive.com`、`xsts.auth.xboxlive.com`：Xbox Live / XSTS 令牌
 - `api.minecraftservices.com`：`login_with_xbox`、`minecraft/profile` 等
-- Mojang 官方清单与 CDN（`piston-meta.mojang.com`、`launchermeta.mojang.com`、
-  `libraries.minecraft.net`、`resources.download.minecraft.net` 等）：版本清单、客户端 jar、
-  依赖库、资源文件、Java 运行时
+- Minecraft 与加载器下载服务器（Mojang、Forge、NeoForge、Fabric、Quilt，以及所选镜像）：
+  客户端 jar、依赖库、资源文件和加载器元数据
 - 可选镜像（仅在你切换下载源时）：`bmclapi2.bangbang93.com` 或你自填的镜像地址
-- `api.modrinth.com`、`api.curseforge.com`：仅阶段 3 功能实现后使用
+- `api.modrinth.com` 和 Modrinth 文件服务器：搜索、元数据与资源下载
+- `api.curseforge.com` 和其 API 返回的文件服务器：仅使用 CurseForge 时访问；API Key 通过
+  `x-api-key` 头直接发送给 CurseForge
+- `search.mcmod.cn`：可选的中文资源名查询
+- `authlib-injector.yushi.moe` 或 BMCLAPI 镜像：仅 Yggdrasil 登录需要下载 injector 时访问
+- 用户填写的 Yggdrasil 认证服务器：仅使用该登录方式时访问
 
-每次请求只携带该请求必需的信息（例如向 Minecraft Services 查询档案时带上你的 Minecraft
-访问令牌），不额外附带其他数据。
+请求只携带该功能必需的数据。Glaze 没有开发者运营的账号/转发服务，也不发送遥测或分析数据。
 
 ## 本地存储与删除
 
-所有状态都在程序目录下的文件里（`config.json`、`.minecraft\`、`cache\`、`logs\`）。删除
-`config.json` 即清掉账号与令牌；删除 `.minecraft\` 即清掉游戏安装与存档；卸载启动器就是删掉
-它的文件夹。
+账号和设置在 exe 同目录的 `config.json`；游戏和缓存位于用户配置的目录；启动器日志在 exe
+同目录的 `logs\`。删除 `config.json` 会移除保存的账号和设置；删除配置的游戏目录会移除游戏和
+存档。卸载便携版启动器时删除其目录，以及单独配置的游戏/缓存目录。
 
 注意：令牌以明文存放在 `config.json`，仅受你的 Windows 用户账户保护。不要把该文件拷到共享或
 不可信位置。你也可以随时在微软账号的隐私页面（"可以访问你的数据的应用和服务"）吊销授权。
@@ -134,8 +155,9 @@ Rust + Tauri 2）。本文说明它处理哪些数据、数据去了哪里。
 
 ## 第三方
 
-微软、Xbox Live、Mojang 按各自的隐私声明处理你的账号数据；若你选择了镜像，镜像运营方能看到你
-的 IP 与所下载的游戏文件。Glaze 本身不向开发者发送任何内容。
+微软、Xbox Live、Mojang、Modrinth、CurseForge、MC 百科、你选择的镜像和配置的 Yggdrasil
+服务器按各自的隐私声明处理请求；这些服务可看到你的 IP 和对应请求。Glaze 本身不向开发者发送
+任何内容。
 
 ## 变更
 

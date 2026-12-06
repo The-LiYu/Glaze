@@ -219,6 +219,11 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let st = state.clone();
         ui.on_switch_root(move |id| {
             let Some(u) = u.upgrade() else { return };
+            if u.get_install_busy() {
+                u.set_toast_text(SharedString::from("正在安装，等这次装完再切游戏目录"));
+                u.set_show_toast(true);
+                return;
+            }
             let mut cfg = settings::Settings::load();
             if cfg.active_root == id.as_str() {
                 return;

@@ -11,8 +11,9 @@
 //! 最后一种完全离线，只是解压 + 改名 + 补 `install.json`。
 
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,20 @@ use super::{install, loader, manifest};
 use crate::net::{self, DlTask, Mirror, Progress};
 use crate::paths;
 use crate::settings::Settings;
+
+const COPY_BUFFER_SIZE: usize = 256 * 1024;
+
+fn copy_with_buffer<R: Read, W: Write>(src: &mut R, dest: &mut W, buf: &mut [u8]) -> std::io::Result<u64> {
+    let mut copied = 0u64;
+    loop {
+        let n = src.read(buf)?;
+        if n == 0 {
+            return Ok(copied);
+        }
+        dest.write_all(&buf[..n])?;
+        copied += n as u64;
+    }
+}
 
 #[derive(Deserialize, Debug, Default, Clone)]
 #[serde(default)]
@@ -352,11 +367,20 @@ pub async fn import(
     prog: &Progress,
 ) -> Result<PackReport, String> {
     prog.set_label("读取整合包");
+    // 整个导入期间常驻上报：解压、下载、归位这些阶段各自不一定有上报任务，
+    // 没有它界面会一直停在上一个阶段的文字和百分比上，看着像卡死。
+    let _report = prog.keep_reporting(Some(app.clone()), "install-progress");
     let file = std::fs::File::open(pack_path).map_err(|e| format!("打不开文件：{e}"))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("不是有效的 zip：{e}"))?;
 
     let kind = sniff(&mut zip)?;
-    match kind {
+    // 取消/失败时把本次新冒出来的版本目录与安装清单一并回滚：装加载器会顺带装一份
+    // 原版底座（versions/<原版>），中途取消如果不清理，界面上就会多出一个「底层版本」。
+    // 快照在装之前拍，用户已有的版本不会被动到。
+    let versions_dir = paths::versions_dir();
+    let before_dirs = loader::dir_names(&versions_dir);
+    let before_manifests = loader::manifest_snapshot(&versions_dir);
+    let res = match kind {
         PackKind::Mrpack => import_mrpack(app, settings, &mut zip, name_hint, prog).await,
         PackKind::NestedMrpack(entry) => {
             prog.set_label("解开外层压缩包");
@@ -367,7 +391,13 @@ pub async fn import(
         }
         PackKind::CurseForge => import_curseforge(app, settings, &mut zip, name_hint, prog).await,
         PackKind::GameBody => import_game_body(settings, &mut zip, pack_path, name_hint, prog),
+    };
+    if let Err(e) = &res {
+        if e.contains("取消") {
+            loader::rollback_install(&versions_dir, &before_dirs, &before_manifests);
+        }
     }
+    res
 }
 
 /// 把套在 zip 里的 .mrpack 摊到缓存目录，返回临时文件路径
@@ -389,8 +419,23 @@ fn unwrap_mrpack<R: Read + Seek>(
     let out = dir.join(format!("{}-{}.mrpack", clean, std::process::id()));
     let mut src = zip.by_name(entry).map_err(|e| format!("读 {entry} 失败：{e}"))?;
     let mut dst = std::fs::File::create(&out).map_err(|e| format!("写临时文件失败：{e}"))?;
-    std::io::copy(&mut src, &mut dst).map_err(|e| format!("解出 {entry} 失败：{e}"))?;
+    let mut buf = vec![0; COPY_BUFFER_SIZE];
+    copy_with_buffer(&mut src, &mut dst, &mut buf).map_err(|e| format!("解出 {entry} 失败：{e}"))?;
     Ok(out)
+}
+
+/// 导入各阶段耗时：既打到 stderr，也追加到 `cache/import-timing.log`，
+/// 方便用户直接把数字发回来定位瓶颈。
+fn log_timing(line: String) {
+    eprintln!("{line}");
+    let p = paths::cache_dir().join("import-timing.log");
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+        use std::io::Write;
+        let _ = writeln!(f, "{line}");
+    }
 }
 
 // ---------------------------------------------------------------- Modrinth 包
@@ -402,6 +447,7 @@ async fn import_mrpack<R: Read + Seek>(
     name_hint: &str,
     prog: &Progress,
 ) -> Result<PackReport, String> {
+    let t_start = Instant::now();
     prog.set_label("读取整合包");
     let text = read_entry_text(zip, "modrinth.index.json", 16 * 1024 * 1024)
         .ok_or_else(|| "读 modrinth.index.json 失败".to_string())?;
@@ -419,6 +465,7 @@ async fn import_mrpack<R: Read + Seek>(
     install::validate_name(&name)?;
 
     // 1. 原版 + 加载器
+    let t_loader = Instant::now();
     let (loader_label, loader_ver);
     match detect_loader(&index.dependencies) {
         Some((kind, ver)) => {
@@ -435,13 +482,27 @@ async fn import_mrpack<R: Read + Seek>(
         }
     }
     prog.ensure_not_cancelled()?;
-
+    log_timing(format!(
+        "[import] 读索引+加载器 {}：{:.1}s（包内 {} 个文件）",
+        loader_label,
+        t_loader.elapsed().as_secs_f64(),
+        index.files.len()
+    ));
     let inst_dir = paths::instance_dir(&name, settings.version_isolation);
     std::fs::create_dir_all(&inst_dir).map_err(|e| format!("创建实例目录失败：{e}"))?;
 
     // 2. overrides / client-overrides
     prog.set_label("解压整合包配置");
-    let overrides = extract_dirs(zip, &inst_dir, &["client-overrides/", "overrides/"])?;
+    // 上一阶段（安装加载器）的文件计数停在 100%，不清掉的话派生进度会一直是 100%，
+    // 让解压这一段看着像卡死
+    prog.begin_batch();
+    let t_extract = Instant::now();
+    let overrides = extract_dirs(zip, &inst_dir, &["client-overrides/", "overrides/"], prog)?;
+    log_timing(format!(
+        "[import] 解压配置 {} 个文件：{:.1}s",
+        overrides,
+        t_extract.elapsed().as_secs_f64()
+    ));
 
     // 3. 资源文件
     let mirror = Mirror::from_settings(settings);
@@ -471,9 +532,16 @@ async fn import_mrpack<R: Read + Seek>(
 
     prog.set_label("下载整合包文件");
     let tasks_len = tasks.len();
+    let t_dl = Instant::now();
     if tasks_len > 0 {
         net::download_all(Some(app.clone()), tasks, prog, settings.download_threads as usize).await?;
     }
+    log_timing(format!(
+        "[import] 下载 {} 个文件：{:.1}s",
+        tasks_len,
+        t_dl.elapsed().as_secs_f64()
+    ));
+    log_timing(format!("[import] 导入总耗时：{:.1}s", t_start.elapsed().as_secs_f64()));
 
     finish_pack(
         &name,
@@ -547,11 +615,13 @@ async fn import_curseforge<R: Read + Seek>(
     let mut overrides = 0usize;
     if !ov.is_empty() {
         prog.set_label("解压整合包配置");
-        overrides = extract_dirs(zip, &inst_dir, &[&format!("{ov}/")])?;
+        prog.begin_batch();
+        overrides = extract_dirs(zip, &inst_dir, &[&format!("{ov}/")], prog)?;
     }
 
     // 逐文件问 CF 要直链
     prog.set_label(&format!("查询整合包文件（0/{}）", m.files.len()));
+    prog.clear_percent();
     let total = m.files.len();
     let mirror = Mirror::from_settings(settings);
     let results: Vec<(usize, Result<Option<DlTask>, String>)> = stream::iter(m.files.iter().cloned())
@@ -701,6 +771,10 @@ fn import_game_body<R: Read + Seek>(
     } else {
         format!("{}/", body.prefix)
     };
+    let (body_total, _) = count_entries(zip, &[prefix.as_str()]);
+    let body_total = body_total.max(1);
+    let mut body_done = 0usize;
+    let mut copy_buf = vec![0; COPY_BUFFER_SIZE];
     for i in 0..zip.len() {
         if prog.cancelled() {
             let _ = std::fs::remove_dir_all(&inst_root);
@@ -725,12 +799,15 @@ fn import_game_body<R: Read + Seek>(
         if let Some(dir) = dest.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut buf = Vec::new();
-        if entry.read_to_end(&mut buf).is_err() {
-            continue;
+        if let Ok(mut out) = std::fs::File::create(&dest) {
+            if copy_with_buffer(&mut entry, &mut out, &mut copy_buf).is_ok() {
+                written += 1;
+            }
         }
-        if std::fs::write(&dest, &buf).is_ok() {
-            written += 1;
+        body_done += 1;
+        if body_done.is_multiple_of(16) || body_done == body_total {
+            prog.set_label(&format!("解压游戏本体 {body_done}/{body_total}"));
+            prog.raise_percent(body_done as f64 / body_total as f64 * 100.0);
         }
     }
 
@@ -738,7 +815,7 @@ fn import_game_body<R: Read + Seek>(
     let inst_dir = paths::instance_dir(&name, settings.version_isolation);
     let extras = ["mods/", "config/", "resourcepacks/", "shaderpacks/", "scripts/", "defaultconfigs/", "kubejs/"];
     if !body.prefix.is_empty() && inst_dir != inst_root {
-        let _ = extract_dirs(zip, &inst_dir, &extras);
+        let _ = extract_dirs(zip, &inst_dir, &extras, prog);
     }
 
     // 改名：launch 只认 versions/<name>/<name>.jar + <name>.json
@@ -869,13 +946,47 @@ fn finish_pack(
 }
 
 /// 把若干前缀目录摊到 `root` 里，返回写了多少个文件
+/// 数一下会被解出来的条目数与解压后总字节数。只读 zip 中央目录，不解压。
+fn count_entries<R: Read + Seek>(zip: &mut ZipArchive<R>, prefixes: &[&str]) -> (usize, u64) {
+    let mut total = 0usize;
+    let mut bytes = 0u64;
+    for i in 0..zip.len() {
+        let Ok(entry) = zip.by_index(i) else { continue };
+        if entry.is_dir() {
+            continue;
+        }
+        let raw = entry.name().replace('\\', "/");
+        if prefixes
+            .iter()
+            .any(|p| raw.strip_prefix(*p).map(|s| !s.is_empty()).unwrap_or(false))
+        {
+            total += 1;
+            bytes += entry.size();
+        }
+    }
+    (total, bytes)
+}
+
 fn extract_dirs<R: Read + Seek>(
     zip: &mut ZipArchive<R>,
     root: &Path,
     prefixes: &[&str],
+    prog: &Progress,
 ) -> Result<usize, String> {
+    let (total, total_bytes) = count_entries(zip, prefixes);
+    let total = total.max(1);
+    let total_bytes = total_bytes.max(1);
+    // 一开始就把总数亮出来，别让条停在「0%」看着像没动
+    prog.set_label(&format!("解压整合包配置 0/{total}"));
+    let mut done = 0usize;
     let mut count = 0usize;
+    let mut written_bytes = 0u64;
+    let mut last_pct = 0i32;
+    let mut copy_buf = vec![0; COPY_BUFFER_SIZE];
     for i in 0..zip.len() {
+        if prog.cancelled() {
+            return Err("已取消".into());
+        }
         let mut entry = match zip.by_index(i) {
             Ok(e) => e,
             Err(_) => continue,
@@ -895,12 +1006,20 @@ fn extract_dirs<R: Read + Seek>(
         if let Some(dir) = dest.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut buf = Vec::new();
-        if entry.read_to_end(&mut buf).is_err() {
-            continue;
+        // 流式写，别把每个条目整个读进内存再落盘
+        if let Ok(mut out) = std::fs::File::create(&dest) {
+            if let Ok(n) = copy_with_buffer(&mut entry, &mut out, &mut copy_buf) {
+                count += 1;
+                written_bytes += n;
+            }
         }
-        if std::fs::write(&dest, &buf).is_ok() {
-            count += 1;
+        done += 1;
+        // 按字节推进度：小文件多、大文件少时，文件数几乎不动，字节数更接近真实进度
+        let pct = (written_bytes as f64 / total_bytes as f64 * 100.0).min(99.0) as i32;
+        if pct > last_pct || done == total {
+            last_pct = pct;
+            prog.set_label(&format!("解压整合包配置 {done}/{total}"));
+            prog.raise_percent(if done == total { 100.0 } else { pct as f64 });
         }
     }
     Ok(count)
@@ -985,6 +1104,24 @@ mod tests {
         let text = br#"{"manifestType":"minecraftModpack","minecraft":{"version":"1.20.1","modLoaders":[{"id":"forge-47.2.0","primary":true}]},"name":"Test","version":"1.0","files":[{"projectID":238222,"fileID":1}]}"#;
         let mut z = make_zip(&[("manifest.json", text)]);
         assert_eq!(sniff(&mut z).unwrap(), PackKind::CurseForge);
+    }
+
+    #[test]
+    fn extract_dirs_copies_large_file_in_chunks() {
+        let data: Vec<u8> = (0..COPY_BUFFER_SIZE * 2 + 37)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let mut zip = make_zip(&[("overrides/config/test.bin", &data)]);
+        let root = std::env::temp_dir().join(format!("glaze-modpack-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        assert_eq!(
+            extract_dirs(&mut zip, &root, &["overrides/"], &Progress::default()).unwrap(),
+            1
+        );
+        assert_eq!(std::fs::read(root.join("config/test.bin")).unwrap(), data);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

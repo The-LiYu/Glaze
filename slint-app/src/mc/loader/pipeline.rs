@@ -168,7 +168,8 @@ pub(crate) async fn install_forgelike(
     name: &str,
     prog: &Progress,
 ) -> Result<(), String> {
-    let mirror = Mirror::from_settings(settings);
+    // 安装器的库下载走 BMCLAPI（设置里选了别的镜像就尊重设置），官方地址作备用
+    let mirror = Mirror::loader_mirror(settings);
     let game = paths::game_dir();
     let label = kind.label();
     prog.ensure_not_cancelled()?;
@@ -210,19 +211,28 @@ pub(crate) async fn install_forgelike(
     prog.set_label(&format!("准备 Java {required}"));
     let java = crate::java::ensure(app, settings, required, &component, prog).await?;
 
-    // 3. 跑 installer：临时占用 launcher_profiles.json，出错也会还原
+    // 3. 先把安装器自己要下的库并发拉下来（它会一个个串行下，冷装时这一段最慢）。
+    //    失败不致命：安装器跑起来后会自己补，只是慢一点。
+    let _ = prefetch_installer_libs(app, settings, &installer, &mirror, prog, label).await;
+    prog.ensure_not_cancelled()?;
+    // 安装器还会自己直连 Mojang 下一个原版 client jar（20 多 MB，国内几百 KB/s）。
+    // 用镜像链路先备好同一个文件，安装器随后直接命中校验跳过。
+    if let Err(e) = seed_client_jar(app, &merged, mc, &installer, &mirror, prog).await {
+        eprintln!("[loader] 原版 jar 预置跳过：{e}");
+    }
+
+    // 4. 跑安装器：临时占用 launcher_profiles.json，出错也会还原
     let versions_dir = paths::versions_dir();
     let before = dir_names(&versions_dir);
-    // 这一段没有可靠的下载计数（安装器自己吞了下载），进度条交给安装器输出行 + 兜底蠕动
-    prog.raise_percent(3.0);
-    let creep = prog.spawn_creep(0.35, 92.0);
+    // 安装器没有可靠的细分进度；未知耗时的处理阶段用不确定动画，不伪造百分比。
+    prog.begin_batch();
     let guard = ProfileGuard::new(&game)?;
     prog.set_label(&format!("运行 {label} 安装器"));
-    let first = run_installer_async(&java, &installer, &game, prog, label).await;
+    let mirror_arg = Mirror::loader_mirror_arg(settings);
+    let first = run_installer_async(&java, &installer, &game, &mirror_arg, prog, label).await;
     drop(guard);
     if prog.cancelled() {
         // 安装器是被我们杀掉的，它已经往 versions/ 里塞了半成品，先清掉再退出
-        creep.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = std::fs::remove_file(installer_log_path(&game, &installer));
         cleanup_new_dirs(&versions_dir, &before);
         return Err("已取消".into());
@@ -242,11 +252,10 @@ pub(crate) async fn install_forgelike(
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
         let guard = ProfileGuard::new(&game)?;
-        let retry = run_installer_async(&java, &installer, &game, prog, label).await;
+        let retry = run_installer_async(&java, &installer, &game, &mirror_arg, prog, label).await;
         drop(guard);
         run = retry?;
     }
-    creep.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = std::fs::remove_file(installer_log_path(&game, &installer));
     if prog.cancelled() {
         cleanup_new_dirs(&versions_dir, &before);
@@ -259,7 +268,7 @@ pub(crate) async fn install_forgelike(
         return Err(format!("{label} 安装器没有成功：\n{tail}"));
     }
 
-    // 4. 找产物目录
+    // 5. 找产物目录
     let expected = match kind {
         Kind::NeoForge => format!("neoforge-{ver}"),
         _ => format!("{mc}-forge-{ver}"),
@@ -276,7 +285,7 @@ pub(crate) async fn install_forgelike(
     };
     let produced_dir = versions_dir.join(&produced);
 
-    // 5. 归位：目录改名 + json 改名 + 改 id
+    // 6. 归位：目录改名 + json 改名 + 改 id
     let target = versions_dir.join(name);
     if target.exists() {
         return Err(format!("已经有一个叫 {name} 的版本了"));
@@ -298,10 +307,10 @@ pub(crate) async fn install_forgelike(
         let _ = std::fs::remove_file(&old_json);
     }
 
-    // 6. 客户端 jar 也搬进实例（名字必须是 <实例>.jar，见 copy_client_jar 的说明）
+    // 7. 客户端 jar 也搬进实例（名字必须是 <实例>.jar，见 copy_client_jar 的说明）
     let mut files: Vec<manifest::ManifestFile> = vec![copy_client_jar(name, mc)?];
 
-    // 7. 清单：记加载器自己的库（原版的库已记在原版清单里）
+    // 8. 清单：记加载器自己的库（原版的库已记在原版清单里）
     let parsed: VersionJson = serde_json::from_str(&text).unwrap_or_default();
     for lib in &parsed.libraries {
         let Some(art) = lib.artifact() else { continue };

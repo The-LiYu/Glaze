@@ -213,8 +213,7 @@ pub struct LaunchResult {
     pub command: String,
 }
 
-/// 启动前把窗口模式落到 options.txt：全屏靠 fullscreen 键，窗口模式顺便写死初始尺寸。
-/// 游戏每次启动都会读这个文件、退出时又按当前窗口状态重写，所以这里每次都覆盖一遍。
+/// 启动前把窗口模式和首次启动语言写入 options.txt；已有语言设置保持不变。
 fn apply_window_mode(game_dir: &Path, settings: &Settings) {
     let (fullscreen, ow, oh) = match settings.window_mode.as_str() {
         "fullscreen" => (true, 0, 0),
@@ -224,7 +223,7 @@ fn apply_window_mode(game_dir: &Path, settings: &Settings) {
     let path = game_dir.join("options.txt");
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let mut out: Vec<String> = Vec::new();
-    let (mut has_fs, mut has_w, mut has_h) = (false, false, false);
+    let (mut has_fs, mut has_w, mut has_h, mut has_lang) = (false, false, false, false);
     for line in text.lines() {
         let key = line.split(':').next().unwrap_or("").trim();
         match key {
@@ -240,6 +239,10 @@ fn apply_window_mode(game_dir: &Path, settings: &Settings) {
                 out.push(format!("overrideHeight:{oh}"));
                 has_h = true;
             }
+            "lang" => {
+                out.push(line.to_string());
+                has_lang = true;
+            }
             _ => out.push(line.to_string()),
         }
     }
@@ -252,6 +255,9 @@ fn apply_window_mode(game_dir: &Path, settings: &Settings) {
     }
     if !has_h {
         out.push(format!("overrideHeight:{oh}"));
+    }
+    if !has_lang {
+        out.push("lang:zh_cn".into());
     }
     let body = if out.is_empty() { String::new() } else { out.join("\n") + "\n" };
     let _ = std::fs::write(&path, body);
@@ -299,6 +305,33 @@ impl Drop for StopGuard {
     fn drop(&mut self) {
         self.0.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+fn redact_game_args(args: &[String]) -> Vec<String> {
+    let mut redact_next = false;
+    args.iter()
+        .map(|arg| {
+            if redact_next {
+                redact_next = false;
+                return "<redacted>".to_string();
+            }
+
+            let (key, value) = arg
+                .split_once('=')
+                .map(|(key, value)| (key, Some(value)))
+                .unwrap_or((arg.as_str(), None));
+            if matches!(key, "--accessToken" | "--session") {
+                return match value {
+                    Some(_) => format!("{key}=<redacted>"),
+                    None => {
+                        redact_next = true;
+                        arg.clone()
+                    }
+                };
+            }
+            arg.clone()
+        })
+        .collect()
 }
 
 pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account, version: &str) -> Result<LaunchResult, String> {
@@ -553,7 +586,12 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
         .collect();
     let _ = std::fs::write(
         paths::logs_dir().join("latest-command.txt"),
-        format!("{}\n{}\n{}", java_exe.display(), display.join(" "), game.join(" ")),
+        format!(
+            "{}\n{}\n{}",
+            java_exe.display(),
+            display.join(" "),
+            redact_game_args(&game).join(" ")
+        ),
     );
 
     let mut child = cmd.spawn().map_err(|e| format!("启动进程失败：{e}"))?;
@@ -734,6 +772,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn launch_command_log_redacts_auth_tokens() {
+        let args = [
+            "--accessToken",
+            "secret-access-token",
+            "--session=token:secret-session",
+            "--username",
+            "player",
+        ]
+        .map(str::to_string);
+        let logged = redact_game_args(&args).join(" ");
+
+        assert!(!logged.contains("secret-access-token"));
+        assert!(!logged.contains("secret-session"));
+        assert!(logged.contains("--accessToken <redacted>"));
+        assert!(logged.contains("--session=<redacted>"));
+        assert!(logged.contains("--username player"));
+    }
+
+    #[test]
     fn window_mode_writes_options() {
         let dir = std::env::current_dir().unwrap().join("Temp").join(format!("opt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -769,6 +826,32 @@ mod tests {
         apply_window_mode(&dir, &s);
         let t = std::fs::read_to_string(dir.join("options.txt")).unwrap();
         assert!(t.contains("overrideWidth:1600"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn options_default_to_chinese_without_overriding_existing_language() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("Temp")
+            .join(format!("lang-options-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = Settings::default();
+
+        apply_window_mode(&dir, &settings);
+        let path = dir.join("options.txt");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("lang:").count(), 1);
+        assert!(text.contains("lang:zh_cn"));
+
+        std::fs::write(&path, "lang:en_us\nfullscreen:false\n").unwrap();
+        apply_window_mode(&dir, &settings);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("lang:").count(), 1);
+        assert!(text.contains("lang:en_us"));
+        assert!(!text.contains("lang:zh_cn"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

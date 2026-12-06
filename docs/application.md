@@ -14,7 +14,7 @@ form answers to the public source code.
 | Publisher | Individual developer ([@The-LiYu](https://github.com/The-LiYu), personal GitHub account) |
 | Account type of the app registration | Personal Microsoft accounts only ("consumers" authority) |
 | Client type | Public client, device code flow, no client secret, no redirect URI |
-| Platform | Windows 10/11 x64 desktop (Rust + Tauri 2, system WebView2) |
+| Platform | Windows 10/11 x64 desktop (Rust + Slint, native UI; no WebView2) |
 | Distribution | Source code public on GitHub. No binary releases published, no paid distribution, no bundling of game files. |
 | Commercial | No — non-commercial personal project |
 | Source | <https://github.com/The-LiYu/Glaze> |
@@ -33,6 +33,10 @@ Concretely, a user can:
    official metadata/CDN, SHA1-verified);
 2. sign in with a Microsoft account and get a Minecraft session for launching;
 3. start the game with their preferred memory, JVM arguments, resolution and per-version isolation.
+
+The client also offers optional local/offline and Yggdrasil-compatible profiles. These do not call
+Minecraft Services or create a Microsoft session; Yggdrasil credentials are sent to the server
+selected by the user.
 
 ## Authentication / API usage
 
@@ -53,6 +57,7 @@ Endpoints used and why:
 | `xsts.auth.xboxlive.com/xsts/authorize` | Authorize for relying party `rp://api.minecraftservices.com/` |
 | `api.minecraftservices.com/authentication/login_with_xbox` | Obtain a Minecraft access token tied to the user's own account |
 | `api.minecraftservices.com/minecraft/profile` | Read the player's own name/UUID and confirm game ownership (404 = no entitlement → launcher stops) |
+| `api.minecraftservices.com/minecraft/profile/skins` | Upload a skin selected by the signed-in player |
 
 No other Minecraft Services endpoint is called. There is no server-side component: every request
 is made directly from the user's machine with the user's own token.
@@ -61,15 +66,16 @@ is made directly from the user's machine with the user's own token.
 
 - A Minecraft session is only created through `login_with_xbox` with the user's own XSTS token;
   there is no shared client ID, no token sharing service, and no account pool.
-- If `minecraft/profile` returns 404 (account does not own Java Edition), login fails and no launch
-  is attempted — see `fetch_profile` in `src-tauri/src/auth.rs`.
+- If `minecraft/profile` returns 404 (account does not own Java Edition), Microsoft login fails and
+  no launch is attempted — see `fetch_profile` in `slint-app/src/auth.rs`.
 - Glaze ships no game binaries, no assets, no Mojang libraries. Everything is downloaded from
   Mojang's own manifests at install time and verified with SHA1.
 - The optional "offline" profile is a local-only username for starting an already-installed
   version. It performs no authentication, receives no session token, and cannot join online
   servers; it is not a piracy path and does not contact Minecraft Services.
-- No credentials, tokens or account data are transmitted anywhere except the Microsoft / Xbox Live
-  / Mojang endpoints listed above.
+- Microsoft account credentials and Minecraft tokens are sent only to the Microsoft / Xbox Live /
+  Mojang endpoints listed above. Optional Yggdrasil credentials are sent to the server selected by
+  the user; optional CurseForge API keys are sent directly to CurseForge.
 
 ## Branding and EULA compliance
 
@@ -89,9 +95,9 @@ is made directly from the user's machine with the user's own token.
 
 ## What reviewers can verify quickly
 
-- `src-tauri/src/auth.rs` — the whole sign-in chain, including the built-in client ID and the
+- `slint-app/src/auth.rs` — the whole Microsoft sign-in chain, including the built-in client ID and the
   ownership check (`fetch_profile`).
-- `src-tauri/src/net.rs`, `src-tauri/src/mc/install.rs` — downloads come from Mojang's manifest with
+- `slint-app/src/net.rs`, `slint-app/src/mc/install.rs` — downloads come from Mojang's manifest with
   SHA1 verification; mirrors only change the host, not the content.
 - `README.md`, `PRIVACY.md`, `LICENSE` — scope, data handling, licensing.
 - Repository history — small, personal project; no binary blobs of game content.

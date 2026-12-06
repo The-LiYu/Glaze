@@ -33,6 +33,61 @@ pub(crate) fn short(text: &str, max: usize) -> String {
     format!("{cut}…")
 }
 
+/// 安装器输出的一行 → 界面上该显示的阶段文案；返回 None 表示这行不值得显示。
+///
+/// 安装器大量输出是参数回显（`Skip: false`、`Side: client`、`Output: ...`），
+/// 直接贴最后一行会让进度条长时间停在「安装器：Skip: false」这种无意义文案上。
+fn stage_text(line: &str) -> Option<&str> {
+    let t = line.trim();
+    if t.is_empty() {
+        return None;
+    }
+    // 参数回显：没有信息的行
+    const NOISE: [&str; 8] = [
+        "Skip:",
+        "Sanitize:",
+        "Format:",
+        "Side:",
+        "Args:",
+        "Cache:",
+        "Validated:",
+        "Missing Jar",
+    ];
+    if NOISE.iter().any(|n| t.starts_with(n)) {
+        return None;
+    }
+    // processor 的任务行才是真正的阶段
+    const STAGE_PREFIX: [&str; 11] = [
+        "Task: ",
+        "Building Processors",
+        "Building Processor",
+        "Downloading libraries",
+        "Downloading Mojang mappings",
+        "Downloaded Mojang mappings",
+        "Splitting:",
+        "Merging:",
+        "Patching",
+        "Injecting profile",
+        "Successfully installed",
+    ];
+    if STAGE_PREFIX.iter().any(|p| t.starts_with(p)) {
+        return Some(t);
+    }
+    None
+}
+
+fn has_unmeasured_progress(line: &str) -> bool {
+    const STAGES: [&str; 6] = [
+        "Building Processors",
+        "Building Processor",
+        "Task: DOWNLOAD_MOJMAPS",
+        "Task: MERGE_MAPPING",
+        "Merging:",
+        "Patching",
+    ];
+    STAGES.iter().any(|stage| line.contains(stage))
+}
+
 /// installer 输出的一行 → 这一阶段该显示的百分比。
 ///
 /// 数值照 PCL 的 `ForgelikeInjectorLine` 抄（同一个 installer，阶段名一样），但我们的
@@ -48,12 +103,9 @@ pub(crate) fn advance_installer_percent(line: &str, current: f64) -> Option<f64>
     if text.contains("Downloading library from") {
         return Some((current + 0.15).min(37.0));
     }
-    const STEPS: [(&str, f64); 14] = [
+    const STEPS: [(&str, f64); 11] = [
         ("Extracting json", 27.0),
         ("Downloading libraries", 28.0),
-        ("Building Processors", 38.0),
-        ("Task: DOWNLOAD_MOJMAPS", 40.0),
-        ("Task: MERGE_MAPPING", 50.0),
         ("Splitting: ", 55.0),
         ("Parameter Annotations", 60.0),
         ("Processing Complete", 67.0),
@@ -79,21 +131,26 @@ pub(crate) async fn run_installer_async(
     java: &Path,
     installer: &Path,
     game: &Path,
+    mirror: &str,
     prog: &Progress,
     label: &str,
 ) -> Result<RunOut, String> {
     let java = java.to_path_buf();
     let installer = installer.to_path_buf();
     let game = game.to_path_buf();
+    let mirror = mirror.to_string();
     let prog = prog.clone();
     let label = label.to_string();
-    tokio::task::spawn_blocking(move || run_installer(&java, &installer, &game, &prog, &label))
+    tokio::task::spawn_blocking(move || run_installer(&java, &installer, &game, &mirror, &prog, &label))
         .await
         .map_err(|e| format!("安装器线程异常退出：{e}"))?
 }
 
 /// 组装 installer 的启动命令。单独拆出来是为了让单测能盯住那几个 JVM 参数。
-pub(crate) fn installer_command(java: &Path, installer: &Path, game: &Path) -> Command {
+///
+/// `mirror` 是安装器 `--mirror` 的基地址：安装器会把所有库的下载地址改写成
+/// `<mirror>/<相对路径>`。官方源在国内很慢，所以默认给 BMCLAPI，见 `Mirror::loader_mirror_arg`。
+pub(crate) fn installer_command(java: &Path, installer: &Path, game: &Path, mirror: &str) -> Command {
     let mut cmd = Command::new(java);
     // 强制只用 IPv4：这台机器（以及不少国内网络）IPv6 是黑洞，Java 会先在 IPv6 上
     // 等到 Connect timed out（安装器自己的超时只有十几秒），随后整次安装判失败。
@@ -107,6 +164,9 @@ pub(crate) fn installer_command(java: &Path, installer: &Path, game: &Path) -> C
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if !mirror.trim().is_empty() {
+        cmd.arg("--mirror").arg(format!("{}/", mirror.trim_end_matches('/')));
+    }
     cmd
 }
 
@@ -114,10 +174,11 @@ pub(crate) fn run_installer(
     java: &Path,
     installer: &Path,
     game: &Path,
+    mirror: &str,
     prog: &Progress,
     label: &str,
 ) -> Result<RunOut, String> {
-    let mut cmd = installer_command(java, installer, game);
+    let mut cmd = installer_command(java, installer, game, mirror);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -153,6 +214,19 @@ pub(crate) fn run_installer(
 
     let mut tail: VecDeque<String> = VecDeque::new();
     let mut pct = prog.percent().unwrap_or(0.0);
+    // 安装器某些阶段（MOJMAPS、MERGE_MAPPING、patch）几十秒不出新行。
+    // 阶段名只认真正的阶段行；没有新阶段时，把「当前阶段 + 已用时」写进 label，
+    // 让用户知道还在干活，而不是卡在一句参数回显上。
+    let started = std::time::Instant::now();
+    let mut stage = String::new();
+    let mut label_at = std::time::Instant::now();
+
+    let refresh = |stage: &str, prog: &Progress| {
+        let elapsed = crate::util::fmt_elapsed(started.elapsed().as_secs());
+        let shown = if stage.is_empty() { "处理中" } else { stage };
+        prog.set_label(&format!("{label} 安装器：{shown}（已用 {elapsed}）"));
+    };
+
     loop {
         match rx.recv_timeout(std::time::Duration::from_millis(150)) {
             Ok(text) => {
@@ -163,8 +237,14 @@ pub(crate) fn run_installer(
                 if prog.cancelled() {
                     break;
                 }
-                prog.set_label(&format!("{label} 安装器：{}", short(&text, 48)));
-                if let Some(next) = advance_installer_percent(&text, pct) {
+                if let Some(s) = stage_text(&text) {
+                    stage = short(s, 40);
+                }
+                refresh(&stage, prog);
+                label_at = std::time::Instant::now();
+                if has_unmeasured_progress(&text) {
+                    prog.clear_percent();
+                } else if let Some(next) = advance_installer_percent(&text, pct) {
                     if next > pct {
                         pct = next;
                         prog.raise_percent(pct);
@@ -178,6 +258,11 @@ pub(crate) fn run_installer(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if prog.cancelled() {
                     break;
+                }
+                // 安装器长时间没输出：每 5 秒刷新一次已用时
+                if label_at.elapsed() >= std::time::Duration::from_secs(5) {
+                    refresh(&stage, prog);
+                    label_at = std::time::Instant::now();
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -284,11 +369,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stage_text_filters_noise() {
+        // 参数回显不显示，否则进度条会长期停在「Skip: false」
+        assert_eq!(stage_text("Skip:       false"), None);
+        assert_eq!(stage_text("Side:       client"), None);
+        assert_eq!(stage_text("Output:     D:/x.jar"), None);
+        // 真正的阶段行照常显示
+        assert_eq!(stage_text("Task: DOWNLOAD_MOJMAPS"), Some("Task: DOWNLOAD_MOJMAPS"));
+        assert_eq!(stage_text("Injecting profile"), Some("Injecting profile"));
+        assert_eq!(stage_text("  "), None);
+        assert_eq!(
+            stage_text("Patching net/minecraft/Util 1/1"),
+            Some("Patching net/minecraft/Util 1/1")
+        );
+    }
+
+    #[test]
+    fn installer_long_processor_stages_have_no_fake_percent() {
+        assert!(has_unmeasured_progress("Task: MERGE_MAPPING"));
+        assert!(has_unmeasured_progress("Patching net/minecraft/Util 1/1"));
+        assert!(!has_unmeasured_progress("Splitting: client"));
+        assert_eq!(advance_installer_percent("Task: MERGE_MAPPING", 48.0), None);
+    }
+
+    #[test]
     fn installer_command_pins_ipv4() {
         let cmd = installer_command(
             Path::new("java.exe"),
             Path::new("forge-installer.jar"),
             Path::new("C:/mc"),
+            "https://bmclapi2.bangbang93.com/maven",
         );
         let dbg = format!("{cmd:?}");
         assert!(
@@ -296,6 +406,25 @@ mod tests {
             "安装器必须强制 IPv4，否则国内网络会在 IPv6 上白等到超时：{dbg}"
         );
         assert!(dbg.contains("--installClient"), "{dbg}");
+    }
+
+    #[test]
+    fn installer_command_passes_mirror() {
+        // 安装器会把所有库的地址改写成 --mirror 给的基地址；末尾斜杠安装器自己也会补，
+        // 这里统一带上，避免某些版本把最后一个路径段吃掉
+        let cmd = installer_command(
+            Path::new("java.exe"),
+            Path::new("forge-installer.jar"),
+            Path::new("C:/mc"),
+            "https://bmclapi2.bangbang93.com/maven/",
+        );
+        let dbg = format!("{cmd:?}");
+        assert!(
+            dbg.contains("--mirror") && dbg.contains("https://bmclapi2.bangbang93.com/maven/"),
+            "安装器应该拿到镜像基地址：{dbg}"
+        );
+        // 不要拼出双斜杠（`.../maven//`）
+        assert!(!dbg.contains("/maven//"), "{dbg}");
     }
 }
 

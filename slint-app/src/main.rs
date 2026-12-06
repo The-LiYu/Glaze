@@ -322,6 +322,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     .unwrap_or(0.42);
                 ui.set_install_stage(SharedString::from("下载 Forge 安装器"));
                 ui.set_install_prog(p);
+                // GLAZE_SPEED 指定速度文案（调试用：确认速度一出现进度条也不会被挤短）
+                let speed = std::env::var("GLAZE_SPEED").unwrap_or_default();
+                ui.set_install_speed(SharedString::from(speed.as_str()));
                 ui.set_install_busy(true);
             }
             "april" => {                // 调试用：直接看愚人节筛选下的标识

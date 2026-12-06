@@ -3,13 +3,25 @@ use std::path::PathBuf;
 
 use crate::paths;
 
-pub(crate) fn parse_download_threads(value: &str) -> Option<u32> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DownloadThreadsInput {
+    Empty,
+    Valid(u32),
+    Invalid,
+}
+
+pub(crate) fn parse_download_threads(value: &str) -> DownloadThreadsInput {
     let value = value.trim();
-    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
+    if value.is_empty() {
+        return DownloadThreadsInput::Empty;
     }
-    let threads = value.parse::<u32>().ok()?;
-    (1..=64).contains(&threads).then_some(threads)
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return DownloadThreadsInput::Invalid;
+    }
+    match value.parse::<u32>() {
+        Ok(threads) if (1..=64).contains(&threads) => DownloadThreadsInput::Valid(threads),
+        _ => DownloadThreadsInput::Invalid,
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -100,6 +112,8 @@ pub struct Settings {
     pub mirror: String,
     pub custom_mirror: String,
     pub download_threads: u32,
+    /// 下载引擎：v2（全局块队列，默认）| v1（旧的分段下载，出问题可切回）
+    pub download_engine: String,
     pub memory_mb: u32,
     /// 自动按物理内存分配 Xmx（开启时忽略 memory_mb）
     pub auto_memory: bool,
@@ -147,6 +161,7 @@ impl Default for Settings {
             mirror: "official".into(),
             custom_mirror: String::new(),
             download_threads: 32,
+            download_engine: "v2".into(),
             memory_mb: 4096,
             auto_memory: true,
             optimize_jvm: true,
@@ -190,6 +205,10 @@ impl Settings {
             s.download_threads = 32;
         } else {
             s.download_threads = s.download_threads.min(64);
+        }
+        // 老配置里没有这个字段（serde 补成空串），按下发默认的 v2 处理
+        if !matches!(s.download_engine.as_str(), "v1" | "v2") {
+            s.download_engine = "v2".into();
         }
         // 老配置里没有这个字段（serde 补成空串），按“窗口”处理
         if !matches!(s.window_mode.as_str(), "window" | "maximized" | "fullscreen") {
@@ -266,16 +285,18 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_download_threads;
+    use super::{parse_download_threads, DownloadThreadsInput};
 
     #[test]
-    fn download_threads_accept_only_ascii_in_range_integers() {
-        assert_eq!(parse_download_threads("1"), Some(1));
-        assert_eq!(parse_download_threads("32"), Some(32));
-        assert_eq!(parse_download_threads("64"), Some(64));
+    fn download_threads_classify_empty_valid_and_invalid_input() {
+        assert_eq!(parse_download_threads(""), DownloadThreadsInput::Empty);
+        assert_eq!(parse_download_threads("  "), DownloadThreadsInput::Empty);
+        assert_eq!(parse_download_threads("1"), DownloadThreadsInput::Valid(1));
+        assert_eq!(parse_download_threads("32"), DownloadThreadsInput::Valid(32));
+        assert_eq!(parse_download_threads("64"), DownloadThreadsInput::Valid(64));
 
-        for invalid in ["", "0", "65", "1321231", "abc", "１２", "线程"] {
-            assert_eq!(parse_download_threads(invalid), None, "{invalid:?}");
+        for invalid in ["0", "65", "1321231", "abc", "１２", "线程"] {
+            assert_eq!(parse_download_threads(invalid), DownloadThreadsInput::Invalid, "{invalid:?}");
         }
     }
 }

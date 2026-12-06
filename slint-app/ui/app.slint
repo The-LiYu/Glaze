@@ -91,6 +91,7 @@ export component AppWindow inherits Window {
     in-out property <string> install-id: "";
     in-out property <string> install-stage: "";
     in-out property <float> install-prog: 0.0;
+    in-out property <bool> install-indeterminate: false;
     in-out property <string> install-speed: "";
     in-out property <bool> show-roots: false;
     in-out property <image> skin-image;
@@ -593,6 +594,7 @@ export component AppWindow inherits Window {
                     install-busy: root.install-busy;
                     install-stage: root.install-stage;
                     install-prog: root.install-prog;
+                    install-indeterminate: root.install-indeterminate;
                     install-speed: root.install-speed;
                     dl-count: root.dl-count;
                     mirror-tip: root.mirror-tip;
