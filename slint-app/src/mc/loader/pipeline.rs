@@ -218,7 +218,7 @@ pub(crate) async fn install_forgelike(
     // 安装器还会自己直连 Mojang 下一个原版 client jar（20 多 MB，国内几百 KB/s）。
     // 用镜像链路先备好同一个文件，安装器随后直接命中校验跳过。
     if let Err(e) = seed_client_jar(app, &merged, mc, &installer, &mirror, prog).await {
-        eprintln!("[loader] 原版 jar 预置跳过：{e}");
+        crate::log_warn!("[loader] 原版 jar 预置跳过：{e}");
     }
 
     // 4. 跑安装器：临时占用 launcher_profiles.json，出错也会还原

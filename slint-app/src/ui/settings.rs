@@ -53,6 +53,8 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
     ui.set_cfg_cache_size(SharedString::from(cache_size_text()));
     // 设置页「申请」按钮：浏览器打开 CurseForge 控制台（key 就在那页生成）
     ui.on_open_cf_console(|| open_url("https://console.curseforge.com/"));
+    // 运行日志：直接打开 logs 目录，方便反馈时附带最新一份
+    ui.on_open_logs(|| open_path(&paths::logs_dir(), false));
     // 游戏目录：添加（原生选目录）
     {
         let u = ui.as_weak();

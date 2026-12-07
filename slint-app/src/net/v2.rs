@@ -742,6 +742,10 @@ impl Manager {
             let Some((new_end, split)) = split_range(pos, end) else {
                 return;
             };
+            crate::log_trace!(
+                "[download] 速度不足，拆分 {}：bytes={split}-{end}",
+                job.task.path.display()
+            );
             s.end.store(new_end, Ordering::SeqCst);
             segs.push(Seg {
                 end: Arc::new(AtomicU64::new(end)),
@@ -790,6 +794,10 @@ impl Manager {
                     }
                     Err(FinalErr::Hash) => {
                         // 内容不对：整份丢掉，按单连接把两个源都再试一遍
+                        crate::log_warn!(
+                            "[download] 哈希校验失败，改单连接重试：{}",
+                            j.task.path.display()
+                        );
                         j.single.store(true, Ordering::SeqCst);
                         j.single_started.store(false, Ordering::SeqCst);
                     }
@@ -833,7 +841,7 @@ impl Manager {
         match result {
             SegResult::Done | SegResult::Stopped | SegResult::Cancelled => {}
             SegResult::NoRange => {
-                eprintln!("[download] 下载源不支持分段，改单连接：{}", job.task.path.display());
+                crate::log_warn!("[download] 下载源不支持分段，改单连接：{}", job.task.path.display());
                 job.single.store(true, Ordering::SeqCst);
             }
             SegResult::BadSource(msg) => {
@@ -843,7 +851,7 @@ impl Manager {
                     sources[src].fails += 1;
                 } else {
                     sources[src].disabled = true;
-                    eprintln!("[download] 禁用下载源 {}：{msg}", sources[src].url);
+                    crate::log_warn!("[download] 禁用下载源 {}：{msg}", sources[src].url);
                 }
                 let no_source = !sources.iter().any(|s| !s.disabled);
                 drop(sources);
@@ -862,7 +870,7 @@ impl Manager {
                     && job.counted.load(Ordering::Relaxed) == 0;
                 if disable {
                     sources[src].disabled = true;
-                    eprintln!(
+                    crate::log_warn!(
                         "[download] 连续失败，禁用下载源 {}：{msg}",
                         sources[src].url
                     );
@@ -934,6 +942,10 @@ impl Manager {
     }
 
     fn fail(&mut self, job_idx: usize, msg: String) {
+        crate::log_error!(
+            "[download] 任务失败 {}：{msg}",
+            self.jobs[job_idx].task.path.display()
+        );
         self.jobs[job_idx].fail(msg.clone());
         if self.first_err.is_none() {
             self.first_err = Some(msg);

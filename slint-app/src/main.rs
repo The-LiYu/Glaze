@@ -14,6 +14,7 @@ mod curseforge;
 mod instance;
 mod java;
 mod localize;
+mod logging;
 mod mc;
 mod mcmod;
 mod model;
@@ -40,7 +41,6 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     }
     let root = paths::init();
-    install_panic_hook();
     let mut settings = settings::Settings::load();
     // 调试用：GLAZE_ACC=<序号> 指定当前账号，方便截图不同账号的皮肤页
     if let Ok(i) = std::env::var("GLAZE_ACC") {
@@ -53,6 +53,9 @@ fn main() -> Result<(), slint::PlatformError> {
     paths::set_game_root(&settings.active_root_path().to_string_lossy());
     paths::set_cache_dir(&settings.cache_dir);
     let _ = paths::ensure_dirs();
+    // 日志要在设置与目录就绪后初始化；panic hook 依赖它，必须排在后面
+    logging::init(&settings);
+    install_panic_hook();
     let gr = paths::game_dir();
 
     let manifest = load_manifest(&root);
@@ -84,6 +87,12 @@ fn main() -> Result<(), slint::PlatformError> {
             (j.path, ver)
         })
         .collect();
+    log_info!(
+        "启动扫描：{} 个版本，{} 个 Java，{} 个账号",
+        versions.len(),
+        javas.len(),
+        acc_list.len()
+    );
 
     let state = Rc::new(RefCell::new(AppState {
         root: root.clone(),
@@ -273,6 +282,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 let t0 = std::time::Instant::now();
                 let rendered = skin3d::render(&s, 10.0);
                 eprintln!("skin3d render: {:?}", t0.elapsed());
+                log_trace!("skin3d 渲染耗时 {:?}", t0.elapsed());
                 if let Some(p) = rendered {
                     if let Ok(f) = std::fs::File::create(&out) {
                         let mut enc = png::Encoder::new(f, p.width, p.height);
@@ -292,12 +302,20 @@ fn main() -> Result<(), slint::PlatformError> {
         let cfg = settings::Settings::load();
         let before = mc::install::missing_files(&id);
         eprintln!("[repair] {id} 缺失 {before} 项");
+        log_info!("[repair] {id} 缺失 {before} 项");
         if before > 0 {
             let rt = tokio::runtime::Runtime::new().expect("build runtime");
             let prog = net::Progress::new("补齐缺失文件");
             match rt.block_on(mc::install::install(None, &cfg, &id, &id, &prog)) {
-                Ok(_) => eprintln!("[repair] 完成，剩余缺失 {}", mc::install::missing_files(&id)),
-                Err(e) => eprintln!("[repair] 失败：{e}"),
+                Ok(_) => {
+                    let left = mc::install::missing_files(&id);
+                    eprintln!("[repair] 完成，剩余缺失 {left}");
+                    log_info!("[repair] 完成，剩余缺失 {left}");
+                }
+                Err(e) => {
+                    eprintln!("[repair] 失败：{e}");
+                    log_error!("[repair] 失败：{e}");
+                }
             }
         }
         std::process::exit(0);
@@ -554,7 +572,7 @@ fn main() -> Result<(), slint::PlatformError> {
         slint::Timer::single_shot(Duration::from_millis(1200), move || {
             if let Some(u) = u.upgrade() {
                 let w = u.window();
-                eprintln!(
+                log_trace!(
                     "[dbg] win={:?} scale={} root={}x{} body={} layout={} body-layout={}",
                     w.size(), w.scale_factor(), u.get_dbg_w(), u.get_dbg_h(), u.get_dbg_body(), u.get_dbg_root(), u.get_dbg_tb()
                 );
@@ -606,5 +624,7 @@ fn main() -> Result<(), slint::PlatformError> {
     window_state::restore(ui.window(), &settings);
     window_state::restore_deferred(&ui, settings.clone());
     window_state::watch_close(&ui);
-    ui.run()
+    let result = ui.run();
+    log_info!("Glaze 退出");
+    result
 }

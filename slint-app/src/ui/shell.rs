@@ -93,8 +93,9 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                             Ok(r) => {
                                 // 进程可能已经崩了（依赖冲突、缺文件），退出事件先到就别再画"运行中"
                                 let early = LAST_EXIT.lock().ok().and_then(|g| *g);
-                                eprintln!("[game] launch ok pid={} early-exit={:?}", r.pid, early);
+                                log_info!("游戏启动成功：pid={} early-exit={early:?}", r.pid);
                                 if let Some(code) = early {
+                                    log_warn!("游戏启动后立刻退出：pid={} code={code}", r.pid);
                                     push_log(&u, &format!("[Glaze] 游戏进程启动后立刻退出（code={code}），详情见上方日志"));
                                     u.set_toast_text(SharedString::from(format!("游戏启动后立刻退出（代码 {code}），详情看日志")));
                                     u.set_show_toast(true);
@@ -110,6 +111,7 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                                 u.set_show_toast(true);
                             }
                             Err(e) => {
+                                log_error!("启动游戏失败：{e}");
                                 push_log(&u, &format!("[Glaze] 启动失败：{e}"));
                                 u.set_toast_text(SharedString::from(format!("启动失败：{e}")));
                                 u.set_show_toast(true);

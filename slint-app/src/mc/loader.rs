@@ -214,6 +214,7 @@ pub async fn install(
     let versions_dir = paths::versions_dir();
     let before_dirs = dir_names(&versions_dir);
     let before_manifests = manifest_snapshot(&versions_dir);
+    crate::log_info!("安装 {}：Minecraft {mc} / {}，实例 {name}", kind.label(), ver);
     let installed = async {
         let fresh_base = ensure_vanilla(app, settings, mc, prog).await?;
         match kind {
@@ -225,11 +226,13 @@ pub async fn install(
         finalize_instance(mc, &name, fresh_base)
     };
     if let Err(e) = installed.await {
+        crate::log_error!("安装 {} 失败：{e}", kind.label());
         if e.contains("取消") {
             rollback_install(&versions_dir, &before_dirs, &before_manifests);
         }
         return Err(e);
     }
+    crate::log_info!("{} 安装完成：{name}", kind.label());
 
     Ok(LoaderReport {
         name,

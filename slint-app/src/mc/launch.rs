@@ -596,6 +596,16 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
 
     let mut child = cmd.spawn().map_err(|e| format!("启动进程失败：{e}"))?;
     let pid = child.id();
+    crate::log_info!(
+        "启动游戏：版本={version} pid={pid} java={} 目录={}",
+        java_exe.display(),
+        game_dir.display()
+    );
+    crate::log_trace!(
+        "游戏命令：{} {}",
+        java_exe.display(),
+        redact_game_args(&game).join(" ")
+    );
     if let Ok(mut d) = LAST_DIR.lock() {
         *d = Some(game_dir.clone());
     }
@@ -689,6 +699,11 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
             if g.as_ref().map(|i| i.pid) == Some(pid) {
                 *g = None;
             }
+        }
+        if code == 0 {
+            crate::log_info!("游戏退出：pid={pid} code={code}");
+        } else {
+            crate::log_warn!("游戏异常退出：pid={pid} code={code}");
         }
         if let Some(a) = &app3 { a.emit("game-exit", code); }
     });

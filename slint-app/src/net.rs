@@ -199,12 +199,12 @@ pub async fn download_client(url: &str) -> Client {
     }
     match best {
         Some((got, ip)) if got >= EDGE_MIN_BYTES => {
-            eprintln!("[edge] {host} 选定 {ip}（探测 {got} B）");
+            crate::log_info!("[edge] {host} 选定 {ip}（探测 {got} B）");
             cache.insert(host.clone(), EdgePick { ip, at: Instant::now() });
             pinned_client(&host, ip)
         }
         _ => {
-            eprintln!("[edge] {host} 无可用候选，退回默认解析");
+            crate::log_warn!("[edge] {host} 无可用候选，退回默认解析");
             client().clone()
         }
     }
@@ -590,8 +590,7 @@ async fn download_one_inner(task: &DlTask, prog: &Progress, allow_segments: bool
                     for i in 0..segs as usize {
                         let _ = tokio::fs::remove_file(seg_part_path(&task.path, i)).await;
                     }
-                    eprintln!("[download] 分段下载失败，改用单连接：{e}");
-                }
+                    crate::log_warn!("[download] 分段下载失败，改用单连接：{e}");                }
             }
         }
     }
@@ -1025,10 +1024,24 @@ fn bench_write(path: &str, files: usize, bytes: u64, ok: bool, t0: Instant) {
 
 /// 下载入口：按设置选引擎（v2 全局调度 / v1 旧的按文件分段）。
 pub async fn download_all(app: Option<Emitter>, tasks: Vec<DlTask>, prog: &Progress, concurrency: usize) -> Result<(), String> {
-    if crate::settings::Settings::load().download_engine == "v1" {
-        return download_all_v1(app, tasks, prog, concurrency).await;
+    let files = tasks.len();
+    let bytes: u64 = tasks.iter().map(|t| t.size).sum();
+    let started = Instant::now();
+    crate::log_info!(
+        "下载开始：{files} 个文件，{:.1} MiB，{concurrency} 线程",
+        bytes as f64 / 1048576.0
+    );
+    let result = if crate::settings::Settings::load().download_engine == "v1" {
+        download_all_v1(app, tasks, prog, concurrency).await
+    } else {
+        download_all_v2(app, tasks, prog, concurrency).await
+    };
+    let secs = started.elapsed().as_secs_f64();
+    match &result {
+        Ok(()) => crate::log_info!("下载完成：{files} 个文件，耗时 {secs:.1}s"),
+        Err(e) => crate::log_error!("下载失败：{e}（{files} 个文件，耗时 {secs:.1}s）"),
     }
-    download_all_v2(app, tasks, prog, concurrency).await
+    result
 }
 
 /// v1：并发按文件算，每个大文件再切 8 段。

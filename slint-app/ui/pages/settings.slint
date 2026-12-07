@@ -35,6 +35,7 @@ export component SettingsPage inherits Rectangle {
     callback reset-java();
     callback open-account();
     callback open-cf-console();
+    callback open-logs();
 
     // ---- 视图 ----
     Rectangle {
@@ -78,6 +79,11 @@ export component SettingsPage inherits Rectangle {
                                             }
                                             Text { text: "线程"; color: #cfdaea; font-size: 12px; vertical-alignment: center; }
                                         }
+                                    }
+                                    FieldRow {
+                                        label: "运行日志";
+                                        desc: "每次启动单独一份，保留最近 10 份；反馈问题时附上最新日志。";
+                                        GhostButton { text: "打开日志目录"; clicked => { root.open-logs(); } }
                                     }
                                 }
                             }

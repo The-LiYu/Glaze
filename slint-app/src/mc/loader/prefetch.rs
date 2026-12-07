@@ -136,7 +136,7 @@ pub(crate) async fn prefetch_installer_libs(
     let artifacts = match profile_artifacts(installer) {
         Ok(list) => list,
         Err(e) => {
-            eprintln!("[loader] 预下载跳过：{e}");
+            crate::log_warn!("[loader] 预下载跳过：{e}");
             return Ok(0);
         }
     };

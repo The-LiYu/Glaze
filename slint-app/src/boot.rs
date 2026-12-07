@@ -22,19 +22,22 @@ pub(crate) fn install_panic_hook() {
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
             .unwrap_or_else(|| "未知位置".into());
         let thread = std::thread::current().name().unwrap_or("未命名线程").to_string();
+        let backtrace = std::backtrace::Backtrace::force_capture();
         let text = format!(
-            "===== Glaze {} 崩溃 =====\n时间戳: {}\n线程: {thread}\n位置: {loc}\n消息: {msg}\n\n{}\n",
+            "===== Glaze {} 崩溃 =====\n时间戳: {}\n线程: {thread}\n位置: {loc}\n消息: {msg}\n\n{backtrace}\n",
             env!("CARGO_PKG_VERSION"),
             unix_now(),
-            std::backtrace::Backtrace::force_capture()
         );
+        // 会话日志里也留一份，用户只需要发 logs 目录里的最新文件
+        crate::log_error!("程序崩溃\n线程: {thread}\n位置: {loc}\n消息: {msg}\n{backtrace}");
         let dir = paths::logs_dir();
         let _ = std::fs::create_dir_all(&dir);
         use std::io::Write;
+        let safe = crate::logging::scrub(&text);
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.log")) {
-            let _ = f.write_all(text.as_bytes());
+            let _ = f.write_all(safe.as_bytes());
         }
-        eprintln!("{text}");
+        eprintln!("{safe}");
         // 保留默认行为（控制台输出）
         previous(info);
     }));

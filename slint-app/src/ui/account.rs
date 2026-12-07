@@ -92,6 +92,7 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
             u.set_ms_uri(SharedString::default());
             u.set_ms_msg(SharedString::from("正在向微软申请设备码…"));
             push_log(&u, "[Glaze] 开始微软设备码登录");
+            log_info!("开始微软设备码登录");
 
             let weak = u.as_weak();
             std::thread::spawn(move || {
@@ -187,11 +188,13 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                             refresh_accounts(&u, &cfg);
                             refresh_skin(&u, &cfg);
                             push_log(&u, &format!("[Glaze] 微软登录成功：{}", acc.name));
+                            log_info!("微软登录成功：{}", acc.name);
                             u.set_ms_msg(SharedString::from(format!("已登录：{}", acc.name)));
                             u.set_toast_text(SharedString::from(format!("已登录：{}", acc.name)));
                         }
                         Err(e) => {
                             push_log(&u, &format!("[Glaze] 微软登录失败：{e}"));
+                            log_error!("微软登录失败：{e}");
                             u.set_ms_msg(SharedString::from(format!("登录失败：{e}")));
                             u.set_toast_text(SharedString::from(format!("登录失败：{e}")));
                         }
@@ -224,6 +227,7 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
             u.set_ygg_msg(SharedString::from("正在连接认证服务器…"));
             // 只记服务器地址，密码永远不落日志
             push_log(&u, &format!("[Glaze] 开始外置登录：{server}"));
+            log_info!("开始外置登录：{server}");
 
             let weak = u.as_weak();
             std::thread::spawn(move || {
@@ -300,10 +304,12 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                                 acc.name, acc.auth_server, skin_note
                             )));
                             push_log(&u, &format!("[Glaze] 外置登录成功：{} @ {}", acc.name, acc.auth_server));
+                            log_info!("外置登录成功：{} @ {}", acc.name, acc.auth_server);
                             u.set_toast_text(SharedString::from(format!("已登录：{}", acc.name)));
                         }
                         Err(e) => {
                             push_log(&u, &format!("[Glaze] 外置登录失败：{e}"));
+                            log_error!("外置登录失败：{e}");
                             u.set_ygg_msg(SharedString::from(format!("登录失败：{e}")));
                             u.set_toast_text(SharedString::from(format!("外置登录失败：{e}")));
                         }

@@ -367,6 +367,7 @@ pub async fn import(
     prog: &Progress,
 ) -> Result<PackReport, String> {
     prog.set_label("读取整合包");
+    crate::log_info!("导入整合包：{}", pack_path.display());
     // 整个导入期间常驻上报：解压、下载、归位这些阶段各自不一定有上报任务，
     // 没有它界面会一直停在上一个阶段的文字和百分比上，看着像卡死。
     let _report = prog.keep_reporting(Some(app.clone()), "install-progress");
@@ -393,9 +394,18 @@ pub async fn import(
         PackKind::GameBody => import_game_body(settings, &mut zip, pack_path, name_hint, prog),
     };
     if let Err(e) = &res {
+        crate::log_error!("整合包导入失败：{}：{e}", pack_path.display());
         if e.contains("取消") {
             loader::rollback_install(&versions_dir, &before_dirs, &before_manifests);
         }
+    } else if let Ok(r) = &res {
+        crate::log_info!(
+            "整合包导入完成：{} -> {}（{} 个文件，缺失 {} 个）",
+            pack_path.display(),
+            r.name,
+            r.files_ok,
+            r.files_missing.len()
+        );
     }
     res
 }
@@ -427,7 +437,7 @@ fn unwrap_mrpack<R: Read + Seek>(
 /// 导入各阶段耗时：既打到 stderr，也追加到 `cache/import-timing.log`，
 /// 方便用户直接把数字发回来定位瓶颈。
 fn log_timing(line: String) {
-    eprintln!("{line}");
+    crate::log_info!("{line}");
     let p = paths::cache_dir().join("import-timing.log");
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);

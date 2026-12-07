@@ -305,6 +305,8 @@ export component AppWindow inherits Window {
     callback nav(int);
     /// 设置页「申请 API Key」：浏览器打开 CurseForge 控制台
     callback open-cf-console();
+    /// 设置页「打开日志目录」
+    callback open-logs();
     /// 版本页「导出整合包」
     callback open-export();
     callback exp-close();
@@ -720,6 +722,7 @@ export component AppWindow inherits Window {
                     cfg-mirror <=> root.cfg-mirror;
                     cfg-cf-key <=> root.cfg-cf-key;
                     open-cf-console() => { root.open-cf-console(); }
+                    open-logs() => { root.open-logs(); }
                     cfg-auto-memory <=> root.cfg-auto-memory;
                     cfg-window-mode <=> root.cfg-window-mode;
                     cfg-win-w <=> root.cfg-win-w;

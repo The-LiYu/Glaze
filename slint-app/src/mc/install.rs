@@ -248,6 +248,7 @@ pub async fn install(
     let _keep = prog.keep_reporting(app.cloned(), "install-progress");
     prog.ensure_not_cancelled()?;
     let target = if target.trim().is_empty() { id } else { target.trim() };
+    crate::log_info!("安装版本：{id} -> {target}");
     let mirror = Mirror::from_settings(settings);
     let vdir = paths::versions_dir().join(target);
     std::fs::create_dir_all(&vdir).map_err(|e| e.to_string())?;
@@ -389,8 +390,8 @@ pub async fn install(
     // 6. 下载
     prog.set_label("下载游戏文件");
     let tasks_len = tasks.len();
+    crate::log_info!("版本 {target} 需要 {tasks_len} 个文件");
     net::download_all(app.cloned(), tasks, prog, settings.download_threads as usize).await?;
-    let _ = tasks_len;
     // 下载是最后一个能感知取消的地方，后面解压/写清单都是本地活，取消就别往下走了
     prog.ensure_not_cancelled()?;
 
@@ -465,7 +466,9 @@ pub async fn install(
         files: manifest_files,
     };
     if let Err(e) = manifest::write(target, &manifest) {
-        eprintln!("写安装清单失败：{e}");
+        crate::log_warn!("写安装清单失败：{e}");
+    } else {
+        crate::log_info!("版本 {target} 安装完成");
     }
 
     Ok(())

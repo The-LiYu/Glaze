@@ -84,7 +84,7 @@ pub(crate) fn make_emitter(weak: slint::Weak<AppWindow>) -> report::Emitter {
                 }
                 "game-exit" => {
                     let code = v.as_i64().unwrap_or(-1);
-                    eprintln!("[game] exit code={code}");
+                    log_info!("游戏退出事件：code={code}");
                     if let Ok(mut g) = LAST_EXIT.lock() {
                         *g = Some(code);
                     }
@@ -107,6 +107,11 @@ fn report_crash(u: &AppWindow, code: i64) {
     let dir = crate::mc::launch::last_game_dir().unwrap_or_else(paths::game_dir);
     match crash::analyze(&dir, code) {
         Some((hit, from)) => {
+            log_warn!(
+                "崩溃定位：{}（退出码 {code}，出处 {}）",
+                hit.title,
+                from.display()
+            );
             push_log(u, "");
             push_log(u, &format!("[崩溃定位] {}", hit.title));
             if !hit.detail.is_empty() {
@@ -119,6 +124,7 @@ fn report_crash(u: &AppWindow, code: i64) {
         }
         None => {
             let why = crash::decode_exit(code);
+            log_warn!("崩溃定位：没有命中已知异常（退出码 {code}：{why}）");
             let out = dir.join("logs").join("launcher-output.log");
             let has_output = std::fs::metadata(&out).map(|m| m.len() > 0).unwrap_or(false);
             if has_output {
