@@ -11,7 +11,7 @@ pub(crate) fn dl_items_of(
         .iter()
         .filter(|(id, kind, _)| match filter {
             "release" => kind == "正式版",
-            "snapshot" => kind == "预览版",
+            "snapshot" => kind == "预览版" && !is_april_fools(id),
             "april_fools" => is_april_fools(id),
             _ => true,
         })
@@ -630,5 +630,26 @@ pub(crate) fn make_res_dl_emitter(weak: slint::Weak<AppWindow>) -> report::Emitt
             }
         });
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dl_items_of;
+
+    #[test]
+    fn april_fools_versions_are_excluded_from_snapshot_filter() {
+        let manifest = vec![
+            ("25w14craftmine".into(), "预览版".into(), "2025-04-01".into()),
+            ("25w15a".into(), "预览版".into(), "2025-04-08".into()),
+        ];
+
+        let snapshots = dl_items_of(&manifest, "snapshot", "");
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].ver_id.as_str(), "25w15a");
+
+        let april_fools = dl_items_of(&manifest, "april_fools", "");
+        assert_eq!(april_fools.len(), 1);
+        assert_eq!(april_fools[0].ver_id.as_str(), "25w14craftmine");
+    }
 }
 
