@@ -27,7 +27,10 @@ if ((Test-Path -LiteralPath $archivePath) -or (Test-Path -LiteralPath $checksumP
 }
 
 New-Item -ItemType Directory -Path $outputPath -Force | Out-Null
-$stagingPath = Join-Path ([System.IO.Path]::GetTempPath()) "glaze-release-$([guid]::NewGuid().ToString('N'))"
+# 暂存目录按仓库约定放 Temp/，不用系统 %TEMP%
+$tempRoot = Join-Path $repoRoot 'Temp'
+New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
+$stagingPath = Join-Path $tempRoot "glaze-release-$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory -Path $stagingPath | Out-Null
 try {
     Copy-Item -LiteralPath $exePath -Destination (Join-Path $stagingPath 'Glaze.exe')
