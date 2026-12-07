@@ -112,7 +112,7 @@ pub struct Settings {
     pub mirror: String,
     pub custom_mirror: String,
     pub download_threads: u32,
-    /// 下载引擎：v2（全局块队列，默认）| v1（旧的分段下载，出问题可切回）
+    /// 下载引擎：v2（全局调度，默认）| v1（旧的分段下载，出问题可切回）
     pub download_engine: String,
     pub memory_mb: u32,
     /// 自动按物理内存分配 Xmx（开启时忽略 memory_mb）

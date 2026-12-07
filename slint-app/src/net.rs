@@ -3,10 +3,9 @@ use once_cell::sync::OnceCell;
 use reqwest::Client;
 use serde::Serialize;
 use sha1::{Digest, Sha1};
-use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use crate::report::Emitter;
@@ -562,6 +561,14 @@ fn segment_plan(task: &DlTask) -> Option<u64> {
 }
 
 async fn download_one(task: &DlTask, prog: &Progress) -> Result<(), String> {
+    download_one_inner(task, prog, true).await
+}
+
+/// `allow_segments = false` 时只走单连接。
+///
+/// v2 引擎的多连接由全局调度器负责；它退回单连接时不能再让这里偷偷开分段，
+/// 否则会绕过全局连接上限，还会和 `.part` 的写入语义打架。
+async fn download_one_inner(task: &DlTask, prog: &Progress, allow_segments: bool) -> Result<(), String> {
     if prog.cancelled() {
         return Err("已取消".into());
     }
@@ -570,19 +577,21 @@ async fn download_one(task: &DlTask, prog: &Progress) -> Result<(), String> {
     }
     // 大文件先试多连接分段：CDN 单连接常被限到几百 KB/s，开几段能明显变快。
     // 只在「知道大小、还没有半截文件」时走——有 .part 时续传逻辑已经在手，别弄两套。
-    if let Some(segs) = segment_plan(task) {
-        let before = prog.bytes_done.load(Ordering::Relaxed);
-        match download_segmented(task, prog, segs).await {
-            Ok(()) => return Ok(()),
-            Err(e) if e == "已取消" => return Err(e),
-            Err(e) => {
-                // 服务端不支持 Range / 某段失败：把分段已经计入的字节退回去，交回单连接重下
-                let spent = prog.bytes_done.load(Ordering::Relaxed).saturating_sub(before);
-                prog.discard_bytes(spent);
-                for i in 0..segs as usize {
-                    let _ = tokio::fs::remove_file(seg_part_path(&task.path, i)).await;
+    if allow_segments {
+        if let Some(segs) = segment_plan(task) {
+            let before = prog.bytes_done.load(Ordering::Relaxed);
+            match download_segmented(task, prog, segs).await {
+                Ok(()) => return Ok(()),
+                Err(e) if e == "已取消" => return Err(e),
+                Err(e) => {
+                    // 服务端不支持 Range / 某段失败：把分段已经计入的字节退回去，交回单连接重下
+                    let spent = prog.bytes_done.load(Ordering::Relaxed).saturating_sub(before);
+                    prog.discard_bytes(spent);
+                    for i in 0..segs as usize {
+                        let _ = tokio::fs::remove_file(seg_part_path(&task.path, i)).await;
+                    }
+                    eprintln!("[download] 分段下载失败，改用单连接：{e}");
                 }
-                eprintln!("[download] 分段下载失败，改用单连接：{e}");
             }
         }
     }
@@ -647,7 +656,11 @@ async fn download_one(task: &DlTask, prog: &Progress) -> Result<(), String> {
             }
             None
         };
-        let mut req = download_client(&target).await.get(&target);
+        // 文件内容要按字节校验，不能让 gzip 解码改变字节流
+        let mut req = download_client(&target)
+            .await
+            .get(&target)
+            .header(reqwest::header::ACCEPT_ENCODING, "identity");
         if let Some(from) = resume_at {
             req = req.header("Range", format!("bytes={from}-"));
         }
@@ -837,6 +850,7 @@ async fn download_segment(
     let resp = download_client(&task.url)
         .await
         .get(&task.url)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
         .header("Range", format!("bytes={from}-{end}"))
         .send()
         .await
@@ -1009,7 +1023,7 @@ fn bench_write(path: &str, files: usize, bytes: u64, ok: bool, t0: Instant) {
     }
 }
 
-/// 下载入口：按设置选引擎（v2 全局块队列 / v1 旧的按文件分段）。
+/// 下载入口：按设置选引擎（v2 全局调度 / v1 旧的按文件分段）。
 pub async fn download_all(app: Option<Emitter>, tasks: Vec<DlTask>, prog: &Progress, concurrency: usize) -> Result<(), String> {
     if crate::settings::Settings::load().download_engine == "v1" {
         return download_all_v1(app, tasks, prog, concurrency).await;
@@ -1081,381 +1095,20 @@ pub(crate) async fn download_all_v1(app: Option<Emitter>, tasks: Vec<DlTask>, pr
     Ok(())
 }
 
-/// 固定 1 MiB，减少高延迟链路上的 Range 请求往返，同时限制单次失败损失。
-const V2_PIECE: u64 = 1024 * 1024;
-/// 全局连接上限：整批共用，不随文件数放大。
-/// PCL 的默认下载线程是 63 + 1 = 64，这里对齐同一个量级。
-const V2_WORKERS_MAX: usize = 64;
-/// 同一块最多重排多少次。PCL 的做法是「重排队让别的线程再试」，不轻易判整批失败。
-const V2_PIECE_RETRIES: u32 = 8;
+mod v2;
 
-type DownloadPiece = (usize, u64, u64, u32);
-type PieceQueue = Arc<Mutex<VecDeque<DownloadPiece>>>;
-
-/// 一个文件在 v2 里的状态
-struct PieceJob {
-    task: DlTask,
-    /// 还没写完的块数
-    left: AtomicUsize,
-    /// 有人已经用单连接兜底下完了（服务端不认 Range 时）
-    done: AtomicBool,
-    /// 兜底只能有一个 worker 做
-    fallback: AtomicBool,
-    err: Mutex<Option<String>>,
-}
-
-impl PieceJob {
-    fn fail(&self, e: String) {
-        if let Ok(mut slot) = self.err.lock() {
-            if slot.is_none() {
-                *slot = Some(e);
-            }
-        }
-    }
-
-    fn failed(&self) -> Option<String> {
-        self.err.lock().ok().and_then(|g| g.clone())
-    }
-}
-
-/// 一块的结局
-enum PieceErr {
-    /// 用户取消
-    Cancelled,
-    /// 服务端不认 Range（回 200 全文）
-    NoRange,
-    /// 这一次失败，`written` 是已经落盘、可以接着下的字节数
-    Failed { written: u64, msg: String },
-}
-
-/// v2 下载引擎：全局连接池 + 256 KB 块队列 + 动态抢块 + 块内续传。
+/// v2：PCL 风格的全局调度器（持久分段连接 + 动态拆分 + 下载源禁用）。
 ///
-/// 这是按 PCL 的下载模型重写的调度层：
-/// - 连接数是全局的，所有线程共用一个块队列，谁空谁领，等价于 PCL 的「慢线程从队尾抢块」；
-/// - 单块失败不丢已下字节：把 `off + written` 之后的剩余部分重新排队，换个源再试；
-/// - 同一块重排 8 次仍失败才判整批失败，不再是「三次不成直接报错」；
-/// - 服务端不认 Range 时，该文件退回单连接整份下载，其余文件不受影响。
+/// 具体实现在 `net/v2.rs`：连接数按实际吞吐动态增长，单条连接持续下完一整段，
+/// 不再为每个 1 MiB 发一次 Range 请求；服务端不支持 Range 时先停掉该文件的
+/// 所有分段，再独占退回单连接，避免多个写入者同时改同一个 `.part`。
 async fn download_all_v2(
     app: Option<Emitter>,
     tasks: Vec<DlTask>,
     prog: &Progress,
     concurrency: usize,
 ) -> Result<(), String> {
-    prog.begin_batch();
-    let workers = concurrency.clamp(1, V2_WORKERS_MAX);
-    let mut jobs: Vec<Arc<PieceJob>> = Vec::new();
-    let mut no_size: Vec<DlTask> = Vec::new();
-
-    for t in tasks {
-        prog.add_total_file();
-        if t.size > 0 {
-            prog.add_total_bytes(t.size);
-        }
-        if t.size == 0 {
-            // 大小未知（installer jar 之类）交给单连接逻辑，它在拿到响应头后补总量
-            no_size.push(t);
-            continue;
-        }
-        if already_complete(&t) {
-            prog.add_done_file();
-            prog.add_bytes(t.size);
-            continue;
-        }
-        jobs.push(Arc::new(PieceJob {
-            task: t,
-            left: AtomicUsize::new(0),
-            done: AtomicBool::new(false),
-            fallback: AtomicBool::new(false),
-            err: Mutex::new(None),
-        }));
-    }
-
-    // (文件下标, 起始偏移, 长度, 已失败次数)
-    let mut queue: VecDeque<DownloadPiece> = VecDeque::new();
-    for (i, job) in jobs.iter().enumerate() {
-        let want = job.task.size;
-        let mut off = 0u64;
-        let mut count = 0usize;
-        while off < want {
-            let len = V2_PIECE.min(want - off);
-            queue.push_back((i, off, len, 0));
-            off += len;
-            count += 1;
-        }
-        job.left.store(count, Ordering::SeqCst);
-        // v2 按块随便写，旧的 .part 里哪些块已完成无从判断，直接重来
-        let part = part_path(&job.task.path);
-        let _ = std::fs::remove_file(&part);
-        if let Some(dir) = part.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("创建目录失败：{e}"))?;
-        }
-        let f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&part)
-            .map_err(|e| format!("创建临时文件失败：{e}"))?;
-        // 先占好大小，多连接各自 seek 写自己的块
-        f.set_len(want).map_err(|e| format!("预分配失败：{e}"))?;
-    }
-
-    let queue = Arc::new(Mutex::new(queue));
-    let jobs = Arc::new(jobs);
-    let mut handles = Vec::new();
-    for _ in 0..workers {
-        let q = queue.clone();
-        let js = jobs.clone();
-        let p = prog.clone();
-        handles.push(tokio::spawn(async move {
-            v2_worker(q, js, p).await;
-        }));
-    }
-    for h in handles {
-        let _ = h.await;
-    }
-
-    if prog.cancelled() {
-        return Err("已取消".into());
-    }
-    if let Some(e) = jobs.iter().find_map(|j| j.failed()) {
-        return Err(e);
-    }
-
-    // 大小未知的任务走单连接，数量很少，限到同样的连接数
-    if !no_size.is_empty() {
-        let mut futs = FuturesUnordered::new();
-        let mut iter = no_size.into_iter();
-        for _ in 0..workers.min(4) {
-            if let Some(t) = iter.next() {
-                let p = prog.clone();
-                futs.push(tokio::spawn(async move { download_one(&t, &p).await }));
-            }
-        }
-        let mut first_err: Option<String> = None;
-        while let Some(res) = futs.next().await {
-            match res {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e.to_string());
-                    }
-                }
-            }
-            if prog.cancelled() {
-                return Err("已取消".into());
-            }
-            if let Some(t) = iter.next() {
-                let p = prog.clone();
-                futs.push(tokio::spawn(async move { download_one(&t, &p).await }));
-            }
-        }
-        if let Some(e) = first_err {
-            return Err(e);
-        }
-    }
-
-    prog.raise_percent(100.0);
-    let _ = app; // v2 的进度由调用方的常驻 reporter 上报
-    Ok(())
-}
-
-/// v2 的一个 worker：领块 → 下一块，失败就把剩余部分塞回队尾。
-async fn v2_worker(
-    queue: PieceQueue,
-    jobs: Arc<Vec<Arc<PieceJob>>>,
-    prog: Progress,
-) {
-    loop {
-        if prog.cancelled() {
-            return;
-        }
-        if jobs.iter().any(|j| j.failed().is_some()) {
-            return;
-        }
-        let next = queue.lock().ok().and_then(|mut q| q.pop_front());
-        let Some((idx, off, len, fails)) = next else { return };
-        let job = jobs[idx].clone();
-        if job.done.load(Ordering::Relaxed) {
-            continue;
-        }
-        match v2_fetch_piece(&job.task, off, len, fails, &prog).await {
-            Ok(()) => {
-                if job.left.fetch_sub(1, Ordering::SeqCst) == 1 {
-                    if let Err(e) = v2_finish(&job, &prog).await {
-                        job.fail(e);
-                    }
-                }
-            }
-            Err(PieceErr::Cancelled) => return,
-            Err(PieceErr::NoRange) => {
-                // 这个文件改成单连接整份下；只让一个 worker 做，其余块直接丢弃
-                if !job.fallback.swap(true, Ordering::SeqCst) {
-                    match download_one(&job.task, &prog).await {
-                        Ok(()) => {
-                            job.done.store(true, Ordering::SeqCst);
-                        }
-                        Err(e) => job.fail(e),
-                    }
-                }
-            }
-            Err(PieceErr::Failed { written, msg }) => {
-                if fails + 1 >= V2_PIECE_RETRIES {
-                    job.fail(format!("{msg}（块 {off}，已重试 {fails} 次）"));
-                    continue;
-                }
-                // 已经落盘的字节不丢，从 off + written 继续；失败次数记在这块头上
-                if written > 0 {
-                    if let Ok(mut q) = queue.lock() {
-                        q.push_back((idx, off + written, len - written, fails + 1));
-                        continue;
-                    }
-                }
-                if let Ok(mut q) = queue.lock() {
-                    // 换到队尾，让别的连接先试
-                    q.push_back((idx, off, len, fails + 1));
-                }
-                tokio::time::sleep(Duration::from_millis(200 * (fails as u64 + 1).min(3))).await;
-            }
-        }
-    }
-}
-
-/// v2 里判断文件是不是已经完整（避免重复下载）
-fn already_complete(t: &DlTask) -> bool {
-    let Ok(meta) = std::fs::metadata(&t.path) else { return false };
-    if t.size > 0 && meta.len() != t.size {
-        return false;
-    }
-    match &t.sha1 {
-        Some(expected) => sha1_of(&t.path)
-            .map(|a| a.eq_ignore_ascii_case(expected))
-            .unwrap_or(false),
-        None => t.size > 0 && meta.len() == t.size,
-    }
-}
-
-/// 取一块写进 `.part` 的指定偏移。一次调用只发一次请求，失败交给 worker 重排。
-async fn v2_fetch_piece(
-    task: &DlTask,
-    off: u64,
-    len: u64,
-    fails: u32,
-    prog: &Progress,
-) -> Result<(), PieceErr> {
-    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
-    let part = part_path(&task.path);
-    let end = off + len - 1;
-    if prog.cancelled() {
-        return Err(PieceErr::Cancelled);
-    }
-    // 失败过的块轮换备用地址
-    let target = match (fails % 2, &task.alt_url) {
-        (1, Some(alt)) => alt.clone(),
-        _ => task.url.clone(),
-    };
-    let resp = download_client(&target)
-        .await
-        .get(&target)
-        .header("Range", format!("bytes={off}-{end}"))
-        .send()
-        .await;
-    let resp = match resp {
-        Ok(r) => r,
-        Err(e) => {
-            return Err(PieceErr::Failed {
-                written: 0,
-                msg: e.to_string(),
-            })
-        }
-    };
-    let status = resp.status();
-    if status == reqwest::StatusCode::OK {
-        return Err(PieceErr::NoRange);
-    }
-    if status != reqwest::StatusCode::PARTIAL_CONTENT {
-        return Err(PieceErr::Failed {
-            written: 0,
-            msg: format!("HTTP {status}"),
-        });
-    }
-
-    let mut file = match tokio::fs::OpenOptions::new().write(true).open(&part).await {
-        Ok(f) => f,
-        Err(e) => {
-            return Err(PieceErr::Failed {
-                written: 0,
-                msg: format!("写入失败：{e}"),
-            })
-        }
-    };
-    if let Err(e) = file.seek(std::io::SeekFrom::Start(off)).await {
-        return Err(PieceErr::Failed {
-            written: 0,
-            msg: format!("定位失败：{e}"),
-        });
-    }
-    let mut written = 0u64;
-    let mut stream = resp.bytes_stream();
-    let limit = read_timeout(fails as u64);
-    while written < len {
-        match tokio::time::timeout(limit, stream.next()).await {
-            Ok(Some(Ok(bytes))) => {
-                let take = bytes.len().min((len - written) as usize);
-                if file.write_all(&bytes[..take]).await.is_err() {
-                    break;
-                }
-                written += take as u64;
-                prog.add_bytes(take as u64);
-            }
-            _ => break,
-        }
-    }
-    let _ = file.flush().await;
-    drop(file);
-    if written >= len {
-        return Ok(());
-    }
-    if fails == 0 {
-        // 第一次失败才去重新优选边缘，避免每块失败都探测一遍
-        invalidate_edge(&task.url).await;
-    }
-    Err(PieceErr::Failed {
-        written,
-        msg: format!("分块未完成（{written}/{len}）"),
-    })
-}
-
-/// v2 收尾：校验并改名
-async fn v2_finish(job: &PieceJob, prog: &Progress) -> Result<(), String> {
-    let part = part_path(&job.task.path);
-    let ok = match &job.task.sha1 {
-        Some(expected) => {
-            let p = part.clone();
-            let expected = expected.clone();
-            tokio::task::spawn_blocking(move || {
-                sha1_of(&p)
-                    .map(|a| a.eq_ignore_ascii_case(&expected))
-                    .unwrap_or(false)
-            })
-            .await
-            .unwrap_or(false)
-        }
-        None => std::fs::metadata(&part)
-            .map(|m| m.len() == job.task.size)
-            .unwrap_or(false),
-    };
-    if !ok {
-        let _ = std::fs::remove_file(&part);
-        return Err("哈希校验失败".into());
-    }
-    rename_with_retry(&part, &job.task.path).await?;
-    prog.add_done_file();
-    Ok(())
+    v2::run(app, tasks, prog, concurrency).await
 }
 
 /// 拉 JSON（带镜像兜底）
