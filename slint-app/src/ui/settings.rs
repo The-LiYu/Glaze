@@ -91,12 +91,12 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     u.set_roots(ModelRc::new(VecModel::from(root_items(&cfg))));
                     push_log(&u, &format!("[Glaze] 已添加游戏目录 {name}"));
                     u.set_toast_text(SharedString::from(format!("已添加目录 {name}")));
+                    u.set_show_toast(true);
                 }
                 Err(e) => {
-                    u.set_toast_text(SharedString::from(format!("保存失败：{e}")));
+                    show_error_brief(&u, format!("保存失败：{e}"));
                 }
             }
-            u.set_show_toast(true);
         });
     }
     // 游戏目录：移除
@@ -139,12 +139,12 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     }
                     push_log(&u, &format!("[Glaze] 已移除游戏目录 {removed}"));
                     u.set_toast_text(SharedString::from(format!("已移除目录 {removed}")));
+                    u.set_show_toast(true);
                 }
                 Err(e) => {
-                    u.set_toast_text(SharedString::from(format!("保存失败：{e}")));
+                    show_error_brief(&u, format!("保存失败：{e}"));
                 }
             }
-            u.set_show_toast(true);
         });
     }
     // 缓存目录
@@ -164,12 +164,12 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     u.set_cfg_cache(SharedString::from(raw.as_str()));
                     u.set_cfg_cache_size(SharedString::from(cache_size_text()));
                     u.set_toast_text(SharedString::from("缓存目录已切换"));
+                    u.set_show_toast(true);
                 }
                 Err(e) => {
-                    u.set_toast_text(SharedString::from(format!("保存失败：{e}")));
+                    show_error_brief(&u, format!("保存失败：{e}"));
                 }
             }
-            u.set_show_toast(true);
         });
     }
     {
@@ -230,12 +230,12 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     u.set_java_items(ModelRc::new(VecModel::from(java_rows(&javas))));
                     u.set_java_hint(SharedString::from("已手动指定 Java，启动时会优先用它。"));
                     u.set_toast_text(SharedString::from("Java 路径已保存"));
+                    u.set_show_toast(true);
                 }
                 Err(e) => {
-                    u.set_toast_text(SharedString::from(format!("保存失败：{e}")));
+                    show_error_brief(&u, format!("保存失败：{e}"));
                 }
             }
-            u.set_show_toast(true);
         });
     }
     {
@@ -308,8 +308,8 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     }
                 }
                 Err(e) => {
-                    u.set_toast_text(SharedString::from(format!("保存设置失败：{e}")));
-                    true
+                    show_error_brief(&u, format!("保存设置失败：{e}"));
+                    false
                 }
             };
             if show_toast {

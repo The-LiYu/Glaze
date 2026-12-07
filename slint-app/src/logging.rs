@@ -48,6 +48,8 @@ struct Logger {
 }
 
 static LOGGER: OnceLock<Logger> = OnceLock::new();
+/// 本次会话日志的路径。错误报告导出要原样带上这份文件。
+static CURRENT: OnceLock<PathBuf> = OnceLock::new();
 
 /// 启动时调用一次，位置在 `paths::init()` 与游戏目录设置之后。
 pub(crate) fn init(settings: &crate::settings::Settings) {
@@ -82,6 +84,7 @@ pub(crate) fn init(settings: &crate::settings::Settings) {
     if LOGGER.set(logger).is_err() {
         return;
     }
+    let _ = CURRENT.set(path.clone());
 
     write_line(Level::Info, &format!("===== Glaze {} 启动 =====", env!("CARGO_PKG_VERSION")));
     write_line(Level::Info, &format!("会话日志：{}", path.display()));
@@ -108,6 +111,21 @@ pub(crate) fn init(settings: &crate::settings::Settings) {
     if !settings.java_path.trim().is_empty() {
         write_line(Level::Info, &format!("Java：{}", settings.java_path.trim()));
     }
+}
+
+/// 本次会话日志文件；初始化失败时为 None。
+pub(crate) fn current_path() -> Option<PathBuf> {
+    CURRENT.get().cloned()
+}
+
+/// 给人看的完整时间（报告正文用）。
+pub(crate) fn now_text() -> String {
+    clock().0
+}
+
+/// 文件名用的紧凑时间（导出报告默认名用）。
+pub(crate) fn file_stamp() -> String {
+    clock().1
 }
 
 pub(crate) fn write_line(level: Level, msg: &str) {

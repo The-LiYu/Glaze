@@ -11,6 +11,7 @@ mod auth;
 mod boot;
 mod crash;
 mod curseforge;
+mod error_report;
 mod instance;
 mod java;
 mod localize;
@@ -206,6 +207,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui::version::bind(&ui, state.clone());
     ui::mods::bind(&ui);
     ui::install::bind(&ui, state.clone());
+    ui::error::bind(&ui);
     ui::shell::bind(&ui, state.clone());
 
     // 下载页清单是空的（首次运行、挪了启动器目录、清过缓存）就从官方拉一份补上
@@ -326,6 +328,19 @@ fn main() -> Result<(), slint::PlatformError> {
     if let Ok(state) = std::env::var("GLAZE_UI") {
         match state.as_str() {
             "roots" => ui.set_show_roots(true),
+            "error" => {
+                // 调试用：直接看错误弹窗（GLAZE_UI=error）
+                ui::error::show_error(
+                    &ui,
+                    error_report::ErrorContext {
+                        title: "游戏异常退出".into(),
+                        brief: "内存不足（OutOfMemoryError）".into(),
+                        detail: "建议：当前分配 4096 MB，到设置里调大内存后重试。\n出处：versions/demo/logs/latest.log".into(),
+                        exit_code: Some(1),
+                        ..Default::default()
+                    },
+                );
+            }
             "launching" => {
                 // 调试用：只看启动遮罩的淡入与徽标呼吸（GLAZE_UI=launching）
                 ui.set_sel_name(SharedString::from("故宫"));

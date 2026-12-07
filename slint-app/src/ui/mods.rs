@@ -280,7 +280,7 @@ pub(crate) fn bind(ui: &AppWindow) {
                             toast(&u, &format!("已安装 {file}"));
                             rescan(&u);
                         }
-                        Err(e) => toast(&u, &e),
+                        Err(e) => show_error_brief(&u, format!("安装 Mod 失败：{e}")),
                     }
                 });
             });
@@ -413,7 +413,7 @@ pub(crate) fn bind(ui: &AppWindow) {
                     );
                     rescan(&u);
                 }
-                Err(err) => toast(&u, &err),
+                Err(err) => show_error_brief(&u, format!("操作 Mod 失败：{err}")),
             }
         });
     }

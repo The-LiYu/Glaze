@@ -5,6 +5,7 @@ pub mod resource;
 pub mod resource_store;
 pub mod account;
 pub mod common;
+pub mod error;
 pub mod settings;
 pub mod version;
 pub mod install;

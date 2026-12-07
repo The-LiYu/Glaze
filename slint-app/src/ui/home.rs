@@ -39,8 +39,7 @@ pub(crate) fn fetch_manifest_async(ui: &AppWindow, force: bool) {
                     u.set_show_toast(true);
                 }
                 Err(e) => {
-                    u.set_toast_text(SharedString::from(format!("拉取版本列表失败：{e}")));
-                    u.set_show_toast(true);
+                    show_error_brief(&u, format!("拉取版本列表失败：{e}"));
                 }
             }
         });
@@ -238,8 +237,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 .map(|r| r.name.clone())
                 .unwrap_or_default();
             if let Err(e) = cfg.save() {
-                u.set_toast_text(SharedString::from(format!("保存配置失败：{e}")));
-                u.set_show_toast(true);
+                show_error_brief(&u, format!("保存配置失败：{e}"));
                 return;
             }
             paths::set_game_root(&cfg.active_root_path().to_string_lossy());

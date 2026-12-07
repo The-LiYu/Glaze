@@ -181,6 +181,12 @@ export component AppWindow inherits Window {
     in-out property <bool> launching: false;
     in-out property <bool> show-toast: false;
     in-out property <string> toast-text: "";
+    // 错误弹窗：初步报错 + 诊断信息
+    in-out property <bool> show-error: false;
+    in-out property <string> error-title: "";
+    in-out property <string> error-brief: "";
+    in-out property <string> error-detail: "";
+    in-out property <string> error-diag: "";
     in-out property <string> cfg-threads: "32";
     in-out property <bool> cfg-auto-memory: true;
     in-out property <int> cfg-memory: 4096;
@@ -352,6 +358,9 @@ export component AppWindow inherits Window {
     /// 把文本写进系统剪贴板（微软验证码等）
     callback copy-text(string);
     callback confirm-acc-del();
+    // 错误弹窗按钮
+    callback error-export();
+    callback error-view-logs();
     callback add-root();
     callback remove-root(string);
     callback pick-cache();
@@ -1991,6 +2000,109 @@ export component AppWindow inherits Window {
                                 width: 112px;
                                 clicked => { root.show-res-replace = false; root.res-replace-confirm(); }
                             }
+                        }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            Rectangle { vertical-stretch: 1; }
+        }
+    }
+
+    // ---------- 错误弹窗 ----------
+    if root.show-error : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #05080dbc;
+        TouchArea { }
+        VerticalLayout {
+            Rectangle { vertical-stretch: 1; }
+            HorizontalLayout {
+                Rectangle { horizontal-stretch: 1; }
+                Rectangle {
+                    width: 560px;
+                    height: 440px;
+                    border-radius: 16px;
+                    background: #111826f7;
+                    border-width: 1px;
+                    border-color: #ffffff17;
+                    TouchArea { }
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 11px;
+                        HorizontalLayout {
+                            width: 100%;
+                            Text {
+                                text: root.error-title;
+                                color: #eaf4ff;
+                                font-size: 16px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            Rectangle {
+                                width: 26px;
+                                height: 26px;
+                                border-radius: 7px;
+                                background: close-ta.has-hover ? #ffffff1c : transparent;
+                                Path {
+                                    width: 10px;
+                                    height: 10px;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    viewbox-width: 10;
+                                    viewbox-height: 10;
+                                    commands: "M 1 1 L 9 9 M 9 1 L 1 9";
+                                    stroke: close-ta.has-hover ? #eaf4ff : #8996aa;
+                                    stroke-width: 1.3px;
+                                }
+                                close-ta := TouchArea { clicked => { root.show-error = false; } }
+                            }
+                        }
+                        Text {
+                            text: root.error-brief;
+                            color: #ffb8b8;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+                        if root.error-detail != "" : Text {
+                            text: root.error-detail;
+                            color: #b9c6d8;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: "诊断信息";
+                            color: #8996aa;
+                            font-size: 11.5px;
+                        }
+                        Rectangle {
+                            vertical-stretch: 1;
+                            border-radius: 10px;
+                            background: #05080dcc;
+                            border-width: 1px;
+                            border-color: #ffffff12;
+                            ScrollView {
+                                width: 100%;
+                                height: 100%;
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 4px;
+                                    Text {
+                                        text: root.error-diag;
+                                        color: #aab6c8;
+                                        font-size: 11.5px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 8px;
+                            Rectangle { horizontal-stretch: 1; }
+                            GhostButton { text: "查看错误日志"; width: 118px; clicked => { root.error-view-logs(); } }
+                            PrimaryButton { text: "导出错误报告"; width: 118px; clicked => { root.error-export(); } }
                         }
                     }
                 }

@@ -169,14 +169,14 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                             set_res_state_of(&id, "已下载");
                             u.set_res_items(ModelRc::new(VecModel::from(res_items())));
                             u.set_toast_text(SharedString::from(format!("已下载到 {dir_name}\\{name}")));
+                            u.set_show_toast(true);
                         }
                         Err(e) => {
                             set_res_state_of(&id, "失败");
                             u.set_res_items(ModelRc::new(VecModel::from(res_items())));
-                            u.set_toast_text(SharedString::from(format!("下载失败：{e}")));
+                            show_error_brief(&u, format!("下载失败：{e}"));
                         }
                     }
-                    u.set_show_toast(true);
                 });
             });
         });
@@ -291,8 +291,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     start_ver_download(&u, &st, idx);
                 }
                 Err(e) => {
-                    u.set_toast_text(SharedString::from(format!("卸载旧版本失败：{e}")));
-                    u.set_show_toast(true);
+                    show_error_brief(&u, format!("卸载旧版本失败：{e}"));
                 }
             }
         });

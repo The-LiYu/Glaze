@@ -416,11 +416,16 @@ pub(crate) fn spawn_res_file_download(ui: &AppWindow, job: ResFileJob) {
                 u.set_res_d_vers(ModelRc::new(VecModel::from(res_ver_items())));
             }
             match res {
-                Ok(()) => u.set_toast_text(SharedString::from(format!("已下载到 {dir_name}\\{filename}"))),
-                Err(e) if e.contains("取消") => u.set_toast_text(SharedString::from("已取消下载")),
-                Err(e) => u.set_toast_text(SharedString::from(format!("下载失败：{e}"))),
+                Ok(()) => {
+                    u.set_toast_text(SharedString::from(format!("已下载到 {dir_name}\\{filename}")));
+                    u.set_show_toast(true);
+                }
+                Err(e) if e.contains("取消") => {
+                    u.set_toast_text(SharedString::from("已取消下载"));
+                    u.set_show_toast(true);
+                }
+                Err(e) => show_error_brief(&u, format!("下载失败：{e}")),
             }
-            u.set_show_toast(true);
         });
     });
 }

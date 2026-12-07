@@ -19,8 +19,7 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
             }
             cfg.selected_account = i as i64;
             if let Err(e) = cfg.save() {
-                u.set_toast_text(SharedString::from(format!("保存配置失败：{e}")));
-                u.set_show_toast(true);
+                show_error_brief(&u, format!("保存配置失败：{e}"));
                 return;
             }
             refresh_accounts(&u, &cfg);
@@ -53,12 +52,12 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                     u.set_new_acc_name(SharedString::default());
                     refresh_accounts(&u, &cfg);
                     u.set_toast_text(SharedString::from(format!("已添加离线账号 {name}")));
+                    u.set_show_toast(true);
                 }
                 Err(e) => {
-                    u.set_toast_text(SharedString::from(format!("保存失败：{e}")));
+                    show_error_brief(&u, format!("保存失败：{e}"));
                 }
             }
-            u.set_show_toast(true);
         });
     }
     // 关闭账号弹窗：连同设备码等待状态一起清掉，下次打开就是初始界面
@@ -191,15 +190,15 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                             log_info!("微软登录成功：{}", acc.name);
                             u.set_ms_msg(SharedString::from(format!("已登录：{}", acc.name)));
                             u.set_toast_text(SharedString::from(format!("已登录：{}", acc.name)));
+                            u.set_show_toast(true);
                         }
                         Err(e) => {
                             push_log(&u, &format!("[Glaze] 微软登录失败：{e}"));
                             log_error!("微软登录失败：{e}");
                             u.set_ms_msg(SharedString::from(format!("登录失败：{e}")));
-                            u.set_toast_text(SharedString::from(format!("登录失败：{e}")));
+                            show_error_brief(&u, format!("登录失败：{e}"));
                         }
                     }
-                    u.set_show_toast(true);
                 });
             });
         });
@@ -306,15 +305,15 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                             push_log(&u, &format!("[Glaze] 外置登录成功：{} @ {}", acc.name, acc.auth_server));
                             log_info!("外置登录成功：{} @ {}", acc.name, acc.auth_server);
                             u.set_toast_text(SharedString::from(format!("已登录：{}", acc.name)));
+                            u.set_show_toast(true);
                         }
                         Err(e) => {
                             push_log(&u, &format!("[Glaze] 外置登录失败：{e}"));
                             log_error!("外置登录失败：{e}");
                             u.set_ygg_msg(SharedString::from(format!("登录失败：{e}")));
-                            u.set_toast_text(SharedString::from(format!("外置登录失败：{e}")));
+                            show_error_brief(&u, format!("外置登录失败：{e}"));
                         }
                     }
-                    u.set_show_toast(true);
                 });
             });
         });
@@ -375,12 +374,12 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                     refresh_skin(&u, &cfg);
                     push_log(&u, &format!("[Glaze] 已删除账号 {removed}"));
                     u.set_toast_text(SharedString::from(format!("已删除账号 {removed}")));
+                    u.set_show_toast(true);
                 }
                 Err(e) => {
-                    u.set_toast_text(SharedString::from(format!("保存失败：{e}")));
+                    show_error_brief(&u, format!("保存失败：{e}"));
                 }
             }
-            u.set_show_toast(true);
         });
     }
 }

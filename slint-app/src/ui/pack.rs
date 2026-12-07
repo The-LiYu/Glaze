@@ -43,8 +43,7 @@ pub(crate) fn start(u: &AppWindow, path: PathBuf) {
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(u) = weak.upgrade() {
                         u.set_install_busy(false);
-                        u.set_toast_text(SharedString::from(format!("导入失败：{e}")));
-                        u.set_show_toast(true);
+                        show_error_brief(&u, format!("导入失败：{e}"));
                     }
                 });
                 return;
@@ -59,14 +58,18 @@ pub(crate) fn start(u: &AppWindow, path: PathBuf) {
                 *s = None;
             }
             u.set_install_busy(false);
-            let text = match res {
+            match res {
                 Ok(r) => {
                     push_log(&u, &format!("[Glaze] 整合包导入完成：{}", r.name));
-                    if r.files_missing.is_empty() {
+                    let text = if r.files_missing.is_empty() {
                         format!("已导入 {}", r.name)
                     } else {
                         format!("已导入 {}（{} 个文件需手动补）", r.name, r.files_missing.len())
-                    }
+                    };
+                    // 先刷新列表（它会弹「已扫描到 N 个版本」），再用结果文案盖回去
+                    u.invoke_rescan();
+                    u.set_toast_text(SharedString::from(text));
+                    u.set_show_toast(true);
                 }
                 Err(e) => {
                     let cancelled = e.contains("取消");
@@ -77,24 +80,15 @@ pub(crate) fn start(u: &AppWindow, path: PathBuf) {
                             if cancelled { "已取消" } else { "失败" }
                         ),
                     );
+                    u.invoke_rescan();
                     if cancelled {
-                        "已取消导入".to_string()
+                        u.set_toast_text(SharedString::from("已取消导入"));
+                        u.set_show_toast(true);
                     } else {
-                        // 底部提示条放不下太长的报错，日志里留全文
-                        let short: String = if e.chars().count() > 40 {
-                            format!("{}…", e.chars().take(40).collect::<String>())
-                        } else {
-                            e.clone()
-                        };
-                        format!("导入失败：{short}")
+                        show_error_brief(&u, format!("导入失败：{e}"));
                     }
                 }
-            };
-            // 先刷新列表（它会弹「已扫描到 N 个版本」），再用结果文案盖回去，
-            // 否则失败提示会被扫描提示吃掉
-            u.invoke_rescan();
-            u.set_toast_text(SharedString::from(text));
-            u.set_show_toast(true);
+            }
         });
     });
 }

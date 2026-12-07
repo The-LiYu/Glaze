@@ -78,7 +78,7 @@ pub(crate) fn decode_exit(code: i64) -> &'static str {
 }
 
 /// crash-reports 里最新的报告路径
-fn newest_crash_report_path(game_dir: &Path) -> Option<std::path::PathBuf> {
+pub(crate) fn newest_crash_report_path(game_dir: &Path) -> Option<std::path::PathBuf> {
     let dir = game_dir.join("crash-reports");
     let mut best: Option<(std::path::PathBuf, std::time::SystemTime)> = None;
     for e in std::fs::read_dir(&dir).ok()?.flatten() {

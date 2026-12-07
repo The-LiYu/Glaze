@@ -76,8 +76,7 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(u) = weak.upgrade() {
                                 u.set_launching(false);
-                                u.set_toast_text(SharedString::from(format!("无法创建运行时：{e}")));
-                                u.set_show_toast(true);
+                                show_error_brief(&u, format!("无法创建运行时：{e}"));
                             }
                         });
                         return;
@@ -113,8 +112,7 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                             Err(e) => {
                                 log_error!("启动游戏失败：{e}");
                                 push_log(&u, &format!("[Glaze] 启动失败：{e}"));
-                                u.set_toast_text(SharedString::from(format!("启动失败：{e}")));
-                                u.set_show_toast(true);
+                                show_error_brief(&u, format!("启动失败：{e}"));
                             }
                         }
                     }

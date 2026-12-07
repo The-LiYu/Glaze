@@ -45,8 +45,7 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                     let fname = format!("{}.png", sanitize_name(&cfg.accounts[idx as usize].name));
                     let dst = dir.join(fname);
                     if let Err(e) = std::fs::write(&dst, &bytes) {
-                        u.set_toast_text(SharedString::from(format!("写入皮肤失败：{e}")));
-                        u.set_show_toast(true);
+                        show_error_brief(&u, format!("写入皮肤失败：{e}"));
                         return;
                     }
                     cfg.accounts[idx as usize].skin_path = dst.to_string_lossy().to_string();
@@ -60,8 +59,7 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                             start_skin_upload(&u);
                         }
                         Err(e) => {
-                            u.set_toast_text(SharedString::from(format!("保存失败：{e}")));
-                            u.set_show_toast(true);
+                            show_error_brief(&u, format!("保存失败：{e}"));
                         }
                     }
                 });
@@ -97,8 +95,7 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                     Err(e) => {
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(u) = weak.upgrade() {
-                                u.set_toast_text(SharedString::from(format!("无法创建运行时：{e}")));
-                                u.set_show_toast(true);
+                                show_error_brief(&u, format!("无法创建运行时：{e}"));
                             }
                         });
                         return;
@@ -117,8 +114,7 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                     match res {
                         Ok(Some(png)) => {
                             let Some((path, variant)) = save_synced_skin(&acc.name, &png) else {
-                                u.set_toast_text(SharedString::from("皮肤图写入失败"));
-                                u.set_show_toast(true);
+                                show_error_brief(&u, "皮肤图写入失败");
                                 return;
                             };
                             let mut cfg = settings::Settings::load();
@@ -131,15 +127,16 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                             refresh_accounts(&u, &cfg);
                             refresh_skin(&u, &cfg);
                             u.set_toast_text(SharedString::from("皮肤已从皮肤站同步"));
+                            u.set_show_toast(true);
                         }
                         Ok(None) => {
                             u.set_toast_text(SharedString::from("皮肤站上这个角色还没有设置皮肤"));
+                            u.set_show_toast(true);
                         }
                         Err(e) => {
-                            u.set_toast_text(SharedString::from(format!("同步失败：{e}")));
+                            show_error_brief(&u, format!("同步失败：{e}"));
                         }
                     }
-                    u.set_show_toast(true);
                 });
             });
         });
@@ -170,10 +167,10 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                 Ok(_) => {
                     refresh_skin(&u, &cfg);
                     u.set_toast_text(SharedString::from("已清除本地皮肤"));
+                    u.set_show_toast(true);
                 }
-                Err(e) => u.set_toast_text(SharedString::from(format!("保存失败：{e}"))),
+                Err(e) => show_error_brief(&u, format!("保存失败：{e}")),
             }
-            u.set_show_toast(true);
         });
     }
 }

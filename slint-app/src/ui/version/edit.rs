@@ -49,9 +49,10 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                         u.invoke_select_version(SharedString::from(val.as_str()));
                         u.set_toast_text(SharedString::from(format!("已重命名为 {val}")));
                         push_log(&u, &format!("[Glaze] 版本 {name} 重命名为 {val}"));
+                        u.set_show_toast(true);
                     }
                     Err(e) => {
-                        u.set_toast_text(SharedString::from(format!("重命名失败：{e}")));
+                        show_error_brief(&u, format!("重命名失败：{e}"));
                     }
                 }
             } else {
@@ -62,13 +63,13 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                         u.invoke_rescan();
                         u.invoke_select_version(SharedString::from(name.as_str()));
                         u.set_toast_text(SharedString::from("备注已保存"));
+                        u.set_show_toast(true);
                     }
                     Err(e) => {
-                        u.set_toast_text(SharedString::from(format!("保存备注失败：{e}")));
+                        show_error_brief(&u, format!("保存备注失败：{e}"));
                     }
                 }
             }
-            u.set_show_toast(true);
         });
     }
     // 游戏目录：重命名（自己一套状态，不跟版本重命名共用 edit-*）
@@ -98,12 +99,12 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     let gr = paths::game_dir();
                     u.set_root_name(SharedString::from(root_name_of(&cfg, &gr)));
                     u.set_toast_text(SharedString::from(format!("目录已改名为 {val}")));
+                    u.set_show_toast(true);
                 }
                 Err(e) => {
-                    u.set_toast_text(SharedString::from(format!("保存失败：{e}")));
+                    show_error_brief(&u, format!("保存失败：{e}"));
                 }
             }
-            u.set_show_toast(true);
         });
     }
     // 版本管理：删除版本目录
@@ -139,13 +140,13 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     u.invoke_rescan();
                     push_log(&u, &format!("[Glaze] 已删除版本 {name}"));
                     u.set_toast_text(SharedString::from(format!("已删除 {name}")));
+                    u.set_show_toast(true);
                 }
                 Err(e) => {
                     u.set_show_del(false);
-                    u.set_toast_text(SharedString::from(format!("删除失败：{e}")));
+                    show_error_brief(&u, format!("删除失败：{e}"));
                 }
             }
-            u.set_show_toast(true);
         });
     }
     // 安装原版版本
@@ -188,8 +189,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(u) = weak.upgrade() {
                                 u.set_install_busy(false);
-                                u.set_toast_text(SharedString::from(format!("无法创建运行时：{e}")));
-                                u.set_show_toast(true);
+                                show_error_brief(&u, format!("无法创建运行时：{e}"));
                             }
                         });
                         return;

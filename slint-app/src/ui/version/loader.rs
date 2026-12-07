@@ -45,8 +45,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(u) = weak.upgrade() {
                                 u.set_install_busy(false);
-                                u.set_toast_text(SharedString::from(format!("无法创建运行时：{e}")));
-                                u.set_show_toast(true);
+                                show_error_brief(&u, format!("无法创建运行时：{e}"));
                             }
                         });
                         return;
@@ -62,13 +61,13 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                         Ok(_) => {
                             push_log(&u, &format!("[Glaze] {name} 修复完成"));
                             u.set_toast_text(SharedString::from(format!("{name} 修复完成")));
+                            u.set_show_toast(true);
                         }
                         Err(e) => {
                             push_log(&u, &format!("[Glaze] {name} 修复失败：{e}"));
-                            u.set_toast_text(SharedString::from(format!("修复失败：{e}")));
+                            show_error_brief(&u, format!("修复失败：{e}"));
                         }
                     }
-                    u.set_show_toast(true);
                     u.invoke_rescan();
                 });
             });
@@ -222,8 +221,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(u) = weak.upgrade() {
                                 u.set_install_busy(false);
-                                u.set_toast_text(SharedString::from(format!("无法创建运行时：{e}")));
-                                u.set_show_toast(true);
+                                show_error_brief(&u, format!("无法创建运行时：{e}"));
                             }
                         });
                         return;
@@ -252,12 +250,23 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                             u.invoke_select_version(SharedString::from(name2.as_str()));
                         }
                         Err(e) => {
-                            if e.contains("取消") && fresh {
+                            let cancelled = e.contains("取消");
+                            if cancelled && fresh {
                                 let _ = std::fs::remove_dir_all(paths::versions_dir().join(&name2));
                             }
-                            push_log(&u, &format!("[Glaze] {name2} 安装失败：{e}"));
-                            u.set_toast_text(SharedString::from(format!("安装失败：{e}")));
-                            u.set_show_toast(true);
+                            push_log(
+                                &u,
+                                &format!(
+                                    "[Glaze] {name2} {}：{e}",
+                                    if cancelled { "已取消安装" } else { "安装失败" }
+                                ),
+                            );
+                            if cancelled {
+                                u.set_toast_text(SharedString::from("已取消安装"));
+                                u.set_show_toast(true);
+                            } else {
+                                show_error_brief(&u, format!("安装失败：{e}"));
+                            }
                         }
                     }
                 });

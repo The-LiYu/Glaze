@@ -101,7 +101,7 @@ pub(crate) fn make_emitter(weak: slint::Weak<AppWindow>) -> report::Emitter {
     })
 }
 
-/// 游戏非正常退出时扫日志定位原因：把结论、关键行、建议、出处贴进日志面板，并弹一条 toast
+/// 游戏非正常退出时扫日志定位原因：把结论、关键行、建议、出处贴进日志面板，并弹错误弹窗
 fn report_crash(u: &AppWindow, code: i64) {
     // 版本隔离时游戏目录是 versions/<版本名>，日志也在那里；用启动时记下的真实目录
     let dir = crate::mc::launch::last_game_dir().unwrap_or_else(paths::game_dir);
@@ -119,15 +119,24 @@ fn report_crash(u: &AppWindow, code: i64) {
             }
             push_log(u, &format!("  建议：{}", hit.hint));
             push_log(u, &format!("  出处：{}", from.display()));
-            u.set_toast_text(SharedString::from(format!("游戏异常退出：{}", hit.title)));
-            u.set_show_toast(true);
+            show_error(
+                u,
+                error_report::ErrorContext {
+                    title: "游戏异常退出".into(),
+                    brief: hit.title.clone(),
+                    detail: format!("建议：{}\n出处：{}", hit.hint, from.display()),
+                    game_dir: Some(dir.clone()),
+                    crash_source: Some(from.clone()),
+                    exit_code: Some(code),
+                },
+            );
         }
         None => {
             let why = crash::decode_exit(code);
             log_warn!("崩溃定位：没有命中已知异常（退出码 {code}：{why}）");
             let out = dir.join("logs").join("launcher-output.log");
             let has_output = std::fs::metadata(&out).map(|m| m.len() > 0).unwrap_or(false);
-            if has_output {
+            let (brief, detail) = if has_output {
                 // 日志抓到了，只是没有能对上号的异常：多半是进程被外部干掉或原生层直接崩
                 push_log(u, "[崩溃定位] 日志抓到了，但里面没有能对上的异常");
                 if why.is_empty() {
@@ -136,13 +145,39 @@ fn report_crash(u: &AppWindow, code: i64) {
                     push_log(u, &format!("  退出码 {code}：{why}"));
                 }
                 push_log(u, "  下一步：翻上面面板的最后几十行，或用「日志」按钮打开目录看 latest.log");
+                (
+                    "游戏异常退出，但没有命中已知异常".to_string(),
+                    format!(
+                        "退出码 {code}：{}\n建议：翻日志面板最后几十行，或查看 latest.log",
+                        if why.is_empty() { "没有对应的已知含义" } else { why }
+                    ),
+                )
             } else {
                 push_log(u, "[崩溃定位] 没抓到游戏输出（游戏没活到写日志就退了）");
                 if !why.is_empty() {
                     push_log(u, &format!("  退出码 {code}：{why}"));
                 }
                 push_log(u, &format!("  线索：{}", out.display()));
-            }
+                (
+                    "游戏异常退出，且没有抓到输出日志".to_string(),
+                    format!(
+                        "退出码 {code}：{}\n线索：{}",
+                        if why.is_empty() { "没有对应的已知含义" } else { why },
+                        out.display()
+                    ),
+                )
+            };
+            show_error(
+                u,
+                error_report::ErrorContext {
+                    title: "游戏异常退出".into(),
+                    brief,
+                    detail,
+                    game_dir: Some(dir),
+                    crash_source: None,
+                    exit_code: Some(code),
+                },
+            );
         }
     }
 }
@@ -483,10 +518,10 @@ pub(crate) fn start_skin_upload(u: &AppWindow) {
                     refresh_skin(&u, &cfg);
                     let name = if variant == "slim" { "纤细" } else { "经典" };
                     u.set_toast_text(SharedString::from(format!("皮肤已上传到 Mojang（{name}模型），重进游戏生效")));
+                    u.set_show_toast(true);
                 }
-                Err(e) => u.set_toast_text(SharedString::from(format!("已保存到本机，但上传失败：{e}"))),
+                Err(e) => show_error_brief(&u, format!("已保存到本机，但上传失败：{e}")),
             }
-            u.set_show_toast(true);
         });
     });
 }

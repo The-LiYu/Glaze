@@ -216,8 +216,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(u) = weak.upgrade() {
                                 u.set_install_busy(false);
-                                u.set_toast_text(SharedString::from(format!("无法创建运行时：{e}")));
-                                u.set_show_toast(true);
+                                show_error_brief(&u, format!("无法创建运行时：{e}"));
                             }
                         });
                         return;
@@ -273,12 +272,12 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                                     if cancelled { "已取消安装" } else { "安装失败" }
                                 ),
                             );
-                            u.set_toast_text(SharedString::from(if cancelled {
-                                "已取消安装".to_string()
+                            if cancelled {
+                                u.set_toast_text(SharedString::from("已取消安装"));
+                                u.set_show_toast(true);
                             } else {
-                                format!("安装失败：{e}")
-                            }));
-                            u.set_show_toast(true);
+                                show_error_brief(&u, format!("安装失败：{e}"));
+                            }
                         }
                     }
                 });
