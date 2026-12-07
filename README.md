@@ -123,8 +123,7 @@ powershell -NoProfile -File scripts\package-release.ps1
 
 The script creates a ZIP and SHA-256 file under `dist\`, containing the launcher and its README,
 privacy policy, and license. Extract it to a user-writable folder; the portable launcher stores its
-configuration and logs beside the executable. Review [the release checklist](docs/release-checklist.md)
-before publishing.
+configuration and logs beside the executable.
 
 The UI is a single `.slint` file compiled at build time:
 
@@ -297,8 +296,7 @@ powershell -NoProfile -File scripts\package-release.ps1
 ```
 
 脚本会在 `dist\` 生成便携 ZIP 和 SHA-256 校验文件，包内包含启动器、README、隐私说明和许可证。
-请解压到当前用户可写目录；配置与日志保存在 exe 同级。正式发布前按
-[发布检查清单](docs/release-checklist.md)验收。
+请解压到当前用户可写目录；配置与日志保存在 exe 同级。
 
 界面只有一个 `.slint` 文件，编译期生成代码：
 
@@ -309,7 +307,7 @@ slint-app/ui/app.slint
 ## 目录结构
 
 ```
-D:\Projects\Launcher
+D:\Projects\Glaze_Dev
 ├─ Glaze.exe               # 编译产物（release）
 ├─ config.json             # 启动器配置（含本地账号令牌）
 ├─ cache\                  # 下载缓存 / 版本清单缓存 / 图标缓存

@@ -989,7 +989,7 @@ mod tests {
         let mf = manifest::load(&id).unwrap_or_default();
         let sv = survey_at(&dir, &mf);
         let out = PathBuf::from(
-            std::env::var("GLAZE_EXPORT_OUT").unwrap_or_else(|_| format!("D:/Projects/Launcher/Temp/{id}.mrpack")),
+            std::env::var("GLAZE_EXPORT_OUT").unwrap_or_else(|_| format!("D:/Projects/Glaze_Dev/Temp/{id}.mrpack")),
         );
         let o = Options {
             name: if sv.pack_name.trim().is_empty() { id.clone() } else { sv.pack_name.clone() },
