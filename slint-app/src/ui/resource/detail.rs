@@ -429,6 +429,69 @@ fn open_detail(u: &AppWindow, st: &Rc<RefCell<AppState>>, id: String, src: i32, 
     });
 }
 
+/// 从 Mod 管理页点「Mod 详情」跳过来：按已安装的 jar 反查 Modrinth 项目，再打开详情页。
+/// 反查顺序：jar 的 sha1 → 模组 id（当 slug 用）→ 按名字搜索。
+pub(crate) fn open_mod(u: &AppWindow, entry: &mc::mods::ModEntry) {
+    let cfg = settings::Settings::load();
+    let ua = modrinth_ua(&cfg);
+    let name = entry.name.clone();
+    let id = entry.id.clone();
+    let path = entry.path.clone();
+    u.set_toast_text(SharedString::from(format!("正在 Modrinth 查找「{name}」…")));
+    u.set_show_toast(true);
+    let weak = u.as_weak();
+    std::thread::spawn(move || {
+        // 哈希读盘可能慢，先算再进异步
+        let sha1 = net::sha1_of(&path);
+        let found = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()
+            .and_then(|rt| {
+                rt.block_on(async {
+                    if let Some(h) = sha1.as_deref().filter(|h| !h.is_empty()) {
+                        if let Some(pid) = modrinth::project_of_file(&ua, h).await {
+                            return Some(pid);
+                        }
+                    }
+                    if !id.trim().is_empty() {
+                        if let Ok(p) = modrinth::project(&ua, &id).await {
+                            if !p.id.is_empty() {
+                                return Some(p.id);
+                            }
+                        }
+                    }
+                    let q = modrinth::Query { cat: 0, text: name.clone(), ..Default::default() };
+                    match modrinth::search(&ua, &q, 5).await {
+                        Ok(hits) => hits
+                            .iter()
+                            .find(|h| h.title.eq_ignore_ascii_case(&name))
+                            .or_else(|| hits.first())
+                            .map(|h| h.project_id.clone()),
+                        Err(_) => None,
+                    }
+                })
+            });
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(u) = weak.upgrade() else { return };
+            u.set_show_toast(false);
+            let Some(pid) = found.filter(|s| !s.is_empty()) else {
+                u.set_toast_text(SharedString::from(format!("Modrinth 上没找到「{name}」")));
+                u.set_show_toast(true);
+                return;
+            };
+            // 目标是 Modrinth 的模组分类：列表页也跟着切，返回时不会停在上一个源。
+            // AppState 不是 Send，这里只改 UI 属性，再走已有的 res-search / res-open 回调，
+            // 由它们把状态同步进 AppState 并打开详情页。
+            u.set_res_src(0);
+            u.set_res_cat(0);
+            u.set_page(2);
+            u.invoke_res_search();
+            u.invoke_res_open(SharedString::from(pid));
+        });
+    });
+}
+
 pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
     // 点卡片 → 进详情页（顶部信息 + 三个外链 + 当前版本可用的全部版本）
     {

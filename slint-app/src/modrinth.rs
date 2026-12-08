@@ -94,6 +94,8 @@ pub struct Version {
     #[serde(default)]
     pub id: String,
     #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub version_number: String,
@@ -335,6 +337,29 @@ pub async fn project(ua: &str, id: &str) -> Result<Project, String> {
     resp.json::<Project>()
         .await
         .map_err(|e| format!("解析项目信息失败：{e}"))
+}
+
+/// 按文件的 sha1 反查它属于哪个项目（Mod 管理页跳详情用）。
+/// Modrinth 上没收录这个文件（比如从 CurseForge 下的）就返回 None。
+pub async fn project_of_file(ua: &str, sha1: &str) -> Option<String> {
+    if sha1.trim().is_empty() {
+        return None;
+    }
+    let resp = crate::net::client()
+        .get(format!("{API}/version_file/{sha1}"))
+        .header("User-Agent", ua)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let v: Version = resp.json().await.ok()?;
+    if v.project_id.is_empty() {
+        None
+    } else {
+        Some(v.project_id)
+    }
 }
 
 /// 批量取项目信息（前置模组列表用，一次请求拿完，不打 N 次）

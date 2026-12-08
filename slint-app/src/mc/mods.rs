@@ -123,16 +123,6 @@ pub fn install_file(src: &Path, dir: &Path) -> Result<PathBuf, String> {
     Ok(to)
 }
 
-pub fn format_size(bytes: u64) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{:.1} MB", bytes as f64 / 1024.0 / 1024.0)
-    } else if bytes >= 1024 {
-        format!("{:.0} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
 // ---------------- jar 元数据 ----------------
 
 struct Meta {
@@ -550,12 +540,5 @@ Also item list.
     fn clean_text_strips_format() {
         assert_eq!(clean_line("§aFast\n  engine"), "Fast engine");
         assert_eq!(clean_text(""), "");
-    }
-
-    #[test]
-    fn size_text() {
-        assert_eq!(format_size(512), "512 B");
-        assert_eq!(format_size(2048), "2 KB");
-        assert_eq!(format_size(3 * 1024 * 1024), "3.0 MB");
     }
 }

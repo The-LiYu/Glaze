@@ -351,37 +351,13 @@ pub(crate) fn bind(ui: &AppWindow) {
             rebuild(&u);
         });
     }
-    // 详情
+    // 详情：跳到「资源下载」里这个 Mod 的 Modrinth 页面（先按 jar 反查项目）
     {
         let u = ui.as_weak();
         ui.on_mod_detail(move |idx| {
             let Some(u) = u.upgrade() else { return };
             let Some(e) = entry_at(idx) else { return };
-            DETAIL_IDX.store(idx, Ordering::Relaxed);
-            let (has_icon, icon) = image_of(&e.icon);
-            u.set_mod_d_name(SharedString::from(e.name.as_str()));
-            u.set_mod_d_id(SharedString::from(e.id.as_str()));
-            u.set_mod_d_ver(SharedString::from(if e.version.is_empty() {
-                "—".to_string()
-            } else {
-                e.version.clone()
-            }));
-            u.set_mod_d_author(SharedString::from(if e.authors.is_empty() {
-                "—".to_string()
-            } else {
-                e.authors.clone()
-            }));
-            u.set_mod_d_desc(SharedString::from(if e.desc.is_empty() {
-                "这个 Mod 没有写简介".to_string()
-            } else {
-                e.desc.clone()
-            }));
-            u.set_mod_d_file(SharedString::from(e.file.as_str()));
-            u.set_mod_d_size(SharedString::from(jar::format_size(e.size)));
-            u.set_mod_d_disabled(e.disabled);
-            u.set_mod_d_icon(icon);
-            u.set_mod_d_has_icon(has_icon);
-            u.set_show_mod_detail(true);
+            crate::ui::resource::open_mod(&u, &e);
         });
     }
     // 详情里「打开所在文件夹」
