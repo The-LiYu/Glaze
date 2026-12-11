@@ -30,12 +30,15 @@ export component DetailPage inherits Rectangle {
     in property <[ResDepItem]> res-d-deps;
     // 「返回」按钮文案：从 Mod 管理页点进来的显示「返回 Mod 管理」
     in property <string> back-label: "← 返回资源列表";
+    // 这次加载失败了：状态行旁边给一个「重试」
+    in property <bool> can-retry: false;
     // ---- 页面内可写（双向） ----
     in-out property <int> page;
     // ---- 动作（父级转发到 AppWindow） ----
     callback res-back();
     callback res-link(int);
     callback res-copy();
+    callback res-retry();
     callback res-dl-ver(int);
     callback res-dl-cancel();
     callback res-dep-open(string, int);
@@ -139,9 +142,16 @@ export component DetailPage inherits Rectangle {
                                         Rectangle { }
                                         Text {
                                             text: root.res-d-state;
-                                            color: #61708a;
+                                            color: root.can-retry ? #ffb08a : #61708a;
                                             font-size: 11px;
                                             vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        // 项目信息/版本列表没拉到：自动重试也失败过，这里给手动入口
+                                        if root.can-retry : GhostButton {
+                                            text: "重试";
+                                            width: 62px;
+                                            clicked => { root.res-retry(); }
                                         }
                                     }
                                     if root.res-dl-busy : Rectangle {

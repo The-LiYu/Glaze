@@ -2,6 +2,39 @@
 
 use crate::prelude::*;
 
+/// 这次失败值不值得再试一次：只有传输层失败和 5xx 是瞬时的。
+/// 429 不在这里——几百毫秒后再打一样会被拒，留给用户手动点「重试」。
+fn retryable(e: &str) -> bool {
+    e.starts_with("连不上") || e.contains("HTTP 5")
+}
+
+/// 跑一次请求，遇到瞬时失败自动再试，最多三次（退避 400ms / 900ms）
+macro_rules! fetch_retry {
+    ($call:expr) => {{
+        let mut last = String::new();
+        let mut done: Option<_> = None;
+        for attempt in 0..3u64 {
+            match ($call).await {
+                Ok(v) => {
+                    done = Some(v);
+                    break;
+                }
+                Err(e) => {
+                    last = e;
+                    if attempt == 2 || !retryable(&last) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(400 + 500 * attempt)).await;
+                }
+            }
+        }
+        match done {
+            Some(v) => Ok(v),
+            None => Err(last),
+        }
+    }};
+}
+
 /// Modrinth 的前置：取最新正式版（没有正式版就用最新一条）声明的 required 依赖
 async fn mr_deps(ua: &str, list: &[modrinth::Version]) -> Vec<ResDep> {
     let Some(v) = list
@@ -176,6 +209,7 @@ fn open_detail(u: &AppWindow, st: &Rc<RefCell<AppState>>, id: String, src: i32, 
     u.set_res_d_icon(img);
     u.set_res_d_has_icon(has_icon);
     u.set_res_d_state(SharedString::from("正在读取项目信息…"));
+    u.set_res_d_can_retry(false);
     u.set_res_d_vers(ModelRc::new(VecModel::from(Vec::<ResVerItem>::new())));
     u.set_res_d_deps(ModelRc::new(VecModel::from(Vec::<ResDepItem>::new())));
     u.set_res_detail(SharedString::from(id.as_str()));
@@ -205,8 +239,8 @@ fn open_detail(u: &AppWindow, st: &Rc<RefCell<AppState>>, id: String, src: i32, 
                 return;
             };
             let out = rt.block_on(async {
-                let project = curseforge::project(&id).await;
-                let files = curseforge::files(&id, &mc, &loader, cat).await;
+                let project = fetch_retry!(curseforge::project(&id));
+                let files = fetch_retry!(curseforge::files(&id, &mc, &loader, cat));
                 let deps = match &files {
                     Ok(list) => cf_deps(list).await,
                     Err(_) => Vec::new(),
@@ -229,6 +263,7 @@ fn open_detail(u: &AppWindow, st: &Rc<RefCell<AppState>>, id: String, src: i32, 
                 if u.get_res_detail().as_str() != id {
                     return;
                 }
+                let (project_ok, vers_ok) = (out.0.is_ok(), out.1.is_ok());
                 match out.0 {
                     Ok(m) => {
                         let zh = localize::zh_of(&m.slug);
@@ -273,11 +308,14 @@ fn open_detail(u: &AppWindow, st: &Rc<RefCell<AppState>>, id: String, src: i32, 
                 match out.1 {
                     Ok(list) => {
                         let rows: Vec<ResVer> = list.into_iter().filter_map(cf_ver_row).collect();
-                        u.set_res_d_state(SharedString::from(if rows.is_empty() {
-                            "这个项目没有适配当前版本/加载器的文件".to_string()
-                        } else {
-                            format!("共 {} 个可用版本", rows.len())
-                        }));
+                        // 项目信息没拿到时别用版本数把错误盖掉
+                        if project_ok {
+                            u.set_res_d_state(SharedString::from(if rows.is_empty() {
+                                "这个项目没有适配当前版本/加载器的文件".to_string()
+                            } else {
+                                format!("共 {} 个可用版本", rows.len())
+                            }));
+                        }
                         {
                             let mut store = res_vers().lock().unwrap_or_else(|e| e.into_inner());
                             *store = rows;
@@ -290,6 +328,7 @@ fn open_detail(u: &AppWindow, st: &Rc<RefCell<AppState>>, id: String, src: i32, 
                         u.set_res_d_state(SharedString::from(format!("版本列表读取失败：{e}")));
                     }
                 }
+                u.set_res_d_can_retry(!project_ok || !vers_ok);
                 {
                     let mut store = res_deps().lock().unwrap_or_else(|e| e.into_inner());
                     *store = out.2;
@@ -308,8 +347,8 @@ fn open_detail(u: &AppWindow, st: &Rc<RefCell<AppState>>, id: String, src: i32, 
             return;
         };
         let out = rt.block_on(async {
-            let project = modrinth::project(&ua, &id).await;
-            let versions = modrinth::version_list(&ua, &id, &mc, &loader, cat).await;
+            let project = fetch_retry!(modrinth::project(&ua, &id));
+            let versions = fetch_retry!(modrinth::version_list(&ua, &id, &mc, &loader, cat));
             let deps = match &versions {
                 Ok(list) => mr_deps(&ua, list).await,
                 Err(_) => Vec::new(),
@@ -330,6 +369,7 @@ fn open_detail(u: &AppWindow, st: &Rc<RefCell<AppState>>, id: String, src: i32, 
                 // 用户已经点去别的项目了
                 return;
             }
+            let (project_ok, vers_ok) = (out.0.is_ok(), out.1.is_ok());
             match out.0 {
                 Ok(p) => {
                     let zh = localize::zh_of(&p.slug);
@@ -403,11 +443,14 @@ fn open_detail(u: &AppWindow, st: &Rc<RefCell<AppState>>, id: String, src: i32, 
                             installed: false,
                         });
                     }
-                    u.set_res_d_state(SharedString::from(if rows.is_empty() {
-                        "这个项目没有适配当前版本/加载器的文件".to_string()
-                    } else {
-                        format!("共 {} 个可用版本", rows.len())
-                    }));
+                    // 项目信息没拿到时别用版本数把错误盖掉
+                    if project_ok {
+                        u.set_res_d_state(SharedString::from(if rows.is_empty() {
+                            "这个项目没有适配当前版本/加载器的文件".to_string()
+                        } else {
+                            format!("共 {} 个可用版本", rows.len())
+                        }));
+                    }
                     {
                         let mut store = res_vers().lock().unwrap_or_else(|e| e.into_inner());
                         *store = rows;
@@ -420,6 +463,7 @@ fn open_detail(u: &AppWindow, st: &Rc<RefCell<AppState>>, id: String, src: i32, 
                     u.set_res_d_state(SharedString::from(format!("版本列表读取失败：{e}")));
                 }
             }
+            u.set_res_d_can_retry(!project_ok || !vers_ok);
             {
                 let mut store = res_deps().lock().unwrap_or_else(|e| e.into_inner());
                 *store = out.2;
@@ -664,5 +708,77 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             u.set_toast_text(SharedString::from(format!("已复制 {title}")));
             u.set_show_toast(true);
         });
+    }
+    // 详情页：读取失败后点「重试」，按当前项目整页重拉一次
+    {
+        let u = ui.as_weak();
+        let st = state.clone();
+        ui.on_res_retry(move || {
+            let Some(u) = u.upgrade() else { return };
+            let id = u.get_res_detail().to_string();
+            if id.is_empty() {
+                return;
+            }
+            // 数据源跟着当前详情走，别用列表页的切换状态
+            let src = {
+                let g = res_detail_cur().lock().unwrap_or_else(|e| e.into_inner());
+                match g.as_ref() {
+                    Some(ResDetail::Cf { .. }) => 1,
+                    _ => 0,
+                }
+            };
+            u.set_res_d_can_retry(false);
+            open_detail(&u, &st, id, src, false);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn retryable_only_covers_transient_failures() {
+        assert!(retryable("连不上 Modrinth：error sending request for url (https://api.modrinth.com)"));
+        assert!(retryable("连不上 CurseForge：connection closed before message completed"));
+        assert!(retryable("Modrinth 返回 HTTP 502"));
+        assert!(retryable("CurseForge 返回 HTTP 503"));
+        // 4xx / 解析失败 / 限流：重试也没用，留给用户手动点
+        assert!(!retryable("Modrinth 返回 HTTP 404"));
+        assert!(!retryable("解析版本列表失败：expected value"));
+        assert!(!retryable("请求太频繁了，等十几秒再点一次"));
+    }
+
+    #[test]
+    fn fetch_retry_retries_transient_error_then_succeeds() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let calls = AtomicUsize::new(0);
+        let out: Result<u32, String> = rt.block_on(async {
+            fetch_retry!(async {
+                let i = calls.fetch_add(1, Ordering::Relaxed);
+                if i < 2 {
+                    Err("连不上 Modrinth：boom".to_string())
+                } else {
+                    Ok(7u32)
+                }
+            })
+        });
+        assert_eq!(out, Ok(7));
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn fetch_retry_stops_at_permanent_error() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let calls = AtomicUsize::new(0);
+        let out: Result<u32, String> = rt.block_on(async {
+            fetch_retry!(async {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Err("Modrinth 返回 HTTP 404".to_string())
+            })
+        });
+        assert!(out.is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 }

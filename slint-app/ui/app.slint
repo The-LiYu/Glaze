@@ -60,6 +60,8 @@ export component AppWindow inherits Window {
     in-out property <[ResDepItem]> res-d-deps;
     // 详情页「返回」按钮的文案：从 Mod 管理页点进来的要回 Mod 管理，不是资源列表
     in-out property <string> res-back-label: "← 返回资源列表";
+    // 详情页这次加载有没有失败（失败时显示「重试」）
+    in-out property <bool> res-d-can-retry: false;
     // 已装某版本又点另一个版本时：确认「先卸载再安装」
     in-out property <bool> show-res-replace: false;
     in-out property <string> res-replace-tip: "";
@@ -305,6 +307,7 @@ export component AppWindow inherits Window {
     callback res-back();
     callback res-link(int);
     callback res-copy();
+    callback res-retry();
     callback res-dl-ver(int);
     callback res-dl-cancel();
     callback res-dep-open(string, int);
@@ -676,10 +679,12 @@ export component AppWindow inherits Window {
                     res-d-vers: root.res-d-vers;
                     res-d-deps: root.res-d-deps;
                     back-label: root.res-back-label;
+                    can-retry: root.res-d-can-retry;
                     page <=> root.page;
                     res-back() => { root.res-back(); }
                     res-link(a) => { root.res-link(a); }
                     res-copy() => { root.res-copy(); }
+                    res-retry() => { root.res-retry(); }
                     res-dl-ver(a) => { root.res-dl-ver(a); }
                     res-dl-cancel() => { root.res-dl-cancel(); }
                     res-dep-open(a, b) => { root.res-dep-open(a, b); }
