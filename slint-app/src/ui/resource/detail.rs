@@ -431,6 +431,7 @@ fn open_detail(u: &AppWindow, st: &Rc<RefCell<AppState>>, id: String, src: i32, 
 
 /// 从 Mod 管理页点「Mod 详情」跳过来：按已安装的 jar 反查 Modrinth 项目，再打开详情页。
 /// 反查顺序：jar 的 sha1 → 模组 id（当 slug 用）→ 按名字搜索。
+/// 打开后详情页的「返回」回 Mod 管理页（`res_from_mods`），不是资源列表。
 pub(crate) fn open_mod(u: &AppWindow, entry: &mc::mods::ModEntry) {
     let cfg = settings::Settings::load();
     let ua = modrinth_ua(&cfg);
@@ -488,8 +489,26 @@ pub(crate) fn open_mod(u: &AppWindow, entry: &mc::mods::ModEntry) {
             u.set_page(2);
             u.invoke_res_search();
             u.invoke_res_open(SharedString::from(pid));
+            // res-open 里会把来路复位成「列表」，这里再改回「Mod 管理」：返回时回 Mod 管理页
+            res_from_mods().store(true, Ordering::Relaxed);
+            u.set_res_back_label(SharedString::from("← 返回 Mod 管理"));
         });
     });
+}
+
+/// 关掉详情页：清掉当前项目、版本行、前置列表，返回按钮文案复位
+fn close_detail(u: &AppWindow) {
+    u.set_res_detail(SharedString::from(""));
+    u.set_res_back_label(SharedString::from("← 返回资源列表"));
+    u.set_res_d_deps(ModelRc::new(VecModel::from(Vec::<ResDepItem>::new())));
+    {
+        let mut store = res_vers().lock().unwrap_or_else(|e| e.into_inner());
+        store.clear();
+    }
+    {
+        let mut deps = res_deps().lock().unwrap_or_else(|e| e.into_inner());
+        deps.clear();
+    }
 }
 
 pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
@@ -504,6 +523,9 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 let mut hist = res_hist().lock().unwrap_or_else(|e| e.into_inner());
                 hist.clear();
             }
+            // 从这里的详情页返回的是资源列表（可能是从 Mod 管理页跳过来的，复位）
+            res_from_mods().store(false, Ordering::Relaxed);
+            u.set_res_back_label(SharedString::from("← 返回资源列表"));
             open_detail(&u, &st, id.to_string(), u.get_res_src(), false);
         });
     }
@@ -516,7 +538,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             open_detail(&u, &st, id.to_string(), src.clamp(0, 1), true);
         });
     }
-    // 详情页：返回列表（有跳转栈就先回上一层详情页）
+    // 详情页：返回列表（有跳转栈就先回上一层详情页；从 Mod 管理页进来的回 Mod 管理）
     {
         let u = ui.as_weak();
         let st = state.clone();
@@ -530,15 +552,12 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 open_detail(&u, &st, id, src.clamp(0, 1), false);
                 return;
             }
-            u.set_res_detail(SharedString::from(""));
-            u.set_res_d_deps(ModelRc::new(VecModel::from(Vec::<ResDepItem>::new())));
-            {
-                let mut store = res_vers().lock().unwrap_or_else(|e| e.into_inner());
-                store.clear();
-            }
-            {
-                let mut deps = res_deps().lock().unwrap_or_else(|e| e.into_inner());
-                deps.clear();
+            // 是从 Mod 管理页点「Mod 详情」过来的：回 Mod 管理，别丢到资源列表首页
+            let back_to_mods = res_from_mods().swap(false, Ordering::Relaxed);
+            close_detail(&u);
+            if back_to_mods {
+                // 直接切页，不走 nav：Mod 列表的搜索、筛选和滚动位置都还留在原处
+                u.set_page(6);
             }
         });
     }

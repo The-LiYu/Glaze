@@ -97,6 +97,12 @@ pub(crate) fn res_hist() -> &'static Mutex<Vec<(String, i32)>> {
     S.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+/// 详情页是从 Mod 管理页点进来的：返回时要回 Mod 管理，而不是资源列表
+pub(crate) fn res_from_mods() -> &'static AtomicBool {
+    static F: OnceLock<AtomicBool> = OnceLock::new();
+    F.get_or_init(|| AtomicBool::new(false))
+}
+
 /// 正在等「卸载并安装」确认的那个版本行下标；None 表示没有待确认的操作
 pub(crate) fn res_pending() -> &'static Mutex<Option<usize>> {
     static S: OnceLock<Mutex<Option<usize>>> = OnceLock::new();

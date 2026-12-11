@@ -58,6 +58,8 @@ export component AppWindow inherits Window {
     in-out property <[ResVerItem]> res-d-vers;
     // 详情页的前置模组卡片
     in-out property <[ResDepItem]> res-d-deps;
+    // 详情页「返回」按钮的文案：从 Mod 管理页点进来的要回 Mod 管理，不是资源列表
+    in-out property <string> res-back-label: "← 返回资源列表";
     // 已装某版本又点另一个版本时：确认「先卸载再安装」
     in-out property <bool> show-res-replace: false;
     in-out property <string> res-replace-tip: "";
@@ -673,6 +675,7 @@ export component AppWindow inherits Window {
                     res-dl-speed: root.res-dl-speed;
                     res-d-vers: root.res-d-vers;
                     res-d-deps: root.res-d-deps;
+                    back-label: root.res-back-label;
                     page <=> root.page;
                     res-back() => { root.res-back(); }
                     res-link(a) => { root.res-link(a); }

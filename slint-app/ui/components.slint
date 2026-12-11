@@ -559,6 +559,12 @@ export component InsInput inherits Rectangle {
 
 export component Switch inherits Rectangle {
     in-out property <bool> checked: false;
+    /// 只报告点击、不自己翻状态：状态由外部数据驱动（如列表行）时用，免得打断 checked 上的绑定
+    in property <bool> passive: false;
+    /// 悬停时显示的提示文字（空 = 不提示）
+    in property <string> tip: "";
+    /// 鼠标是否正压在这个开关上（行内控件靠它保持显示）
+    out property <bool> hot: ta.has-hover;
     callback toggled(bool);    width: 38px;
     height: 21px;
     border-radius: 11px;
@@ -576,7 +582,25 @@ export component Switch inherits Rectangle {
     }
     ta := TouchArea {
         mouse-cursor: pointer;
-        clicked => { root.checked = !root.checked; root.toggled(root.checked); }
+        clicked => {
+            if (!root.passive) {
+                root.checked = !root.checked;
+            }
+            root.toggled(root.passive ? !root.checked : root.checked);
+        }
+        changed has-hover => {
+            if (self.has-hover) {
+                if (root.tip != "") {
+                    Tip.text = root.tip;
+                    Tip.tx = root.absolute-position.x + root.width / 2;
+                    Tip.ty = root.absolute-position.y + root.height;
+                }
+            } else {
+                if (Tip.text == root.tip) {
+                    Tip.text = "";
+                }
+            }
+        }
     }
 }
 

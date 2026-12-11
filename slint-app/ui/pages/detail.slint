@@ -28,6 +28,8 @@ export component DetailPage inherits Rectangle {
     in property <[ResVerItem]> res-d-vers;
     // 当前版本（最新正式版优先）的必需前置模组
     in property <[ResDepItem]> res-d-deps;
+    // 「返回」按钮文案：从 Mod 管理页点进来的显示「返回 Mod 管理」
+    in property <string> back-label: "← 返回资源列表";
     // ---- 页面内可写（双向） ----
     in-out property <int> page;
     // ---- 动作（父级转发到 AppWindow） ----
@@ -57,7 +59,7 @@ export component DetailPage inherits Rectangle {
                                     HorizontalLayout {
                                         width: 100%;
                                         spacing: 8px;
-                                        GhostButton { text: "← 返回资源列表"; width: 132px; clicked => { root.res-back(); } }
+                                        GhostButton { text: root.back-label; width: 132px; clicked => { root.res-back(); } }
                                         Rectangle { }
                                         Text {
                                             text: root.res-d-tip;

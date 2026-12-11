@@ -2,6 +2,7 @@
 
 use crate::prelude::*;
 use crate::mc::mods as jar;
+use slint::Model as _;
 
 struct ModsState {
     entries: Vec<jar::ModEntry>,
@@ -60,6 +61,36 @@ fn hit(e: &jar::ModEntry, q: &str, filter: i32) -> bool {
             || e.desc.to_lowercase().contains(q))
 }
 
+/// entries 里的一条 → 列表里的一行
+fn item_of(i: usize, e: &jar::ModEntry, selected: bool) -> ModItem {
+    let (has_icon, icon) = image_of(&e.icon);
+    ModItem {
+        idx: i as i32,
+        name: SharedString::from(e.name.as_str()),
+        id: SharedString::from(e.id.as_str()),
+        ver: SharedString::from(e.version.as_str()),
+        desc: SharedString::from(e.desc.as_str()),
+        file_name: SharedString::from(e.file.as_str()),
+        disabled: e.disabled,
+        selected,
+        has_icon,
+        icon,
+    }
+}
+
+/// 列表上方的汇总文案
+fn state_text(has_ver: bool, total: usize, off: usize) -> String {
+    if !has_ver {
+        "先在主页选一个版本".to_string()
+    } else if total == 0 {
+        "这个版本还没装 Mod，可以点「从文件安装」".to_string()
+    } else if off > 0 {
+        format!("共 {total} 个 Mod · {off} 个已禁用")
+    } else {
+        format!("共 {total} 个 Mod")
+    }
+}
+
 /// 把当前状态刷到界面（搜索、勾选、列表、计数）
 fn rebuild(u: &AppWindow) {
     let guard = lock();
@@ -67,27 +98,12 @@ fn rebuild(u: &AppWindow) {
         return;
     };
     let q = st.q.to_lowercase();
-    let filter = st.filter;
     let items: Vec<ModItem> = st
         .entries
         .iter()
         .enumerate()
-        .filter(|(_, e)| hit(e, &q, filter))
-        .map(|(i, e)| {
-            let (has_icon, icon) = image_of(&e.icon);
-            ModItem {
-                idx: i as i32,
-                name: SharedString::from(e.name.as_str()),
-                id: SharedString::from(e.id.as_str()),
-                ver: SharedString::from(e.version.as_str()),
-                desc: SharedString::from(e.desc.as_str()),
-                file_name: SharedString::from(e.file.as_str()),
-                disabled: e.disabled,
-                selected: st.sel.contains(&i),
-                has_icon,
-                icon,
-            }
-        })
+        .filter(|(_, e)| hit(e, &q, st.filter))
+        .map(|(i, e)| item_of(i, e, st.sel.contains(&i)))
         .collect();
     let total = st.entries.len();
     let off = st.entries.iter().filter(|e| e.disabled).count();
@@ -101,15 +117,52 @@ fn rebuild(u: &AppWindow) {
     u.set_mod_off_count(off as i32);
     u.set_mod_vis_count(vis as i32);
     u.set_mod_sel_count(sel as i32);
-    u.set_mod_state(SharedString::from(if !has_ver {
-        "先在主页选一个版本".to_string()
-    } else if total == 0 {
-        "这个版本还没装 Mod，可以点「从文件安装」".to_string()
-    } else if off > 0 {
-        format!("共 {total} 个 Mod · {off} 个已禁用")
-    } else {
-        format!("共 {total} 个 Mod")
-    }));
+    u.set_mod_state(SharedString::from(state_text(has_ver, total, off)));
+}
+
+/// 只把每行的数据就地刷一遍，不换 ModelRc：列表不会跳回顶部。
+/// 可见的行和当前列表对不上（比如开关把某条筛掉了）时返回 false，交给调用方整表重建。
+fn sync_rows(u: &AppWindow) -> bool {
+    let (items, total, off, has_ver, sel) = {
+        let guard = lock();
+        let Some(st) = guard.as_ref() else { return false };
+        let q = st.q.to_lowercase();
+        let items: Vec<ModItem> = st
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| hit(e, &q, st.filter))
+            .map(|(i, e)| item_of(i, e, st.sel.contains(&i)))
+            .collect();
+        (
+            items,
+            st.entries.len(),
+            st.entries.iter().filter(|e| e.disabled).count(),
+            st.has_ver,
+            st.sel.len(),
+        )
+    };
+    let model = u.get_mod_items();
+    if model.row_count() != items.len() {
+        return false;
+    }
+    let same = items
+        .iter()
+        .enumerate()
+        .all(|(row, it)| model.row_data(row).map(|cur| cur.idx == it.idx).unwrap_or(false));
+    if !same {
+        return false;
+    }
+    let vis = items.len();
+    for (row, it) in items.into_iter().enumerate() {
+        model.set_row_data(row, it);
+    }
+    u.set_mod_count(total as i32);
+    u.set_mod_off_count(off as i32);
+    u.set_mod_vis_count(vis as i32);
+    u.set_mod_sel_count(sel as i32);
+    u.set_mod_state(SharedString::from(state_text(has_ver, total, off)));
+    true
 }
 
 /// 进页时调用：读当前选中版本的 mods
@@ -197,6 +250,18 @@ fn entry_at(idx: i32) -> Option<jar::ModEntry> {
         .as_ref()
         .and_then(|st| st.entries.get(idx.max(0) as usize))
         .cloned()
+}
+
+/// 把一次「启用/禁用」的结果记回状态：文件名跟着变，免得下次还拿旧路径去改名
+fn mark_toggled(idx: usize, to: &Path, disabled: bool) {
+    let mut guard = lock();
+    let Some(st) = guard.as_mut() else { return };
+    let Some(ent) = st.entries.get_mut(idx) else { return };
+    ent.disabled = disabled;
+    ent.path = to.to_path_buf();
+    if let Some(name) = to.file_name().and_then(|s| s.to_str()) {
+        ent.file = name.to_string();
+    }
 }
 
 fn visible_indices() -> Vec<usize> {
@@ -370,7 +435,7 @@ pub(crate) fn bind(ui: &AppWindow) {
             }
         });
     }
-    // 单条禁用 / 启用
+    // 单条禁用 / 启用（列表里的开关）
     {
         let u = ui.as_weak();
         ui.on_mod_toggle(move |idx| {
@@ -378,7 +443,12 @@ pub(crate) fn bind(ui: &AppWindow) {
             let Some(e) = entry_at(idx) else { return };
             let target = !e.disabled;
             match jar::set_disabled(&e, target) {
-                Ok(_) => {
+                Ok(to) => {
+                    // 只改这一条的状态与文件名，不整表重扫：列表停在原处，不跳回顶部
+                    mark_toggled(idx.max(0) as usize, &to, target);
+                    if !sync_rows(&u) {
+                        rebuild(&u);
+                    }
                     toast(
                         &u,
                         &format!(
@@ -387,7 +457,6 @@ pub(crate) fn bind(ui: &AppWindow) {
                             e.name
                         ),
                     );
-                    rescan(&u);
                 }
                 Err(err) => show_error_brief(&u, format!("操作 Mod 失败：{err}")),
             }
@@ -437,10 +506,17 @@ pub(crate) fn bind(ui: &AppWindow) {
                         continue;
                     }
                     match jar::set_disabled(&e, disabled) {
-                        Ok(_) => ok += 1,
+                        Ok(to) => {
+                            mark_toggled(idx, &to, disabled);
+                            ok += 1;
+                        }
                         Err(_) => fail += 1,
                     }
                 }
+            }
+            // 就地刷行，别整表重扫把列表滚回顶部
+            if !sync_rows(&u) {
+                rebuild(&u);
             }
             let verb = if disabled { "禁用" } else { "启用" };
             if fail == 0 {
@@ -448,7 +524,6 @@ pub(crate) fn bind(ui: &AppWindow) {
             } else {
                 toast(&u, &format!("已{verb} {ok} 个，{fail} 个失败"));
             }
-            rescan(&u);
         });
     }
     // 确认卸载

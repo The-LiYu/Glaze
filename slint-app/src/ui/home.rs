@@ -54,6 +54,11 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let st = state.clone();
         ui.on_nav(move |p| {
             if let Some(u) = u.upgrade() {
+                // 换页了：详情页「返回」的来路标记不再成立，别把下次返回带歪
+                if p != 2 {
+                    res_from_mods().store(false, Ordering::Relaxed);
+                    u.set_res_back_label(SharedString::from("← 返回资源列表"));
+                }
                 u.set_page(p);
                 // 进皮肤页时重算一遍预览，避免拿着旧图
                 if p == 5 {
