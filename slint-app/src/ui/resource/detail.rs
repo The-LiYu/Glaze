@@ -1,6 +1,7 @@
 //! 资源下载页 - detail
 
 use crate::prelude::*;
+use futures_util::StreamExt;
 
 /// 这次失败值不值得再试一次：只有传输层失败和 5xx 是瞬时的。
 /// 429 不在这里——几百毫秒后再打一样会被拒，留给用户手动点「重试」。
@@ -101,38 +102,48 @@ async fn cf_deps(list: &[curseforge::CfFile]) -> Vec<ResDep> {
         }
     }
     let mut out: Vec<ResDep> = Vec::new();
-    for id in ids {
-        let key = id.to_string();
-        match curseforge::project(&key).await {
-            Ok(m) => {
-                let zh = localize::zh_of(&m.slug);
-                let icon = match &m.logo {
-                    Some(l) => {
-                        let u = if l.thumbnail_url.is_empty() { &l.url } else { &l.thumbnail_url };
-                        if u.is_empty() { None } else { curseforge::icon(u, &key).await }
+    for chunk in ids.chunks(4) {
+        let mut pending = futures_util::stream::iter(chunk.iter().copied().map(|id| async move {
+            let key = id.to_string();
+            let dep = match curseforge::project(&key).await {
+                Ok(m) => {
+                    let zh = localize::zh_of(&m.slug);
+                    let icon = match &m.logo {
+                        Some(l) => {
+                            let u = if l.thumbnail_url.is_empty() { &l.url } else { &l.thumbnail_url };
+                            if u.is_empty() { None } else { curseforge::icon(u, &key).await }
+                        }
+                        None => None,
+                    };
+                    ResDep {
+                        id: key,
+                        src: 1,
+                        title: zh.unwrap_or(&m.name).to_string(),
+                        sub: if zh.is_some() { m.name.clone() } else { String::new() },
+                        desc: short_text(&m.summary, 78),
+                        meta: format!("{} 次下载 · 来源 CurseForge", fmt_count(m.download_count)),
+                        icon,
                     }
-                    None => None,
-                };
-                out.push(ResDep {
+                }
+                Err(_) => ResDep {
                     id: key,
                     src: 1,
-                    title: zh.unwrap_or(&m.name).to_string(),
-                    sub: if zh.is_some() { m.name.clone() } else { String::new() },
-                    desc: short_text(&m.summary, 78),
-                    meta: format!("{} 次下载 · 来源 CurseForge", fmt_count(m.download_count)),
-                    icon,
-                });
-            }
-            Err(_) => out.push(ResDep {
-                id: key,
-                src: 1,
-                title: id.to_string(),
-                sub: String::new(),
-                desc: String::new(),
-                meta: "来源 CurseForge".to_string(),
-                icon: None,
-            }),
+                    title: id.to_string(),
+                    sub: String::new(),
+                    desc: String::new(),
+                    meta: "来源 CurseForge".to_string(),
+                    icon: None,
+                },
+            };
+            (id, dep)
+        }))
+        .buffer_unordered(4);
+        let mut batch = Vec::new();
+        while let Some(item) = pending.next().await {
+            batch.push(item);
         }
+        batch.sort_by_key(|(id, _)| chunk.iter().position(|original| original == id).unwrap_or(usize::MAX));
+        out.extend(batch.into_iter().map(|(_, dep)| dep));
     }
     out
 }
