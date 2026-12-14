@@ -286,17 +286,13 @@ pub(crate) fn version_kind(json: &serde_json::Value, mc: &str, manifest: &[(Stri
 }
 
 pub(crate) fn version_sub(v: &RawVersion) -> String {
-    if !v.pack.is_empty() {
-        return String::new();
-    }
     let l = loader_label(&v.loader_kind);
     let head = if l.is_empty() { "原版" } else { l };
-    let s = if v.mc.is_empty() {
+    if v.mc.is_empty() {
         head.to_string()
     } else {
         format!("{head}•{}", v.mc)
-    };
-    s
+    }
 }
 
 #[cfg(test)]
@@ -304,8 +300,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn modpack_version_has_no_subtitle() {
-        let mut version = RawVersion {
+    fn modpack_version_subtitle_keeps_loader_and_mc_only() {
+        let version = RawVersion {
             name: "pack".into(),
             mc: "1.20.1".into(),
             loader_kind: "forge".into(),
@@ -316,9 +312,7 @@ mod tests {
             dir: PathBuf::new(),
         };
 
-        assert!(version_sub(&version).is_empty());
-        version.pack.clear();
-        assert!(version_sub(&version).contains("1.20.1"));
+        assert_eq!(version_sub(&version), "Forge•1.20.1");
     }
 }
 
