@@ -286,17 +286,40 @@ pub(crate) fn version_kind(json: &serde_json::Value, mc: &str, manifest: &[(Stri
 }
 
 pub(crate) fn version_sub(v: &RawVersion) -> String {
+    if !v.pack.is_empty() {
+        return String::new();
+    }
     let l = loader_label(&v.loader_kind);
     let head = if l.is_empty() { "原版" } else { l };
-    let mut s = if v.mc.is_empty() {
+    let s = if v.mc.is_empty() {
         head.to_string()
     } else {
         format!("{head}•{}", v.mc)
     };
-    if !v.pack.is_empty() {
-        s = if s.is_empty() { v.pack.clone() } else { format!("{s} · {}", v.pack) };
-    }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modpack_version_has_no_subtitle() {
+        let mut version = RawVersion {
+            name: "pack".into(),
+            mc: "1.20.1".into(),
+            loader_kind: "forge".into(),
+            loader_ver: "47.2.0".into(),
+            pack: "逆转未来2.3.3 1.0.0".into(),
+            note: String::new(),
+            kind: "release".into(),
+            dir: PathBuf::new(),
+        };
+
+        assert!(version_sub(&version).is_empty());
+        version.pack.clear();
+        assert!(version_sub(&version).contains("1.20.1"));
+    }
 }
 
 pub(crate) fn is_april_fools(id: &str) -> bool {
