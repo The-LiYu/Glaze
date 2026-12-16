@@ -168,7 +168,7 @@ pub(crate) async fn install_forgelike(
     name: &str,
     prog: &Progress,
 ) -> Result<(), String> {
-    // 安装器的库下载走 BMCLAPI（设置里选了别的镜像就尊重设置），官方地址作备用
+    // 安装器的库下载按用户设置走（选官方就官方，选镜像就镜像），另一个源自动作备用
     let mirror = Mirror::loader_mirror(settings);
     let game = paths::game_dir();
     let label = kind.label();
@@ -194,10 +194,12 @@ pub(crate) async fn install_forgelike(
     let usable = std::fs::metadata(&installer).map(|m| m.len() > 1024).unwrap_or(false);
     if !usable {
         prog.set_label(&format!("下载 {label} 安装器"));
-        // installer jar 的 profile 里没有 size，先探一下总大小，进度条才有百分比
+        // installer jar 的 profile 里没有 size，先探一下总大小（知道大小才能预分配、分段）
         let size = net::remote_size(&mirror, &url).await;
-        net::download_all(app.cloned(), vec![DlTask::new(&mirror, &url, installer.clone(), None, size)], prog, 1)
-            .await?;
+        let task = DlTask::loader(&mirror, &url, installer.clone(), None, size);
+        // 之前这里固定传 1 线程，v2 的全局连接上限就变成了 1，慢的时候也没法拆段
+        let threads = settings.download_threads.max(1) as usize;
+        net::download_all(app.cloned(), vec![task], prog, threads).await?;
     }
 
     // 2. Java（installer 与里面跑的 processor 用同一份）
@@ -217,7 +219,7 @@ pub(crate) async fn install_forgelike(
     prog.ensure_not_cancelled()?;
     // 安装器还会自己直连 Mojang 下一个原版 client jar（20 多 MB，国内几百 KB/s）。
     // 用镜像链路先备好同一个文件，安装器随后直接命中校验跳过。
-    if let Err(e) = seed_client_jar(app, &merged, mc, &installer, &mirror, prog).await {
+    if let Err(e) = seed_client_jar(app, settings, &merged, mc, &installer, &mirror, prog).await {
         crate::log_warn!("[loader] 原版 jar 预置跳过：{e}");
     }
 

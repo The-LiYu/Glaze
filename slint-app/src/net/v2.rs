@@ -135,9 +135,10 @@ struct Job {
 impl Job {
     fn new(task: DlTask, sources: Vec<Source>, unknown: bool) -> Self {
         let size = task.size;
-        let no_split = unknown
-            || size < SPLIT_MIN
-            || sources.iter().any(|s| is_restricted(&s.url));
+        // 只要还有一个不限流的源（比如官方），就允许拆段；BMCLAPI 这种受限源
+        // 只在首条连接用，额外分段由 start_any_seg 优先分给不限流的源。
+        let can_parallel = sources.iter().any(|s| !is_restricted(&s.url));
+        let no_split = unknown || size < SPLIT_MIN || !can_parallel;
         let segs = if unknown {
             Vec::new()
         } else {
@@ -181,19 +182,29 @@ impl Job {
     }
 }
 
-/// 从 `attempt` 指定的位置开始，找第一个没被禁用的下载源。
-fn pick_source(sources: &[Source], attempt: u32) -> Option<usize> {
+/// 从 `attempt` 指定的位置开始，找第一个没被禁用、且满足 `allow` 的下载源。
+fn pick_source_where(sources: &[Source], attempt: u32, allow: impl Fn(&Source) -> bool) -> Option<usize> {
     let n = sources.len();
     if n == 0 {
         return None;
     }
     for k in 0..n {
         let i = (attempt as usize + k) % n;
-        if !sources[i].disabled {
+        if !sources[i].disabled && allow(&sources[i]) {
             return Some(i);
         }
     }
     None
+}
+
+/// 从 `attempt` 指定的位置开始，找第一个没被禁用的下载源。
+fn pick_source(sources: &[Source], attempt: u32) -> Option<usize> {
+    pick_source_where(sources, attempt, |_| true)
+}
+
+/// 额外分段优先用不限流的源：BMCLAPI / GitHub 这类同时开多条连接容易被限流或拒绝。
+fn pick_parallel_source(sources: &[Source], attempt: u32) -> Option<usize> {
+    pick_source_where(sources, attempt, |s| !is_restricted(&s.url))
 }
 
 /// 全局速度采样：加权平均，和 PCL 的显示速度一致。
@@ -617,14 +628,25 @@ impl Manager {
                 None => return false,
             }
         };
-        let picked = {
+        // 已经有一条连接在跑时，额外分段只用不限流的源，避免往 BMCLAPI 这类源上叠连接
+        let parallel_only = job.active.load(Ordering::Relaxed) > 0;
+        let (picked, any_enabled) = {
             let Ok(sources) = job.sources.lock() else {
                 return false;
             };
-            pick_source(&sources, attempt).map(|i| (i, sources[i].url.clone(), sources[i].bmclapi))
+            let any_enabled = sources.iter().any(|s| !s.disabled);
+            let picked = if parallel_only {
+                pick_parallel_source(&sources, attempt)
+            } else {
+                pick_source(&sources, attempt)
+            };
+            (picked.map(|i| (i, sources[i].url.clone(), sources[i].bmclapi)), any_enabled)
         };
         let Some((src, url, bmclapi)) = picked else {
-            job.single.store(true, Ordering::Relaxed);
+            // 全都禁用了才退回单连接；只是暂时没有可并行的源就等下一次 tick
+            if !any_enabled {
+                job.single.store(true, Ordering::Relaxed);
+            }
             return false;
         };
         if bmclapi && self.last_bmcl.elapsed() < BMCL_GAP {
@@ -963,6 +985,23 @@ pub(super) async fn run(
 ) -> Result<(), String> {
     prog.begin_batch();
     let workers = concurrency.clamp(1, WORKERS_MAX);
+    let mut tasks = tasks;
+    // 大小未知的任务（安装器 jar 这类）先探一次大小：有了 size 才能预分配、分段，
+    // 否则会被当成「未知大小只能单连接」一路慢到底。探不到就保持原样走单连接。
+    for t in tasks.iter_mut() {
+        if t.size == 0 {
+            let mut urls = vec![t.url.clone()];
+            if let Some(alt) = &t.alt_url {
+                if *alt != t.url {
+                    urls.push(alt.clone());
+                }
+            }
+            let n = super::probe_size(&urls).await;
+            if n > 0 {
+                t.size = n;
+            }
+        }
+    }
     let mut jobs: Vec<Arc<Job>> = Vec::new();
     for t in tasks {
         prog.add_total_file();
@@ -1229,5 +1268,54 @@ mod tests {
             }
         });
         (port, seen)
+    }
+
+    fn src(url: &str) -> Source {
+        Source {
+            url: url.into(),
+            disabled: false,
+            fails: 0,
+            bmclapi: is_bmclapi(url),
+        }
+    }
+
+    #[test]
+    fn restricted_alt_source_does_not_block_splitting() {
+        let official = "https://maven.minecraftforge.net/a.jar".to_string();
+        let bmclapi = "https://bmclapi2.bangbang93.com/maven/a.jar".to_string();
+        let task = DlTask {
+            url: official.clone(),
+            alt_url: Some(bmclapi.clone()),
+            path: PathBuf::from("a.jar"),
+            sha1: None,
+            size: 64 * 1024 * 1024,
+        };
+        // 官方 + BMCLAPI 备用：额外分段可以用官方的连接，应该允许拆
+        let j = Job::new(task.clone(), vec![src(&official), src(&bmclapi)], false);
+        assert!(!j.no_split);
+        // 只有 BMCLAPI 一个受限源：不能拆，避免被限流
+        let j = Job::new(task.clone(), vec![src(&bmclapi)], false);
+        assert!(j.no_split);
+        // 大小未知仍然只走单连接
+        let mut unknown = task;
+        unknown.size = 0;
+        let j = Job::new(unknown, vec![src(&official)], true);
+        assert!(j.no_split);
+    }
+
+    #[test]
+    fn parallel_source_skips_restricted() {
+        let sources = vec![
+            src("https://bmclapi2.bangbang93.com/maven/a.jar"),
+            src("https://maven.minecraftforge.net/a.jar"),
+        ];
+        // 首条连接按顺序可以选中 BMCLAPI
+        assert_eq!(pick_source(&sources, 0), Some(0));
+        // 额外分段跳过受限源，只在官方上开
+        assert_eq!(pick_parallel_source(&sources, 0), Some(1));
+        // 官方被禁用后没有可并行的源，而不是把额外分段叠到 BMCLAPI 上
+        let mut disabled = sources;
+        disabled[1].disabled = true;
+        assert_eq!(pick_parallel_source(&disabled, 0), None);
     }
 }

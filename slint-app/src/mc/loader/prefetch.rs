@@ -4,7 +4,7 @@
 //! 地址是官方 maven 或随机挑的 CreeperHost 镜像。冷装时绝大部分时间都耗在这一段。
 //!
 //! 这里先把安装器 jar 里 `install_profile.json`（spec 1 的 model）以及它引用的
-//! `version.json` 列出的库，用启动器自己的并发下载器（BMCLAPI 优先、官方兜底）
+//! `version.json` 列出的库，用启动器自己的并发下载器（按用户设置的下载源，另一个源兜底）
 //! 落到 `libraries/` 下。安装器跑起来时每个库都命中「File exists: Checksum validated」，
 //! 直接进 processor 阶段。
 
@@ -146,7 +146,7 @@ pub(crate) async fn prefetch_installer_libs(
     let tasks: Vec<DlTask> = artifacts
         .into_iter()
         .map(|a| {
-            DlTask::new(
+            DlTask::loader(
                 mirror,
                 &a.url,
                 paths::libraries_dir().join(&a.path),
@@ -196,9 +196,10 @@ pub(crate) fn client_lib_version(installer: &Path) -> Option<String> {
 /// 用启动器自己的镜像链路把原版 client jar 备到安装器期望的位置。
 ///
 /// `versions/<mc>/<mc>.jar` 与安装器要的 `libraries/net/minecraft/client/<ver>/client-<ver>.jar`
-/// 是同一个文件，只是落点不同；前者走 BMCLAPI（几 MB/s），后者安装器直连 Mojang。
+/// 是同一个文件，只是落点不同；前者走启动器自己的下载链路（按设置的下载源），后者安装器直连 Mojang。
 pub(crate) async fn seed_client_jar(
     app: Option<&Emitter>,
+    settings: &Settings,
     merged: &VersionJson,
     mc: &str,
     installer: &Path,
@@ -225,9 +226,10 @@ pub(crate) async fn seed_client_jar(
         }
         prog.ensure_not_cancelled()?;
         prog.set_label(&format!("准备原版 {mc} 游戏本体"));
+        let threads = settings.download_threads.max(1) as usize;
         net::download_all(
             app.cloned(),
-            vec![DlTask::new(
+            vec![DlTask::loader(
                 mirror,
                 &client.url,
                 vanilla.clone(),
@@ -235,7 +237,7 @@ pub(crate) async fn seed_client_jar(
                 client.size.unwrap_or(0),
             )],
             prog,
-            1,
+            threads,
         )
         .await?;
     }

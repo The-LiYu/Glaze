@@ -149,7 +149,8 @@ pub(crate) async fn run_installer_async(
 /// 组装 installer 的启动命令。单独拆出来是为了让单测能盯住那几个 JVM 参数。
 ///
 /// `mirror` 是安装器 `--mirror` 的基地址：安装器会把所有库的下载地址改写成
-/// `<mirror>/<相对路径>`。官方源在国内很慢，所以默认给 BMCLAPI，见 `Mirror::loader_mirror_arg`。
+/// `<mirror>/<相对路径>`。地址按用户的下载源设置来，选官方时为空串、不加 `--mirror`，
+/// 见 `Mirror::loader_mirror_arg`。
 pub(crate) fn installer_command(java: &Path, installer: &Path, game: &Path, mirror: &str) -> Command {
     let mut cmd = Command::new(java);
     // 强制只用 IPv4：这台机器（以及不少国内网络）IPv6 是黑洞，Java 会先在 IPv6 上

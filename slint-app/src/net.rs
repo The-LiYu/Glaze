@@ -236,20 +236,16 @@ impl Mirror {
         }
     }
 
-    /// 加载器安装专用：设置里选的是官方时也优先 BMCLAPI。
+    /// 加载器安装用：尊重用户在设置里选的下载源。
     ///
-    /// Forge / NeoForge 的库只在 maven 上，官方源在国内经常要几十秒才回一个请求；
-    /// BMCLAPI 实测快一个数量级。官方地址仍作为 `DlTask` 的备用地址保留。
+    /// 以前选官方时也会被强制改走 BMCLAPI，但 BMCLAPI 的下载节点是随机分配的，
+    /// 撞到慢节点只有一百多 KB/s（比官方慢一个数量级）。现在官方就是官方，
+    /// BMCLAPI 只作为 `DlTask::loader` 里的备用地址，官方失败时才切过去。
     pub fn loader_mirror(s: &crate::settings::Settings) -> Self {
-        let m = Self::from_settings(s);
-        if m.base().is_some() {
-            m
-        } else {
-            Self::new("bmclapi", "")
-        }
+        Self::from_settings(s)
     }
 
-    /// 安装器 `--mirror` 要的地址。
+    /// 安装器 `--mirror` 要的地址；选官方源时返回空串（安装器自己走官方地址）。
     ///
     /// 安装器会把库地址整体改写成 `<mirror>/<相对路径>`（`maven.minecraftforge.net/x.jar`
     /// → `<mirror>/x.jar`），自己不认识 BMCLAPI 那种「所有 maven 都塞在 /maven/ 下」的
@@ -527,6 +523,21 @@ impl DlTask {
         let mapped = mirror.map(official_url);
         let alt_url = if mapped != official_url { Some(official_url.to_string()) } else { None };
         Self { url: mapped, alt_url, path, sha1, size }
+    }
+
+    /// 加载器下载用：主地址按用户的镜像设置，另一个地址做备用。
+    ///
+    /// 选官方时备用是 BMCLAPI，选镜像时备用是官方。BMCLAPI 的节点是随机分配的，
+    /// 有时只有一百多 KB/s，所以官方地址任何时候都不能丢。
+    pub fn loader(mirror: &Mirror, official_url: &str, path: PathBuf, sha1: Option<String>, size: u64) -> Self {
+        let mut task = Self::new(mirror, official_url, path, sha1, size);
+        if task.alt_url.is_none() {
+            let bm = Mirror::new("bmclapi", "").map(official_url);
+            if bm != task.url {
+                task.alt_url = Some(bm);
+            }
+        }
+        task
     }
 }
 
@@ -1140,26 +1151,69 @@ pub async fn get_json<T: serde::de::DeserializeOwned>(mirror: &Mirror, official_
     Err(format!("请求失败 {official_url}：{last}"))
 }
 
-/// 探一下远端文件大小（HEAD，拿不到就返回 0）。
-/// 给「大小未知的单个大文件」用：有了总量，下载进度才不是一条 0% 的死条。
-pub async fn remote_size(mirror: &Mirror, official_url: &str) -> u64 {
-    for url in mirror.candidates(official_url) {
-        let resp = client()
-            .head(&url)
-            .timeout(Duration::from_secs(12))
-            .send()
-            .await;
-        if let Ok(resp) = resp {
-            if resp.status().is_success() {
-                if let Some(len) = resp.content_length() {
-                    if len > 0 {
-                        return len;
-                    }
-                }
-            }
+/// 解析 `Content-Range: bytes 0-0/7928442` 里的文件总大小。
+fn content_range_total(value: &str) -> Option<u64> {
+    let rest = value.trim().strip_prefix("bytes")?.trim_start();
+    let (_, total) = rest.split_once('/')?;
+    total.trim().parse::<u64>().ok().filter(|&n| n > 0)
+}
+
+/// 探一个地址的文件大小：`GET` + `Range: bytes=0-0`。
+///
+/// 不用 HEAD：reqwest 对 HEAD 的 `content_length()` 给的是 0，而且 BMCLAPI 这类
+/// 302 的源跟完跳转后 HEAD 也拿不到大小（之前 installer jar 一直显示 0.0 MiB）。
+/// 206 读 `Content-Range` 的总量；服务端不认 Range 回 200 时退回 `Content-Length`，
+/// 响应体不读直接丢掉。
+async fn probe_size_one(url: &str) -> u64 {
+    let Ok(resp) = client()
+        .get(url)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+        .header("Range", "bytes=0-0")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+    else {
+        return 0;
+    };
+    let status = resp.status();
+    if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        return resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(content_range_total)
+            .unwrap_or(0);
+    }
+    if status == reqwest::StatusCode::OK {
+        return resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(0);
+    }
+    0
+}
+
+/// 并发探多个地址，谁先报出大小就用谁；全拿不到返回 0。
+pub async fn probe_size(urls: &[String]) -> u64 {
+    let mut futs = FuturesUnordered::new();
+    for url in urls {
+        futs.push(async move { probe_size_one(url).await });
+    }
+    while let Some(n) = futs.next().await {
+        if n > 0 {
+            return n;
         }
     }
     0
+}
+
+/// 探一下远端文件大小（拿不到就返回 0）。
+/// 给「大小未知的单个大文件」用：有了总量才能预分配、分段，进度条也不是一条 0% 的死条。
+pub async fn remote_size(mirror: &Mirror, official_url: &str) -> u64 {
+    probe_size(&mirror.candidates(official_url)).await
 }
 
 #[cfg(test)]
@@ -1829,6 +1883,48 @@ mod tests {
         println!(
             "10s 单连接 {got} B（{:.0} KB/s）",
             got as f64 / 1024.0 / 10.0
+        );
+    }
+
+    #[test]
+    fn content_range_total_reads_total_size() {
+        assert_eq!(content_range_total("bytes 0-0/7928442"), Some(7928442));
+        assert_eq!(content_range_total(" bytes 0-0/1 "), Some(1));
+        // 空文件 / 未知总量都不能当成有效大小
+        assert_eq!(content_range_total("bytes */0"), None);
+        assert_eq!(content_range_total("bytes 0-0/*"), None);
+        assert_eq!(content_range_total("items 0-0/5"), None);
+    }
+
+    #[test]
+    fn loader_task_keeps_official_and_bmclapi_as_fallback() {
+        let official = "https://maven.minecraftforge.net/net/minecraftforge/forge/26.4-67.0.6/forge-26.4-67.0.6-installer.jar";
+        let bmclapi = format!("{BMCLAPI}/maven/net/minecraftforge/forge/26.4-67.0.6/forge-26.4-67.0.6-installer.jar");
+        let path = std::path::PathBuf::from("installer.jar");
+
+        // 用户选官方源：主地址就是官方，BMCLAPI 只作备用，绝不强行改主地址
+        let m = Mirror::new("official", "");
+        let t = DlTask::loader(&m, official, path.clone(), None, 0);
+        assert_eq!(t.url, official);
+        assert_eq!(t.alt_url.as_deref(), Some(bmclapi.as_str()));
+
+        // 用户选 BMCLAPI：主地址是镜像，官方地址仍然是备用
+        let m = Mirror::new("bmclapi", "");
+        let t = DlTask::loader(&m, official, path, None, 0);
+        assert_eq!(t.url, bmclapi);
+        assert_eq!(t.alt_url.as_deref(), Some(official));
+    }
+
+    #[test]
+    fn loader_mirror_follows_user_setting() {
+        let mut s = crate::settings::Settings::default();
+        assert_eq!(s.mirror, "official");
+        assert_eq!(Mirror::loader_mirror_arg(&s), "", "官方源不该再给安装器塞 --mirror");
+        s.mirror = "bmclapi".into();
+        assert_eq!(
+            Mirror::loader_mirror_arg(&s),
+            format!("{BMCLAPI}/maven"),
+            "用户选 BMCLAPI 时安装器仍拿镜像参数"
         );
     }
 }
