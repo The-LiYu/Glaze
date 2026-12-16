@@ -4,17 +4,18 @@
 //! - 一条连接领到一段连续区间后一直下到段尾，不反复发请求；
 //! - 先给每个文件一条连接，实测速度低于动态下限时才把最大的活动段尾部拆出来；
 //! - 每个文件记住各下载源的连续失败次数，坏源单独禁用，不牵连整批任务；
+//! - 多源任务先实测各源速度，快的当主源（官方和 BMCLAPI 谁快谁上），不写死优先级；
 //! - 服务端不认 Range 时，先停掉该文件所有分段并等它们退出，再独占走单连接，
 //!   避免多个写入者同时改同一个 `.part`；
 //! - BMCLAPI / GitHub 等源按 PCL 的经验不给多连接，避免 403 / 429。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use futures_util::StreamExt;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::task::JoinSet;
 
 use crate::report::Emitter;
@@ -63,6 +64,138 @@ fn is_restricted(url: &str) -> bool {
 
 fn is_bmclapi(url: &str) -> bool {
     url_host(url).contains("bmclapi")
+}
+
+/// 多源下载的测速结果缓存（host 优先级 + 探测时间）。
+/// 官方 maven 和 BMCLAPI 谁快是会变的（BMCLAPI 随机节点、官方限速），
+/// 同一组源短时间只测一次，别每批文件都重新测。
+const SPEED_TTL: Duration = Duration::from_secs(180);
+/// 测速读多少字节（读满或超时即止）
+const PROBE_BYTES: u64 = 512 * 1024;
+/// 测速最多等多久
+const PROBE_TIME: Duration = Duration::from_millis(1200);
+
+type SpeedEntry = (Vec<String>, Instant);
+type SpeedCache = Mutex<HashMap<String, SpeedEntry>>;
+
+fn speed_cache() -> &'static SpeedCache {
+    static C: OnceLock<SpeedCache> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 两个地址的 host 组合键，顺序无关。
+fn host_key(a: &str, b: &str) -> String {
+    let (a, b) = (url_host(a), url_host(b));
+    if a <= b {
+        format!("{a}|{b}")
+    } else {
+        format!("{b}|{a}")
+    }
+}
+
+/// 实测一个地址能跑多快（字节/秒）：Range 读前 512 KiB，最多等 1.2 秒。
+/// 自动跟随 302（BMCLAPI 会跳到随机节点），只看实际到手多少数据。
+async fn probe_speed(url: &str) -> f64 {
+    let started = Instant::now();
+    let Ok(resp) = download_client(url)
+        .await
+        .get(url)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+        .header("Range", format!("bytes=0-{}", PROBE_BYTES - 1))
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+    else {
+        return 0.0;
+    };
+    if !resp.status().is_success() {
+        return 0.0;
+    }
+    let deadline = started + PROBE_TIME;
+    let mut got = 0u64;
+    let mut stream = resp.bytes_stream();
+    loop {
+        let now = Instant::now();
+        if now >= deadline || got >= PROBE_BYTES {
+            break;
+        }
+        match tokio::time::timeout(deadline - now, stream.next()).await {
+            Ok(Some(Ok(chunk))) => got += chunk.len() as u64,
+            _ => break,
+        }
+    }
+    got as f64 / started.elapsed().as_secs_f64().max(0.001)
+}
+
+/// 同一组源的 host 优先顺序：有没过期的缓存就用缓存，否则并发测速后按快的在前排。
+/// 速度一样（包括都失败）时保持原来的先后，即用户设置的主源在前。
+async fn host_order(key: &str, urls: &[String]) -> Vec<String> {
+    if let Ok(cache) = speed_cache().lock() {
+        if let Some((order, at)) = cache.get(key) {
+            if at.elapsed() < SPEED_TTL {
+                return order.clone();
+            }
+        }
+    }
+    let mut futs = FuturesUnordered::new();
+    for url in urls {
+        let url = url.clone();
+        futs.push(async move {
+            let host = url_host(&url);
+            (host, probe_speed(&url).await)
+        });
+    }
+    let mut measured: Vec<(String, f64)> = Vec::new();
+    while let Some(item) = futs.next().await {
+        measured.push(item);
+    }
+    measured.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let any_ok = measured.iter().any(|(_, s)| *s > 0.0);
+    let order: Vec<String> = measured.into_iter().map(|(h, _)| h).collect();
+    if any_ok {
+        if let Ok(mut cache) = speed_cache().lock() {
+            cache.insert(key.to_string(), (order.clone(), Instant::now()));
+        }
+    }
+    order
+}
+
+/// 给带备用源的下载任务按实测速度排个优先顺序（快的当主地址，慢的退作备用）。
+/// 同一组 host 只测一次：取这组里最大的文件做代表，测速更准。
+async fn rank_sources(tasks: &mut [DlTask]) {
+    let mut groups: HashMap<String, (usize, u64)> = HashMap::new();
+    for (i, t) in tasks.iter().enumerate() {
+        let Some(alt) = t.alt_url.as_deref() else { continue };
+        if alt == t.url {
+            continue;
+        }
+        let key = host_key(&t.url, alt);
+        let slot = groups.entry(key).or_insert((i, 0));
+        if t.size > slot.1 {
+            *slot = (i, t.size);
+        }
+    }
+    if groups.is_empty() {
+        return;
+    }
+    let mut orders: HashMap<String, Vec<String>> = HashMap::new();
+    for (key, (idx, _)) in &groups {
+        let t = &tasks[*idx];
+        let mut urls = vec![t.url.clone()];
+        if let Some(alt) = &t.alt_url {
+            urls.push(alt.clone());
+        }
+        orders.insert(key.clone(), host_order(key, &urls).await);
+    }
+    for t in tasks.iter_mut() {
+        let Some(alt) = t.alt_url.clone() else { continue };
+        let Some(order) = orders.get(&host_key(&t.url, &alt)) else { continue };
+        let rank = |u: &str| order.iter().position(|h| *h == url_host(u)).unwrap_or(usize::MAX);
+        if rank(&alt) < rank(&t.url) {
+            let old = std::mem::replace(&mut t.url, alt);
+            t.alt_url = Some(old);
+        }
+    }
 }
 
 fn permanent_status(status: reqwest::StatusCode) -> bool {
@@ -135,10 +268,11 @@ struct Job {
 impl Job {
     fn new(task: DlTask, sources: Vec<Source>, unknown: bool) -> Self {
         let size = task.size;
-        // 只要还有一个不限流的源（比如官方），就允许拆段；BMCLAPI 这种受限源
-        // 只在首条连接用，额外分段由 start_any_seg 优先分给不限流的源。
+        let primary_restricted = sources.first().map(|s| is_restricted(&s.url)).unwrap_or(true);
+        // BMCLAPI / GitHub 这种受限源当主源时不拆段（拆出来的段也没别的好源可用）；
+        // 主源不限流（比如官方）时才拆，额外分段也只用不限流的源。
         let can_parallel = sources.iter().any(|s| !is_restricted(&s.url));
-        let no_split = unknown || size < SPLIT_MIN || !can_parallel;
+        let no_split = unknown || size < SPLIT_MIN || primary_restricted || !can_parallel;
         let segs = if unknown {
             Vec::new()
         } else {
@@ -1002,6 +1136,8 @@ pub(super) async fn run(
             }
         }
     }
+    // 多个下载源先实测速度，快的排前面（不能写死优先级：官方和 BMCLAPI 谁快会变）
+    rank_sources(&mut tasks).await;
     let mut jobs: Vec<Arc<Job>> = Vec::new();
     for t in tasks {
         prog.add_total_file();
@@ -1296,6 +1432,9 @@ mod tests {
         // 只有 BMCLAPI 一个受限源：不能拆，避免被限流
         let j = Job::new(task.clone(), vec![src(&bmclapi)], false);
         assert!(j.no_split);
+        // BMCLAPI 主源 + 官方备用：主源本来就该单连接跑，不要把段拆到慢的备用源上
+        let j = Job::new(task.clone(), vec![src(&bmclapi), src(&official)], false);
+        assert!(j.no_split);
         // 大小未知仍然只走单连接
         let mut unknown = task;
         unknown.size = 0;
@@ -1317,5 +1456,48 @@ mod tests {
         let mut disabled = sources;
         disabled[1].disabled = true;
         assert_eq!(pick_parallel_source(&disabled, 0), None);
+    }
+
+    #[test]
+    fn rank_sources_puts_faster_host_first() {
+        let task = || DlTask {
+            url: "https://a.example/a.jar".into(),
+            alt_url: Some("https://b.example/a.jar".into()),
+            path: PathBuf::from("a.jar"),
+            sha1: None,
+            size: 100,
+        };
+        // b 比 a 快：实测结果在缓存里，rank_sources 应把主备地址对调
+        speed_cache().lock().unwrap().insert(
+            "a.example|b.example".into(),
+            (vec!["b.example".into(), "a.example".into()], Instant::now()),
+        );
+        let mut tasks = vec![task()];
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(rank_sources(&mut tasks));
+        assert_eq!(tasks[0].url, "https://b.example/a.jar");
+        assert_eq!(tasks[0].alt_url.as_deref(), Some("https://a.example/a.jar"));
+
+        // a 比 b 快：保持原顺序不动
+        speed_cache().lock().unwrap().insert(
+            "a.example|b.example".into(),
+            (vec!["a.example".into(), "b.example".into()], Instant::now()),
+        );
+        let mut tasks = vec![task()];
+        rt.block_on(rank_sources(&mut tasks));
+        assert_eq!(tasks[0].url, "https://a.example/a.jar");
+        assert_eq!(tasks[0].alt_url.as_deref(), Some("https://b.example/a.jar"));
+        speed_cache().lock().unwrap().remove("a.example|b.example");
+    }
+
+    #[test]
+    fn host_key_ignores_order() {
+        assert_eq!(
+            host_key("https://maven.minecraftforge.net/a.jar", "https://bmclapi2.bangbang93.com/maven/a.jar"),
+            host_key("https://bmclapi2.bangbang93.com/maven/a.jar", "https://maven.minecraftforge.net/a.jar")
+        );
     }
 }

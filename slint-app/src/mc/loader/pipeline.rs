@@ -194,9 +194,14 @@ pub(crate) async fn install_forgelike(
     let usable = std::fs::metadata(&installer).map(|m| m.len() > 1024).unwrap_or(false);
     if !usable {
         prog.set_label(&format!("下载 {label} 安装器"));
-        // installer jar 的 profile 里没有 size，先探一下总大小（知道大小才能预分配、分段）
-        let size = net::remote_size(&mirror, &url).await;
-        let task = DlTask::loader(&mirror, &url, installer.clone(), None, size);
+        // installer jar 的 profile 里没有 size，先探一下总大小（知道大小才能预分配、分段）；
+        // 镜像和官方两个地址并发探，谁先报出来用谁
+        let mut task = DlTask::loader(&mirror, &url, installer.clone(), None, 0);
+        let mut probe_urls = vec![task.url.clone()];
+        if let Some(alt) = &task.alt_url {
+            probe_urls.push(alt.clone());
+        }
+        task.size = net::probe_size(&probe_urls).await;
         // 之前这里固定传 1 线程，v2 的全局连接上限就变成了 1，慢的时候也没法拆段
         let threads = settings.download_threads.max(1) as usize;
         net::download_all(app.cloned(), vec![task], prog, threads).await?;

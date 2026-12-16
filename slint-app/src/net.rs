@@ -12,8 +12,30 @@ use crate::report::Emitter;
 
 pub const BMCLAPI: &str = "https://bmclapi2.bangbang93.com";
 
+/// 自定义 DNS 解析：IPv4 地址排在前面，IPv6 只作后备。
+///
+/// 这台机器（以及不少国内网络）到 Cloudflare 的 IPv6 时通时断：有的连接能跑，
+/// 有的连接一个字节都不出。hyper 默认按系统解析顺序先连 IPv6，就会卡在坏连接上
+/// 等读超时（Forge 安装器早就用 `-Djava.net.preferIPv4Stack=true` 绕开了）。
+struct PreferIpv4;
+
+impl reqwest::dns::Resolve for PreferIpv4 {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            let mut ordered: Vec<std::net::SocketAddr> =
+                addrs.iter().copied().filter(|a| a.is_ipv4()).collect();
+            ordered.extend(addrs.into_iter().filter(|a| a.is_ipv6()));
+            Ok(Box::new(ordered.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
 fn build_client(pinned: Option<(&str, IpAddr)>) -> Client {
     let mut b = Client::builder()
+        .dns_resolver(Arc::new(PreferIpv4))
         .connect_timeout(Duration::from_secs(20))
         // 下载没有总时长上限（294MB 在 200KB/s 下要 25 分钟，按总时长掐会把正常下载干掉），
         // 掐「不动」这件事交给 read_timeout 和分段里的慢速判定。
@@ -1208,12 +1230,6 @@ pub async fn probe_size(urls: &[String]) -> u64 {
         }
     }
     0
-}
-
-/// 探一下远端文件大小（拿不到就返回 0）。
-/// 给「大小未知的单个大文件」用：有了总量才能预分配、分段，进度条也不是一条 0% 的死条。
-pub async fn remote_size(mirror: &Mirror, official_url: &str) -> u64 {
-    probe_size(&mirror.candidates(official_url)).await
 }
 
 #[cfg(test)]
