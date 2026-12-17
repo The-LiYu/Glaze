@@ -105,42 +105,12 @@ impl Default for GameRoot {
     }
 }
 
-/// 规范化代理地址：空串 = 直连；没写协议时补 http://；只接受 http/https 代理。
-pub(crate) fn normalize_proxy(raw: &str) -> Result<String, String> {
-    let text = raw.trim();
-    if text.is_empty() {
-        return Ok(String::new());
-    }
-    let with_scheme = if text.contains("://") {
-        text.to_string()
-    } else {
-        format!("http://{text}")
-    };
-    let url = reqwest::Url::parse(&with_scheme).map_err(|e| format!("地址格式不对（{e}）"))?;
-    match url.scheme() {
-        "http" | "https" => {}
-        other => return Err(format!("只支持 http:// 或 https:// 代理，不支持 {other}://")),
-    }
-    if url.host_str().unwrap_or("").is_empty() {
-        return Err("缺少主机地址".into());
-    }
-    if url.query().is_some() || url.fragment().is_some() {
-        return Err("代理地址不要带查询参数或锚点".into());
-    }
-    if url.path() != "/" && !url.path().is_empty() {
-        return Err("代理地址不要带路径".into());
-    }
-    Ok(url.as_str().trim_end_matches('/').to_string())
-}
-
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Settings {
     /// official | bmclapi | custom
     pub mirror: String,
     pub custom_mirror: String,
-    /// HTTP 代理，空串 = 直连
-    pub proxy: String,
     pub download_threads: u32,
     /// 下载引擎：v2（全局调度，默认）| v1（旧的分段下载，出问题可切回）
     pub download_engine: String,
@@ -190,7 +160,6 @@ impl Default for Settings {
         Self {
             mirror: "official".into(),
             custom_mirror: String::new(),
-            proxy: String::new(),
             download_threads: 32,
             download_engine: "v2".into(),
             memory_mb: 4096,
@@ -245,8 +214,6 @@ impl Settings {
         if !matches!(s.window_mode.as_str(), "window" | "maximized" | "fullscreen") {
             s.window_mode = "window".into();
         }
-        // 手改配置文件留下的非法代理地址直接丢弃，避免卡住设置保存
-        s.proxy = normalize_proxy(&s.proxy).unwrap_or_default();
         s.ensure_roots();
         // 老配置只有一份全局 version_order，认作当前根目录的顺序
         if s.version_orders.is_empty() && !s.version_order.is_empty() {
@@ -318,24 +285,7 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_proxy, parse_download_threads, DownloadThreadsInput};
-
-    #[test]
-    fn proxy_accepts_http_and_https_and_normalizes_scheme() {
-        assert_eq!(normalize_proxy("").unwrap(), "");
-        assert_eq!(normalize_proxy("   ").unwrap(), "");
-        assert_eq!(normalize_proxy("127.0.0.1:7890").unwrap(), "http://127.0.0.1:7890");
-        assert_eq!(normalize_proxy("http://127.0.0.1:7890/").unwrap(), "http://127.0.0.1:7890");
-        assert_eq!(
-            normalize_proxy(" https://proxy.example.com:8443 ").unwrap(),
-            "https://proxy.example.com:8443"
-        );
-        assert_eq!(normalize_proxy("localhost:8080").unwrap(), "http://localhost:8080");
-
-        for bad in ["socks5://127.0.0.1:1080", "http://", "http://host/path", "http://host/?a=1", "not a url"] {
-            assert!(normalize_proxy(bad).is_err(), "{bad:?} 应该被拒绝");
-        }
-    }
+    use super::{parse_download_threads, DownloadThreadsInput};
 
     #[test]
     fn download_threads_classify_empty_valid_and_invalid_input() {

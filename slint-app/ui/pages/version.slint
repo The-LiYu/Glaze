@@ -174,34 +174,34 @@ export component VersionPage inherits Rectangle {
                                         a-label: "库与客户端"; a-value: root.sel-libs == "" ? "—" : root.sel-libs;
                                         b-label: "主类"; b-value: root.sel-main == "" ? "—" : root.sel-main;
                                     }
-
-                                    // 操作区：按用途分区纵列，跟信息一起放在滚动区里
-                                    Rectangle { height: 1px; background: #ffffff10; }
-                                    Text { text: "版本操作"; color: #7f8ea6; font-size: 11.5px; }
-                                    VerticalLayout {
-                                        width: 100%;
-                                        spacing: 6px;
-                                        GhostButton { text: "打开版本目录"; width: 100%; clickable: root.has-sel; clicked => { root.open-dir(0); } }
-                                        GhostButton { text: "重命名"; width: 100%; clickable: root.has-sel; clicked => { root.edit-note = false; root.edit-title = "重命名版本"; root.edit-value = root.sel-name; root.show-edit = true; } }
-                                        GhostButton { text: "改备注"; width: 100%; clickable: root.has-sel; clicked => { root.edit-note = true; root.edit-title = "版本备注"; root.edit-value = root.sel-note; root.show-edit = true; } }
-                                    }
-                                    Rectangle { height: 1px; background: #ffffff10; }
-                                    Text { text: "文件维护"; color: #7f8ea6; font-size: 11.5px; }
-                                    VerticalLayout {
-                                        width: 100%;
-                                        spacing: 6px;
-                                        GhostButton { text: "校验文件"; width: 100%; clickable: root.has-sel; clicked => { root.verify-version(); } }
-                                        GhostButton { text: "重装修复"; width: 100%; clickable: root.has-sel; clicked => { root.repair-version(); } }
-                                    }
-                                    Rectangle { height: 1px; background: #ffffff10; }
-                                    Text { text: "实例"; color: #7f8ea6; font-size: 11.5px; }
-                                    VerticalLayout {
-                                        width: 100%;
-                                        spacing: 6px;
-                                        GhostButton { text: "实例设置"; width: 100%; clickable: root.has-sel; clicked => { root.open-ins(); } }
-                                        GhostButton { text: "导出整合包"; width: 100%; clickable: root.has-sel; clicked => { root.export-pack(); } }
-                                        GhostButton { text: "删除版本"; width: 100%; clickable: root.has-sel; clicked => { root.show-del = true; } }
-                                    }
+                                }
+                            }
+                            // 底部操作区（固定，不随内容滚动）
+                            VerticalLayout {
+                                padding-left: 16px;
+                                padding-right: 16px;
+                                padding-top: 6px;
+                                padding-bottom: 14px;
+                                spacing: 8px;
+                                HorizontalLayout {
+                                    width: 100%;
+                                    spacing: 8px;
+                                    GhostButton { text: "打开版本目录"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.open-dir(0); } }
+                                    GhostButton { text: "重命名"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.edit-note = false; root.edit-title = "重命名版本"; root.edit-value = root.sel-name; root.show-edit = true; } }
+                                    GhostButton { text: "改备注"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.edit-note = true; root.edit-title = "版本备注"; root.edit-value = root.sel-note; root.show-edit = true; } }
+                                }
+                                HorizontalLayout {
+                                    width: 100%;
+                                    spacing: 8px;
+                                    GhostButton { text: "校验文件"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.verify-version(); } }
+                                    GhostButton { text: "重装修复"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.repair-version(); } }
+                                }
+                                HorizontalLayout {
+                                    width: 100%;
+                                    spacing: 8px;
+                                    GhostButton { text: "实例设置"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.open-ins(); } }
+                                    GhostButton { text: "导出整合包"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.export-pack(); } }
+                                    GhostButton { text: "删除版本"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.show-del = true; } }
                                 }
                             }
                             }

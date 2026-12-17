@@ -1103,34 +1103,10 @@ fn bench_write(path: &str, files: usize, bytes: u64, ok: bool, t0: Instant) {
     }
 }
 
-/// 这一批任务里还需要下载的字节数：已存在且大小一致的文件不算（下载层会按哈希跳过）
-fn pending_bytes(tasks: &[DlTask]) -> u64 {
-    tasks
-        .iter()
-        .map(|t| {
-            if t.size == 0 {
-                return 0;
-            }
-            let matches = std::fs::metadata(&t.path)
-                .map(|m| m.is_file() && m.len() == t.size)
-                .unwrap_or(false);
-            if matches { 0 } else { t.size }
-        })
-        .sum()
-}
-
 /// 下载入口：按设置选引擎（v2 全局调度 / v1 旧的按文件分段）。
 pub async fn download_all(app: Option<Emitter>, tasks: Vec<DlTask>, prog: &Progress, concurrency: usize) -> Result<(), String> {
     let files = tasks.len();
     let bytes: u64 = tasks.iter().map(|t| t.size).sum();
-    // 下载前按任务总大小预检磁盘空间；目标目录取第一个任务所在位置
-    let needed = pending_bytes(&tasks);
-    if needed > 0 {
-        if let Some(first) = tasks.first() {
-            let target = first.path.parent().unwrap_or(&first.path);
-            crate::util::ensure_disk_space(target, needed, "本次下载")?;
-        }
-    }
     let started = Instant::now();
     crate::log_info!(
         "下载开始：{files} 个文件，{:.1} MiB，{concurrency} 线程",
@@ -1318,31 +1294,6 @@ mod tests {
     }
 
     #[test]
-    fn pending_bytes_skips_complete_files_and_counts_missing_sizes() {
-        let dir = crate::util::temp_test_dir("pending-bytes");
-        let done = dir.join("done.bin");
-        std::fs::write(&done, b"abcd").unwrap();
-        let partial = dir.join("partial.bin");
-        std::fs::write(&partial, b"ab").unwrap();
-        let missing = dir.join("missing.bin");
-        let mk = |path: PathBuf, size: u64| DlTask {
-            url: String::new(),
-            alt_url: None,
-            path,
-            sha1: None,
-            size,
-        };
-        let tasks = vec![
-            mk(done, 4),     // 已存在且大小一致：不计
-            mk(partial, 4),  // 大小不对：要重下，计 4
-            mk(missing, 10), // 不存在：计 10
-            mk(dir.join("unknown.bin"), 0), // 大小未知：不计
-        ];
-        assert_eq!(pending_bytes(&tasks), 14);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn begin_batch_clears_previous_phase() {
         // 上个阶段（安装器蠕动）留下的 100% 与计数不能带进下一批下载，
         // 否则进度条会一直顶着 100%
@@ -1430,7 +1381,9 @@ mod tests {
             }
         });
 
-        let dir = crate::util::temp_test_dir("seg-resume-test");
+        let dir = std::env::temp_dir().join("glaze-seg-resume-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("mods/test.jar");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
 
@@ -1480,7 +1433,9 @@ mod tests {
 
     #[test]
     fn segment_plan_skips_small_and_existing() {
-        let dir = crate::util::temp_test_dir("segplan-test");
+        let dir = std::env::temp_dir().join("glaze-segplan-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let mirror = Mirror::new("official", "");
         let f = dir.join("a.jar");
         // 小文件不分段
@@ -1516,7 +1471,9 @@ mod tests {
             h.update(&data);
             format!("{:x}", h.finalize())
         };
-        let dir = crate::util::temp_test_dir("segmented-test");
+        let dir = std::env::temp_dir().join("glaze-segmented-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("big.jar");
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -1550,7 +1507,9 @@ mod tests {
     fn segmented_falls_back_when_server_ignores_range() {
         // 服务端不认 Range：分段必须报错并清掉自己写下的文件，交给单连接重下
         let data: Vec<u8> = (0..200_000u32).map(|i| (i % 97) as u8).collect();
-        let dir = crate::util::temp_test_dir("segmented-fallback");
+        let dir = std::env::temp_dir().join("glaze-segmented-fallback");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("big.jar");
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -1637,7 +1596,9 @@ mod tests {
             h.update(&data);
             format!("{:x}", h.finalize())
         };
-        let dir = crate::util::temp_test_dir("resume-test");
+        let dir = std::env::temp_dir().join("glaze-resume-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("lib.jar");
         // 模拟上次下到一半被杀掉
         let half = data.len() / 2;
@@ -1678,7 +1639,9 @@ mod tests {
             h.update(&data);
             format!("{:x}", h.finalize())
         };
-        let dir = crate::util::temp_test_dir("resume-test-200");
+        let dir = std::env::temp_dir().join("glaze-resume-test-200");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("lib.jar");
         {
             let mut f = std::fs::File::create(part_path(&target)).unwrap();
@@ -1716,7 +1679,9 @@ mod tests {
             h.update(&data);
             format!("{:x}", h.finalize())
         };
-        let dir = crate::util::temp_test_dir("v2-pieces");
+        let dir = std::env::temp_dir().join("glaze-v2-pieces");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("big.jar");
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -1751,7 +1716,9 @@ mod tests {
             h.update(&data);
             format!("{:x}", h.finalize())
         };
-        let dir = crate::util::temp_test_dir("v2-fallback");
+        let dir = std::env::temp_dir().join("glaze-v2-fallback");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("big.jar");
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -1785,7 +1752,9 @@ mod tests {
             h.update(&data);
             format!("{:x}", h.finalize())
         };
-        let dir = crate::util::temp_test_dir("v2-skip");
+        let dir = std::env::temp_dir().join("glaze-v2-skip");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("lib.jar");
         std::fs::write(&target, &data).unwrap();
 
@@ -1821,7 +1790,9 @@ mod tests {
             h.update(&data);
             format!("{:x}", h.finalize())
         };
-        let dir = crate::util::temp_test_dir("v2-piece-resume");
+        let dir = std::env::temp_dir().join("glaze-v2-piece-resume");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("big.jar");
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -1917,7 +1888,7 @@ mod tests {
     async fn manual_engine_ab() {
         let url = "https://mediafilez.forgecdn.net/files/5182/632/The_Undergarden-1.20.1-0.8.14.jar";
         let size = 45_084_263u64;
-        let dir = crate::util::temp_test_dir("ab");
+        let dir = std::env::temp_dir().join("glaze-ab");
         let mirror = Mirror::new("official", "");
 
         for engine in ["v2", "v1"] {

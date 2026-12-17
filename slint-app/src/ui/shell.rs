@@ -82,46 +82,8 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                         return;
                     }
                 };
-                let base = settings::Settings::load();
-                let settings = instance::effective(&base, &name);
-                let mut account = pick_account(&settings);
-                if auth::needs_refresh(&account, auth::now_secs()) {
-                    let w = weak.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(u) = w.upgrade() {
-                            u.set_launch_stage(SharedString::from("登录已过期，正在刷新令牌…"));
-                            push_log(&u, "[Glaze] 微软登录令牌已过期，正在自动刷新…");
-                        }
-                    });
-                    let client_id = auth::resolve_client_id(&settings.ms_client_id);
-                    let old_uuid = account.uuid.clone();
-                    let old_name = account.name.clone();
-                    if let Err(e) = rt.block_on(auth::refresh_account(&mut account, &client_id)) {
-                        let msg = format!("登录已过期，自动刷新失败：{e}。请到账号页重新登录后再启动。");
-                        log_error!("{msg}");
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(u) = weak.upgrade() {
-                                u.set_launching(false);
-                                push_log(&u, &format!("[Glaze] {msg}"));
-                                show_error_brief(&u, msg);
-                            }
-                        });
-                        return;
-                    }
-                    // 写回 config.json：重新读一遍再按 uuid/名字找原账号，避免覆盖启动期间的其它设置改动
-                    let mut latest = settings::Settings::load();
-                    for slot in latest.accounts.iter_mut() {
-                        if slot.kind == "microsoft" && (slot.uuid == old_uuid || slot.name == old_name) {
-                            *slot = account.clone();
-                            break;
-                        }
-                    }
-                    if let Err(e) = latest.save() {
-                        log_warn!("刷新后的账号令牌写回配置失败：{e}");
-                    } else {
-                        log_info!("微软登录令牌已自动刷新：{}", account.name);
-                    }
-                }
+                let settings = instance::effective(&settings::Settings::load(), &name);
+                let account = pick_account(&settings);
                 let res = rt.block_on(mc::launch::launch(Some(emitter), &settings, &account, &name));
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(u) = weak.upgrade() {

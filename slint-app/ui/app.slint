@@ -197,8 +197,6 @@ export component AppWindow inherits Window {
     in-out property <bool> cfg-optimize: true;
     in-out property <bool> cfg-isolation: true;
     in-out property <string> cfg-mirror: "official";
-    // HTTP 代理，空串 = 直连
-    in-out property <string> cfg-proxy: "";
     // 设置页里填的个人 CurseForge API Key
     in-out property <string> cfg-cf-key: "";
     // 标题栏版本号，启动时由 Rust 按 Cargo.toml 填，避免 UI 里再写死一份
@@ -313,7 +311,6 @@ export component AppWindow inherits Window {
     callback res-dl-ver(int);
     callback res-dl-cancel();
     callback res-dep-open(string, int);
-    callback res-deps-install();
     callback res-replace-confirm();
     callback res-page-go(int);
     callback nav(int);
@@ -356,7 +353,6 @@ export component AppWindow inherits Window {
     callback edit-confirm();
     callback confirm-root-edit();
     callback repair-version();
-    callback verify-version();
     callback delete-version();
     callback ms-login();
     /// 关闭账号弹窗：同时清掉设备码等待状态，下次打开回到初始界面
@@ -692,7 +688,6 @@ export component AppWindow inherits Window {
                     res-dl-ver(a) => { root.res-dl-ver(a); }
                     res-dl-cancel() => { root.res-dl-cancel(); }
                     res-dep-open(a, b) => { root.res-dep-open(a, b); }
-                    res-deps-install() => { root.res-deps-install(); }
                 }
 
                 // ===== 版本设置 =====
@@ -724,7 +719,6 @@ export component AppWindow inherits Window {
                     select-version(a) => { root.select-version(a); }
                     open-dir(a) => { root.open-dir(a); }
                     repair-version() => { root.repair-version(); }
-                    verify-version() => { root.verify-version(); }
                     open-ins() => { root.open-ins(); }
                     export-pack() => { root.open-export(); }
                 }
@@ -743,7 +737,6 @@ export component AppWindow inherits Window {
                     acc-sub: root.acc-sub;
                     page <=> root.page;
                     cfg-mirror <=> root.cfg-mirror;
-                    cfg-proxy <=> root.cfg-proxy;
                     cfg-cf-key <=> root.cfg-cf-key;
                     open-cf-console() => { root.open-cf-console(); }
                     open-logs() => { root.open-logs(); }
