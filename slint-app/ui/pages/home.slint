@@ -124,7 +124,10 @@ export component HomePage inherits Rectangle {
                                     padding-left: 10px;
                                     padding-right: 8px;
                                     spacing: 6px;
-                                    Ico { kind: 8; size: 14px; tint: root.show-roots ? Theme.accent-text : Theme.text-muted; }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Ico { kind: 8; size: 14px; tint: root.show-roots ? Theme.accent-text : Theme.text-muted; }
+                                    }
                                     Text {
                                         text: root.root-name;
                                         color: Theme.text-primary;
@@ -349,20 +352,24 @@ export component HomePage inherits Rectangle {
                     VerticalLayout {
                         alignment: center;
                         spacing: 10px;
-                        if !root.game-running : Rectangle {
-                            height: 54px;
-                            width: 300px;
-                            border-radius: Theme.radius-panel;
-                            background: lbtn.has-hover ? @linear-gradient(180deg, #b89eff 0%, #9c80fb 100%) : @linear-gradient(180deg, #a98cff 0%, #8e6ff6 100%);
-                            Text {
-                                text: "启动游戏";
-                                color: Theme.text-on-accent;
-                                font-size: 16px;
-                                font-weight: 600;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
+                        if !root.game-running : HorizontalLayout {
+                            width: 100%;
+                            alignment: center;
+                            Rectangle {
+                                height: 54px;
+                                width: 300px;
+                                border-radius: Theme.radius-panel;
+                                background: lbtn.has-hover ? @linear-gradient(180deg, #b89eff 0%, #9c80fb 100%) : @linear-gradient(180deg, #a98cff 0%, #8e6ff6 100%);
+                                Text {
+                                    text: "启动游戏";
+                                    color: Theme.text-on-accent;
+                                    font-size: 16px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                lbtn := TouchArea { mouse-cursor: pointer; clicked => { root.launch(); } }
                             }
-                            lbtn := TouchArea { mouse-cursor: pointer; clicked => { root.launch(); } }
                         }
                         if root.game-running : Rectangle {
                             height: 58px;
