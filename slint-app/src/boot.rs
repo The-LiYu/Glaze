@@ -98,9 +98,19 @@ pub(crate) fn apply_window_icon() {
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Shell::ExtractIconExW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SendMessageW, SetClassLongPtrW,
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SendMessageW,
         GCLP_HICON, GCLP_HICONSM, ICON_BIG, ICON_SMALL, WM_SETICON,
     };
+
+    // 32 位 Windows 没有 SetClassLongPtrW，要用对应的 SetClassLongW（参数是 i32）
+    #[cfg(target_pointer_width = "64")]
+    unsafe fn set_class_long(hwnd: HWND, index: i32, value: isize) {
+        windows_sys::Win32::UI::WindowsAndMessaging::SetClassLongPtrW(hwnd, index, value);
+    }
+    #[cfg(target_pointer_width = "32")]
+    unsafe fn set_class_long(hwnd: HWND, index: i32, value: isize) {
+        windows_sys::Win32::UI::WindowsAndMessaging::SetClassLongW(hwnd, index, value as i32);
+    }
 
     static ICONS: Mutex<[isize; 2]> = Mutex::new([0, 0]);
 
@@ -114,8 +124,8 @@ pub(crate) fn apply_window_icon() {
         if icons[1] != 0 {
             SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icons[1]);
             SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icons[0]);
-            SetClassLongPtrW(hwnd, GCLP_HICON, icons[1]);
-            SetClassLongPtrW(hwnd, GCLP_HICONSM, icons[0]);
+            set_class_long(hwnd, GCLP_HICON, icons[1]);
+            set_class_long(hwnd, GCLP_HICONSM, icons[0]);
         }
         1
     }

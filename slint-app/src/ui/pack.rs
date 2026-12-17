@@ -141,8 +141,18 @@ mod hook {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, SetWindowLongPtrW, GWLP_WNDPROC, WM_DROPFILES, WNDPROC,
+        CallWindowProcW, GWLP_WNDPROC, WM_DROPFILES, WNDPROC,
     };
+
+    // 32 位 Windows 没有 SetWindowLongPtrW，要用对应的 SetWindowLongW（参数/返回值是 i32）
+    #[cfg(target_pointer_width = "64")]
+    unsafe fn set_window_long(hwnd: HWND, index: i32, value: isize) -> isize {
+        windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(hwnd, index, value)
+    }
+    #[cfg(target_pointer_width = "32")]
+    unsafe fn set_window_long(hwnd: HWND, index: i32, value: isize) -> isize {
+        windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongW(hwnd, index, value as i32) as isize
+    }
 
     pub(super) fn dlog(msg: &str) {
         if let Ok(p) = std::env::var("GLAZE_DROP_LOG") {
@@ -185,7 +195,7 @@ mod hook {
         use windows_sys::Win32::System::Ole::RevokeDragDrop;
         let revoked = RevokeDragDrop(hwnd);
         DragAcceptFiles(hwnd, 1);
-        let old = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wnd_proc as *const () as usize as isize);
+        let old = set_window_long(hwnd, GWLP_WNDPROC, wnd_proc as *const () as usize as isize);
         OLD_PROC.store(old, Ordering::Relaxed);
         HOOKED.store(true, Ordering::Relaxed);
         dlog(&format!("hook ok hwnd={hwnd:?} old={old} revoke={revoked}"));
