@@ -27,6 +27,8 @@ export component HomePage inherits Rectangle {
     in property <bool> has-sel;
     in property <string> sel-loader;
     in property <string> log-text;
+    in property <bool> update-available;
+    in property <string> update-version;
     // ---- 页面内可写（双向） ----
     in-out property <int> page;
     in-out property <bool> show-roots;
@@ -53,6 +55,7 @@ export component HomePage inherits Rectangle {
     callback open-account();
     callback launch();
     callback stop-game();
+    callback open-update();
 
     // ---- 视图 ----
     Rectangle {
@@ -258,6 +261,31 @@ export component HomePage inherits Rectangle {
                 VerticalLayout {
                     padding: 20px;
                     spacing: 16px;
+
+                    // 有新版本时的首页提示条
+                    if root.update-available : Rectangle {
+                        height: 42px;
+                        border-radius: Theme.radius-card;
+                        background: Theme.accent-soft;
+                        border-width: 1px;
+                        border-color: Theme.accent-border;
+                        HorizontalLayout {
+                            width: 100%;
+                            padding-left: 12px;
+                            padding-right: 8px;
+                            spacing: 8px;
+                            Text {
+                                text: "发现新版本 " + root.update-version;
+                                color: Theme.accent-text;
+                                font-size: Theme.font-small;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                            GhostButton { text: "更新"; accent: true; width: 64px; height: 28px; clicked => { root.open-update(); } }
+                        }
+                    }
 
                     // 选中版本概览
                     HorizontalLayout {

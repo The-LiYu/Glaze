@@ -29,6 +29,7 @@ mod settings;
 mod skin;
 mod skin3d;
 mod ui;
+mod update;
 mod util;
 mod window_state;
 
@@ -54,6 +55,8 @@ fn main() -> Result<(), slint::PlatformError> {
     paths::set_game_root(&settings.active_root_path().to_string_lossy());
     paths::set_cache_dir(&settings.cache_dir);
     let _ = paths::ensure_dirs();
+    // 清掉上次自动更新留下的 *.old
+    update::cleanup_old_exe();
     // 日志要在设置与目录就绪后初始化；panic hook 依赖它，必须排在后面
     logging::init(&settings);
     install_panic_hook();
@@ -208,6 +211,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui::mods::bind(&ui);
     ui::install::bind(&ui, state.clone());
     ui::error::bind(&ui);
+    ui::update::bind(&ui);
     ui::shell::bind(&ui, state.clone());
 
     // 下载页清单是空的（首次运行、挪了启动器目录、清过缓存）就从官方拉一份补上
@@ -400,6 +404,17 @@ fn main() -> Result<(), slint::PlatformError> {
                 // 调试用：设置页 + 清理缓存确认弹窗（GLAZE_UI=clean）
                 ui.set_page(4);
                 ui.set_show_clean(true);
+            }
+            "update" | "updatedlg" | "updatehome" => {
+                // 调试用：设置页更新分区 / 更新确认弹窗 / 首页提示条（GLAZE_UI=update|updatedlg|updatehome）
+                ui.set_page(if state == "updatehome" { 0 } else { 4 });
+                ui.set_update_status(SharedString::from("available"));
+                ui.set_update_version(SharedString::from("v9.9.9"));
+                ui.set_update_notes(SharedString::from("- 调试用更新说明\n- 修复了一些问题"));
+                ui.set_update_msg(SharedString::from("发现新版本 v9.9.9"));
+                if state == "updatedlg" {
+                    ui.set_show_update(true);
+                }
             }
             "res" => {
                 // 调试用：直接看资源页搜索结果（GLAZE_RES 指定关键词，GLAZE_RES_CAT 指定分类）
@@ -633,6 +648,13 @@ fn main() -> Result<(), slint::PlatformError> {
 
     ui.show()?;
     crate::ui::pack::bind(&ui);
+    // 启动后静默检查更新（调试钩子指定假更新时不覆盖）
+    if !matches!(
+        std::env::var("GLAZE_UI").as_deref(),
+        Ok("update") | Ok("updatedlg") | Ok("updatehome")
+    ) {
+        ui::update::startup_check(&ui);
+    }
     apply_window_icon();
     apply_rounded_corners();
     // 窗口按上次关闭时的尺寸打开，并且每次都摆到屏幕正中

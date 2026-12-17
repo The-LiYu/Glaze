@@ -43,6 +43,9 @@ pub(crate) fn install_panic_hook() {
     }));
 }
 
+#[cfg(windows)]
+static INSTANCE_MUTEX: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
 /// 只允许一个实例：两个窗口同时改 config.json 会互相覆盖（保存是整体重写）。
 /// 已有实例时把它的窗口拉到前台，然后直接退出。
 #[cfg(windows)]
@@ -58,6 +61,7 @@ pub(crate) fn ensure_single_instance() -> bool {
         return true;
     }
     if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+        INSTANCE_MUTEX.store(handle as isize, std::sync::atomic::Ordering::SeqCst);
         return true;
     }
     let title: Vec<u16> = "Glaze\0".encode_utf16().collect();
@@ -70,6 +74,21 @@ pub(crate) fn ensure_single_instance() -> bool {
     }
     false
 }
+
+/// 更新重启前先放掉单实例互斥体，否则新进程会以为旧实例还在而直接退出。
+#[cfg(windows)]
+pub(crate) fn release_single_instance() {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    let h = INSTANCE_MUTEX.swap(0, std::sync::atomic::Ordering::SeqCst);
+    if h != 0 {
+        unsafe {
+            CloseHandle(h as *mut core::ffi::c_void);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn release_single_instance() {}
 
 /// 把 exe 内嵌的图标挂到窗口上（任务栏/标题栏图标），winit 自己不带图标
 #[cfg(windows)]

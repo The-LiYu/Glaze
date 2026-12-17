@@ -10,5 +10,6 @@ pub mod settings;
 pub mod version;
 pub mod install;
 pub mod shell;
+pub mod update;
 pub mod pack;
 pub mod mods;

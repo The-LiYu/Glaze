@@ -236,6 +236,15 @@ export component AppWindow inherits Window {
     in-out property <string> cfg-cf-key: "";
     // 标题栏版本号，启动时由 Rust 按 Cargo.toml 填，避免 UI 里再写死一份
     in-out property <string> ver-text: "v0.0.0";
+    // ---- 自动更新 ----
+    // "" / checking / available / downloading / installing / latest / error
+    in-out property <string> update-status: "";
+    in-out property <string> update-version: "";
+    in-out property <string> update-notes: "";
+    in-out property <string> update-msg: "";
+    in-out property <float> update-prog: 0.0;
+    in-out property <bool> update-busy: false;
+    in-out property <bool> show-update: false;
     // 启动时的游戏窗口：window（自定义大小）/ maximized / fullscreen
     in-out property <string> cfg-window-mode: "window";
     in-out property <string> cfg-win-w: "1280";
@@ -375,6 +384,9 @@ export component AppWindow inherits Window {
     callback dl-search-set(string);
     callback version-search(string);
     callback cfg-changed();
+    callback check-update();
+    callback install-update();
+    callback dismiss-update();
     callback rescan();
     callback switch-root(string);
     callback open-dir(int);
@@ -660,7 +672,10 @@ export component AppWindow inherits Window {
                     has-sel: root.has-sel;
                     sel-loader: root.sel-loader;
                     log-text: root.log-text;
+                    update-available: root.update-status == "available" && root.update-version != "";
+                    update-version: root.update-version;
                     page <=> root.page;
+                    open-update() => { root.show-update = true; }
                     show-roots <=> root.show-roots;
                     show-roots-manage <=> root.show-roots-manage;
                     rescan() => { root.rescan(); }
@@ -805,6 +820,13 @@ export component AppWindow inherits Window {
                     height: parent.height;
                     cfg-threads <=> root.cfg-threads;
                     cfg-memory: root.cfg-memory;
+                    ver-text: root.ver-text;
+                    update-status: root.update-status;
+                    update-version: root.update-version;
+                    update-msg: root.update-msg;
+                    update-busy: root.update-busy;
+                    check-update() => { root.check-update(); }
+                    open-update-dialog() => { root.show-update = true; }
                     java-hint: root.java-hint;
                     java-items: root.java-items;
                     acc-name: root.acc-name;
@@ -981,6 +1003,74 @@ export component AppWindow inherits Window {
             Rectangle { horizontal-stretch: 1; }
             GhostButton { text: "取消"; width: 86px; clicked => { root.show-del = false; } }
             DangerButton { text: "删除"; width: 86px; clicked => { root.delete-version(); } }
+        }
+    }
+
+    // ---------- 更新确认 ----------
+    Dialog {
+        open: root.show-update;
+        dismissed => { root.dismiss-update(); }
+        card-width: 480px;
+        Text {
+            text: "发现新版本 " + root.update-version;
+            color: Theme.text-primary;
+            font-size: 17px;
+            font-weight: 600;
+        }
+        Text {
+            text: "当前版本 " + root.ver-text + "，更新后将自动替换并重启启动器。";
+            color: Theme.text-secondary;
+            font-size: 12.5px;
+            wrap: word-wrap;
+        }
+        if root.update-notes != "" : Rectangle {
+            height: 140px;
+            border-radius: Theme.radius-control;
+            background: Theme.inset;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+            ScrollView {
+                width: 100%;
+                height: 100%;
+                VerticalLayout {
+                    padding: 10px;
+                    Text {
+                        text: root.update-notes;
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-small;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+        if root.update-busy : VerticalLayout {
+            spacing: 6px;
+            Rectangle {
+                height: 6px;
+                border-radius: 3px;
+                background: Theme.control-bg;
+                clip: true;
+                Rectangle {
+                    height: parent.height;
+                    width: max(0px, (parent.width - 2px) * root.update-prog);
+                    border-radius: 3px;
+                    background: Theme.accent;
+                    animate width { duration: 120ms; easing: ease-out; }
+                }
+            }
+        }
+        Text {
+            text: root.update-msg;
+            color: Theme.text-muted;
+            font-size: Theme.font-caption;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            width: 100%;
+            spacing: 8px;
+            Rectangle { horizontal-stretch: 1; }
+            if !root.update-busy : GhostButton { text: "稍后"; width: 86px; clicked => { root.dismiss-update(); } }
+            if !root.update-busy : PrimaryButton { text: "立即更新"; width: 102px; clicked => { root.install-update(); } }
         }
     }
 

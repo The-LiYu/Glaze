@@ -48,6 +48,11 @@ export component SettingsPage inherits Rectangle {
     in property <[JavaItem]> java-items;
     in property <string> acc-name;
     in property <string> acc-sub;
+    in property <string> ver-text;
+    in property <string> update-status;
+    in property <string> update-version;
+    in property <string> update-msg;
+    in property <bool> update-busy;
     // ---- 页面内可写（双向） ----
     in-out property <int> page;
     in-out property <string> cfg-mirror;
@@ -72,6 +77,8 @@ export component SettingsPage inherits Rectangle {
     callback open-account();
     callback open-cf-console();
     callback open-logs();
+    callback check-update();
+    callback open-update-dialog();
 
     // ---- 视图 ----
     Rectangle {
@@ -258,6 +265,28 @@ export component SettingsPage inherits Rectangle {
                             for j in root.java-items : FieldRow {
                                 label: j.ver;
                                 desc: j.path;
+                            }
+                        }
+
+                        Section {
+                            title: "更新";
+                            FieldRow {
+                                label: "当前版本";
+                                desc: root.ver-text + " · 启动时会自动检查 GitHub Releases";
+                                if root.update-status == "available" && root.update-version != "" : GhostButton {
+                                    text: "下载更新";
+                                    accent: true;
+                                    clicked => { root.open-update-dialog(); }
+                                }
+                                if root.update-status != "available" || root.update-version == "" : GhostButton {
+                                    text: root.update-busy ? "检查中…" : "检查更新";
+                                    clickable: !root.update-busy;
+                                    clicked => { root.check-update(); }
+                                }
+                            }
+                            if root.update-msg != "" : FieldRow {
+                                label: "更新状态";
+                                desc: root.update-msg;
                             }
                         }
 
