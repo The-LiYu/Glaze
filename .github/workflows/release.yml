@@ -108,4 +108,13 @@ jobs:
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" --title "$tag" --generate-notes || true
           fi
-          gh release upload "$tag" dist/Glaze-* --clobber
+          for attempt in 1 2 3; do
+            if gh release upload "$tag" dist/Glaze-* --clobber; then
+              exit 0
+            fi
+            if [ "$attempt" = 3 ]; then
+              exit 1
+            fi
+            echo "upload failed (attempt $attempt), retrying..."
+            sleep 10
+          done
