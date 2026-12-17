@@ -48,17 +48,35 @@ pub struct Rule {
     pub features: Option<HashMap<String, bool>>,
 }
 
+/// Minecraft 版本 JSON 里的操作系统名
+fn platform_os_name() -> &'static str {
+    if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "osx"
+    } else {
+        "linux"
+    }
+}
+
+fn target_arch_matches(arch: &str) -> bool {
+    match arch {
+        "x86" => cfg!(target_arch = "x86"),
+        "x86_64" | "amd64" | "x64" => cfg!(target_arch = "x86_64"),
+        "arm64" | "aarch64" => cfg!(target_arch = "aarch64"),
+        _ => false,
+    }
+}
+
 fn rule_matches(rule: &Rule, features: &HashMap<String, bool>) -> bool {
     if let Some(os) = &rule.os {
         if let Some(name) = &os.name {
-            if name != "windows" {
+            if name != platform_os_name() {
                 return false;
             }
         }
         if let Some(arch) = &os.arch {
-            let is_x64 = matches!(arch.as_str(), "x86_64" | "amd64" | "x64");
-            let arch_ok = if arch == "x86" { false } else { is_x64 };
-            if !arch_ok {
+            if !target_arch_matches(arch) {
                 return false;
             }
         }
@@ -206,8 +224,16 @@ impl Library {
     /// 旧版本 natives 的 classifier 名
     pub fn native_classifier(&self) -> Option<String> {
         let natives = self.natives.as_ref()?;
-        let key = natives.get("windows")?;
-        Some(key.replace("${arch}", "64"))
+        let os_key = if cfg!(windows) {
+            "windows"
+        } else if cfg!(target_os = "macos") {
+            "osx"
+        } else {
+            "linux"
+        };
+        let key = natives.get(os_key)?;
+        let arch = if cfg!(target_arch = "x86") { "32" } else { "64" };
+        Some(key.replace("${arch}", arch))
     }
 
     pub fn native_artifact(&self) -> Option<Artifact> {

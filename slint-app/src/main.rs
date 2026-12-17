@@ -3,7 +3,7 @@
 //! runtime（进程内共享状态）、ui（各页回调与公共件）。
 
 // release 版不要弹黑色控制台窗口（调试版保留，方便看 eprintln）
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 slint::include_modules!();
 

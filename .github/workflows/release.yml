@@ -1,0 +1,111 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-x64
+          - os: ubuntu-latest
+            target: linux-x64
+          - os: macos-latest
+            target: macos
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: slint-app
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxcb-render0-dev libxcursor-dev libxrandr-dev libxi-dev libxinerama-dev \
+            libfontconfig1-dev libgl1-mesa-dev libegl1-mesa-dev
+
+      - name: Build
+        working-directory: slint-app
+        run: cargo build --release
+
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $match = Select-String -Path slint-app/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $match) { throw "cannot read version from slint-app/Cargo.toml" }
+          $ver = $match.Matches[0].Groups[1].Value
+          $name = "Glaze-v$ver-windows-x64.zip"
+          New-Item -ItemType Directory -Force -Path dist/stage | Out-Null
+          Copy-Item slint-app/target/release/glaze-slint.exe dist/stage/Glaze.exe
+          Copy-Item README.md, PRIVACY.md, LICENSE dist/stage
+          Compress-Archive -Path dist/stage/* -DestinationPath "dist/$name" -Force
+          Remove-Item -Recurse -Force dist/stage
+          $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name" | Set-Content "dist/$name.sha256" -Encoding ascii
+
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver=$(grep -m1 '^version' slint-app/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          name="Glaze-v${ver}-linux-x64.tar.gz"
+          mkdir -p dist/stage
+          cp slint-app/target/release/glaze-slint dist/stage/Glaze
+          chmod +x dist/stage/Glaze
+          cp README.md PRIVACY.md LICENSE dist/stage/
+          tar -czf "dist/$name" -C dist/stage .
+          rm -rf dist/stage
+          (cd dist && sha256sum "$name" > "$name.sha256")
+
+      - name: Package macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver=$(grep -m1 '^version' slint-app/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          arch=$(uname -m)
+          name="Glaze-v${ver}-macos-${arch}.tar.gz"
+          mkdir -p dist/stage
+          cp slint-app/target/release/glaze-slint dist/stage/Glaze
+          chmod +x dist/stage/Glaze
+          cp README.md PRIVACY.md LICENSE dist/stage/
+          tar -czf "dist/$name" -C dist/stage .
+          rm -rf dist/stage
+          (cd dist && shasum -a 256 "$name" > "$name.sha256")
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/Glaze-*
+
+      - name: Publish to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --title "$tag" --generate-notes || true
+          fi
+          gh release upload "$tag" dist/Glaze-* --clobber

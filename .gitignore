@@ -22,5 +22,4 @@ Temp/
 
 # 本地 AI 助手配置，不随仓库发布
 /CLAUDE.md
-/.github/
 docs/download-engine-plan.md

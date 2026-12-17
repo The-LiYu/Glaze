@@ -130,6 +130,12 @@ pub(crate) fn parse_release(v: &Value) -> Result<Release, String> {
 
 /// 查 GitHub 最新 Release（同步，调用方放后台线程）
 pub(crate) fn check_latest() -> Result<Release, String> {
+    #[cfg(not(windows))]
+    {
+        return Err("当前平台暂不支持自动更新，请到 GitHub Releases 手动下载新版".into());
+    }
+    #[cfg(windows)]
+    {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -156,6 +162,7 @@ pub(crate) fn check_latest() -> Result<Release, String> {
         let v: Value = resp.json().await.map_err(|e| format!("解析 Release 信息失败：{e}"))?;
         parse_release(&v)
     })
+    }
 }
 
 fn sha256_of_file(path: &Path) -> Result<String, String> {

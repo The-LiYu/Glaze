@@ -129,8 +129,17 @@ fn descendant_pids(root: u32) -> Vec<u32> {
 }
 
 #[cfg(not(windows))]
-fn stop_pid_tree(_pid: u32) -> Result<(), String> {
-    Err("当前平台暂不支持结束游戏进程".to_string())
+fn stop_pid_tree(pid: u32) -> Result<(), String> {
+    let status = Command::new("kill")
+        .arg("-TERM")
+        .arg(pid.to_string())
+        .status()
+        .map_err(|e| format!("无法结束游戏进程 {pid}：{e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("无法结束游戏进程 {pid}（可能已退出或权限不足）"))
+    }
 }
 
 /// group:artifact:version[:classifier] → group:artifact[:classifier]
@@ -410,7 +419,8 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
     }
     let jar = main_jar(version).ok_or_else(|| format!("找不到 {version} 的客户端 jar，可能安装不完整"))?;
     classpath_entries.push(jar.to_string_lossy().to_string());
-    let classpath = classpath_entries.join(";");
+    let cp_sep = if cfg!(windows) { ";" } else { ":" };
+    let classpath = classpath_entries.join(cp_sep);
 
     let assets_id = if merged.assets.is_empty() { "legacy".to_string() } else { merged.assets.clone() };
     let assets_root = asset_root(&assets_id);
@@ -444,7 +454,7 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
     map.insert("launcher_name", LAUNCHER_NAME.to_string());
     map.insert("launcher_version", LAUNCHER_VERSION.to_string());
     map.insert("classpath", classpath.clone());
-    map.insert("classpath_separator", ";".to_string());
+    map.insert("classpath_separator", cp_sep.to_string());
     map.insert("library_directory", paths::libraries_dir().to_string_lossy().to_string());
     map.insert("resolution_width", settings.width.to_string());
     map.insert("resolution_height", settings.height.to_string());

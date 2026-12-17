@@ -302,7 +302,15 @@ pub(crate) fn open_path(p: &Path, select_file: bool) {
                 .spawn();
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        if select_file && p.is_file() {
+            let _ = std::process::Command::new("open").arg("-R").arg(p).spawn();
+        } else {
+            let _ = std::process::Command::new("open").arg(p).spawn();
+        }
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = select_file;
         let _ = std::process::Command::new("xdg-open").arg(p).spawn();
@@ -323,7 +331,11 @@ pub(crate) fn open_url(url: &str) {
             .creation_flags(NO_WINDOW)
             .spawn();
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }

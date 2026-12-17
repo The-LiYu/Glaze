@@ -68,8 +68,13 @@ fn probe(exe: &Path) -> Option<(u32, String)> {
     major.map(|m| (m, vendor))
 }
 
+/// Java 可执行文件名：Windows 是 java.exe，类 Unix 是 bin/java
+fn java_exe_name() -> &'static str {
+    if cfg!(windows) { "java.exe" } else { "java" }
+}
+
 fn info_from_home(home: &Path, source: &str) -> Option<JavaInfo> {
-    let exe = home.join("bin").join("java.exe");
+    let exe = home.join("bin").join(java_exe_name());
     if !exe.exists() {
         return None;
     }
@@ -96,7 +101,7 @@ fn scan_root(root: &Path, source: &str, list: &mut Vec<JavaInfo>) {
             continue;
         }
         // 目录本身可能是 JRE 根，也可能是厂商目录（再下一层）
-        if p.join("bin").join("java.exe").exists() {
+        if p.join("bin").join(java_exe_name()).exists() {
             if let Some(info) = info_from_home(&p, source) {
                 push_unique(list, info);
             }
@@ -104,7 +109,7 @@ fn scan_root(root: &Path, source: &str, list: &mut Vec<JavaInfo>) {
         if let Ok(subs) = std::fs::read_dir(&p) {
             for sub in subs.flatten() {
                 let sp = sub.path();
-                if sp.join("bin").join("java.exe").exists() {
+                if sp.join("bin").join(java_exe_name()).exists() {
                     if let Some(info) = info_from_home(&sp, source) {
                         push_unique(list, info);
                     }
@@ -119,7 +124,7 @@ pub fn detect(manual: &str) -> Vec<JavaInfo> {
 
     if !manual.trim().is_empty() {
         let p = PathBuf::from(manual.trim());
-        let exe = if p.is_dir() { p.join("bin").join("java.exe") } else { p };
+        let exe = if p.is_dir() { p.join("bin").join(java_exe_name()) } else { p };
         if exe.exists() {
             if let Some((major, vendor)) = probe(&exe) {
                 list.push(JavaInfo {
@@ -136,7 +141,7 @@ pub fn detect(manual: &str) -> Vec<JavaInfo> {
     if let Ok(entries) = std::fs::read_dir(paths::runtimes_dir()) {
         for entry in entries.flatten() {
             let p = entry.path();
-            let exe = p.join("bin").join("java.exe");
+            let exe = p.join("bin").join(java_exe_name());
             if exe.exists() {
                 if let Some((major, vendor)) = probe(&exe) {
                     push_unique(
@@ -154,21 +159,44 @@ pub fn detect(manual: &str) -> Vec<JavaInfo> {
     }
 
     let mut roots: Vec<PathBuf> = Vec::new();
-    for base in [
-        std::env::var("ProgramFiles").unwrap_or_default(),
-        std::env::var("ProgramFiles(x86)").unwrap_or_default(),
-        std::env::var("LOCALAPPDATA").unwrap_or_default(),
-        std::env::var("ProgramData").unwrap_or_default(),
-    ] {
-        if base.is_empty() {
-            continue;
+    #[cfg(windows)]
+    {
+        for base in [
+            std::env::var("ProgramFiles").unwrap_or_default(),
+            std::env::var("ProgramFiles(x86)").unwrap_or_default(),
+            std::env::var("LOCALAPPDATA").unwrap_or_default(),
+            std::env::var("ProgramData").unwrap_or_default(),
+        ] {
+            if base.is_empty() {
+                continue;
+            }
+            let base = PathBuf::from(base);
+            for sub in ["Java", "Eclipse Adoptium", "Eclipse Foundation", "Microsoft", "Zulu", "BellSoft", "Amazon Corretto", "Semeru", "Programs"] {
+                roots.push(base.join(sub));
+            }
         }
-        let base = PathBuf::from(base);
-        for sub in ["Java", "Eclipse Adoptium", "Eclipse Foundation", "Microsoft", "Zulu", "BellSoft", "Amazon Corretto", "Semeru", "Programs"] {
-            roots.push(base.join(sub));
+        roots.push(PathBuf::from("C:\\Program Files\\Java"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        roots.push(PathBuf::from("/Library/Java/JavaVirtualMachines"));
+        for sub in ["/opt/homebrew/opt", "/usr/local/opt"] {
+            for name in ["openjdk", "openjdk@17", "openjdk@21"] {
+                let home = PathBuf::from(sub).join(name).join("libexec").join("openjdk.jdk").join("Contents").join("Home");
+                if home.join("bin").join(java_exe_name()).exists() {
+                    if let Some(info) = info_from_home(&home, "系统扫描") {
+                        push_unique(&mut list, info);
+                    }
+                }
+            }
         }
     }
-    roots.push(PathBuf::from("C:\\Program Files\\Java"));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for dir in ["/usr/lib/jvm", "/usr/java", "/opt/java"] {
+            roots.push(PathBuf::from(dir));
+        }
+    }
     for r in roots {
         if r.exists() {
             scan_root(&r, "系统扫描", &mut list);
@@ -177,11 +205,12 @@ pub fn detect(manual: &str) -> Vec<JavaInfo> {
 
     // PATH 中的 java
     if let Ok(path_var) = std::env::var("PATH") {
-        for part in path_var.split(';') {
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        for part in path_var.split(sep) {
             if part.trim().is_empty() {
                 continue;
             }
-            let exe = Path::new(part).join("java.exe");
+            let exe = Path::new(part).join(java_exe_name());
             if exe.exists() {
                 if let Some((major, vendor)) = probe(&exe) {
                     push_unique(
@@ -219,6 +248,19 @@ pub fn compatible(java_major: u32, required: u32) -> bool {
     }
 }
 
+/// 官方 Java 运行时清单（all.json）里的平台键
+fn runtime_platform() -> &'static str {
+    if cfg!(windows) {
+        if cfg!(target_arch = "x86_64") { "windows-x64" } else { "windows-x86" }
+    } else if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") { "mac-os-arm64" } else { "mac-os" }
+    } else if cfg!(target_arch = "x86") {
+        "linux-i386"
+    } else {
+        "linux"
+    }
+}
+
 /// 确保有可用的 Java，返回 java.exe 路径
 pub async fn ensure(
         app: Option<&Emitter>,
@@ -236,12 +278,12 @@ pub async fn ensure(
     let comp = if component.is_empty() { component_for(required) } else { component };
     let target = paths::runtimes_dir().join(comp);
     // 目录里可能留着上次中断的半成品（有 java.exe 但缺 dll），要探一次再决定是否重下
-    if target.join("bin").join("java.exe").exists() && probe(&target.join("bin").join("java.exe")).is_some() {
-        return Ok(target.join("bin").join("java.exe"));
+    if target.join("bin").join(java_exe_name()).exists() && probe(&target.join("bin").join(java_exe_name())).is_some() {
+        return Ok(target.join("bin").join(java_exe_name()));
     }
 
     prog.set_label(&format!("下载 Java {required} 运行时"));
-    let platform = if cfg!(target_arch = "x86_64") { "windows-x64" } else { "windows-x86" };
+    let platform = runtime_platform();
     let root: serde_json::Value = net::get_json(&mirror, RUNTIME_ALL).await?;
     let entry = root
         .get(platform)
@@ -281,7 +323,16 @@ pub async fn ensure(
     }
     net::download_all(app.cloned(), tasks, prog, 16).await?;
 
-    let exe = target.join("bin").join("java.exe");
+    let exe = target.join("bin").join(java_exe_name());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(&exe) {
+            let mut perm = meta.permissions();
+            perm.set_mode(perm.mode() | 0o111);
+            let _ = std::fs::set_permissions(&exe, perm);
+        }
+    }
     if exe.exists() && probe(&exe).is_some() {
         let _ = std::fs::write(target.join(".installed"), comp);
         Ok(exe)
