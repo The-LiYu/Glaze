@@ -251,7 +251,13 @@ pub fn compatible(java_major: u32, required: u32) -> bool {
 /// 官方 Java 运行时清单（all.json）里的平台键
 fn runtime_platform() -> &'static str {
     if cfg!(windows) {
-        if cfg!(target_arch = "x86_64") { "windows-x64" } else { "windows-x86" }
+        if cfg!(target_arch = "x86_64") {
+            "windows-x64"
+        } else if cfg!(target_arch = "aarch64") {
+            "windows-arm64"
+        } else {
+            "windows-x86"
+        }
     } else if cfg!(target_os = "macos") {
         if cfg!(target_arch = "aarch64") { "mac-os-arm64" } else { "mac-os" }
     } else if cfg!(target_arch = "x86") {

@@ -63,6 +63,17 @@ pub(crate) fn parse_sha_text(text: &str) -> Option<String> {
     }
 }
 
+/// 当前 Windows 架构对应的资产后缀（x64 / x86 / arm64）
+fn asset_arch() -> &'static str {
+    if cfg!(target_arch = "x86") {
+        "x86"
+    } else if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    }
+}
+
 /// 从 GitHub release JSON 里挑出 Windows 更新包与校验信息
 pub(crate) fn parse_release(v: &Value) -> Result<Release, String> {
     let tag = v
@@ -82,10 +93,11 @@ pub(crate) fn parse_release(v: &Value) -> Result<Release, String> {
 
     let mut zip: Option<&Value> = None;
     let mut sha_asset: Option<&Value> = None;
-    let exact_zip = format!("Glaze-{tag}-windows-x64.zip");
+    let suffix = format!("-windows-{}.zip", asset_arch());
+    let exact_zip = format!("Glaze-{tag}{suffix}");
     for a in assets {
         let name = a.get("name").and_then(|x| x.as_str()).unwrap_or("");
-        if name.starts_with("Glaze-v") && name.ends_with("-windows-x64.zip") {
+        if name.starts_with("Glaze-v") && name.ends_with(&suffix) {
             // 优先精确匹配当前 tag 的包名
             if name == exact_zip {
                 zip = Some(a);
@@ -97,7 +109,7 @@ pub(crate) fn parse_release(v: &Value) -> Result<Release, String> {
         }
     }
     let Some(zip) = zip else {
-        return Err(format!("Release {tag} 里找不到 Windows 压缩包"));
+        return Err(format!("Release {tag} 里找不到当前架构的 Windows 压缩包（{suffix}）"));
     };
     let zip_name = zip.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let zip_url = zip.get("browser_download_url").and_then(|x| x.as_str()).unwrap_or("").to_string();
