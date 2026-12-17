@@ -2,7 +2,8 @@
 
 An unofficial, non-commercial Minecraft: Java Edition launcher written in Rust + Slint 1.
 The whole UI is compiled into a single `Glaze.exe`: Slint draws the window natively on the GPU, so
-there is no WebView2, no HTML/JS layer and no runtime assets to ship (Windows 10/11 x64).
+there is no WebView2, no HTML/JS layer and no runtime assets to ship. Prebuilt portable packages
+are available for Windows 10/11 x64, x86 (32-bit) and ARM64.
 
 > **Unofficial project.** Glaze is not affiliated with, endorsed by, or approved by Mojang Studios
 > or Microsoft. "Minecraft" is a trademark of Mojang Synergies AB. This repository contains no
@@ -51,7 +52,9 @@ profiles are also available; they do not create a Microsoft or Minecraft Service
 
 ## First launch
 
-1. Extract the portable ZIP into a folder your Windows account can write to; avoid `Program Files`.
+1. Download a ZIP from [GitHub Releases](https://github.com/The-LiYu/Glaze/releases/latest) and
+   extract it into a folder your Windows account can write to; avoid `Program Files`. Choose the
+   package matching your Windows architecture (x64, x86 or ARM64).
    Glaze keeps its config and launcher logs beside `Glaze.exe`.
 2. Start `Glaze.exe` and add a Microsoft account in the account panel. Online play requires an
    account that owns Java Edition.
@@ -105,7 +108,8 @@ Output: `slint-app\target\release\glaze-slint.exe`. Copy it to the project root 
 launcher resolves its data directories relative to wherever the exe sits, which is why the release
 build keeps the game data out of `target`).
 
-There is no CI; run the local regression script before committing (clippy + unit tests, add `-Fmt`
+GitHub Actions builds and publishes portable Windows packages for x64, x86 and ARM64 on each
+version tag. For local regression checks, run the script below (clippy + unit tests; add `-Fmt`
 to also check rustfmt):
 
 ```powershell
@@ -121,9 +125,10 @@ cargo build --release
 powershell -NoProfile -File scripts\package-release.ps1
 ```
 
-The script creates a ZIP and SHA-256 file under `dist\`, containing the launcher and its README,
-privacy policy, and license. Extract it to a user-writable folder; the portable launcher stores its
-configuration and logs beside the executable.
+The script creates a local x64 ZIP and SHA-256 file under `dist\`, containing the launcher and its
+README, privacy policy, and license. GitHub Releases also provides x64, x86 and ARM64 packages.
+Extract a package to a user-writable folder; the portable launcher stores its configuration and
+logs beside the executable.
 
 The UI is plain `.slint` source compiled into the executable at build time:
 
@@ -197,7 +202,7 @@ GitHub Issues — <https://github.com/The-LiYu/Glaze/issues>
 
 使用 Rust + Slint 1 编写的**非官方、非商业** Minecraft: Java Edition 启动器。界面用 Slint 直接
 在 GPU 上原生绘制，整个程序就是一个 `Glaze.exe`——没有 WebView2、没有 HTML/JS 层、不依赖任何
-运行时资源（Windows 10/11 x64）。
+运行时资源。提供 Windows 10/11 的 x64、x86（32 位）和 ARM64 便携包。
 
 > **非官方项目。** Glaze 与 Mojang Studios、Microsoft 没有任何隶属、背书或授权关系。
 > "Minecraft" 是 Mojang Synergies AB 的商标。本仓库不包含任何 Mojang 的美术资源、图标或游戏本体文件。
@@ -235,7 +240,9 @@ Minecraft Services 会话。
 
 ## 首次启动
 
-1. 将便携 ZIP 解压到当前 Windows 用户可写的目录，不要放进 `Program Files`；配置和启动器日志
+1. 从 [GitHub Releases](https://github.com/The-LiYu/Glaze/releases/latest) 下载 ZIP，选择匹配
+   Windows 架构（x64、x86 或 ARM64）的版本，并解压到当前 Windows 用户可写的目录，不要放进
+   `Program Files`；配置和启动器日志
    会保存在 `Glaze.exe` 同级目录。
 2. 启动 `Glaze.exe`，在账号面板添加微软账号；在线游玩需要已购买 Java 版的账号。
 3. 选择 Minecraft 版本并安装；缺少对应 Java 运行时时启动器会自动下载。
@@ -284,7 +291,8 @@ cargo build --release
 产物是 `slint-app\target\release\glaze-slint.exe`，复制到项目根改名 `Glaze.exe` 即可运行。启动器
 按 exe 所在位置推导数据目录，所以发布版把游戏数据留在 `target` 外面。
 
-仓库不放 CI，提交前跑一遍本地回归脚本（clippy + 单测；加 `-Fmt` 顺带检查 rustfmt）：
+GitHub Actions 会在每个版本标签发布时构建并上传 Windows x64、x86 和 ARM64 便携包。
+本地回归可运行下面的脚本（clippy + 单测；加 `-Fmt` 顺带检查 rustfmt）：
 
 ```powershell
 powershell -NoProfile -File scripts\check.ps1
@@ -299,8 +307,8 @@ cargo build --release
 powershell -NoProfile -File scripts\package-release.ps1
 ```
 
-脚本会在 `dist\` 生成便携 ZIP 和 SHA-256 校验文件，包内包含启动器、README、隐私说明和许可证。
-请解压到当前用户可写目录；配置与日志保存在 exe 同级。
+脚本会在 `dist\` 生成本地 x64 便携 ZIP 和 SHA-256 校验文件，包内包含启动器、README、隐私说明和许可证。
+GitHub Releases 另提供 x86 与 ARM64 包。请解压到当前用户可写目录；配置与日志保存在 exe 同级。
 
 界面是普通 `.slint` 源码，编译期生成代码：
 
@@ -314,7 +322,7 @@ slint-app/ui/pages/*.slint     每页一个文件
 ## 目录结构
 
 ```
-D:\Projects\Glaze_Dev
+Glaze（仓库根目录）
 ├─ Glaze.exe               # 编译产物（release）
 ├─ config.json             # 启动器配置（含本地账号令牌）
 ├─ cache\                  # 下载缓存 / 版本清单缓存 / 图标缓存
