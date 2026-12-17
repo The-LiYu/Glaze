@@ -435,6 +435,58 @@ pub async fn upload_skin(mc_token: &str, png: Vec<u8>, variant: &str) -> Result<
     Err(format!("上传皮肤失败：{msg}"))
 }
 
+/// 令牌离过期不足这个秒数就提前刷新，避免启动时刚好失效
+pub const REFRESH_MARGIN_SECS: u64 = 300;
+
+/// 微软账号的 Minecraft 访问令牌是否已过期或即将过期（离线/外置账号不走刷新）
+pub fn needs_refresh(account: &crate::settings::Account, now: u64) -> bool {
+    account.kind == "microsoft"
+        && (account.access_token.is_empty()
+            || account.expires_at <= now.saturating_add(REFRESH_MARGIN_SECS))
+}
+
+/// 把登录返回的档案与令牌写回账号；空字段不覆盖已有值
+pub fn apply_ms_profile(account: &mut crate::settings::Account, profile: MsProfile) {
+    if !profile.name.is_empty() {
+        account.name = profile.name;
+    }
+    if !profile.uuid.is_empty() {
+        account.uuid = profile.uuid;
+    }
+    if !profile.access_token.is_empty() {
+        account.access_token = profile.access_token;
+    }
+    if !profile.refresh_token.is_empty() {
+        account.refresh_token = profile.refresh_token;
+    }
+    if profile.expires_at > 0 {
+        account.expires_at = profile.expires_at;
+    }
+    if !profile.xuid.is_empty() {
+        account.xuid = profile.xuid;
+    }
+    if !profile.skin_url.is_empty() {
+        account.skin_url = profile.skin_url;
+    }
+}
+
+/// 用 refresh_token 走完整链路换一套新的微软/Minecraft 令牌；成功后直接改 account
+pub async fn refresh_account(
+    account: &mut crate::settings::Account,
+    client_id: &str,
+) -> Result<(), String> {
+    let keep_refresh = account.refresh_token.clone();
+    if keep_refresh.is_empty() {
+        return Err("登录已过期且缺少刷新令牌，请重新登录".into());
+    }
+    let (ms_access, ms_refresh, expires_in) = refresh_ms(client_id, &keep_refresh).await?;
+    // 微软偶尔不回新的 refresh_token，沿用旧的
+    let ms_refresh = if ms_refresh.is_empty() { keep_refresh } else { ms_refresh };
+    let profile = login_with_ms(&ms_access, &ms_refresh, expires_in).await?;
+    apply_ms_profile(account, profile);
+    Ok(())
+}
+
 /// 完整登录链路：微软 token -> Xbox -> XSTS -> Minecraft
 pub async fn login_with_ms(
     ms_access: &str,
@@ -787,6 +839,73 @@ fn sha256_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::normalize_api_root;
+
+    fn ms_account(offset_secs: i64) -> crate::settings::Account {
+        let now = 1_700_000_000i64;
+        let mut a = crate::settings::Account::offline("Alex");
+        a.kind = "microsoft".into();
+        a.access_token = "mc".into();
+        a.refresh_token = "ms".into();
+        a.expires_at = (now + offset_secs).max(0) as u64;
+        a
+    }
+
+    /// 只有微软账号、且令牌为空或进入提前刷新窗口时才刷新
+    #[test]
+    fn needs_refresh_only_for_microsoft_accounts_near_expiry() {
+        let now = 1_700_000_000u64;
+        assert!(!super::needs_refresh(&ms_account(3600), now));
+        assert!(super::needs_refresh(&ms_account(super::REFRESH_MARGIN_SECS as i64), now));
+        assert!(super::needs_refresh(&ms_account(60), now));
+        assert!(super::needs_refresh(&ms_account(-10), now));
+
+        let mut empty = ms_account(3600);
+        empty.access_token.clear();
+        assert!(super::needs_refresh(&empty, now));
+
+        let offline = crate::settings::Account::offline("Steve");
+        assert!(!super::needs_refresh(&offline, now));
+        let mut ygg = offline.clone();
+        ygg.kind = "authlib".into();
+        ygg.expires_at = 0;
+        assert!(!super::needs_refresh(&ygg, now));
+    }
+
+    /// 刷新结果写回账号：空 refresh_token / skin_url 不能把已有值覆盖成空
+    #[test]
+    fn apply_ms_profile_updates_tokens_and_keeps_old_refresh_when_empty() {
+        let mut a = ms_account(3600);
+        a.access_token = "old".into();
+        a.refresh_token = "old-refresh".into();
+        a.skin_url = "https://skins.example.com/old.png".into();
+        let p = super::MsProfile {
+            name: "NewName".into(),
+            uuid: "new-uuid".into(),
+            access_token: "new".into(),
+            refresh_token: String::new(),
+            expires_at: 42,
+            xuid: "123".into(),
+            skin_url: String::new(),
+        };
+        super::apply_ms_profile(&mut a, p);
+        assert_eq!(a.name, "NewName");
+        assert_eq!(a.uuid, "new-uuid");
+        assert_eq!(a.access_token, "new");
+        assert_eq!(a.refresh_token, "old-refresh");
+        assert_eq!(a.expires_at, 42);
+        assert_eq!(a.xuid, "123");
+        assert_eq!(a.skin_url, "https://skins.example.com/old.png");
+        assert_eq!(a.kind, "microsoft");
+    }
+
+    #[tokio::test]
+    async fn refresh_account_without_refresh_token_fails_before_network() {
+        let mut a = ms_account(-100);
+        a.refresh_token.clear();
+        let err = super::refresh_account(&mut a, "client").await.unwrap_err();
+        assert!(err.contains("缺少刷新令牌"), "{err}");
+        assert_eq!(a.access_token, "mc");
+    }
 
     #[test]
     fn api_root_strips_suffix_and_adds_scheme() {
