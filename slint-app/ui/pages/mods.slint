@@ -159,8 +159,11 @@ component ModRow inherits Rectangle {
         }
     }
 
-    // 悬停热区：铺满整行，压住内容但不挡勾选框和按钮
-    hover := TouchArea { }
+    // 悬停/点击热区：铺满整行，点行本身切换勾选；压住内容但不挡勾选框和按钮
+    hover := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.select-toggled(); }
+    }
 
     // 右侧操作区的热区：补上开关与按钮之间的缝
     act-zone := TouchArea {
