@@ -311,6 +311,7 @@ export component AppWindow inherits Window {
     callback res-dl-ver(int);
     callback res-dl-cancel();
     callback res-dep-open(string, int);
+    callback res-deps-install();
     callback res-replace-confirm();
     callback res-page-go(int);
     callback nav(int);
@@ -689,6 +690,7 @@ export component AppWindow inherits Window {
                     res-dl-ver(a) => { root.res-dl-ver(a); }
                     res-dl-cancel() => { root.res-dl-cancel(); }
                     res-dep-open(a, b) => { root.res-dep-open(a, b); }
+                    res-deps-install() => { root.res-deps-install(); }
                 }
 
                 // ===== 版本设置 =====

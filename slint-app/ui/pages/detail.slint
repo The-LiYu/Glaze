@@ -42,6 +42,7 @@ export component DetailPage inherits Rectangle {
     callback res-dl-ver(int);
     callback res-dl-cancel();
     callback res-dep-open(string, int);
+    callback res-deps-install();
 
     // ---- 视图 ----
     Rectangle {
@@ -212,12 +213,28 @@ export component DetailPage inherits Rectangle {
                                             }
                                         }
                                     }
-                                    if root.res-d-deps.length > 0 : Text {
-                                        text: "前置模组 · \{root.res-d-deps.length} 个（点卡片查看详情）";
-                                        height: 20px;
-                                        color: #7f8ea6;
-                                        font-size: 11px;
-                                        vertical-alignment: center;
+                                    if root.res-d-deps.length > 0 : Rectangle {
+                                        width: 100%;
+                                        height: 30px;
+                                        background: transparent;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                text: "前置模组 · \{root.res-d-deps.length} 个（点卡片查看详情）";
+                                                horizontal-stretch: 1;
+                                                color: #7f8ea6;
+                                                font-size: 11px;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            GhostButton {
+                                                text: "补齐前置";
+                                                height: 26px;
+                                                min-width: 74px;
+                                                clickable: !root.res-dl-busy;
+                                                clicked => { root.res-deps-install(); }
+                                            }
+                                        }
                                     }
                                     if root.res-d-deps.length > 0 : Rectangle {
                                         width: 100%;
