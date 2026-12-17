@@ -1103,10 +1103,34 @@ fn bench_write(path: &str, files: usize, bytes: u64, ok: bool, t0: Instant) {
     }
 }
 
+/// 这一批任务里还需要下载的字节数：已存在且大小一致的文件不算（下载层会按哈希跳过）
+fn pending_bytes(tasks: &[DlTask]) -> u64 {
+    tasks
+        .iter()
+        .map(|t| {
+            if t.size == 0 {
+                return 0;
+            }
+            let matches = std::fs::metadata(&t.path)
+                .map(|m| m.is_file() && m.len() == t.size)
+                .unwrap_or(false);
+            if matches { 0 } else { t.size }
+        })
+        .sum()
+}
+
 /// 下载入口：按设置选引擎（v2 全局调度 / v1 旧的按文件分段）。
 pub async fn download_all(app: Option<Emitter>, tasks: Vec<DlTask>, prog: &Progress, concurrency: usize) -> Result<(), String> {
     let files = tasks.len();
     let bytes: u64 = tasks.iter().map(|t| t.size).sum();
+    // 下载前按任务总大小预检磁盘空间；目标目录取第一个任务所在位置
+    let needed = pending_bytes(&tasks);
+    if needed > 0 {
+        if let Some(first) = tasks.first() {
+            let target = first.path.parent().unwrap_or(&first.path);
+            crate::util::ensure_disk_space(target, needed, "本次下载")?;
+        }
+    }
     let started = Instant::now();
     crate::log_info!(
         "下载开始：{files} 个文件，{:.1} MiB，{concurrency} 线程",
@@ -1291,6 +1315,36 @@ mod tests {
         // 不能只换成 .part，否则 a.jar 与 a.zip 会共用一个断点文件
         let p = part_path(Path::new("C:/mc/libraries/a.jar"));
         assert_eq!(p.file_name().unwrap().to_string_lossy(), "a.jar.part");
+    }
+
+    #[test]
+    fn pending_bytes_skips_complete_files_and_counts_missing_sizes() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("Temp")
+            .join(format!("pending-bytes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let done = dir.join("done.bin");
+        std::fs::write(&done, b"abcd").unwrap();
+        let partial = dir.join("partial.bin");
+        std::fs::write(&partial, b"ab").unwrap();
+        let missing = dir.join("missing.bin");
+        let mk = |path: PathBuf, size: u64| DlTask {
+            url: String::new(),
+            alt_url: None,
+            path,
+            sha1: None,
+            size,
+        };
+        let tasks = vec![
+            mk(done, 4),     // 已存在且大小一致：不计
+            mk(partial, 4),  // 大小不对：要重下，计 4
+            mk(missing, 10), // 不存在：计 10
+            mk(dir.join("unknown.bin"), 0), // 大小未知：不计
+        ];
+        assert_eq!(pending_bytes(&tasks), 14);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

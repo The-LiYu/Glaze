@@ -474,6 +474,16 @@ async fn import_mrpack<R: Read + Seek>(
     let name = pick_name(name_hint, &index.name);
     install::validate_name(&name)?;
 
+    // 安装加载器前先按包内文件总大小预检磁盘空间，空间不够就别把底座装一半
+    let pack_bytes: u64 = index
+        .files
+        .iter()
+        .filter(|f| f.env.as_ref().and_then(|e| e.client.as_deref()) != Some("unsupported"))
+        .filter(|f| f.downloads.iter().any(|u| !u.trim().is_empty()))
+        .map(|f| f.file_size)
+        .sum();
+    crate::util::ensure_disk_space(&paths::game_dir(), pack_bytes, "导入整合包")?;
+
     // 1. 原版 + 加载器
     let t_loader = Instant::now();
     let (loader_label, loader_ver);
@@ -682,6 +692,8 @@ async fn import_curseforge<R: Read + Seek>(
 
     prog.set_label("下载整合包文件");
     prog.ensure_not_cancelled()?;
+    let pack_bytes: u64 = tasks.iter().map(|t| t.size).sum();
+    crate::util::ensure_disk_space(&paths::game_dir(), pack_bytes, "导入整合包")?;
     let ok = tasks.len();
     if ok > 0 {
         net::download_all(Some(app.clone()), tasks, prog, settings.download_threads as usize).await?;

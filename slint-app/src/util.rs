@@ -78,6 +78,67 @@ pub(crate) fn human_speed(bps: u64) -> String {
     }
 }
 
+/// 查询路径所在磁盘的可用字节数；路径还不存在时向上找最近存在的祖先目录。
+/// 非 Windows 平台或查询失败返回 None。
+pub(crate) fn free_space(path: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+        let mut probe = path.to_path_buf();
+        while !probe.exists() {
+            if !probe.pop() {
+                return None;
+            }
+        }
+        let mut wide: Vec<u16> = probe.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let mut available: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut available,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            Some(available)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// 纯判断：needed 字节能不能放进 free 字节里；free 未知（None）时不拦
+pub(crate) fn check_space(needed: u64, free: Option<u64>, what: &str) -> Result<(), String> {
+    if needed == 0 {
+        return Ok(());
+    }
+    let Some(free) = free else {
+        return Ok(());
+    };
+    if free < needed {
+        return Err(format!(
+            "磁盘空间不足：{what}需要 {}，目标磁盘只剩 {}。请清理磁盘或换个位置后重试",
+            human_size(needed),
+            human_size(free)
+        ));
+    }
+    Ok(())
+}
+
+/// 下载/安装前按目标目录所在磁盘检查剩余空间
+pub(crate) fn ensure_disk_space(target: &Path, needed: u64, what: &str) -> Result<(), String> {
+    check_space(needed, free_space(target), what)
+}
+
 /// 字节数 → 人看的文本（不带 /s，用于显示目录占用）
 pub(crate) fn human_size(bytes: u64) -> String {
     let b = bytes as f64;
@@ -298,6 +359,34 @@ pub(crate) fn copy_text(text: &str) -> bool {
     {
         let _ = text;
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_space_rejects_only_when_needed_exceeds_free() {
+        assert!(check_space(0, Some(0), "测试").is_ok());
+        assert!(check_space(100, Some(100), "测试").is_ok());
+        let err = check_space(2 * 1024 * 1024, Some(1024 * 1024), "安装").unwrap_err();
+        assert!(err.contains("磁盘空间不足"), "{err}");
+        assert!(err.contains("2.0 MB"), "{err}");
+        assert!(err.contains("1.0 MB"), "{err}");
+        // 查不到剩余空间时放行，别因为无法查询就拦住用户
+        assert!(check_space(100, None, "测试").is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn free_space_walks_up_to_existing_ancestor() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let existing = free_space(base);
+        assert!(existing.unwrap_or(0) > 0);
+        // 还不存在的深层路径也能查到所在磁盘的可用空间
+        let deep = base.join("..").join("Temp").join("disk-check-not-created").join("nested");
+        assert_eq!(free_space(&deep), existing);
     }
 }
 
