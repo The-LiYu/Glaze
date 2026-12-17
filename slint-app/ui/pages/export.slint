@@ -5,6 +5,7 @@
 
 import { ExportItem } from "../types.slint";
 import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
 import { GhostButton, PrimaryButton, InsInput, Panel } from "../components.slint";
 
 // 勾选框：18×18 圆角方块；勾上的对钩用 Path 画，不依赖字体里的「✓」字形
@@ -14,9 +15,10 @@ component Tick inherits Rectangle {
     width: 18px;
     height: 18px;
     border-radius: 5px;
-    background: root.checked ? #5ea8fe : #ffffff0e;
+    background: root.checked ? Theme.accent : Theme.control-bg;
     border-width: 1px;
-    border-color: root.checked ? #5ea8fe : ta.has-hover ? #ffffff3c : #ffffff22;
+    border-color: root.checked ? Theme.accent : ta.has-hover ? Theme.border-strong : Theme.border-default;
+    animate background { duration: Theme.motion-fast; }
 
     Path {
         visible: root.checked;
@@ -25,7 +27,7 @@ component Tick inherits Rectangle {
         // 不给 viewbox 的话 Path 会按自己算出的包围盒缩放，对钩会跑出方块
         viewbox-width: 18;
         viewbox-height: 18;
-        stroke: #0b1622;
+        stroke: Theme.text-on-accent;
         stroke-width: 1.9px;
         MoveTo { x: 4.9; y: 9.3; }
         LineTo { x: 7.9; y: 12.2; }
@@ -45,7 +47,7 @@ component ExpCheck inherits Rectangle {
     in property <string> sub: "";
     in property <int> level: 0;
     callback toggled();
-    height: 30px;
+    height: 32px;
     HorizontalLayout {
         padding-left: root.level == 0 ? 6px : 34px;
         padding-right: 6px;
@@ -59,14 +61,15 @@ component ExpCheck inherits Rectangle {
         }
         Text {
             text: root.label;
-            color: root.level == 0 ? #dbe6f5 : #a9b8cc;
-            font-size: root.level == 0 ? 12.5px : 11.5px;
+            color: root.level == 0 ? Theme.text-primary : Theme.text-secondary;
+            font-size: root.level == 0 ? Theme.font-body : Theme.font-small;
+            font-weight: root.level == 0 ? 500 : 400;
             vertical-alignment: center;
         }
         Text {
             text: root.sub;
-            color: #5d6c80;
-            font-size: 10.5px;
+            color: Theme.text-muted;
+            font-size: Theme.font-caption;
             vertical-alignment: center;
             overflow: elide;
         }
@@ -83,7 +86,7 @@ component ExpFile inherits Rectangle {
     in property <string> name: "";
     in property <string> size: "";
     callback toggled();
-    height: 26px;
+    height: 28px;
     HorizontalLayout {
         padding-left: 56px;
         padding-right: 6px;
@@ -97,16 +100,16 @@ component ExpFile inherits Rectangle {
         }
         Text {
             text: root.name;
-            color: #9fb1c7;
-            font-size: 11px;
+            color: Theme.text-secondary;
+            font-size: Theme.font-caption;
             vertical-alignment: center;
             overflow: elide;
         }
         Rectangle { horizontal-stretch: 1; }
         Text {
             text: root.size;
-            color: #4f5d70;
-            font-size: 10.5px;
+            color: Theme.text-muted;
+            font-size: Theme.font-micro;
             vertical-alignment: center;
         }
     }
@@ -165,7 +168,7 @@ export component ExportPage inherits Rectangle {
     Rectangle {
         width: parent.width;
         height: parent.height;
-        background: #04070bcc;
+        background: Theme.overlay;
         TouchArea { }
     }
 
@@ -174,40 +177,40 @@ export component ExportPage inherits Rectangle {
         y: 34px;
         width: 880px;
         height: parent.height - 68px;
-        border-radius: 14px;
-        background: #0b111b;
+        border-radius: Theme.radius-modal;
+        background: Theme.modal;
         border-width: 1px;
-        border-color: #ffffff14;
+        border-color: Theme.border-default;
         VerticalLayout {
-            padding: 18px;
-            spacing: 10px;
+            padding: 20px;
+            spacing: 12px;
 
             // 标题
             HorizontalLayout {
                 spacing: 10px;
                 Text {
                     text: "导出整合包";
-                    color: #eaf4ff;
-                    font-size: 16px;
-                    font-weight: 700;
+                    color: Theme.text-primary;
+                    font-size: 18px;
+                    font-weight: 600;
                     vertical-alignment: center;
                 }
                 Text {
                     text: root.ver-name;
-                    color: #61708a;
-                    font-size: 11.5px;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-caption;
                     vertical-alignment: center;
                 }
                 Rectangle { horizontal-stretch: 1; }
                 Rectangle {
                     width: 30px;
                     height: 30px;
-                    border-radius: 8px;
-                    background: close-btn.has-hover ? #ffffff16 : transparent;
+                    border-radius: Theme.radius-control;
+                    background: close-btn.has-hover ? Theme.surface-4 : transparent;
                     Text {
                         text: "×";
-                        color: #93a6bf;
-                        font-size: 15px;
+                        color: close-btn.has-hover ? Theme.text-primary : Theme.text-secondary;
+                        font-size: 16px;
                         width: 100%;
                         height: 100%;
                         horizontal-alignment: center;
@@ -227,9 +230,9 @@ export component ExportPage inherits Rectangle {
             // 名称 / 版本号
             HorizontalLayout {
                 spacing: 10px;
-                Text { text: "整合包名称"; color: #cfdaea; font-size: 11.5px; vertical-alignment: center; }
+                Text { text: "整合包名称"; color: Theme.text-secondary; font-size: Theme.font-small; vertical-alignment: center; }
                 InsInput { value <=> root.exp-name; placeholder: "整合包名称"; width: 300px; horizontal-stretch: 0; }
-                Text { text: "整合包版本"; color: #cfdaea; font-size: 11.5px; vertical-alignment: center; }
+                Text { text: "整合包版本"; color: Theme.text-secondary; font-size: Theme.font-small; vertical-alignment: center; }
                 InsInput { value <=> root.exp-ver; placeholder: "1.0.0"; width: 110px; horizontal-stretch: 0; }
                 Rectangle { horizontal-stretch: 1; }
             }
@@ -237,16 +240,18 @@ export component ExportPage inherits Rectangle {
             // 内容清单
             Panel {
                 vertical-stretch: 1;
+                background: Theme.surface-2;
+                border-color: Theme.border-subtle;
                 VerticalLayout {
-                    padding: 8px;
+                    padding: 10px;
                     spacing: 2px;
                     HorizontalLayout {
                         padding-left: 6px;
                         padding-right: 18px;
                         spacing: 6px;
-                        Text { text: "导出内容"; color: #8fa3bb; font-size: 11px; vertical-alignment: center; }
+                        Text { text: "导出内容"; color: Theme.text-secondary; font-size: Theme.font-caption; font-weight: 600; vertical-alignment: center; }
                         Rectangle { horizontal-stretch: 1; }
-                        Text { text: "点一行勾选/取消 · 列表可滚动"; color: #3f4c5e; font-size: 10px; vertical-alignment: center; }
+                        Text { text: "点一行勾选/取消 · 列表可滚动"; color: Theme.text-faint; font-size: Theme.font-micro; vertical-alignment: center; }
                     }
                     ScrollView {
                         vertical-stretch: 1;
@@ -272,7 +277,7 @@ export component ExportPage inherits Rectangle {
                                 checked: root.exp-game-personal;
                                 toggled => { root.toggle("game_personal"); }
                             }
-                            Rectangle { height: 1px; background: #ffffff10; }
+                            Rectangle { height: 1px; background: Theme.border-subtle; }
                             ExpCheck {
                                 label: "Mod";
                                 sub: root.mods-sub;
@@ -286,7 +291,7 @@ export component ExportPage inherits Rectangle {
                                 checked: root.exp-mod-cfg;
                                 toggled => { root.toggle("mod_cfg"); }
                             }
-                            Rectangle { height: 1px; background: #ffffff10; }
+                            Rectangle { height: 1px; background: Theme.border-subtle; }
                             ExpCheck {
                                 label: "资源包";
                                 sub: root.packs-sub;
@@ -299,7 +304,7 @@ export component ExportPage inherits Rectangle {
                                 checked: item.checked;
                                 toggled => { root.toggle("pack:" + index); }
                             }
-                            Rectangle { height: 1px; background: #ffffff10; }
+                            Rectangle { height: 1px; background: Theme.border-subtle; }
                             ExpCheck {
                                 label: "光影包";
                                 sub: root.shaders-sub;
@@ -319,7 +324,7 @@ export component ExportPage inherits Rectangle {
                                 checked: item.checked;
                                 toggled => { root.toggle("shader:" + index); }
                             }
-                            Rectangle { height: 1px; background: #ffffff10; }
+                            Rectangle { height: 1px; background: Theme.border-subtle; }
                             ExpCheck {
                                 label: "截图";
                                 sub: root.shots-sub;
@@ -344,7 +349,6 @@ export component ExportPage inherits Rectangle {
                                 checked: root.exp-servers;
                                 toggled => { root.toggle("servers"); }
                             }
-                            Rectangle { height: 1px; background: #ffffff10; }
                         }
                     }
                 }
@@ -352,10 +356,12 @@ export component ExportPage inherits Rectangle {
 
             // 高级选项
             Panel {
+                background: Theme.surface-2;
+                border-color: Theme.border-subtle;
                 VerticalLayout {
-                    padding: 8px;
+                    padding: 10px;
                     spacing: 2px;
-                    Text { text: "高级选项"; color: #8fa3bb; font-size: 11px; }
+                    Text { text: "高级选项"; color: Theme.text-secondary; font-size: Theme.font-caption; font-weight: 600; }
                     ExpCheck {
                         label: "打包资源文件";
                         sub: "勾上：jar 与资源包本体都放进包里（离线可用，体积大）；不勾：能查到出处的只写下载地址";
@@ -374,18 +380,18 @@ export component ExportPage inherits Rectangle {
             // 进度 / 结果
             if root.busy || root.note != "" : VerticalLayout {
                 spacing: 6px;
-                Text { text: root.busy ? root.prog-label : root.note; color: root.busy ? #9fb1c7 : #7ee0a8; font-size: 11.5px; }
+                Text { text: root.busy ? root.prog-label : root.note; color: root.busy ? Theme.text-secondary : Theme.success-text; font-size: Theme.font-small; }
                 if root.busy : Rectangle {
-                    height: 6px;
-                    border-radius: 3px;
-                    background: #ffffff12;
+                    height: 4px;
+                    border-radius: 2px;
+                    background: Theme.control-bg-hover;
                     Rectangle {
-                        x: 1px;
-                        y: 1px;
-                        height: parent.height - 2px;
-                        width: (parent.width - 2px) * root.percent / 100;
-                        border-radius: 3px;
-                        background: #5ea8fe;
+                        x: 0px;
+                        y: 0px;
+                        height: parent.height;
+                        width: parent.width * root.percent / 100;
+                        border-radius: 2px;
+                        background: @linear-gradient(90deg, #a98cff 0%, #7f5ff0 100%);
                     }
                 }
             }
@@ -404,6 +410,8 @@ export component ExportPage inherits Rectangle {
                 }
                 PrimaryButton {
                     text: root.busy ? "正在导出…" : "开始导出";
+                    width: 112px;
+                    height: 34px;
                     clicked => { root.start(); }
                 }
             }

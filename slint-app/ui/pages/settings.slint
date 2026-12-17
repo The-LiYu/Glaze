@@ -1,8 +1,44 @@
 //! 设置页：游戏目录、Java、内存、窗口模式、镜像与网络
 
 import { JavaItem } from "../types.slint";
-import { ListView, ScrollView } from "std-widgets.slint";
-import { Ico, IconButton, GhostButton, PrimaryButton, DangerButton, QuickCard, Panel, SearchBox, Chip, InsInput, Switch, FieldRow, VersionRow, DlRow, HeadAvatar, ResVerRow, ResCard } from "../components.slint";
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { GhostButton, Chip, InsInput, Switch, FieldRow } from "../components.slint";
+
+// 设置分区卡片：左侧强调色短竖条 + 标题，下方由 FieldRow 组成
+component Section inherits Rectangle {
+    in property <string> title: "";
+    border-radius: Theme.radius-panel;
+    background: Theme.surface-1;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+    VerticalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 14px;
+        padding-bottom: 6px;
+        spacing: 2px;
+        HorizontalLayout {
+            spacing: 8px;
+            height: 22px;
+            Rectangle {
+                width: 3px;
+                height: 14px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 2px;
+                background: Theme.accent;
+            }
+            Text {
+                text: root.title;
+                color: Theme.text-primary;
+                font-size: Theme.font-section;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+        }
+        @children
+    }
+}
 
 export component SettingsPage inherits Rectangle {
     // ---- 输入 ----
@@ -39,184 +75,204 @@ export component SettingsPage inherits Rectangle {
 
     // ---- 视图 ----
     Rectangle {
-                    ScrollView {
-                        visible: root.page == 4;
-                        // 切页淡入，避免硬切
-                        opacity: root.page == 4 ? 1 : 0;
-                        animate opacity { duration: 160ms; easing: ease-out; }
-                        width: parent.width;
-                        height: parent.height;
+        width: 100%;
+        height: 100%;
+        ScrollView {
+            visible: root.page == 4;
+            // 切页淡入，避免硬切
+            opacity: root.page == 4 ? 1 : 0;
+            animate opacity { duration: Theme.motion-base; easing: ease-out; }
+            width: 100%;
+            height: 100%;
+            VerticalLayout {
+                width: 100%;
+                padding: Theme.page-pad;
+                spacing: 0px;
+                HorizontalLayout {
+                    width: 100%;
+                    spacing: 0px;
+                    Rectangle { horizontal-stretch: 1; }
+                    VerticalLayout {
+                        width: 780px;
+                        spacing: 14px;
+                        alignment: start;
+
+                        // 页头
                         VerticalLayout {
-                            padding: 14px;
-                            spacing: 14px;
-                            Panel {
-                                VerticalLayout {
-                                    padding: 16px;
-                                    spacing: 4px;
-                                    Text { text: "下载与网络"; color: #eaf4ff; font-size: 13.5px; font-weight: 600; }
-                                    FieldRow {
-                                        label: "下载源";
-                                        desc: "官方源偶尔较慢；BMCLAPI 是国内镜像，路径与官方一致，可随时切回。";
-                                        HorizontalLayout {
-                                            width: 100%;
-                                            spacing: 6px;
-                                            Chip { text: "官方源"; active: root.cfg-mirror == "official"; clicked => { root.cfg-mirror = "official"; root.cfg-changed(); } }
-                                            Chip { text: "BMCLAPI"; active: root.cfg-mirror == "bmclapi"; clicked => { root.cfg-mirror = "bmclapi"; root.cfg-changed(); } }
-                                        }
-                                    }
-                                    FieldRow {
-                                        label: "下载并发线程";
-                                        desc: "输入 1-64，默认 32。网络不稳定时可降到 8-16。";
-                                        HorizontalLayout {
-                                            spacing: 6px;
-                                            InsInput {
-                                                value <=> root.cfg-threads;
-                                                placeholder: "1-64";
-                                                numeric: true;
-                                                width: 100px;
-                                                horizontal-stretch: 0;
-                                                edited => { root.cfg-changed(); }
-                                            }
-                                            Text { text: "线程"; color: #cfdaea; font-size: 12px; vertical-alignment: center; }
-                                        }
-                                    }
-                                    FieldRow {
-                                        label: "运行日志";
-                                        desc: "每次启动单独一份，保留最近 10 份；反馈问题时附上最新日志。";
-                                        GhostButton { text: "打开日志目录"; clicked => { root.open-logs(); } }
-                                    }
+                            spacing: 4px;
+                            alignment: start;
+                            Text {
+                                text: "设置";
+                                color: Theme.text-primary;
+                                font-size: Theme.font-title;
+                                font-weight: 600;
+                            }
+                            Text {
+                                text: "下载、启动与运行时配置";
+                                color: Theme.text-muted;
+                                font-size: Theme.font-caption;
+                            }
+                        }
+
+                        Section {
+                            title: "下载与网络";
+                            FieldRow {
+                                label: "下载源";
+                                desc: "官方源偶尔较慢；BMCLAPI 是国内镜像，路径与官方一致，可随时切回。";
+                                HorizontalLayout {
+                                    width: 100%;
+                                    spacing: 6px;
+                                    Chip { text: "官方源"; active: root.cfg-mirror == "official"; clicked => { root.cfg-mirror = "official"; root.cfg-changed(); } }
+                                    Chip { text: "BMCLAPI"; active: root.cfg-mirror == "bmclapi"; clicked => { root.cfg-mirror = "bmclapi"; root.cfg-changed(); } }
                                 }
                             }
-                            Panel {
-                                VerticalLayout {
-                                    padding: 16px;
-                                    spacing: 4px;
-                                    Text { text: "CurseForge 接口"; color: #eaf4ff; font-size: 13.5px; font-weight: 600; }
-                                    FieldRow {
-                                        label: "个人 API Key";
-                                        desc: root.cfg-cf-key == "" ? "在 console.curseforge.com 免费申请。留空则资源页的 CurseForge 源不可用，Modrinth 不受影响。" : "已填写，点「保存」后立即生效；只存在本机配置文件。";
-                                        HorizontalLayout {
-                                            width: 100%;
-                                            spacing: 8px;
-                                            InsInput {
-                                                value <=> root.cfg-cf-key;
-                                                placeholder: "粘贴 CurseForge API Key";
-                                                width: 320px;
-                                                horizontal-stretch: 0;
-                                            }
-                                            GhostButton { text: "保存"; clicked => { root.cfg-changed(); } }
-                                            GhostButton { text: "申请"; clicked => { root.open-cf-console(); } }
-                                        }
+                            FieldRow {
+                                label: "下载并发线程";
+                                desc: "输入 1-64，默认 32。网络不稳定时可降到 8-16。";
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    InsInput {
+                                        value <=> root.cfg-threads;
+                                        placeholder: "1-64";
+                                        numeric: true;
+                                        width: 100px;
+                                        horizontal-stretch: 0;
+                                        edited => { root.cfg-changed(); }
                                     }
+                                    Text { text: "线程"; color: Theme.text-secondary; font-size: Theme.font-small; vertical-alignment: center; }
                                 }
                             }
-                            Panel {
-                                VerticalLayout {
-                                    padding: 16px;
-                                    spacing: 4px;
-                                    Text { text: "启动"; color: #eaf4ff; font-size: 13.5px; font-weight: 600; }
-                                    FieldRow {
-                                        label: "内存分配";
-                                        desc: root.cfg-auto-memory ? "自动按物理内存分配（当前 " + root.cfg-memory + " MB）" : "手动指定堆大小";
-                                        Switch { checked: root.cfg-auto-memory; toggled(v) => { root.cfg-auto-memory = v; root.cfg-changed(); } }
-                                    }
-                                    FieldRow {
-                                        label: "游戏窗口";
-                                        desc: root.cfg-window-mode == "window" ? "按下面的尺寸开窗口" : (root.cfg-window-mode == "maximized" ? "启动后自动拉满（带标题栏）" : "直接全屏，无边框");
-                                        HorizontalLayout {
-                                            width: 100%;
-                                            spacing: 6px;
-                                            Chip { text: "窗口"; active: root.cfg-window-mode == "window"; clicked => { root.cfg-window-mode = "window"; root.cfg-changed(); } }
-                                            Chip { text: "最大化"; active: root.cfg-window-mode == "maximized"; clicked => { root.cfg-window-mode = "maximized"; root.cfg-changed(); } }
-                                            Chip { text: "全屏"; active: root.cfg-window-mode == "fullscreen"; clicked => { root.cfg-window-mode = "fullscreen"; root.cfg-changed(); } }
-                                        }
-                                    }
-                                    // 只用条件渲染：visible:false 在 Slint 里还占着行高，会留出一大块空档
-                                    if root.cfg-window-mode == "window" : FieldRow {
-                                        label: "窗口大小";
-                                        desc: "宽 × 高（像素），仅「窗口」模式生效。";
-                                        HorizontalLayout {
-                                            width: 100%;
-                                            spacing: 8px;
-                                            InsInput { value <=> root.cfg-win-w; placeholder: "宽"; width: 86px; horizontal-stretch: 0; }
-                                            Text { text: "×"; color: #61708a; font-size: 12px; vertical-alignment: center; }
-                                            InsInput { value <=> root.cfg-win-h; placeholder: "高"; width: 86px; horizontal-stretch: 0; }
-                                        }
-                                    }
-                                    FieldRow {
-                                        label: "JVM 优化参数";
-                                        desc: "自动附加 G1、GC 停顿目标、字符串去重等参数。";
-                                        Switch { checked: root.cfg-optimize; toggled(v) => { root.cfg-optimize = v; root.cfg-changed(); } }
-                                    }
-                                    FieldRow {
-                                        label: "版本隔离";
-                                        desc: "开启后每个版本使用自己的 mods / saves / 资源包目录。";
-                                        Switch { checked: root.cfg-isolation; toggled(v) => { root.cfg-isolation = v; root.cfg-changed(); } }
-                                    }
-                                }
+                            FieldRow {
+                                label: "运行日志";
+                                desc: "每次启动单独一份，保留最近 10 份；反馈问题时附上最新日志。";
+                                GhostButton { text: "打开日志目录"; clicked => { root.open-logs(); } }
                             }
-                            Panel {
-                                VerticalLayout {
-                                    padding: 16px;
-                                    spacing: 4px;
-                                    Text { text: "存储"; color: #eaf4ff; font-size: 13.5px; font-weight: 600; }
-                                    FieldRow {
-                                        label: "缓存目录";
-                                        desc: root.cfg-cache == "" ? "默认：启动器目录下 cache" : root.cfg-cache;
-                                        HorizontalLayout {
-                                            width: 100%;
-                                            spacing: 6px;
-                                            GhostButton { text: "选择目录"; clicked => { root.pick-cache(); } }
-                                            GhostButton { text: "恢复默认"; clicked => { root.reset-cache(); } }
-                                        }
+                        }
+
+                        Section {
+                            title: "CurseForge 接口";
+                            FieldRow {
+                                label: "个人 API Key";
+                                desc: root.cfg-cf-key == "" ? "在 console.curseforge.com 免费申请。留空则资源页的 CurseForge 源不可用，Modrinth 不受影响。" : "已填写，点「保存」后立即生效；只存在本机配置文件。";
+                                HorizontalLayout {
+                                    width: 100%;
+                                    spacing: 8px;
+                                    InsInput {
+                                        value <=> root.cfg-cf-key;
+                                        placeholder: "粘贴 CurseForge API Key";
+                                        width: 260px;
+                                        horizontal-stretch: 0;
                                     }
-                                    FieldRow {
-                                        label: "缓存占用";
-                                        desc: root.cfg-cache-size + " · 版本文件、加载器、图标等，清理后用到会重新下载";
-                                        GhostButton { text: "清理缓存"; clicked => { root.clean-cache(); } }
-                                    }
-                                }
-                            }
-                            Panel {
-                                VerticalLayout {
-                                    padding: 16px;
-                                    spacing: 4px;
-                                    Text { text: "Java 运行时"; color: #eaf4ff; font-size: 13.5px; font-weight: 600; }
-                                    FieldRow {
-                                        label: "手动指定";
-                                        desc: root.cfg-java == "" ? "未指定，按自动探测的 Java 选择" : root.cfg-java;
-                                        HorizontalLayout {
-                                            width: 100%;
-                                            spacing: 6px;
-                                            GhostButton { text: "选择 java.exe"; clicked => { root.pick-java(); } }
-                                            GhostButton { text: "自动"; clicked => { root.reset-java(); } }
-                                        }
-                                    }
-                                    Text {
-                                        text: root.java-hint;
-                                        color: #7f8ea6;
-                                        font-size: 11.5px;
-                                        wrap: word-wrap;
-                                    }
-                                    for j in root.java-items : FieldRow {
-                                        label: j.ver;
-                                        desc: j.path;
-                                    }
-                                }
-                            }
-                            Panel {
-                                VerticalLayout {
-                                    padding: 16px;
-                                    spacing: 4px;
-                                    Text { text: "账号"; color: #eaf4ff; font-size: 13.5px; font-weight: 600; }
-                                    FieldRow {
-                                        label: "当前账号";
-                                        desc: root.acc-name + " · " + root.acc-sub;
-                                        GhostButton { text: "切换账号"; clicked => { root.open-account(); } }
-                                    }
+                                    GhostButton { text: "保存"; clicked => { root.cfg-changed(); } }
+                                    GhostButton { text: "申请"; clicked => { root.open-cf-console(); } }
                                 }
                             }
                         }
+
+                        Section {
+                            title: "启动";
+                            FieldRow {
+                                label: "内存分配";
+                                desc: root.cfg-auto-memory ? "自动按物理内存分配（当前 " + root.cfg-memory + " MB）" : "手动指定堆大小";
+                                Switch { checked: root.cfg-auto-memory; toggled(v) => { root.cfg-auto-memory = v; root.cfg-changed(); } }
+                            }
+                            FieldRow {
+                                label: "游戏窗口";
+                                desc: root.cfg-window-mode == "window" ? "按下面的尺寸开窗口" : (root.cfg-window-mode == "maximized" ? "启动后自动拉满（带标题栏）" : "直接全屏，无边框");
+                                HorizontalLayout {
+                                    width: 100%;
+                                    spacing: 6px;
+                                    Chip { text: "窗口"; active: root.cfg-window-mode == "window"; clicked => { root.cfg-window-mode = "window"; root.cfg-changed(); } }
+                                    Chip { text: "最大化"; active: root.cfg-window-mode == "maximized"; clicked => { root.cfg-window-mode = "maximized"; root.cfg-changed(); } }
+                                    Chip { text: "全屏"; active: root.cfg-window-mode == "fullscreen"; clicked => { root.cfg-window-mode = "fullscreen"; root.cfg-changed(); } }
+                                }
+                            }
+                            // 只用条件渲染：visible:false 在 Slint 里还占着行高，会留出一大块空档
+                            if root.cfg-window-mode == "window" : FieldRow {
+                                label: "窗口大小";
+                                desc: "宽 × 高（像素），仅「窗口」模式生效。";
+                                HorizontalLayout {
+                                    width: 100%;
+                                    spacing: 8px;
+                                    InsInput { value <=> root.cfg-win-w; placeholder: "宽"; width: 86px; horizontal-stretch: 0; }
+                                    Text { text: "×"; color: Theme.text-muted; font-size: Theme.font-small; vertical-alignment: center; }
+                                    InsInput { value <=> root.cfg-win-h; placeholder: "高"; width: 86px; horizontal-stretch: 0; }
+                                }
+                            }
+                            FieldRow {
+                                label: "JVM 优化参数";
+                                desc: "自动附加 G1、GC 停顿目标、字符串去重等参数。";
+                                Switch { checked: root.cfg-optimize; toggled(v) => { root.cfg-optimize = v; root.cfg-changed(); } }
+                            }
+                            FieldRow {
+                                label: "版本隔离";
+                                desc: "开启后每个版本使用自己的 mods / saves / 资源包目录。";
+                                Switch { checked: root.cfg-isolation; toggled(v) => { root.cfg-isolation = v; root.cfg-changed(); } }
+                            }
+                        }
+
+                        Section {
+                            title: "存储";
+                            FieldRow {
+                                label: "缓存目录";
+                                desc: root.cfg-cache == "" ? "默认：启动器目录下 cache" : root.cfg-cache;
+                                HorizontalLayout {
+                                    width: 100%;
+                                    spacing: 6px;
+                                    GhostButton { text: "选择目录"; clicked => { root.pick-cache(); } }
+                                    GhostButton { text: "恢复默认"; clicked => { root.reset-cache(); } }
+                                }
+                            }
+                            FieldRow {
+                                label: "缓存占用";
+                                desc: root.cfg-cache-size + " · 版本文件、加载器、图标等，清理后用到会重新下载";
+                                GhostButton { text: "清理缓存"; danger: true; clicked => { root.clean-cache(); } }
+                            }
+                        }
+
+                        Section {
+                            title: "Java 运行时";
+                            FieldRow {
+                                label: "手动指定";
+                                desc: root.cfg-java == "" ? "未指定，按自动探测的 Java 选择" : root.cfg-java;
+                                HorizontalLayout {
+                                    width: 100%;
+                                    spacing: 6px;
+                                    GhostButton { text: "选择 java.exe"; clicked => { root.pick-java(); } }
+                                    GhostButton { text: "自动"; clicked => { root.reset-java(); } }
+                                }
+                            }
+                            Rectangle {
+                                width: 100%;
+                                height: 44px;
+                                background: transparent;
+                                Text {
+                                    y: 8px;
+                                    width: 100%;
+                                    text: root.java-hint;
+                                    color: Theme.text-muted;
+                                    font-size: Theme.font-caption;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            for j in root.java-items : FieldRow {
+                                label: j.ver;
+                                desc: j.path;
+                            }
+                        }
+
+                        Section {
+                            title: "账号";
+                            FieldRow {
+                                label: "当前账号";
+                                desc: root.acc-name + " · " + root.acc-sub;
+                                GhostButton { text: "切换账号"; clicked => { root.open-account(); } }
+                            }
+                        }
                     }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+        }
     }
 }

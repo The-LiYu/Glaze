@@ -1,5 +1,5 @@
-// Glaze · Slint 原型
-// 目标：复现 ui/index.html 的整体版式与配色，接受模糊/阴影/复杂动效的阉割。
+// Glaze · Slint 界面
+// 视觉方向：曜石幽紫（Obsidian Violet）——深石墨紫调底、分层表面、单一遐蝶紫强调色。
 
 import { ListView, ScrollView } from "std-widgets.slint";
 
@@ -14,10 +14,45 @@ import { DetailPage } from "pages/detail.slint";
 import { ResListPage } from "pages/reslist.slint";
 import { DownloadPage } from "pages/download.slint";
 import { HomePage } from "pages/home.slint";
-// ---------- 基础控件 ----------
 
 // 图标：全部用 Path 在 16×16 的 viewbox 里画，绕开字体缺字形的问题
 import { Ico, IconButton, GhostButton, PrimaryButton, DangerButton, QuickCard, Panel, NavItem, SearchBox, Chip, InsInput, Switch, FieldRow, VersionRow, DlRow, HeadAvatar, ResVerRow, ResCard, Tip } from "components.slint";
+import { Theme } from "theme.slint";
+
+// 统一弹窗外壳：半透明遮罩 + 居中卡片（表面色、细描边、柔和投影）
+component Dialog inherits Rectangle {
+    in property <bool> open: false;
+    in property <length> card-width: 420px;
+    callback dismissed();
+    visible: root.open;
+    opacity: root.open ? 1 : 0;
+    animate opacity { duration: Theme.motion-base; easing: ease-out; }
+    width: 100%;
+    height: 100%;
+    background: Theme.overlay;
+    TouchArea { clicked => { root.dismissed(); } }
+    VerticalLayout {
+        Rectangle { vertical-stretch: 1; }
+        HorizontalLayout {
+            Rectangle { horizontal-stretch: 1; }
+            Rectangle {
+                width: root.card-width;
+                border-radius: Theme.radius-modal;
+                background: Theme.modal;
+                border-width: 1px;
+                border-color: Theme.border-default;
+                TouchArea { }
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 14px;
+                    @children
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        Rectangle { vertical-stretch: 1; }
+    }
+}
 
 export component AppWindow inherits Window {
     preferred-width: 1280px;
@@ -27,8 +62,8 @@ export component AppWindow inherits Window {
     title: "Glaze";
     no-frame: true;
     resize-border-width: 4px;
-    background: #080b11;
-    default-font-family: "Microsoft YaHei";
+    background: Theme.bg;
+    default-font-family: "Microsoft YaHei UI";
     default-font-size: 13px;
 
     // ---- 数据 ----
@@ -376,7 +411,8 @@ export component AppWindow inherits Window {
     callback open-loader();
     callback loader-kind-set(int);
     callback loader-install();
-    callback open-ins();    callback save-ins();
+    callback open-ins();
+    callback save-ins();
     callback clear-ins();
     callback pick-ins-java();
     callback cancel-install();
@@ -395,14 +431,14 @@ export component AppWindow inherits Window {
         // ---------- 标题栏 ----------
         Rectangle {
             width: 100%;
-            height: 38px;
+            height: 40px;
             background: transparent;
             WindowMoveArea { }
 
             HorizontalLayout {
                 width: 100%;
-                padding-left: 14px;
-                spacing: 9px;
+                padding-left: 16px;
+                spacing: 10px;
                 VerticalLayout {
                     width: 18px;
                     alignment: center;
@@ -416,28 +452,30 @@ export component AppWindow inherits Window {
                 }
                 Text {
                     text: "Glaze";
-                    color: #dbe6f5;
-                    font-size: 12.5px;
+                    color: Theme.text-primary;
+                    font-size: 13px;
                     font-weight: 600;
                     vertical-alignment: center;
+                    letter-spacing: 0.3px;
                 }
                 Text {
                     text: root.ver-text;
-                    color: #61708a;
-                    font-size: 11px;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-caption;
                     vertical-alignment: center;
                 }
                 Rectangle { }
                 win-min := Rectangle {
                     width: 46px;
-                    height: 38px;
-                    background: m1.has-hover ? #ffffff14 : transparent;
+                    height: 40px;
+                    background: m1.has-hover ? Theme.surface-3 : transparent;
+                    animate background { duration: Theme.motion-fast; }
                     Rectangle {
                         width: 10px;
                         height: 1px;
                         x: (parent.width - self.width) / 2;
                         y: (parent.height - self.height) / 2;
-                        background: #b8c4d6;
+                        background: m1.has-hover ? Theme.text-primary : Theme.text-secondary;
                     }
                     m1 := TouchArea {
                         mouse-cursor: pointer;
@@ -455,8 +493,9 @@ export component AppWindow inherits Window {
                 }
                 win-max := Rectangle {
                     width: 46px;
-                    height: 38px;
-                    background: m2.has-hover ? #ffffff14 : transparent;
+                    height: 40px;
+                    background: m2.has-hover ? Theme.surface-3 : transparent;
+                    animate background { duration: Theme.motion-fast; }
                     Rectangle {
                         width: 8px;
                         height: 8px;
@@ -464,7 +503,7 @@ export component AppWindow inherits Window {
                         y: (parent.height - self.height) / 2;
                         background: transparent;
                         border-width: 1px;
-                        border-color: #b8c4d6;
+                        border-color: m2.has-hover ? Theme.text-primary : Theme.text-secondary;
                     }
                     m2 := TouchArea {
                         mouse-cursor: pointer;
@@ -482,15 +521,16 @@ export component AppWindow inherits Window {
                 }
                 win-close := Rectangle {
                     width: 46px;
-                    height: 38px;
-                    background: m3.has-hover ? #e5484d : transparent;
+                    height: 40px;
+                    background: m3.has-hover ? #c4433f : transparent;
+                    animate background { duration: Theme.motion-fast; }
                     Path {
                         width: 9px;
                         height: 9px;
                         x: (parent.width - self.width) / 2;
                         y: (parent.height - self.height) / 2;
                         commands: "M 0 0 L 9 9 M 9 0 L 0 9";
-                        stroke: m3.has-hover ? #ffffff : #b8c4d6;
+                        stroke: m3.has-hover ? #ffffff : Theme.text-secondary;
                         stroke-width: 1.2px;
                         fill: transparent;
                     }
@@ -518,36 +558,70 @@ export component AppWindow inherits Window {
             vertical-stretch: 1;
             // 侧栏
             Rectangle {
-                width: 196px;
+                width: 208px;
                 horizontal-stretch: 0;
-                background: transparent;
-                border-width: 1px;
-                border-color: #ffffff09;
+                background: Theme.bg-sidebar;
+                // 右侧细分隔线
+                Rectangle {
+                    x: parent.width - 1px;
+                    y: 0px;
+                    width: 1px;
+                    height: 100%;
+                    background: Theme.border-subtle;
+                }
                 VerticalLayout {
-                    padding-top: 14px;
-                    padding-bottom: 12px;
-                    padding-left: 10px;
-                    padding-right: 10px;
+                    padding-top: 16px;
+                    padding-bottom: 14px;
+                    padding-left: 12px;
+                    padding-right: 12px;
                     spacing: 4px;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        height: 22px;
+                        Text {
+                            text: "导航";
+                            color: Theme.text-faint;
+                            font-size: Theme.font-micro;
+                            letter-spacing: 1px;
+                            vertical-alignment: center;
+                        }
+                    }
                     NavItem { icon: 0; label: "主页"; active: root.page == 0 || root.page == 5; clicked => { root.nav(0); } }
                     NavItem { icon: 1; label: "游戏下载"; active: root.page == 1; clicked => { root.nav(1); } }
                     NavItem { icon: 2; label: "资源下载"; active: root.page == 2; clicked => { root.nav(2); } }
                     NavItem { icon: 3; label: "版本设置"; active: root.page == 3; clicked => { root.nav(3); } }
                     NavItem { icon: 4; label: "设置"; active: root.page == 4; clicked => { root.nav(4); } }
                     Rectangle { }
-                    Text {
-                        text: root.ver-count + " 个版本已安装";
-                        color: #61708a;
-                        font-size: 11px;
-                        overflow: elide;
-                    }
-                    Text {
-                        text: root.game-path;
-                        color: #4d5a70;
-                        font-size: 10px;
-                        wrap: word-wrap;
-                        max-height: 30px;
-                        overflow: elide;
+                    VerticalLayout {
+                        padding-left: 10px;
+                        padding-right: 8px;
+                        padding-bottom: 4px;
+                        spacing: 5px;
+                        HorizontalLayout {
+                            spacing: 7px;
+                            Rectangle {
+                                width: 6px;
+                                height: 6px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 3px;
+                                background: Theme.accent;
+                            }
+                            Text {
+                                text: root.ver-count + " 个版本已安装";
+                                color: Theme.text-secondary;
+                                font-size: Theme.font-caption;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                        Text {
+                            text: root.game-path;
+                            color: Theme.text-faint;
+                            font-size: Theme.font-micro;
+                            wrap: word-wrap;
+                            max-height: 30px;
+                            overflow: elide;
+                        }
                     }
                 }
             }
@@ -555,7 +629,7 @@ export component AppWindow inherits Window {
             // 内容区
             content-rect := Rectangle {
                 clip: true;
-                // 侧栏固定 196px，剩下的横向空间归内容区（同样避免 parent.width - 196px 的绑定环）
+                // 侧栏固定 208px，剩下的横向空间归内容区（同样避免 parent.width - 208px 的绑定环）
                 horizontal-stretch: 1;
                 height: 100%;
                 background: transparent;
@@ -859,868 +933,526 @@ export component AppWindow inherits Window {
     }
 
     // ---------- 重命名 / 备注 输入弹窗 ----------
-    Rectangle {
-        visible: root.show-edit;
-        opacity: root.show-edit ? 1 : 0;
-        animate opacity { duration: 170ms; easing: ease-out; }
-        width: 100%;
-        height: 100%;
-        background: #05080dbc;
-        TouchArea { clicked => { root.show-edit = false; } }
-        VerticalLayout {
-            Rectangle { vertical-stretch: 1; }
-            HorizontalLayout {
-                Rectangle { horizontal-stretch: 1; }
-                Rectangle {
-                    width: 420px;
-                    border-radius: 16px;
-                    background: #111826f7;
-                    border-width: 1px;
-                    border-color: #ffffff17;
-                    TouchArea { }
-                    VerticalLayout {
-                        padding: 18px;
-                        spacing: 12px;
-                        Text { text: root.edit-title; color: #eaf4ff; font-size: 16px; font-weight: 700; }
-                        Rectangle {
-                            height: 34px;
-                            border-radius: 9px;
-                            background: #05080dcc;
-                            border-width: 1px;
-                            border-color: #ffffff12;
-                            HorizontalLayout {
-                                width: 100%;
-                                padding-left: 12px;
-                                padding-right: 12px;
-                                edit-input := TextInput {
-                                    single-line: true;
-                                    text <=> root.edit-value;
-                                    color: #eaf4ff;
-                                    font-size: 12.5px;
-                                    vertical-alignment: center;
-                                    accepted => { root.edit-confirm(); }
-                                }
-                            }
-                        }
-                        HorizontalLayout {
-                            width: 100%;
-                            spacing: 8px;
-                            Rectangle { }
-                            GhostButton { text: "取消"; width: 86px; clicked => { root.show-edit = false; } }
-                            PrimaryButton { text: "确定"; width: 86px; clicked => { root.edit-confirm(); } }
-                        }
-                    }
-                }
-                Rectangle { horizontal-stretch: 1; }
-            }
-            Rectangle { vertical-stretch: 1; }
+    Dialog {
+        open: root.show-edit;
+        dismissed => { root.show-edit = false; }
+        card-width: 420px;
+        Text {
+            text: root.edit-title;
+            color: Theme.text-primary;
+            font-size: 17px;
+            font-weight: 600;
         }
-    }
-
-    // ---------- 重命名游戏目录 ----------
-    Rectangle {
-        visible: root.show-root-edit;
-        opacity: root.show-root-edit ? 1 : 0;
-        animate opacity { duration: 170ms; easing: ease-out; }
-        width: 100%;
-        height: 100%;
-        background: #05080dbc;
-        TouchArea { clicked => { root.show-root-edit = false; } }
-        VerticalLayout {
-            Rectangle { vertical-stretch: 1; }
-            HorizontalLayout {
-                Rectangle { horizontal-stretch: 1; }
-                Rectangle {
-                    width: 420px;
-                    border-radius: 16px;
-                    background: #111826f7;
-                    border-width: 1px;
-                    border-color: #ffffff17;
-                    TouchArea { }
-                    VerticalLayout {
-                        padding: 18px;
-                        spacing: 12px;
-                        Text { text: "重命名游戏目录"; color: #eaf4ff; font-size: 16px; font-weight: 700; }
-                        Rectangle {
-                            height: 34px;
-                            border-radius: 9px;
-                            background: #05080dcc;
-                            border-width: 1px;
-                            border-color: #ffffff12;
-                            HorizontalLayout {
-                                width: 100%;
-                                padding-left: 12px;
-                                padding-right: 12px;
-                                TextInput {
-                                    single-line: true;
-                                    text <=> root.root-edit-value;
-                                    color: #eaf4ff;
-                                    font-size: 12.5px;
-                                    vertical-alignment: center;
-                                    accepted => { root.confirm-root-edit(); }
-                                }
-                            }
-                        }
-                        HorizontalLayout {
-                            width: 100%;
-                            spacing: 8px;
-                            Rectangle { }
-                            GhostButton { text: "取消"; width: 86px; clicked => { root.show-root-edit = false; } }
-                            PrimaryButton { text: "确定"; width: 86px; clicked => { root.confirm-root-edit(); } }
-                        }
-                    }
-                }
-                Rectangle { horizontal-stretch: 1; }
-            }
-            Rectangle { vertical-stretch: 1; }
+        InsInput {
+            value <=> root.edit-value;
+            placeholder: "输入名称";
+            height: 36px;
+            accepted => { root.edit-confirm(); }
+        }
+        HorizontalLayout {
+            width: 100%;
+            spacing: 8px;
+            Rectangle { horizontal-stretch: 1; }
+            GhostButton { text: "取消"; width: 86px; clicked => { root.show-edit = false; } }
+            PrimaryButton { text: "确定"; width: 86px; clicked => { root.edit-confirm(); } }
         }
     }
 
     // ---------- 删除版本确认 ----------
-    Rectangle {
-        visible: root.show-del;
-        opacity: root.show-del ? 1 : 0;
-        animate opacity { duration: 170ms; easing: ease-out; }
-        width: 100%;
-        height: 100%;
-        background: #05080dbc;
-        TouchArea { clicked => { root.show-del = false; } }
-        VerticalLayout {
-            Rectangle { vertical-stretch: 1; }
-            HorizontalLayout {
-                Rectangle { horizontal-stretch: 1; }
-                Rectangle {
-                    width: 400px;
-                    border-radius: 16px;
-                    background: #111826f7;
-                    border-width: 1px;
-                    border-color: #ffffff17;
-                    TouchArea { }
-                    VerticalLayout {
-                        padding: 18px;
-                        spacing: 12px;
-                        Text { text: "删除版本"; color: #eaf4ff; font-size: 16px; font-weight: 700; }
-                        Text {
-                            text: "将删除版本「" + root.sel-name + "」的整个目录（含存档、模组与日志），不可恢复。";
-                            color: #8996aa;
-                            font-size: 11.5px;
-                            wrap: word-wrap;
-                        }
-                        HorizontalLayout {
-                            width: 100%;
-                            spacing: 8px;
-                            Rectangle { }
-                            GhostButton { text: "取消"; width: 86px; clicked => { root.show-del = false; } }
-                            DangerButton { text: "删除"; width: 86px; clicked => { root.delete-version(); } }
-                        }
-                    }
-                }
-                Rectangle { horizontal-stretch: 1; }
-            }
-            Rectangle { vertical-stretch: 1; }
+    Dialog {
+        open: root.show-del;
+        dismissed => { root.show-del = false; }
+        card-width: 420px;
+        Text {
+            text: "删除版本";
+            color: Theme.text-primary;
+            font-size: 17px;
+            font-weight: 600;
+        }
+        Text {
+            text: "将删除版本「" + root.sel-name + "」的整个目录（含存档、模组与日志），不可恢复。";
+            color: Theme.text-secondary;
+            font-size: 12.5px;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            width: 100%;
+            spacing: 8px;
+            Rectangle { horizontal-stretch: 1; }
+            GhostButton { text: "取消"; width: 86px; clicked => { root.show-del = false; } }
+            DangerButton { text: "删除"; width: 86px; clicked => { root.delete-version(); } }
         }
     }
 
     // ---------- 清理缓存确认 ----------
-    Rectangle {
-        visible: root.show-clean;
-        opacity: root.show-clean ? 1 : 0;
-        animate opacity { duration: 170ms; easing: ease-out; }
-        width: 100%;
-        height: 100%;
-        background: #05080dbc;
-        TouchArea { clicked => { root.show-clean = false; } }
-        VerticalLayout {
-            Rectangle { vertical-stretch: 1; }
-            HorizontalLayout {
-                Rectangle { horizontal-stretch: 1; }
-                Rectangle {
-                    width: 400px;
-                    border-radius: 16px;
-                    background: #111826f7;
-                    border-width: 1px;
-                    border-color: #ffffff17;
-                    TouchArea { }
-                    VerticalLayout {
-                        padding: 18px;
-                        spacing: 12px;
-                        Text { text: "清理缓存"; color: #eaf4ff; font-size: 16px; font-weight: 700; }
-                        Text {
-                            text: "将清空缓存目录里的全部文件（当前 " + root.cfg-cache-size + "）。版本、存档、模组都不受影响，下次下载会重新补齐。";
-                            color: #8996aa;
-                            font-size: 11.5px;
-                            wrap: word-wrap;
-                        }
-                        HorizontalLayout {
-                            width: 100%;
-                            spacing: 8px;
-                            Rectangle { }
-                            GhostButton { text: "取消"; width: 86px; clicked => { root.show-clean = false; } }
-                            PrimaryButton { text: "清理"; width: 86px; clicked => { root.show-clean = false; root.clean-cache(); } }
-                        }
-                    }
-                }
-                Rectangle { horizontal-stretch: 1; }
-            }
-            Rectangle { vertical-stretch: 1; }
+    Dialog {
+        open: root.show-clean;
+        dismissed => { root.show-clean = false; }
+        card-width: 420px;
+        Text {
+            text: "清理缓存";
+            color: Theme.text-primary;
+            font-size: 17px;
+            font-weight: 600;
+        }
+        Text {
+            text: "将清空缓存目录里的全部文件（当前 " + root.cfg-cache-size + "）。版本、存档、模组都不受影响，下次下载会重新补齐。";
+            color: Theme.text-secondary;
+            font-size: 12.5px;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            width: 100%;
+            spacing: 8px;
+            Rectangle { horizontal-stretch: 1; }
+            GhostButton { text: "取消"; width: 86px; clicked => { root.show-clean = false; } }
+            PrimaryButton { text: "清理"; width: 86px; clicked => { root.show-clean = false; root.clean-cache(); } }
         }
     }
 
     // ---------- 账号弹窗 ----------
-    Rectangle {
-        visible: root.show-account;
-        opacity: root.show-account ? 1 : 0;
-        animate opacity { duration: 170ms; easing: ease-out; }
-        width: 100%;
-        height: 100%;
-        background: #05080dbc;
-        TouchArea { clicked => { root.show-account = false; } }
-        VerticalLayout {
-            Rectangle { vertical-stretch: 1; }
+    Dialog {
+        open: root.show-account;
+        dismissed => { root.show-account = false; }
+        card-width: 500px;
+        Text { text: "账号"; color: Theme.text-primary; font-size: 17px; font-weight: 600; }
+        Text {
+            text: "选择要使用的账号，或添加新的离线 / 正版账号。";
+            color: Theme.text-secondary;
+            font-size: 12.5px;
+            wrap: word-wrap;
+        }
+        for a[index] in root.accounts : Rectangle {
+            height: 50px;
+            border-radius: Theme.radius-control;
+            background: a.active ? Theme.accent-soft : Theme.surface-2;
+            border-width: 1px;
+            border-color: a.active ? Theme.accent-border : Theme.border-subtle;
+            acc-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.select-account(index); }
+            }
             HorizontalLayout {
-                Rectangle { horizontal-stretch: 1; }
-                card := Rectangle {
-                    width: 480px;
-                    border-radius: 16px;
-                    background: #111826f7;
-                    border-width: 1px;
-                    border-color: #ffffff17;
-                    VerticalLayout {
-                        padding: 18px;
-                        spacing: 12px;
-                        Text { text: "账号"; color: #eaf4ff; font-size: 17px; font-weight: 700; }
-                        Text { text: "选择要使用的账号，或添加新的离线 / 正版账号。"; color: #8996aa; font-size: 11.5px; wrap: word-wrap; }
-                        for a[index] in root.accounts : Rectangle {
-                            height: 46px;
-                            border-radius: 10px;
-                            background: a.active ? #5ea8fe1f : #ffffff08;
-                            border-width: 1px;
-                            border-color: a.active ? #6ea8fe4d : #ffffff10;
-                            acc-ta := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.select-account(index); }
-                            }
-                            HorizontalLayout {
-                                width: 100%;
-                                padding-left: 12px;
-                                padding-right: 12px;
-                                spacing: 10px;
-                                VerticalLayout {
-                                    alignment: center;
-                                    padding-top: 3px;
-                                    HeadAvatar {
-                                        sz: 26px;
-                                        src: a.head;
-                                        has-head: a.has-head;
-                                        initial: a.initial;
-                                    }
-                                }
-                                Text { text: a.name; color: #dbe6f5; font-size: 12.5px; vertical-alignment: center; }
-                                Text { text: a.kind; color: #61708a; font-size: 10.5px; vertical-alignment: center; }
-                                Rectangle { }
-                                Text { text: a.active ? "使用中" : ""; color: #7fe6ff; font-size: 10.5px; vertical-alignment: center; }
-                                VerticalLayout {
-                                    alignment: center;
-                                    GhostButton {
-                                        text: "删除";
-                                        width: 54px;
-                                        height: 24px;
-                                        clicked => {
-                                            root.acc-del-index = index;
-                                            root.acc-del-name = a.name;
-                                            root.show-acc-del = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        HorizontalLayout {
-                            width: 100%;
-                            spacing: 8px;
-                            Rectangle {
-                                height: 30px;
-                                border-radius: 9px;
-                                background: #05080dcc;
-                                border-width: 1px;
-                                border-color: #ffffff12;
-                                horizontal-stretch: 1;
-                                HorizontalLayout {
-                                    padding-left: 10px;
-                                    padding-right: 10px;
-                                    TextInput {
-                                        width: 100%;
-                                        text <=> root.new-acc-name;
-                                        color: #dbe6f5;
-                                        font-size: 12px;
-                                        vertical-alignment: center;
-                                        single-line: true;
-                                    }
-                                }
-                            }
-                            GhostButton { text: "添加离线账号"; clicked => { root.add-offline(); } }
-                        }
-                        if root.ms-busy : Rectangle {
-                            height: 86px;
-                            border-radius: 10px;
-                            background: #5ea8fe14;
-                            border-width: 1px;
-                            border-color: #6ea8fe3d;
-                            VerticalLayout {
-                                padding: 10px;
-                                spacing: 4px;
-                                Text {
-                                    text: "在浏览器打开 " + root.ms-uri + " 并输入下面的代码";
-                                    color: #8996aa;
-                                    font-size: 10.5px;
-                                    wrap: word-wrap;
-                                }
-                                Text {
-                                    text: root.ms-code == "" ? "获取中…" : root.ms-code;
-                                    color: #7fe6ff;
-                                    font-size: 20px;
-                                    font-weight: 700;
-                                    letter-spacing: 3px;
-                                }
-                                Text { text: root.ms-msg; color: #7f8ea6; font-size: 10.5px; }
-                            }
-                        }
-                        HorizontalLayout {
-                            width: 100%;
-                            spacing: 8px;
-                            if !root.ms-busy : GhostButton { text: "微软正版登录"; clicked => { root.ms-login(); } }
-                            if !root.ms-busy : GhostButton {
-                                text: "外置登录";
-                                clicked => {
-                                    root.ygg-msg = "";
-                                    root.show-ygg = true;
-                                }
-                            }
-                            if root.ms-busy : GhostButton { text: "打开浏览器"; width: 96px; clicked => { root.open-ms-url(); } }
-                            if root.ms-busy && root.ms-code != "" : GhostButton { text: "复制代码"; width: 84px; clicked => { root.copy-text(root.ms-code); } }
-                            Rectangle { }
-                            PrimaryButton { text: "完成"; clicked => { root.close-account(); } }
+                width: 100%;
+                padding-left: 12px;
+                padding-right: 10px;
+                spacing: 10px;
+                VerticalLayout {
+                    alignment: center;
+                    HeadAvatar {
+                        sz: 28px;
+                        src: a.head;
+                        has-head: a.has-head;
+                        initial: a.initial;
+                    }
+                }
+                Text { text: a.name; color: Theme.text-primary; font-size: 13px; font-weight: 500; vertical-alignment: center; }
+                Text { text: a.kind; color: Theme.text-muted; font-size: Theme.font-micro; vertical-alignment: center; }
+                Rectangle { }
+                Text { text: a.active ? "使用中" : ""; color: Theme.accent-text; font-size: Theme.font-caption; vertical-alignment: center; }
+                VerticalLayout {
+                    alignment: center;
+                    GhostButton {
+                        text: "删除";
+                        width: 54px;
+                        height: 26px;
+                        clicked => {
+                            root.acc-del-index = index;
+                            root.acc-del-name = a.name;
+                            root.show-acc-del = true;
                         }
                     }
                 }
-                Rectangle { horizontal-stretch: 1; }
             }
-            Rectangle { vertical-stretch: 1; }
+        }
+        HorizontalLayout {
+            width: 100%;
+            spacing: 8px;
+            InsInput {
+                value <=> root.new-acc-name;
+                placeholder: "离线账号名";
+            }
+            GhostButton { text: "添加离线账号"; width: 108px; clicked => { root.add-offline(); } }
+        }
+        if root.ms-busy : Rectangle {
+            height: 98px;
+            border-radius: Theme.radius-card;
+            background: Theme.surface-2;
+            border-width: 1px;
+            border-color: Theme.accent-border;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 5px;
+                Text {
+                    text: "在浏览器打开 " + root.ms-uri + " 并输入下面的代码";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-caption;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: root.ms-code == "" ? "获取中…" : root.ms-code;
+                    color: Theme.accent-text;
+                    font-size: 22px;
+                    font-weight: 700;
+                    letter-spacing: 3px;
+                }
+                Text { text: root.ms-msg; color: Theme.text-muted; font-size: Theme.font-caption; }
+            }
+        }
+        HorizontalLayout {
+            width: 100%;
+            spacing: 8px;
+            if !root.ms-busy : GhostButton { text: "微软正版登录"; clicked => { root.ms-login(); } }
+            if !root.ms-busy : GhostButton {
+                text: "外置登录";
+                clicked => {
+                    root.ygg-msg = "";
+                    root.show-ygg = true;
+                }
+            }
+            if root.ms-busy : GhostButton { text: "打开浏览器"; width: 96px; clicked => { root.open-ms-url(); } }
+            if root.ms-busy && root.ms-code != "" : GhostButton { text: "复制代码"; width: 84px; clicked => { root.copy-text(root.ms-code); } }
+            Rectangle { }
+            PrimaryButton { text: "完成"; width: 84px; clicked => { root.close-account(); } }
         }
     }
 
     // ---------- 外置登录（皮肤站 / 第三方认证） ----------
-    Rectangle {
-        visible: root.show-ygg;
-        opacity: root.show-ygg ? 1 : 0;
-        animate opacity { duration: 170ms; easing: ease-out; }
-        width: 100%;
-        height: 100%;
-        background: #05080dbc;
-        TouchArea { clicked => { root.show-ygg = false; } }
-        VerticalLayout {
-            Rectangle { vertical-stretch: 1; }
-            HorizontalLayout {
-                Rectangle { horizontal-stretch: 1; }
-                Rectangle {
-                    width: 440px;
-                    border-radius: 16px;
-                    background: #111826f7;
-                    border-width: 1px;
-                    border-color: #ffffff17;
-                    TouchArea { }
-                    VerticalLayout {
-                        padding: 18px;
-                        spacing: 10px;
-                        Text { text: "外置登录"; color: #eaf4ff; font-size: 17px; font-weight: 700; }
-                        Text {
-                            text: "填写皮肤站（Yggdrasil）认证地址与账号密码，登录后角色与皮肤会一并同步。";
-                            color: #8996aa;
-                            font-size: 11.5px;
-                            wrap: word-wrap;
-                        }
-                        Text { text: "认证服务器地址"; color: #61708a; font-size: 10.5px; }
-                        Rectangle {
-                            height: 32px;
-                            border-radius: 9px;
-                            background: #05080dcc;
-                            border-width: 1px;
-                            border-color: #ffffff12;
-                            HorizontalLayout {
-                                padding-left: 10px;
-                                padding-right: 10px;
-                                TextInput {
-                                    width: 100%;
-                                    text <=> root.ygg-server;
-                                    color: #dbe6f5;
-                                    font-size: 12px;
-                                    vertical-alignment: center;
-                                    single-line: true;
-                                }
-                            }
-                            if root.ygg-server == "" : Text {
-                                x: 11px;
-                                y: 8px;
-                                text: "如 https://littleskin.cn/api/yggdrasil";
-                                color: #4a576b;
-                                font-size: 12px;
-                                wrap: no-wrap;
-                            }
-                        }
-                        Text { text: "邮箱 / 用户名"; color: #61708a; font-size: 10.5px; }
-                        Rectangle {
-                            height: 32px;
-                            border-radius: 9px;
-                            background: #05080dcc;
-                            border-width: 1px;
-                            border-color: #ffffff12;
-                            HorizontalLayout {
-                                padding-left: 10px;
-                                padding-right: 10px;
-                                TextInput {
-                                    width: 100%;
-                                    text <=> root.ygg-user;
-                                    color: #dbe6f5;
-                                    font-size: 12px;
-                                    vertical-alignment: center;
-                                    single-line: true;
-                                }
-                            }
-                            if root.ygg-user == "" : Text {
-                                x: 11px;
-                                y: 8px;
-                                text: "皮肤站账号";
-                                color: #4a576b;
-                                font-size: 12px;
-                                wrap: no-wrap;
-                            }
-                        }
-                        Text { text: "密码"; color: #61708a; font-size: 10.5px; }
-                        Rectangle {
-                            height: 32px;
-                            border-radius: 9px;
-                            background: #05080dcc;
-                            border-width: 1px;
-                            border-color: #ffffff12;
-                            HorizontalLayout {
-                                padding-left: 10px;
-                                padding-right: 10px;
-                                TextInput {
-                                    width: 100%;
-                                    text <=> root.ygg-pass;
-                                    color: #dbe6f5;
-                                    font-size: 12px;
-                                    vertical-alignment: center;
-                                    single-line: true;
-                                    input-type: password;
-                                }
-                            }
-                            if root.ygg-pass == "" : Text {
-                                x: 11px;
-                                y: 8px;
-                                text: "登录密码";
-                                color: #4a576b;
-                                font-size: 12px;
-                                wrap: no-wrap;
-                            }
-                        }
-                        if root.ygg-msg != "" : Text {
-                            text: root.ygg-msg;
-                            color: #7f8ea6;
-                            font-size: 10.5px;
-                            wrap: word-wrap;
-                        }
-                        HorizontalLayout {
-                            width: 100%;
-                            spacing: 8px;
-                            Rectangle { }
-                            GhostButton { text: "取消"; width: 72px; clicked => { root.show-ygg = false; } }
-                            PrimaryButton {
-                                text: root.ygg-busy ? "登录中…" : "登录";
-                                width: 96px;
-                                clicked => { root.ygg-login(); }
-                            }
-                        }
-                    }
-                }
-                Rectangle { horizontal-stretch: 1; }
+    Dialog {
+        open: root.show-ygg;
+        dismissed => { root.show-ygg = false; }
+        card-width: 460px;
+        Text { text: "外置登录"; color: Theme.text-primary; font-size: 17px; font-weight: 600; }
+        Text {
+            text: "填写皮肤站（Yggdrasil）认证地址与账号密码，登录后角色与皮肤会一并同步。";
+            color: Theme.text-secondary;
+            font-size: 12.5px;
+            wrap: word-wrap;
+        }
+        Text { text: "认证服务器地址"; color: Theme.text-secondary; font-size: Theme.font-small; }
+        InsInput {
+            value <=> root.ygg-server;
+            placeholder: "如 https://littleskin.cn/api/yggdrasil";
+        }
+        Text { text: "邮箱 / 用户名"; color: Theme.text-secondary; font-size: Theme.font-small; }
+        InsInput {
+            value <=> root.ygg-user;
+            placeholder: "皮肤站账号";
+        }
+        Text { text: "密码"; color: Theme.text-secondary; font-size: Theme.font-small; }
+        InsInput {
+            value <=> root.ygg-pass;
+            placeholder: "登录密码";
+            secret: true;
+        }
+        if root.ygg-msg != "" : Text {
+            text: root.ygg-msg;
+            color: Theme.warning-text;
+            font-size: Theme.font-caption;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            width: 100%;
+            spacing: 8px;
+            Rectangle { }
+            GhostButton { text: "取消"; width: 72px; clicked => { root.show-ygg = false; } }
+            PrimaryButton {
+                text: root.ygg-busy ? "登录中…" : "登录";
+                width: 96px;
+                clicked => { root.ygg-login(); }
             }
-            Rectangle { vertical-stretch: 1; }
         }
     }
 
     // ---------- 删除账号确认 ----------
-    Rectangle {
-        visible: root.show-acc-del;
-        opacity: root.show-acc-del ? 1 : 0;
-        animate opacity { duration: 170ms; easing: ease-out; }
-        width: 100%;
-        height: 100%;
-        background: #05080dbc;
-        TouchArea { clicked => { root.show-acc-del = false; } }
-        VerticalLayout {
-            Rectangle { vertical-stretch: 1; }
-            HorizontalLayout {
-                Rectangle { horizontal-stretch: 1; }
-                Rectangle {
-                    width: 400px;
-                    border-radius: 16px;
-                    background: #111826f7;
-                    border-width: 1px;
-                    border-color: #ffffff17;
-                    TouchArea { }
-                    VerticalLayout {
-                        padding: 18px;
-                        spacing: 12px;
-                        Text { text: "删除账号"; color: #eaf4ff; font-size: 16px; font-weight: 700; }
-                        Text {
-                            text: "确定删除账号「" + root.acc-del-name + "」？正版账号删除后，下次使用需要重新登录授权。";
-                            color: #8996aa;
-                            font-size: 11.5px;
-                            wrap: word-wrap;
-                        }
-                        HorizontalLayout {
-                            width: 100%;
-                            spacing: 8px;
-                            Rectangle { }
-                            GhostButton { text: "取消"; width: 86px; clicked => { root.show-acc-del = false; } }
-                            DangerButton { text: "删除"; width: 86px; clicked => { root.confirm-acc-del(); } }
-                        }
-                    }
-                }
-                Rectangle { horizontal-stretch: 1; }
-            }
-            Rectangle { vertical-stretch: 1; }
+    Dialog {
+        open: root.show-acc-del;
+        dismissed => { root.show-acc-del = false; }
+        card-width: 420px;
+        Text { text: "删除账号"; color: Theme.text-primary; font-size: 17px; font-weight: 600; }
+        Text {
+            text: "确定删除账号「" + root.acc-del-name + "」？正版账号删除后，下次使用需要重新登录授权。";
+            color: Theme.text-secondary;
+            font-size: 12.5px;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            width: 100%;
+            spacing: 8px;
+            Rectangle { horizontal-stretch: 1; }
+            GhostButton { text: "取消"; width: 86px; clicked => { root.show-acc-del = false; } }
+            DangerButton { text: "删除"; width: 86px; clicked => { root.confirm-acc-del(); } }
         }
     }
 
     // ---------- 游戏目录管理 ----------
-    Rectangle {
-        visible: root.show-roots-manage;
-        opacity: root.show-roots-manage ? 1 : 0;
-        animate opacity { duration: 170ms; easing: ease-out; }
-        width: 100%;
-        height: 100%;
-        background: #05080dbc;
-        TouchArea { clicked => { root.show-roots-manage = false; } }
-        VerticalLayout {
-            Rectangle { vertical-stretch: 1; }
+    Dialog {
+        open: root.show-roots-manage;
+        dismissed => { root.show-roots-manage = false; }
+        card-width: 580px;
+        Text { text: "游戏目录"; color: Theme.text-primary; font-size: 17px; font-weight: 600; }
+        Text {
+            text: "每个目录各自有 versions / assets / libraries，互不影响。";
+            color: Theme.text-secondary;
+            font-size: 12.5px;
+            wrap: word-wrap;
+        }
+        for r in root.roots : Rectangle {
+            height: 52px;
+            border-radius: Theme.radius-control;
+            background: r.active ? Theme.accent-soft : Theme.surface-2;
+            border-width: 1px;
+            border-color: r.active ? Theme.accent-border : Theme.border-subtle;
             HorizontalLayout {
-                Rectangle { horizontal-stretch: 1; }
-                Rectangle {
-                    width: 560px;
-                    border-radius: 16px;
-                    background: #111826f7;
-                    border-width: 1px;
-                    border-color: #ffffff17;
-                    TouchArea { }
-                    VerticalLayout {
-                        padding: 18px;
-                        spacing: 10px;
-                        Text { text: "游戏目录"; color: #eaf4ff; font-size: 16px; font-weight: 700; }
-                        Text { text: "每个目录各自有 versions / assets / libraries，互不影响。"; color: #8996aa; font-size: 11.5px; wrap: word-wrap; }
-                        for r in root.roots : Rectangle {
-                            height: 48px;
-                            border-radius: 10px;
-                            background: r.active ? #5ea8fe1f : #ffffff08;
-                            border-width: 1px;
-                            border-color: r.active ? #6ea8fe4d : #ffffff10;
-                            HorizontalLayout {
-                                width: 100%;
-                                padding-left: 12px;
-                                padding-right: 12px;
-                                spacing: 8px;
-                                VerticalLayout {
-                                    alignment: center;
-                                    spacing: 2px;
-                                    Text { text: r.name; color: #dbe6f5; font-size: 12.5px; overflow: elide; }
-                                    Text { text: r.path; color: #61708a; font-size: 10.5px; overflow: elide; }
-                                }
-                                Rectangle { }
-                                Text { text: r.active ? "当前" : ""; color: #7fe6ff; font-size: 10.5px; vertical-alignment: center; }
-                                VerticalLayout {
-                                    alignment: center;
-                                    GhostButton {
-                                        text: "改名";
-                                        width: 52px;
-                                        height: 24px;
-                                        clicked => {
-                                            root.root-edit-id = r.id;
-                                            root.root-edit-value = r.name;
-                                            root.show-root-edit = true;
-                                        }
-                                    }
-                                }
-                                VerticalLayout {
-                                    alignment: center;
-                                    GhostButton {
-                                        text: "移除";
-                                        width: 52px;
-                                        height: 24px;
-                                        clicked => { root.remove-root(r.id); }
-                                    }
-                                }
-                            }
-                        }
-                        HorizontalLayout {
-                            width: 100%;
-                            spacing: 8px;
-                            GhostButton { text: "添加目录"; clicked => { root.add-root(); } }
-                            Rectangle { }
-                            PrimaryButton { text: "完成"; clicked => { root.show-roots-manage = false; } }
+                width: 100%;
+                padding-left: 12px;
+                padding-right: 10px;
+                spacing: 8px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 3px;
+                    Text { text: r.name; color: Theme.text-primary; font-size: Theme.font-body; font-weight: 500; overflow: elide; }
+                    Text { text: r.path; color: Theme.text-muted; font-size: Theme.font-caption; overflow: elide; }
+                }
+                Text { text: r.active ? "当前" : ""; color: Theme.accent-text; font-size: Theme.font-caption; vertical-alignment: center; }
+                VerticalLayout {
+                    alignment: center;
+                    GhostButton {
+                        text: "改名";
+                        width: 52px;
+                        height: 26px;
+                        clicked => {
+                            root.root-edit-id = r.id;
+                            root.root-edit-value = r.name;
+                            root.show-root-edit = true;
                         }
                     }
                 }
-                Rectangle { horizontal-stretch: 1; }
+                VerticalLayout {
+                    alignment: center;
+                    GhostButton {
+                        text: "移除";
+                        width: 52px;
+                        height: 26px;
+                        clicked => { root.remove-root(r.id); }
+                    }
+                }
             }
-            Rectangle { vertical-stretch: 1; }
+        }
+        HorizontalLayout {
+            width: 100%;
+            spacing: 8px;
+            GhostButton { text: "添加目录"; clicked => { root.add-root(); } }
+            Rectangle { }
+            PrimaryButton { text: "完成"; width: 84px; clicked => { root.show-roots-manage = false; } }
+        }
+    }
+
+    // ---------- 重命名游戏目录 ----------
+    Dialog {
+        open: root.show-root-edit;
+        dismissed => { root.show-root-edit = false; }
+        card-width: 420px;
+        Text { text: "重命名游戏目录"; color: Theme.text-primary; font-size: 17px; font-weight: 600; }
+        InsInput {
+            value <=> root.root-edit-value;
+            placeholder: "目录名称";
+            height: 36px;
+            accepted => { root.confirm-root-edit(); }
+        }
+        HorizontalLayout {
+            width: 100%;
+            spacing: 8px;
+            Rectangle { horizontal-stretch: 1; }
+            GhostButton { text: "取消"; width: 86px; clicked => { root.show-root-edit = false; } }
+            PrimaryButton { text: "确定"; width: 86px; clicked => { root.confirm-root-edit(); } }
         }
     }
 
     // ---------- 安装加载器 ----------
-    Rectangle {
-        visible: root.show-loader;
-        opacity: root.show-loader ? 1 : 0;
-        animate opacity { duration: 170ms; easing: ease-out; }
-        width: 100%;
-        height: 100%;
-        background: #05080dbc;
-        TouchArea { clicked => { root.show-loader = false; } }
-        VerticalLayout {
-            Rectangle { vertical-stretch: 1; }
-            HorizontalLayout {
-                Rectangle { horizontal-stretch: 1; }
-                Rectangle {
-                    width: 520px;
-                    border-radius: 16px;
-                    background: #111826f7;
-                    border-width: 1px;
-                    border-color: #ffffff17;
-                    TouchArea { }
-                    VerticalLayout {
-                        padding: 18px;
-                        spacing: 10px;
-                        Text { text: "安装加载器"; color: #eaf4ff; font-size: 16px; font-weight: 700; }
-                        Text { text: "目标：Minecraft " + root.loader-mc + "（会新建一个独立实例，不动原版）"; color: #8996aa; font-size: 11.5px; wrap: word-wrap; }
+    Dialog {
+        open: root.show-loader;
+        dismissed => { root.show-loader = false; }
+        card-width: 520px;
+        Text { text: "安装加载器"; color: Theme.text-primary; font-size: 17px; font-weight: 600; }
+        Text {
+            text: "目标：Minecraft " + root.loader-mc + "（会新建一个独立实例，不动原版）";
+            color: Theme.text-secondary;
+            font-size: 12.5px;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            width: 100%;
+            spacing: 6px;
+            Chip { text: "Fabric"; active: root.loader-kind == 0; clicked => { root.loader-kind-set(0); } }
+            Chip { text: "Forge"; active: root.loader-kind == 1; clicked => { root.loader-kind-set(1); } }
+            Chip { text: "NeoForge"; active: root.loader-kind == 2; clicked => { root.loader-kind-set(2); } }
+            Chip { text: "Quilt"; active: root.loader-kind == 3; clicked => { root.loader-kind-set(3); } }
+        }
+        Rectangle {
+            height: 160px;
+            border-radius: Theme.radius-control;
+            background: Theme.inset;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+            clip: true;
+            ScrollView {
+                width: 100%;
+                height: 100%;
+                VerticalLayout {
+                    width: 100%;
+                    for v in root.loader-versions : Rectangle {
+                        height: 32px;
+                        background: root.loader-ver == v ? Theme.accent-soft : transparent;
                         HorizontalLayout {
                             width: 100%;
-                            spacing: 6px;
-                            Chip { text: "Fabric"; active: root.loader-kind == 0; clicked => { root.loader-kind-set(0); } }
-                            Chip { text: "Forge"; active: root.loader-kind == 1; clicked => { root.loader-kind-set(1); } }
-                            Chip { text: "NeoForge"; active: root.loader-kind == 2; clicked => { root.loader-kind-set(2); } }
-                            Chip { text: "Quilt"; active: root.loader-kind == 3; clicked => { root.loader-kind-set(3); } }
-                        }
-                        Rectangle {
-                            height: 150px;
-                            border-radius: 10px;
-                            background: #05080dcc;
-                            border-width: 1px;
-                            border-color: #ffffff12;
-                            clip: true;
-                            ScrollView {
-                                width: 100%;
-                                height: 100%;
-                                VerticalLayout {
-                                    width: 100%;
-                                    for v in root.loader-versions : Rectangle {
-                                        height: 28px;
-                                        background: root.loader-ver == v ? #5ea8fe2e : transparent;
-                                        HorizontalLayout {
-                                            width: 100%;
-                                            padding-left: 10px;
-                                            padding-right: 10px;
-                                            Text { text: v; color: root.loader-ver == v ? #7fe6ff : #b9c7da; font-size: 11.5px; vertical-alignment: center; overflow: elide; }
-                                            Rectangle { }
-                                            Text { text: root.loader-ver == v ? "已选" : ""; color: #61708a; font-size: 10px; vertical-alignment: center; }
-                                        }
-                                        TouchArea { mouse-cursor: pointer; clicked => { root.loader-ver = v; } }
-                                    }
-                                }
-                            }
-                        }
-                        Text { text: root.loader-msg; color: #7f8ea6; font-size: 11px; wrap: word-wrap; }
-                        HorizontalLayout {
-                            width: 100%;
-                            spacing: 8px;
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            Text { text: v; color: root.loader-ver == v ? Theme.accent-text : Theme.text-secondary; font-size: 12.5px; vertical-alignment: center; overflow: elide; }
                             Rectangle { }
-                            GhostButton { text: "取消"; width: 86px; clicked => { root.show-loader = false; } }
-                            PrimaryButton { text: "开始安装"; width: 96px; clicked => { root.loader-install(); } }
+                            Text { text: root.loader-ver == v ? "已选" : ""; color: Theme.text-muted; font-size: Theme.font-micro; vertical-alignment: center; }
                         }
+                        TouchArea { mouse-cursor: pointer; clicked => { root.loader-ver = v; } }
                     }
                 }
-                Rectangle { horizontal-stretch: 1; }
             }
-            Rectangle { vertical-stretch: 1; }
+        }
+        Text { text: root.loader-msg; color: Theme.text-muted; font-size: Theme.font-caption; wrap: word-wrap; }
+        HorizontalLayout {
+            width: 100%;
+            spacing: 8px;
+            Rectangle { }
+            GhostButton { text: "取消"; width: 86px; clicked => { root.show-loader = false; } }
+            PrimaryButton { text: "开始安装"; width: 100px; clicked => { root.loader-install(); } }
         }
     }
 
     // ---------- 下载页安装（原版 + 可选加载器） ----------
-    Rectangle {
-        visible: root.show-install;
-        opacity: root.show-install ? 1 : 0;
-        animate opacity { duration: 170ms; easing: ease-out; }
-        width: 100%;
-        height: 100%;
-        background: #05080dbc;
-        TouchArea { clicked => { root.show-install = false; } }
-        VerticalLayout {
-            Rectangle { vertical-stretch: 1; }
-            HorizontalLayout {
-                Rectangle { horizontal-stretch: 1; }
-                Rectangle {
-                    width: 520px;
-                    border-radius: 16px;
-                    background: #111826f7;
-                    border-width: 1px;
-                    border-color: #ffffff17;
-                    TouchArea { }
-                    VerticalLayout {
-                        padding: 18px;
-                        spacing: 9px;
-                        Text { text: "安装 Minecraft " + root.ip-mc; color: #eaf4ff; font-size: 16px; font-weight: 700; }
-                        Text { text: "实例名（同名会自动加序号，可以随意改）"; color: #8996aa; font-size: 11.5px; }
-                        InsInput {
-                            value: root.ip-name;
-                            placeholder: "实例名";
-                            edited(t) => { root.install-name-set(t); }
-                        }
-                        Text { text: "加载器"; color: #dbe6f5; font-size: 11.5px; }
+    Dialog {
+        open: root.show-install;
+        dismissed => { root.show-install = false; }
+        card-width: 520px;
+        Text { text: "安装 Minecraft " + root.ip-mc; color: Theme.text-primary; font-size: 17px; font-weight: 600; }
+        Text { text: "实例名（同名会自动加序号，可以随意改）"; color: Theme.text-secondary; font-size: 12.5px; }
+        InsInput {
+            value: root.ip-name;
+            placeholder: "实例名";
+            edited(t) => { root.install-name-set(t); }
+        }
+        Text { text: "加载器"; color: Theme.text-secondary; font-size: 12.5px; }
+        HorizontalLayout {
+            width: 100%;
+            spacing: 6px;
+            Chip { text: "原版"; active: root.ip-kind == 0; clicked => { root.install-kind-set(0); } }
+            Chip { text: "Forge"; active: root.ip-kind == 1; clicked => { root.install-kind-set(1); } }
+            Chip { text: "NeoForge"; active: root.ip-kind == 2; clicked => { root.install-kind-set(2); } }
+            Chip { text: "Fabric"; active: root.ip-kind == 3; clicked => { root.install-kind-set(3); } }
+            Chip { text: "Quilt"; active: root.ip-kind == 4; clicked => { root.install-kind-set(4); } }
+        }
+        if root.ip-kind != 0 : Rectangle {
+            height: 138px;
+            border-radius: Theme.radius-control;
+            background: Theme.inset;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+            clip: true;
+            ScrollView {
+                width: 100%;
+                height: 100%;
+                VerticalLayout {
+                    width: 100%;
+                    for v in root.ip-vers : Rectangle {
+                        height: 30px;
+                        background: root.ip-ver == v ? Theme.accent-soft : transparent;
                         HorizontalLayout {
                             width: 100%;
-                            spacing: 6px;
-                            Chip { text: "原版"; active: root.ip-kind == 0; clicked => { root.install-kind-set(0); } }
-                            Chip { text: "Forge"; active: root.ip-kind == 1; clicked => { root.install-kind-set(1); } }
-                            Chip { text: "NeoForge"; active: root.ip-kind == 2; clicked => { root.install-kind-set(2); } }
-                            Chip { text: "Fabric"; active: root.ip-kind == 3; clicked => { root.install-kind-set(3); } }
-                            Chip { text: "Quilt"; active: root.ip-kind == 4; clicked => { root.install-kind-set(4); } }
-                        }
-                        if root.ip-kind != 0 : Rectangle {
-                            height: 128px;
-                            border-radius: 10px;
-                            background: #05080dcc;
-                            border-width: 1px;
-                            border-color: #ffffff12;
-                            clip: true;
-                            ScrollView {
-                                width: 100%;
-                                height: 100%;
-                                VerticalLayout {
-                                    width: 100%;
-                                    for v in root.ip-vers : Rectangle {
-                                        height: 28px;
-                                        background: root.ip-ver == v ? #5ea8fe2e : transparent;
-                                        HorizontalLayout {
-                                            width: 100%;
-                                            padding-left: 10px;
-                                            padding-right: 10px;
-                                            Text { text: v; color: root.ip-ver == v ? #7fe6ff : #b9c7da; font-size: 11.5px; vertical-alignment: center; overflow: elide; }
-                                            Rectangle { }
-                                            Text { text: root.ip-ver == v ? "已选" : ""; color: #61708a; font-size: 10px; vertical-alignment: center; }
-                                        }
-                                        TouchArea { mouse-cursor: pointer; clicked => { root.install-ver-set(v); } }
-                                    }
-                                }
-                            }
-                        }
-                        Text { text: root.ip-msg; color: #7f8ea6; font-size: 11px; wrap: word-wrap; }
-                        Text { text: root.ip-tip; color: #61708a; font-size: 10.5px; wrap: word-wrap; }
-                        HorizontalLayout {
-                            width: 100%;
-                            spacing: 8px;
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            Text { text: v; color: root.ip-ver == v ? Theme.accent-text : Theme.text-secondary; font-size: 12.5px; vertical-alignment: center; overflow: elide; }
                             Rectangle { }
-                            GhostButton { text: "取消"; width: 78px; clicked => { root.show-install = false; } }
-                            PrimaryButton { text: "开始安装"; width: 100px; clicked => { root.install-start(); } }
+                            Text { text: root.ip-ver == v ? "已选" : ""; color: Theme.text-muted; font-size: Theme.font-micro; vertical-alignment: center; }
                         }
+                        TouchArea { mouse-cursor: pointer; clicked => { root.install-ver-set(v); } }
                     }
                 }
-                Rectangle { horizontal-stretch: 1; }
             }
-            Rectangle { vertical-stretch: 1; }
+        }
+        Text { text: root.ip-msg; color: Theme.text-muted; font-size: Theme.font-caption; wrap: word-wrap; }
+        Text { text: root.ip-tip; color: Theme.text-faint; font-size: Theme.font-micro; wrap: word-wrap; }
+        HorizontalLayout {
+            width: 100%;
+            spacing: 8px;
+            Rectangle { }
+            GhostButton { text: "取消"; width: 78px; clicked => { root.show-install = false; } }
+            PrimaryButton { text: "开始安装"; width: 100px; clicked => { root.install-start(); } }
         }
     }
 
     // ---------- 实例设置 ----------
-    Rectangle {
-        visible: root.show-ins;
-        opacity: root.show-ins ? 1 : 0;
-        animate opacity { duration: 170ms; easing: ease-out; }
-        width: 100%;
-        height: 100%;
-        background: #05080dbc;
-        TouchArea { clicked => { root.show-ins = false; } }
-        VerticalLayout {
-            Rectangle { vertical-stretch: 1; }
-            HorizontalLayout {
-                Rectangle { horizontal-stretch: 1; }
-                Rectangle {
-                    width: 480px;
-                    border-radius: 16px;
-                    background: #111826f7;
-                    border-width: 1px;
-                    border-color: #ffffff17;
-                    TouchArea { }
-                    VerticalLayout {
-                        padding: 18px;
-                        spacing: 9px;
-                        Text { text: "实例设置"; color: #eaf4ff; font-size: 16px; font-weight: 700; }
-                        Text { text: "只对「" + root.ins-name + "」生效，留空即跟随全局设置。"; color: #8996aa; font-size: 11.5px; wrap: word-wrap; }
-                        Text { text: "内存上限（MB）"; color: #dbe6f5; font-size: 11.5px; }
-                        InsInput { value <=> root.ins-mem; placeholder: "留空 = 跟随全局"; }
-                        Text { text: "额外 JVM 参数"; color: #dbe6f5; font-size: 11.5px; }
-                        InsInput { value <=> root.ins-jvm; placeholder: "留空 = 用全局参数"; }
-                        Text { text: "Java 路径"; color: #dbe6f5; font-size: 11.5px; }
-                        HorizontalLayout {
-                            width: 100%;
-                            spacing: 8px;
-                            Rectangle {
-                                height: 30px;
-                                horizontal-stretch: 1;
-                                border-radius: 9px;
-                                background: #05080dcc;
-                                border-width: 1px;
-                                border-color: #ffffff12;
-                                HorizontalLayout {
-                                    padding-left: 10px;
-                                    padding-right: 10px;
-                                    Text {
-                                        text: root.ins-java == "" ? "跟随全局" : root.ins-java;
-                                        color: root.ins-java == "" ? #5b6a80 : #dbe6f5;
-                                        font-size: 11.5px;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                    }
-                                }
-                            }
-                            GhostButton { text: "选择"; width: 66px; clicked => { root.pick-ins-java(); } }
-                        }
-                        Text { text: "窗口大小（宽 × 高，留空用默认）"; color: #dbe6f5; font-size: 11.5px; }
-                        HorizontalLayout {
-                            width: 100%;
-                            spacing: 8px;
-                            InsInput { value <=> root.ins-w; placeholder: "宽"; }
-                            Text { text: "×"; color: #61708a; font-size: 12px; vertical-alignment: center; }
-                            InsInput { value <=> root.ins-h; placeholder: "高"; }
-                        }
-                        HorizontalLayout {
-                            width: 100%;
-                            spacing: 8px;
-                            Text { text: "全屏启动"; color: #dbe6f5; font-size: 11.5px; vertical-alignment: center; }
-                            Rectangle { }
-                            Switch { checked: root.ins-fullscreen; toggled(v) => { root.ins-fullscreen = v; } }
-                        }
-                        Text { text: root.ins-hint; color: #61708a; font-size: 10.5px; wrap: word-wrap; }
-                        HorizontalLayout {
-                            width: 100%;
-                            spacing: 8px;
-                            GhostButton { text: "清除覆盖"; horizontal-stretch: 1; clicked => { root.clear-ins(); } }
-                            Rectangle { }
-                            GhostButton { text: "取消"; width: 78px; clicked => { root.show-ins = false; } }
-                            PrimaryButton { text: "保存"; width: 84px; clicked => { root.save-ins(); } }
-                        }
+    Dialog {
+        open: root.show-ins;
+        dismissed => { root.show-ins = false; }
+        card-width: 500px;
+        Text { text: "实例设置"; color: Theme.text-primary; font-size: 17px; font-weight: 600; }
+        Text {
+            text: "只对「" + root.ins-name + "」生效，留空即跟随全局设置。";
+            color: Theme.text-secondary;
+            font-size: 12.5px;
+            wrap: word-wrap;
+        }
+        Text { text: "内存上限（MB）"; color: Theme.text-secondary; font-size: Theme.font-small; }
+        InsInput { value <=> root.ins-mem; placeholder: "留空 = 跟随全局"; }
+        Text { text: "额外 JVM 参数"; color: Theme.text-secondary; font-size: Theme.font-small; }
+        InsInput { value <=> root.ins-jvm; placeholder: "留空 = 用全局参数"; }
+        Text { text: "Java 路径"; color: Theme.text-secondary; font-size: Theme.font-small; }
+        HorizontalLayout {
+            width: 100%;
+            spacing: 8px;
+            Rectangle {
+                height: 32px;
+                horizontal-stretch: 1;
+                border-radius: Theme.radius-control;
+                background: Theme.inset;
+                border-width: 1px;
+                border-color: Theme.border-default;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    Text {
+                        text: root.ins-java == "" ? "跟随全局" : root.ins-java;
+                        color: root.ins-java == "" ? Theme.text-muted : Theme.text-primary;
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                        overflow: elide;
                     }
                 }
-                Rectangle { horizontal-stretch: 1; }
             }
-            Rectangle { vertical-stretch: 1; }
+            GhostButton { text: "选择"; width: 66px; clicked => { root.pick-ins-java(); } }
+        }
+        Text { text: "窗口大小（宽 × 高，留空用默认）"; color: Theme.text-secondary; font-size: Theme.font-small; }
+        HorizontalLayout {
+            width: 100%;
+            spacing: 8px;
+            InsInput { value <=> root.ins-w; placeholder: "宽"; }
+            Text { text: "×"; color: Theme.text-muted; font-size: Theme.font-small; vertical-alignment: center; }
+            InsInput { value <=> root.ins-h; placeholder: "高"; }
+        }
+        HorizontalLayout {
+            width: 100%;
+            spacing: 8px;
+            Text { text: "全屏启动"; color: Theme.text-secondary; font-size: Theme.font-small; vertical-alignment: center; }
+            Rectangle { }
+            Switch { checked: root.ins-fullscreen; toggled(v) => { root.ins-fullscreen = v; } }
+        }
+        Text { text: root.ins-hint; color: Theme.text-muted; font-size: Theme.font-micro; wrap: word-wrap; }
+        HorizontalLayout {
+            width: 100%;
+            spacing: 8px;
+            GhostButton { text: "清除覆盖"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clicked => { root.clear-ins(); } }
+            Rectangle { }
+            GhostButton { text: "取消"; width: 78px; clicked => { root.show-ins = false; } }
+            PrimaryButton { text: "保存"; width: 84px; clicked => { root.save-ins(); } }
         }
     }
 
@@ -1730,7 +1462,7 @@ export component AppWindow inherits Window {
     ov := Rectangle {
         width: 100%;
         height: 100%;
-        background: #05080df0;
+        background: #080b0a;
         opacity: root.launching ? 1 : 0;
         animate opacity { duration: 220ms; easing: ease-out; }
 
@@ -1750,270 +1482,190 @@ export component AppWindow inherits Window {
                 alignment: center;
                 // 外圈光晕跟着一起呼吸，徽标放大时光晕变淡
                 Rectangle {
-                    width: 112px;
-                    height: 112px;
-                    border-radius: 56px;
+                    width: 116px;
+                    height: 116px;
+                    border-radius: 58px;
                     border-width: 1px;
-                    border-color: #4de1ff2e;
-                    background: #4de1ff0d;
+                    border-color: #9b7cfa33;
+                    background: #9b7cfa0d;
                     opacity: ov.breath ? 0.55 : 1;
                     animate opacity { duration: 1000ms; easing: ease-in-out; }
 
-                    Rectangle {
+                    Image {
                         width: ov.logo-size;
                         height: ov.logo-size;
                         x: (parent.width - self.width) / 2;
                         y: (parent.height - self.height) / 2;
-                        border-radius: self.width / 2;
-                        background: @linear-gradient(135deg, #4de1ff 0%, #8b5cf6 100%);
+                        source: @image-url("../assets/glaze-logo.png");
+                        image-fit: contain;
                         animate width { duration: 1000ms; easing: ease-in-out; }
                         animate height { duration: 1000ms; easing: ease-in-out; }
-                        Text {
-                            text: "G";
-                            color: #04121a;
-                            font-size: 30px;
-                            font-weight: 800;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
                     }
                 }
             }
-            Text { text: "正在启动 Minecraft"; color: #eaf4ff; font-size: 16px; font-weight: 600; horizontal-alignment: center; }
-            Text { text: root.sel-name; color: #8996aa; font-size: 12px; horizontal-alignment: center; }
-            Text { text: root.launch-stage; color: #61708a; font-size: 11px; horizontal-alignment: center; overflow: elide; }
+            Text { text: "正在启动 Minecraft"; color: Theme.text-primary; font-size: 17px; font-weight: 600; horizontal-alignment: center; }
+            Text { text: root.sel-name; color: Theme.text-secondary; font-size: Theme.font-body; horizontal-alignment: center; }
+            Text { text: root.launch-stage; color: Theme.text-muted; font-size: Theme.font-caption; horizontal-alignment: center; overflow: elide; }
         }
     }
 
     // ---------- Mod 详情 ----------
-    Rectangle {
-        visible: root.show-mod-detail;
-        opacity: root.show-mod-detail ? 1 : 0;
-        animate opacity { duration: 170ms; easing: ease-out; }
-        width: 100%;
-        height: 100%;
-        background: #05080dbc;
-        TouchArea { clicked => { root.show-mod-detail = false; } }
-        VerticalLayout {
-            Rectangle { vertical-stretch: 1; }
-            HorizontalLayout {
-                Rectangle { horizontal-stretch: 1; }
-                Rectangle {
-                    width: 520px;
-                    border-radius: 16px;
-                    background: #111826f7;
-                    border-width: 1px;
-                    border-color: #ffffff17;
-                    TouchArea { }
+    Dialog {
+        open: root.show-mod-detail;
+        dismissed => { root.show-mod-detail = false; }
+        card-width: 540px;
+        HorizontalLayout {
+            spacing: 12px;
+            Rectangle {
+                width: 52px;
+                height: 52px;
+                border-radius: Theme.radius-control;
+                clip: true;
+                background: root.mod-d-has-icon ? transparent : @linear-gradient(135deg, #ffffff12 0%, #ffffff06 100%);
+                if root.mod-d-has-icon : Image {
+                    width: 100%;
+                    height: 100%;
+                    image-rendering: pixelated;
+                    source: root.mod-d-icon;
+                }
+                if !root.mod-d-has-icon : Text {
+                    text: "◆";
+                    color: #ffffff26;
+                    font-size: 20px;
+                    width: 100%;
+                    height: 100%;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 5px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: root.mod-d-name;
+                        color: Theme.text-primary;
+                        font-size: 17px;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
                     VerticalLayout {
-                        padding: 18px;
-                        spacing: 12px;
-                        HorizontalLayout {
-                            spacing: 12px;
-                            Rectangle {
-                                width: 52px;
-                                height: 52px;
-                                border-radius: 11px;
-                                clip: true;
-                                background: root.mod-d-has-icon ? transparent : @linear-gradient(135deg, #ffffff16 0%, #ffffff08 100%);
-                                if root.mod-d-has-icon : Image {
-                                    width: 100%;
-                                    height: 100%;
-                                    image-rendering: pixelated;
-                                    source: root.mod-d-icon;
-                                }
-                                if !root.mod-d-has-icon : Text {
-                                    text: "◆";
-                                    color: #ffffff30;
-                                    font-size: 20px;
-                                    width: 100%;
-                                    height: 100%;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                            }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                alignment: center;
-                                spacing: 5px;
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    Text {
-                                        text: root.mod-d-name;
-                                        color: #eaf4ff;
-                                        font-size: 16px;
-                                        font-weight: 700;
-                                        overflow: elide;
-                                    }
-                                    VerticalLayout {
-                                        alignment: center;
-                                        Rectangle {
-                                            visible: root.mod-d-disabled;
-                                            width: 44px;
-                                            height: 18px;
-                                            border-radius: 6px;
-                                            background: #ffd28a14;
-                                            border-width: 1px;
-                                            border-color: #ffd28a3d;
-                                            Text {
-                                                text: "已禁用";
-                                                color: #ffd28a;
-                                                font-size: 9.5px;
-                                                horizontal-alignment: center;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-                                    }
-                                }
-                                Text {
-                                    text: root.mod-d-id + " · " + root.mod-d-ver;
-                                    color: #8996aa;
-                                    font-size: 11.5px;
-                                    overflow: elide;
-                                }
-                            }
-                        }
-                        Rectangle { height: 1px; background: #ffffff10; }
-                        HorizontalLayout {
-                            width: 100%;
-                            spacing: 12px;
-                            FieldRow { label: "作者"; desc: root.mod-d-author; horizontal-stretch: 1; }
-                            FieldRow { label: "文件"; desc: root.mod-d-file; horizontal-stretch: 1; }
-                        }
-                        HorizontalLayout {
-                            width: 100%;
-                            spacing: 12px;
-                            FieldRow { label: "大小"; desc: root.mod-d-size; horizontal-stretch: 1; }
-                            FieldRow { label: "状态"; desc: root.mod-d-disabled ? "已禁用（游戏不加载）" : "已启用"; horizontal-stretch: 1; }
-                        }
-                        Rectangle { height: 1px; background: #ffffff10; }
-                        Text { text: "简介"; color: #61708a; font-size: 10.5px; }
+                        alignment: center;
                         Rectangle {
-                            height: 122px;
-                            border-radius: 10px;
-                            background: #05080d80;
+                            visible: root.mod-d-disabled;
+                            width: 46px;
+                            height: 20px;
+                            border-radius: Theme.radius-sm;
+                            background: Theme.warning-soft;
                             border-width: 1px;
-                            border-color: #ffffff10;
-                            ScrollView {
-                                width: 100%;
-                                height: 100%;
-                                VerticalLayout {
-                                    padding: 10px;
-                                    Text {
-                                        text: root.mod-d-desc;
-                                        color: #b7c4d6;
-                                        font-size: 11.5px;
-                                        wrap: word-wrap;
-                                    }
-                                }
+                            border-color: Theme.warning-border;
+                            Text {
+                                text: "已禁用";
+                                color: Theme.warning-text;
+                                font-size: Theme.font-micro;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
                             }
-                        }
-                        HorizontalLayout {
-                            width: 100%;
-                            spacing: 8px;
-                            GhostButton { text: "打开所在文件夹"; clicked => { root.mod-detail-folder(); } }
-                            Rectangle { }
-                            GhostButton { text: "关闭"; width: 86px; clicked => { root.show-mod-detail = false; } }
                         }
                     }
                 }
-                Rectangle { horizontal-stretch: 1; }
+                Text {
+                    text: root.mod-d-id + " · " + root.mod-d-ver;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-caption;
+                    overflow: elide;
+                }
             }
-            Rectangle { vertical-stretch: 1; }
+        }
+        Rectangle { height: 1px; background: Theme.border-subtle; }
+        HorizontalLayout {
+            width: 100%;
+            spacing: 12px;
+            FieldRow { label: "作者"; desc: root.mod-d-author; horizontal-stretch: 1; }
+            FieldRow { label: "文件"; desc: root.mod-d-file; horizontal-stretch: 1; }
+        }
+        HorizontalLayout {
+            width: 100%;
+            spacing: 12px;
+            FieldRow { label: "大小"; desc: root.mod-d-size; horizontal-stretch: 1; }
+            FieldRow { label: "状态"; desc: root.mod-d-disabled ? "已禁用（游戏不加载）" : "已启用"; horizontal-stretch: 1; }
+        }
+        Rectangle { height: 1px; background: Theme.border-subtle; }
+        Text { text: "简介"; color: Theme.text-muted; font-size: Theme.font-caption; }
+        Rectangle {
+            height: 122px;
+            border-radius: Theme.radius-control;
+            background: Theme.inset;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+            ScrollView {
+                width: 100%;
+                height: 100%;
+                VerticalLayout {
+                    padding: 10px;
+                    Text {
+                        text: root.mod-d-desc;
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-small;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            width: 100%;
+            spacing: 8px;
+            GhostButton { text: "打开所在文件夹"; clicked => { root.mod-detail-folder(); } }
+            Rectangle { }
+            GhostButton { text: "关闭"; width: 86px; clicked => { root.show-mod-detail = false; } }
         }
     }
 
     // ---------- 卸载 Mod 确认 ----------
-    Rectangle {
-        visible: root.show-mod-del;
-        opacity: root.show-mod-del ? 1 : 0;
-        animate opacity { duration: 170ms; easing: ease-out; }
-        width: 100%;
-        height: 100%;
-        background: #05080dbc;
-        TouchArea { clicked => { root.show-mod-del = false; } }
-        VerticalLayout {
-            Rectangle { vertical-stretch: 1; }
-            HorizontalLayout {
-                Rectangle { horizontal-stretch: 1; }
-                Rectangle {
-                    width: 420px;
-                    border-radius: 16px;
-                    background: #111826f7;
-                    border-width: 1px;
-                    border-color: #ffffff17;
-                    TouchArea { }
-                    VerticalLayout {
-                        padding: 18px;
-                        spacing: 12px;
-                        Text { text: "卸载 Mod"; color: #eaf4ff; font-size: 16px; font-weight: 700; }
-                        Text {
-                            text: root.mod-del-tip;
-                            color: #8996aa;
-                            font-size: 11.5px;
-                            wrap: word-wrap;
-                        }
-                        HorizontalLayout {
-                            width: 100%;
-                            spacing: 8px;
-                            Rectangle { }
-                            GhostButton { text: "取消"; width: 86px; clicked => { root.show-mod-del = false; } }
-                            DangerButton { text: "卸载"; width: 86px; clicked => { root.mod-del-confirm(); } }
-                        }
-                    }
-                }
-                Rectangle { horizontal-stretch: 1; }
-            }
-            Rectangle { vertical-stretch: 1; }
+    Dialog {
+        open: root.show-mod-del;
+        dismissed => { root.show-mod-del = false; }
+        card-width: 420px;
+        Text { text: "卸载 Mod"; color: Theme.text-primary; font-size: 17px; font-weight: 600; }
+        Text {
+            text: root.mod-del-tip;
+            color: Theme.text-secondary;
+            font-size: 12.5px;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            width: 100%;
+            spacing: 8px;
+            Rectangle { horizontal-stretch: 1; }
+            GhostButton { text: "取消"; width: 86px; clicked => { root.show-mod-del = false; } }
+            DangerButton { text: "卸载"; width: 86px; clicked => { root.mod-del-confirm(); } }
         }
     }
 
     // ---------- 换版本：先卸载再安装 ----------
-    Rectangle {
-        visible: root.show-res-replace;
-        opacity: root.show-res-replace ? 1 : 0;
-        animate opacity { duration: 170ms; easing: ease-out; }
-        width: 100%;
-        height: 100%;
-        background: #05080dbc;
-        TouchArea { clicked => { root.show-res-replace = false; } }
-        VerticalLayout {
-            Rectangle { vertical-stretch: 1; }
-            HorizontalLayout {
-                Rectangle { horizontal-stretch: 1; }
-                Rectangle {
-                    width: 440px;
-                    border-radius: 16px;
-                    background: #111826f7;
-                    border-width: 1px;
-                    border-color: #ffffff17;
-                    TouchArea { }
-                    VerticalLayout {
-                        padding: 18px;
-                        spacing: 12px;
-                        Text { text: "换一个版本安装"; color: #eaf4ff; font-size: 16px; font-weight: 700; }
-                        Text {
-                            text: root.res-replace-tip;
-                            color: #8996aa;
-                            font-size: 11.5px;
-                            wrap: word-wrap;
-                        }
-                        HorizontalLayout {
-                            width: 100%;
-                            spacing: 8px;
-                            Rectangle { }
-                            GhostButton { text: "取消"; width: 86px; clicked => { root.show-res-replace = false; } }
-                            PrimaryButton {
-                                text: "卸载并安装";
-                                width: 112px;
-                                clicked => { root.show-res-replace = false; root.res-replace-confirm(); }
-                            }
-                        }
-                    }
-                }
-                Rectangle { horizontal-stretch: 1; }
+    Dialog {
+        open: root.show-res-replace;
+        dismissed => { root.show-res-replace = false; }
+        card-width: 460px;
+        Text { text: "换一个版本安装"; color: Theme.text-primary; font-size: 17px; font-weight: 600; }
+        Text {
+            text: root.res-replace-tip;
+            color: Theme.text-secondary;
+            font-size: 12.5px;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            width: 100%;
+            spacing: 8px;
+            Rectangle { horizontal-stretch: 1; }
+            GhostButton { text: "取消"; width: 86px; clicked => { root.show-res-replace = false; } }
+            PrimaryButton {
+                text: "卸载并安装";
+                width: 112px;
+                clicked => { root.show-res-replace = false; root.res-replace-confirm(); }
             }
-            Rectangle { vertical-stretch: 1; }
         }
     }
 
@@ -2021,38 +1673,38 @@ export component AppWindow inherits Window {
     if root.show-error : Rectangle {
         width: 100%;
         height: 100%;
-        background: #05080dbc;
+        background: Theme.overlay;
         TouchArea { }
         VerticalLayout {
             Rectangle { vertical-stretch: 1; }
             HorizontalLayout {
                 Rectangle { horizontal-stretch: 1; }
                 Rectangle {
-                    width: 560px;
-                    height: 440px;
-                    border-radius: 16px;
-                    background: #111826f7;
+                    width: 600px;
+                    height: 460px;
+                    border-radius: Theme.radius-modal;
+                    background: Theme.modal;
                     border-width: 1px;
-                    border-color: #ffffff17;
+                    border-color: Theme.border-default;
                     TouchArea { }
                     VerticalLayout {
-                        padding: 18px;
-                        spacing: 11px;
+                        padding: 20px;
+                        spacing: 12px;
                         HorizontalLayout {
                             width: 100%;
                             Text {
                                 text: root.error-title;
-                                color: #eaf4ff;
-                                font-size: 16px;
-                                font-weight: 700;
+                                color: Theme.text-primary;
+                                font-size: 17px;
+                                font-weight: 600;
                                 vertical-alignment: center;
                             }
                             Rectangle { horizontal-stretch: 1; }
                             Rectangle {
-                                width: 26px;
-                                height: 26px;
-                                border-radius: 7px;
-                                background: close-ta.has-hover ? #ffffff1c : transparent;
+                                width: 28px;
+                                height: 28px;
+                                border-radius: Theme.radius-control;
+                                background: close-ta.has-hover ? Theme.surface-4 : transparent;
                                 Path {
                                     width: 10px;
                                     height: 10px;
@@ -2061,35 +1713,36 @@ export component AppWindow inherits Window {
                                     viewbox-width: 10;
                                     viewbox-height: 10;
                                     commands: "M 1 1 L 9 9 M 9 1 L 1 9";
-                                    stroke: close-ta.has-hover ? #eaf4ff : #8996aa;
+                                    stroke: close-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
                                     stroke-width: 1.3px;
                                 }
-                                close-ta := TouchArea { clicked => { root.show-error = false; } }
+                                close-ta := TouchArea { mouse-cursor: pointer; clicked => { root.show-error = false; } }
                             }
                         }
                         Text {
                             text: root.error-brief;
-                            color: #ffb8b8;
-                            font-size: 13px;
+                            color: Theme.danger-text;
+                            font-size: Theme.font-body;
+                            font-weight: 500;
                             wrap: word-wrap;
                         }
                         if root.error-detail != "" : Text {
                             text: root.error-detail;
-                            color: #b9c6d8;
-                            font-size: 12px;
+                            color: Theme.text-secondary;
+                            font-size: 12.5px;
                             wrap: word-wrap;
                         }
                         Text {
                             text: "诊断信息";
-                            color: #8996aa;
-                            font-size: 11.5px;
+                            color: Theme.text-muted;
+                            font-size: Theme.font-caption;
                         }
                         Rectangle {
                             vertical-stretch: 1;
-                            border-radius: 10px;
-                            background: #05080dcc;
+                            border-radius: Theme.radius-control;
+                            background: Theme.inset;
                             border-width: 1px;
-                            border-color: #ffffff12;
+                            border-color: Theme.border-subtle;
                             ScrollView {
                                 width: 100%;
                                 height: 100%;
@@ -2098,8 +1751,8 @@ export component AppWindow inherits Window {
                                     spacing: 4px;
                                     Text {
                                         text: root.error-diag;
-                                        color: #aab6c8;
-                                        font-size: 11.5px;
+                                        color: Theme.text-secondary;
+                                        font-size: Theme.font-small;
                                         wrap: word-wrap;
                                     }
                                 }
@@ -2129,15 +1782,15 @@ export component AppWindow inherits Window {
         animate y { duration: 150ms; easing: ease-out; }
         x: (parent.width - self.width) / 2;
         width: 420px;
-        height: 34px;
-        border-radius: 10px;
-        background: #16202ef7;
+        height: 36px;
+        border-radius: Theme.radius-card;
+        background: Theme.toast;
         border-width: 1px;
-        border-color: #ffffff1a;
+        border-color: Theme.border-default;
         Text {
             text: root.toast-text;
-            color: #dbe6f5;
-            font-size: 12px;
+            color: Theme.text-primary;
+            font-size: 12.5px;
             horizontal-alignment: center;
             vertical-alignment: center;
             overflow: elide;
@@ -2158,43 +1811,17 @@ export component AppWindow inherits Window {
         height: 24px;
         x: min(max(Tip.tx - (tip-label.preferred-width + 20px) / 2, 6px), max(root.width - tip-label.preferred-width - 26px, 6px));
         y: min(Tip.ty + 8px, root.height - 30px);
-        border-radius: 7px;
-        background: #0a101af2;
+        border-radius: Theme.radius-sm;
+        background: #0c1211fa;
         border-width: 1px;
-        border-color: #ffffff26;
+        border-color: Theme.border-strong;
         tip-label := Text {
             text: Tip.text;
-            color: #cfd9e8;
-            font-size: 11px;
+            color: Theme.text-primary;
+            font-size: Theme.font-caption;
             horizontal-alignment: center;
             vertical-alignment: center;
             width: 100%;
         }
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

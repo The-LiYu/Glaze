@@ -1,31 +1,32 @@
 //! 版本设置页：选中版本的概览、快捷操作与加载器
 
 import { VersionItem } from "../types.slint";
-import { ListView, ScrollView } from "std-widgets.slint";
-import { Ico, IconButton, GhostButton, PrimaryButton, DangerButton, QuickCard, Panel, SearchBox, Chip, InsInput, Switch, FieldRow, VersionRow, DlRow, HeadAvatar, ResVerRow, ResCard } from "../components.slint";
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { GhostButton, Panel, VersionRow } from "../components.slint";
 
 // 单个字段：上面字段名、下面值，整体高度固定，不会被外层布局拉长
 component InfoCell inherits Rectangle {
     in property <string> label: "";
     in property <string> value: "";
     background: transparent;
-    height: 44px;
+    height: 50px;
     VerticalLayout {
-        padding-top: 5px;
-        padding-bottom: 5px;
+        padding-top: 9px;
+        padding-bottom: 9px;
         spacing: 4px;
         alignment: start;
         Text {
             text: root.label;
-            color: #dbe6f5;
-            font-size: 12.5px;
+            color: Theme.text-muted;
+            font-size: Theme.font-caption;
             overflow: elide;
             vertical-stretch: 0;
         }
         Text {
             text: root.value;
-            color: #61708a;
-            font-size: 11px;
+            color: Theme.text-primary;
+            font-size: Theme.font-body;
             overflow: elide;
             vertical-stretch: 0;
         }
@@ -39,10 +40,10 @@ component InfoRow inherits Rectangle {
     in property <string> b-label: "";
     in property <string> b-value: "";
     background: transparent;
-    height: 44px;
+    height: 50px;
     HorizontalLayout {
         width: 100%;
-        spacing: 16px;
+        spacing: 20px;
         // preferred-width 归零：两列严格各占一半，不会因为某一格文字长短不同把列宽挤歪
         InfoCell {
             label: root.a-label; value: root.a-value;
@@ -82,130 +83,183 @@ export component VersionPage inherits Rectangle {
     callback select-version(string);
     callback open-dir(int);
     callback repair-version();
-    callback verify-version();
     callback open-ins();
     callback export-pack();
 
     // ---- 视图 ----
     Rectangle {
+        width: 100%;
+        height: 100%;
+        HorizontalLayout {
+            visible: root.page == 3;
+            // 切页淡入，避免硬切
+            opacity: root.page == 3 ? 1 : 0;
+            animate opacity { duration: Theme.motion-base; easing: ease-out; }
+            width: 100%;
+            height: 100%;
+            padding: Theme.page-pad;
+            spacing: Theme.gap-lg;
+            Panel {
+                width: 300px;
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
                     HorizontalLayout {
-                        visible: root.page == 3;
-                        // 切页淡入，避免硬切
-                        opacity: root.page == 3 ? 1 : 0;
-                        animate opacity { duration: 160ms; easing: ease-out; }
-                        width: parent.width;
-                        height: parent.height;
-                        padding: 14px;
-                        spacing: 14px;
-                        Panel {
-                            width: 292px;
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 10px;
-                                HorizontalLayout {
-                                    width: 100%;
-                                    spacing: 6px;
-                                    Text { text: "已安装版本"; color: #dbe6f5; font-size: 12.5px; font-weight: 600; vertical-alignment: center; }
-                                    Text { text: root.ver-count; color: #61708a; font-size: 11px; vertical-alignment: center; }
-                                    Rectangle { }
-                                    GhostButton { text: "刷新"; clicked => { root.version-search(""); } }
+                        width: 100%;
+                        spacing: 6px;
+                        Text {
+                            text: "已安装版本";
+                            color: Theme.text-primary;
+                            font-size: Theme.font-section;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                        Rectangle {
+                            height: 20px;
+                            border-radius: 10px;
+                            background: Theme.control-bg;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                Text {
+                                    text: root.ver-count;
+                                    color: Theme.text-secondary;
+                                    font-size: Theme.font-caption;
+                                    vertical-alignment: center;
                                 }
-                                VerticalLayout {
-                                    // 行与行之间留一点缝，别贴在一起
-                                    spacing: 4px;
-                                    for v in root.versions : VersionRow {
-                                        name: v.name;
-                                        sub: v.sub;
-                                        note: v.note;
-                                        badge: v.loader;
-                                        badge-kind: v.kind;
-                                        active: v.active;
-                                        clicked => { root.select-version(v.name); }
-                                    }
-                                }
-                                Rectangle { }
                             }
                         }
-                        Panel {
-                            width: parent.width - 292px - 42px;
+                        Rectangle { }
+                        GhostButton { text: "刷新"; height: 28px; min-width: 56px; clicked => { root.version-search(""); } }
+                    }
+                    ScrollView {
+                        width: 100%;
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            width: 100%;
+                            spacing: 4px;
+                            for v in root.versions : VersionRow {
+                                name: v.name;
+                                sub: v.sub;
+                                note: v.note;
+                                badge: v.loader;
+                                badge-kind: v.kind;
+                                active: v.active;
+                                clicked => { root.select-version(v.name); }
+                            }
+                        }
+                    }
+                }
+            }
+            Panel {
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    ScrollView {
+                        width: 100%;
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            padding: 20px;
+                            spacing: 14px;
+                            // 多出来的高度全部丢到最下面，别把各行拉长（拉长会让字段名和值之间空一大截）
+                            alignment: start;
+
+                            // 标题区
                             VerticalLayout {
-                            ScrollView {
+                                spacing: 5px;
+                                alignment: start;
+                                Text {
+                                    text: root.sel-name;
+                                    color: Theme.text-primary;
+                                    font-size: Theme.font-title;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+                                Text { text: root.sel-sub; color: Theme.text-muted; font-size: Theme.font-caption; }
+                            }
+
+                            // 分区标题
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Rectangle {
+                                    width: 3px;
+                                    height: 14px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 2px;
+                                    background: Theme.accent;
+                                }
+                                Text {
+                                    text: "实例信息";
+                                    color: Theme.text-secondary;
+                                    font-size: Theme.font-small;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            // 信息卡：每组两个字段，行高一致、分隔线一致
+                            Rectangle {
                                 width: 100%;
-                                vertical-stretch: 1;
+                                border-radius: Theme.radius-card;
+                                background: Theme.surface-2;
+                                border-width: 1px;
+                                border-color: Theme.border-subtle;
                                 VerticalLayout {
-                                    padding: 16px;
-                                    spacing: 12px;
-                                    // 多出来的高度全部丢到最下面，别把各行拉长（拉长会让字段名和值之间空一大截）
-                                    alignment: start;
-
-                                    // 标题区
-                                    VerticalLayout {
-                                        spacing: 4px;
-                                        alignment: start;
-                                        Text {
-                                            text: root.sel-name;
-                                            color: #eaf4ff;
-                                            font-size: 18px;
-                                            font-weight: 700;
-                                            overflow: elide;
-                                        }
-                                        Text { text: root.sel-sub; color: #61708a; font-size: 11.5px; }
-                                    }
-
-                                    Rectangle { height: 1px; background: #ffffff10; }
-
-                                    // 信息区：每组两个字段，行高一致、分隔线一致
+                                    padding-left: 16px;
+                                    padding-right: 16px;
+                                    padding-top: 2px;
+                                    padding-bottom: 2px;
+                                    spacing: 0px;
                                     InfoRow {
                                         a-label: "游戏目录"; a-value: root.game-path;
                                         b-label: "版本目录"; b-value: root.sel-dir;
                                     }
-                                    Rectangle { height: 1px; background: #ffffff10; }
+                                    Rectangle { height: 1px; background: Theme.border-subtle; }
                                     InfoRow {
                                         a-label: "加载器"; a-value: root.sel-loader == "" ? "原版" : root.sel-loader;
                                         b-label: "版本备注"; b-value: root.sel-note == "" ? "未设置" : root.sel-note;
                                     }
-                                    Rectangle { height: 1px; background: #ffffff10; }
+                                    Rectangle { height: 1px; background: Theme.border-subtle; }
                                     InfoRow {
                                         a-label: "版本类型"; a-value: root.sel-base == "" ? "—" : root.sel-base;
                                         b-label: "Java 要求"; b-value: root.sel-java == "" ? "—" : root.sel-java;
                                     }
-                                    Rectangle { height: 1px; background: #ffffff10; }
+                                    Rectangle { height: 1px; background: Theme.border-subtle; }
                                     InfoRow {
                                         a-label: "库与客户端"; a-value: root.sel-libs == "" ? "—" : root.sel-libs;
                                         b-label: "主类"; b-value: root.sel-main == "" ? "—" : root.sel-main;
                                     }
                                 }
                             }
-                            // 底部操作区（固定，不随内容滚动）
-                            VerticalLayout {
-                                padding-left: 16px;
-                                padding-right: 16px;
-                                padding-top: 6px;
-                                padding-bottom: 14px;
-                                spacing: 8px;
-                                HorizontalLayout {
-                                    width: 100%;
-                                    spacing: 8px;
-                                    GhostButton { text: "打开版本目录"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.open-dir(0); } }
-                                    GhostButton { text: "重命名"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.edit-note = false; root.edit-title = "重命名版本"; root.edit-value = root.sel-name; root.show-edit = true; } }
-                                    GhostButton { text: "改备注"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.edit-note = true; root.edit-title = "版本备注"; root.edit-value = root.sel-note; root.show-edit = true; } }
-                                }
-                                HorizontalLayout {
-                                    width: 100%;
-                                    spacing: 8px;
-                                    GhostButton { text: "校验文件"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.verify-version(); } }
-                                    GhostButton { text: "重装修复"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.repair-version(); } }
-                                }
-                                HorizontalLayout {
-                                    width: 100%;
-                                    spacing: 8px;
-                                    GhostButton { text: "实例设置"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.open-ins(); } }
-                                    GhostButton { text: "导出整合包"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.export-pack(); } }
-                                    GhostButton { text: "删除版本"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.show-del = true; } }
-                                }
-                            }
-                            }
                         }
                     }
+                    // 底部操作区（固定，不随内容滚动）
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+                    VerticalLayout {
+                        padding-left: 20px;
+                        padding-right: 20px;
+                        padding-top: 14px;
+                        padding-bottom: 16px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 8px;
+                            GhostButton { text: "打开版本目录"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.open-dir(0); } }
+                            GhostButton { text: "重命名"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.edit-note = false; root.edit-title = "重命名版本"; root.edit-value = root.sel-name; root.show-edit = true; } }
+                            GhostButton { text: "改备注"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.edit-note = true; root.edit-title = "版本备注"; root.edit-value = root.sel-note; root.show-edit = true; } }
+                        }
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 8px;
+                            GhostButton { text: "重装修复"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.repair-version(); } }
+                            GhostButton { text: "实例设置"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.open-ins(); } }
+                            GhostButton { text: "导出整合包"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.export-pack(); } }
+                        }
+                        GhostButton { text: "删除版本"; danger: true; width: 100%; clickable: root.has-sel; clicked => { root.show-del = true; } }
+                    }
+                }
+            }
+        }
     }
 }

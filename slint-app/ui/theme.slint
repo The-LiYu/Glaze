@@ -1,0 +1,87 @@
+//! 设计令牌：曜石幽紫（Obsidian Violet，取色自《崩坏：星穹铁道》遐蝶的紫）。
+//! 所有页面与通用组件统一从这里取色、字号、圆角；不要再散落硬编码色值。
+
+export global Theme {
+    // ---- 背景与表面（由深到浅，带一点紫调） ----
+    out property <color> bg: #0b0a10;
+    out property <color> bg-sidebar: #0e0d14;
+    out property <color> inset: #0c0b12;
+    out property <color> surface-1: #13121a;
+    out property <color> surface-2: #181623;
+    out property <color> surface-3: #201e2e;
+    out property <color> surface-4: #29263c;
+    out property <color> overlay: #06050ad9;
+    out property <color> modal: #15131ff7;
+    out property <color> toast: #1c1a2af7;
+    // 中性控件的填充（按钮、未选中筛选项）
+    out property <color> control-bg: #ffffff0d;
+    out property <color> control-bg-hover: #ffffff17;
+
+    // ---- 描边（叠在深色表面上的细线） ----
+    out property <color> border-subtle: #ffffff0d;
+    out property <color> border-default: #ffffff17;
+    out property <color> border-strong: #ffffff26;
+
+    // ---- 文字 ----
+    out property <color> text-primary: #eeebf7;
+    out property <color> text-secondary: #aaa5bd;
+    out property <color> text-muted: #8a85a0;
+    out property <color> text-faint: #625d78;
+    out property <color> text-on-accent: #0e0a1c;
+
+    // ---- 主强调色：遐蝶紫 ----
+    out property <color> accent: #9b7cfa;
+    out property <color> accent-hover: #b294ff;
+    out property <color> accent-press: #8466ea;
+    out property <color> accent-text: #cbb9ff;
+    out property <color> accent-soft: #9b7cfa1f;
+    out property <color> accent-soft-strong: #9b7cfa33;
+    out property <color> accent-border: #9b7cfa59;
+
+    // ---- 语义状态 ----
+    out property <color> success-text: #7fe0b0;
+    out property <color> warning: #e2a75b;
+    out property <color> warning-text: #edc28c;
+    out property <color> warning-soft: #e2a75b1a;
+    out property <color> warning-border: #e2a75b45;
+    out property <color> danger: #be403c;
+    out property <color> danger-hover: #cb4a45;
+    out property <color> danger-text: #f19590;
+    out property <color> danger-soft: #e5645e1f;
+    out property <color> danger-soft-strong: #e5645e33;
+    out property <color> danger-border: #e5645e4d;
+    out property <color> info-text: #a9c6f5;
+    out property <color> info-soft: #7aa7f01f;
+    out property <color> info-border: #7aa7f045;
+    out property <color> rose-text: #f2a6dc;
+    out property <color> rose-soft: #e58ad31f;
+    out property <color> rose-border: #e58ad345;
+    out property <color> neutral-text: #b3aec6;
+    out property <color> neutral-soft: #ffffff10;
+    out property <color> neutral-border: #ffffff17;
+
+    // ---- 圆角 ----
+    out property <length> radius-sm: 6px;
+    out property <length> radius-control: 8px;
+    out property <length> radius-card: 10px;
+    out property <length> radius-panel: 12px;
+    out property <length> radius-modal: 16px;
+
+    // ---- 间距 ----
+    out property <length> page-pad: 18px;
+    out property <length> gap-sm: 8px;
+    out property <length> gap-md: 12px;
+    out property <length> gap-lg: 16px;
+
+    // ---- 字号 ----
+    out property <length> font-title: 20px;
+    out property <length> font-section: 14px;
+    out property <length> font-body: 13px;
+    out property <length> font-small: 12px;
+    out property <length> font-caption: 11.5px;
+    out property <length> font-micro: 10.5px;
+
+    // ---- 动效 ----
+    out property <duration> motion-fast: 120ms;
+    out property <duration> motion-base: 160ms;
+}

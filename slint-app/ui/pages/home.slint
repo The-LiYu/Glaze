@@ -1,8 +1,9 @@
 //! 主页：快捷卡片、版本列表、账号栏与启动区
 
 import { RootItem, VersionItem } from "../types.slint";
-import { ListView, ScrollView } from "std-widgets.slint";
-import { Ico, IconButton, GhostButton, PrimaryButton, DangerButton, QuickCard, Panel, SearchBox, Chip, InsInput, Switch, FieldRow, VersionRow, DlRow, HeadAvatar, ResVerRow, ResCard } from "../components.slint";
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { Ico, IconButton, GhostButton, QuickCard, Panel, VersionRow, HeadAvatar } from "../components.slint";
 
 export component HomePage inherits Rectangle {
     // ---- 输入 ----
@@ -55,355 +56,421 @@ export component HomePage inherits Rectangle {
 
     // ---- 视图 ----
     Rectangle {
+        width: 100%;
+        height: 100%;
+        HorizontalLayout {
+            visible: root.page == 0;
+            // 切页淡入，避免硬切
+            opacity: root.page == 0 ? 1 : 0;
+            animate opacity { duration: Theme.motion-base; easing: ease-out; }
+            width: 100%;
+            height: 100%;
+            padding: Theme.page-pad;
+            spacing: Theme.gap-lg;
+
+            Panel {
+                width: 300px;
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
                     HorizontalLayout {
-                        visible: root.page == 0;
-                        // 切页淡入，避免硬切
-                        opacity: root.page == 0 ? 1 : 0;
-                        animate opacity { duration: 160ms; easing: ease-out; }
-                        width: parent.width;
-                        height: parent.height;
-                        padding: 14px;
-                        spacing: 14px;
-    
-                        Panel {
-                            width: 292px;
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 10px;
-                                HorizontalLayout {
-                                    width: 100%;
-                                    spacing: 6px;
-                                    Text {
-                                        text: "版本列表";
-                                        color: #dbe6f5;
-                                        font-size: 12.5px;
-                                        font-weight: 600;
-                                        vertical-alignment: center;
-                                    }
-                                    Text {
-                                        text: root.ver-count;
-                                        color: #61708a;
-                                        font-size: 11px;
-                                        vertical-alignment: center;
-                                    }
-                                    Rectangle { }
-                                    IconButton { kind: 5; tip: "切换游戏目录"; clicked => { root.show-roots = !root.show-roots; } }
-                                    IconButton { kind: 6; tip: "重新扫描版本"; clicked => { root.rescan(); } }
-                                    IconButton { kind: 7; tip: "去下载页安装新版本"; clicked => { root.nav(1); } }
-                                }
-                                // 目录选择（原型只显示当前目录）
-                                Rectangle {
-                                    height: root.show-roots ? 34px + root.roots.length * 30px : 34px;
-                                    border-radius: 9px;
-                                    background: root.show-roots ? #0d1522 : #ffffff0a;
-                                    border-width: 1px;
-                                    border-color: root.show-roots ? #6ea8fe40 : #ffffff10;
-                                    clip: true;
-                                    VerticalLayout {
-                                        width: 100%;
-                                        spacing: 0px;
-                                        Rectangle {
-                                            height: 32px;
-                                            rh-head := TouchArea { mouse-cursor: pointer; clicked => { root.show-roots = !root.show-roots; } }
-                                            HorizontalLayout {
-                                                width: 100%;
-                                                padding-left: 10px;
-                                                padding-right: 10px;
-                                                spacing: 6px;
-                                                Text { text: root.root-name; color: #cfdaea; font-size: 12px; vertical-alignment: center; overflow: elide; }
-                                                Rectangle { }
-                                                VerticalLayout {
-                                                    alignment: center;
-                                                    GhostButton {
-                                                        text: "管理";
-                                                        width: 50px;
-                                                        height: 22px;
-                                                        clicked => { root.show-roots-manage = true; root.show-roots = false; }
-                                                    }
-                                                }
-                                                VerticalLayout {
-                                                    alignment: center;
-                                                    Path { width: 9px; height: 5px; commands: root.show-roots ? "M 0 5 L 9 5 L 4.5 0 Z" : "M 0 0 L 9 0 L 4.5 5 Z"; fill: root.show-roots ? #7fe6ff : #61708a; }
-                                                }
-                                            }
-                                        }
-                                        if root.show-roots : VerticalLayout {
-                                            width: 100%;
-                                            spacing: 0px;
-                                            for r[index] in root.roots : Rectangle {
-                                                height: 30px;
-                                                background: rh.has-hover ? #ffffff12 : transparent;
-                                                HorizontalLayout {
-                                                    width: 100%;
-                                                    padding-left: 10px;
-                                                    padding-right: 10px;
-                                                    spacing: 6px;
-                                                    Text { text: r.name; color: r.active ? #7fe6ff : #cfdaea; font-size: 11.5px; vertical-alignment: center; overflow: elide; }
-                                                    Rectangle { }
-                                                    Text { text: r.active ? "当前" : ""; color: #61708a; font-size: 10px; vertical-alignment: center; }
-                                                }
-                                                rh := TouchArea {
-                                                    mouse-cursor: pointer;
-                                                    clicked => { root.switch-root(r.id); root.show-roots = false; }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                ScrollView {
-                                    width: 100%;
-                                    vertical-stretch: 1;
-                                    VerticalLayout {
-                                        width: 100%;
-                                        // 行与行之间留一点缝，别贴在一起
-                                        spacing: 4px;
-                                        for v[index] in root.versions : VersionRow {
-                                            name: v.name;
-                                            sub: v.sub;
-                                            note: v.note;
-                                            badge: v.loader;
-                                            badge-kind: v.kind;
-                                            active: v.active;
-                                            idx: index;
-                                            drag-from: root.drag-from;
-                                            drag-y: root.drag-y;
-                                            clicked => {
-                                                if (!root.just-dragged) {
-                                                    root.select-version(v.name);
-                                                }
-                                            }
-                                            long-press(i) => {
-                                                root.drag-from = i;
-                                                root.drag-over = i;
-                                                root.drag-y = self.y + 1px;
-                                            }
-                                            drag-move(y) => {
-                                                root.drag-y = y;
-                                            }
-                                            // 哪一行被指针压住，就记哪一行为落点
-                                            target-hit(i) => {
-                                                root.drag-over = i;
-                                            }
-                                            drag-end() => {
-                                                if (root.drag-from >= 0 && root.drag-over >= 0
-                                                    && root.drag-over != root.drag-from) {
-                                                    root.ver-reorder(root.drag-from, root.drag-over);
-                                                    root.just-dragged = true;
-                                                }
-                                                root.drag-from = -1;
-                                                root.drag-over = -1;
-                                            }
-                                        }
-                                    }
-                                }
-                                HorizontalLayout {
-                                    width: 100%;
-                                    spacing: 8px;
-                                    GhostButton { text: "游戏文件夹"; width: 128px; clicked => { root.open-dir(1); } }
-                                    GhostButton { text: "日志"; width: 128px; clicked => { root.open-dir(2); } }
+                        width: 100%;
+                        spacing: 6px;
+                        Text {
+                            text: "版本列表";
+                            color: Theme.text-primary;
+                            font-size: Theme.font-section;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                        Rectangle {
+                            height: 20px;
+                            border-radius: 10px;
+                            background: Theme.control-bg;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                Text {
+                                    text: root.ver-count;
+                                    color: Theme.text-secondary;
+                                    font-size: Theme.font-caption;
+                                    vertical-alignment: center;
                                 }
                             }
                         }
-    
-                        Panel {
-                            width: parent.width - 292px - 42px;
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 14px;
+                        Rectangle { }
+                        IconButton { kind: 5; tip: "切换游戏目录"; clicked => { root.show-roots = !root.show-roots; } }
+                        IconButton { kind: 6; tip: "重新扫描版本"; clicked => { root.rescan(); } }
+                        IconButton { kind: 7; tip: "去下载页安装新版本"; clicked => { root.nav(1); } }
+                    }
+                    // 目录选择（原型只显示当前目录）
+                    Rectangle {
+                        height: root.show-roots ? 36px + root.roots.length * 32px : 36px;
+                        border-radius: Theme.radius-control;
+                        background: root.show-roots ? Theme.surface-2 : Theme.inset;
+                        border-width: 1px;
+                        border-color: root.show-roots ? Theme.accent-border : Theme.border-subtle;
+                        clip: true;
+                        VerticalLayout {
+                            width: 100%;
+                            spacing: 0px;
+                            Rectangle {
+                                height: 34px;
+                                rh-head := TouchArea { mouse-cursor: pointer; clicked => { root.show-roots = !root.show-roots; } }
                                 HorizontalLayout {
                                     width: 100%;
-                                    spacing: 8px;
-                                    VerticalLayout {
-                                        spacing: 6px;
-                                        Text {
-                                            text: root.sel-name;
-                                            color: #eaf4ff;
-                                            font-size: 19px;
-                                            font-weight: 700;
-                                            overflow: elide;
-                                        }
-                                        Text {
-                                            text: root.sel-sub;
-                                            color: #61708a;
-                                            font-size: 11px;
-                                            overflow: elide;
-                                        }
-                                        HorizontalLayout {
-                                            width: 100%;
-                                            spacing: 6px;
-                                            for b in root.sel-badges : Rectangle {
-                                                height: 20px;
-                                                border-radius: 6px;
-                                                background: #ffffff12;
-                                                border-width: 1px;
-                                                border-color: #ffffff10;
-                                                HorizontalLayout {
-                                                    width: 100%;
-                                                    padding-left: 8px;
-                                                    padding-right: 8px;
-                                                    Text { text: b; color: #93a6bf; font-size: 10.5px; vertical-alignment: center; }
-                                                }
-                                            }
-                                            Rectangle { }
-                                        }
-                                    }
-                                    Rectangle { }
-                                    GhostButton { text: "Mod 管理"; clickable: root.has-sel; clicked => { root.nav(6); } }
-                                    GhostButton { text: "版本设置"; clicked => { root.nav(3); } }
-                                }
-                                // 账号
-                                Rectangle {
-                                    height: 56px;
-                                    border-radius: 12px;
-                                    background: #ffffff09;
-                                    border-width: 1px;
-                                    border-color: #ffffff12;
-                                    HorizontalLayout {
-                                        width: 100%;
-                                        padding-left: 12px;
-                                        padding-right: 12px;
-                                        spacing: 10px;
-                                        VerticalLayout {
-                                            alignment: center;
-                                            padding-top: 2px;
-                                            HeadAvatar {
-                                                sz: 32px;
-                                                src: root.acc-head-image;
-                                                has-head: root.acc-has-head;
-                                                initial: root.acc-initial;
-                                            }
-                                        }
-                                        VerticalLayout {
-                                            alignment: center;
-                                            spacing: 2px;
-                                            Text { text: root.acc-name; color: #dbe6f5; font-size: 12.5px; overflow: elide; }
-                                            Text { text: root.acc-sub; color: #61708a; font-size: 10.5px; overflow: elide; }
-                                        }
-                                        Rectangle { }
-                                        VerticalLayout {
-                                            alignment: center;
-                                            HorizontalLayout {
-                                                spacing: 8px;
-                                                GhostButton { text: "皮肤"; clicked => { root.nav(5); } }
-                                                GhostButton { text: "切换账号"; clicked => { root.open-account(); } }
-                                            }
-                                        }
-                                    }
-                                }
-                                // 启动区
-                                Rectangle { height: root.game-running ? 60px : 74px; }
-                                VerticalLayout {
-                                    spacing: 10px;
-                                    if !root.game-running : HorizontalLayout {
-                                        width: 100%;
-                                        Rectangle { horizontal-stretch: 1; }
-                                        Rectangle {
-                                            height: 56px;
-                                            width: 300px;
-                                            border-radius: 14px;
-                                            background: lbtn.has-hover ? @linear-gradient(135deg, #63e8ff 0%, #7fb4ff 45%, #9d74ff 100%)
-                                                                       : @linear-gradient(135deg, #4de1ff 0%, #6ea8fe 45%, #8b5cf6 100%);
-                                            Text {
-                                                text: "启动游戏";
-                                                color: #061018;
-                                                font-size: 17px;
-                                                font-weight: 700;
-                                                horizontal-alignment: center;
-                                                vertical-alignment: center;
-                                            }
-                                            lbtn := TouchArea { mouse-cursor: pointer; clicked => { root.launch(); } }
-                                        }
-                                        Rectangle { horizontal-stretch: 1; }
-                                    }
-                                    if root.game-running : Rectangle {
-                                        height: 56px;
-                                        width: 100%;
-                                        border-radius: 12px;
-                                        background: @linear-gradient(90deg, #10241f 0%, #0e1b26 100%);
-                                        border-width: 1px;
-                                        border-color: #4ade8033;
-                                        HorizontalLayout {
-                                            width: 100%;
-                                            padding-left: 16px;
-                                            padding-right: 10px;
-                                            spacing: 10px;
-                                            VerticalLayout {
-                                                alignment: center;
-                                                Rectangle { width: 8px; height: 8px; border-radius: 4px; background: #4ade80; }
-                                            }
-                                            VerticalLayout {
-                                                alignment: center;
-                                                spacing: 2px;
-                                                Text { text: "游戏运行中"; color: #dbe6f5; font-size: 12.5px; overflow: elide; }
-                                                Text {
-                                                    text: root.game-ver + " · 已运行 " + root.game-time + " · PID " + root.game-pid;
-                                                    color: #61708a;
-                                                    font-size: 10.5px;
-                                                    overflow: elide;
-                                                }
-                                            }
-                                            Rectangle { horizontal-stretch: 1; }
-                                            VerticalLayout {
-                                                alignment: center;
-                                                Rectangle {
-                                                    width: 40px;
-                                                    height: 40px;
-                                                    border-radius: 20px;
-                                                    background: sbtn.has-hover ? #9a86ff : @linear-gradient(135deg, #6f7bff 0%, #a06bff 100%);
-                                                    Path {
-                                                        width: 12px;
-                                                        height: 12px;
-                                                        x: 14px;
-                                                        y: 14px;
-                                                        commands: "M 0 0 L 12 0 L 12 12 L 0 12 Z";
-                                                        fill: #0a0f1a;
-                                                    }
-                                                    sbtn := TouchArea { mouse-cursor: pointer; clicked => { root.stop-game(); } }
-                                                }
-                                            }
-                                        }
-                                    }
+                                    padding-left: 10px;
+                                    padding-right: 8px;
+                                    spacing: 6px;
+                                    Ico { kind: 8; size: 14px; tint: root.show-roots ? Theme.accent-text : Theme.text-muted; }
                                     Text {
-                                        text: "以 " + root.acc-name + " 的身份启动 · 目录 " + root.sel-dir;
-                                        color: #61708a;
-                                        font-size: 11px;
-                                        horizontal-alignment: center;
+                                        text: root.root-name;
+                                        color: Theme.text-primary;
+                                        font-size: Theme.font-small;
+                                        vertical-alignment: center;
                                         overflow: elide;
                                     }
+                                    Rectangle { }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        GhostButton {
+                                            text: "管理";
+                                            width: 50px;
+                                            height: 24px;
+                                            clicked => { root.show-roots-manage = true; root.show-roots = false; }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Path {
+                                            width: 9px;
+                                            height: 5px;
+                                            commands: root.show-roots ? "M 0 5 L 9 5 L 4.5 0 Z" : "M 0 0 L 9 0 L 4.5 5 Z";
+                                            fill: root.show-roots ? Theme.accent-text : Theme.text-muted;
+                                        }
+                                    }
                                 }
-                                Rectangle { vertical-stretch: 1; }
-                                // 快捷入口
-                                HorizontalLayout {
-                                    width: 100%;
-                                    spacing: 8px;
-                                    QuickCard { label: "版本目录"; kind: 8; clickable: root.has-sel; clicked => { root.open-dir(0); } }
-                                    QuickCard { label: "Mod 目录"; kind: 2; clickable: root.has-sel && root.sel-loader != ""; clicked => { root.open-dir(3); } }
-                                    QuickCard { label: "存档目录"; kind: 11; clickable: root.has-sel; clicked => { root.open-dir(4); } }
-                                    QuickCard { label: "截图目录"; kind: 12; clickable: root.has-sel; clicked => { root.open-dir(5); } }
-                                }
-                                // 日志：文字底对齐，永远露出最新几行（退出/崩溃定位就在最后）
-                                Rectangle {
-                                    height: 104px;
-                                    border-radius: 10px;
-                                    background: #05080dcc;
-                                    border-width: 1px;
-                                    border-color: #ffffff0d;
-                                    clip: true;
-                                    log-txt := Text {
-                                        width: parent.width - 20px;
-                                        x: 10px;
-                                        // 内容比面板高时 y 为负，顶部被裁掉，留下的就是末尾；
-                                        // 内容不满一屏时贴顶部显示，不要浮在面板底部
-                                        y: min(10px, parent.height - self.height - 10px);
-                                        text: root.log-text;
-                                        color: #7f8ea6;
-                                        font-size: 11px;
-                                        wrap: word-wrap;
-                                        vertical-alignment: top;
+                            }
+                            if root.show-roots : VerticalLayout {
+                                width: 100%;
+                                spacing: 0px;
+                                for r[index] in root.roots : Rectangle {
+                                    height: 32px;
+                                    background: rh.has-hover ? Theme.surface-3 : transparent;
+                                    HorizontalLayout {
+                                        width: 100%;
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        spacing: 6px;
+                                        Text {
+                                            text: r.name;
+                                            color: r.active ? Theme.accent-text : Theme.text-secondary;
+                                            font-size: Theme.font-small;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        Rectangle { }
+                                        Text {
+                                            text: r.active ? "当前" : "";
+                                            color: Theme.text-muted;
+                                            font-size: Theme.font-micro;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    rh := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.switch-root(r.id); root.show-roots = false; }
                                     }
                                 }
                             }
                         }
                     }
+                    ScrollView {
+                        width: 100%;
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            width: 100%;
+                            // 行与行之间留一点缝，别贴在一起
+                            spacing: 4px;
+                            for v[index] in root.versions : VersionRow {
+                                name: v.name;
+                                sub: v.sub;
+                                note: v.note;
+                                badge: v.loader;
+                                badge-kind: v.kind;
+                                active: v.active;
+                                idx: index;
+                                drag-from: root.drag-from;
+                                drag-y: root.drag-y;
+                                clicked => {
+                                    if (!root.just-dragged) {
+                                        root.select-version(v.name);
+                                    }
+                                }
+                                long-press(i) => {
+                                    root.drag-from = i;
+                                    root.drag-over = i;
+                                    root.drag-y = self.y + 1px;
+                                }
+                                drag-move(y) => {
+                                    root.drag-y = y;
+                                }
+                                // 哪一行被指针压住，就记哪一行为落点
+                                target-hit(i) => {
+                                    root.drag-over = i;
+                                }
+                                drag-end() => {
+                                    if (root.drag-from >= 0 && root.drag-over >= 0
+                                        && root.drag-over != root.drag-from) {
+                                        root.ver-reorder(root.drag-from, root.drag-over);
+                                        root.just-dragged = true;
+                                    }
+                                    root.drag-from = -1;
+                                    root.drag-over = -1;
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        width: 100%;
+                        spacing: 8px;
+                        GhostButton { text: "游戏文件夹"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clicked => { root.open-dir(1); } }
+                        GhostButton { text: "日志"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clicked => { root.open-dir(2); } }
+                    }
+                }
+            }
+
+            Panel {
+                width: parent.width - 300px - 16px - 36px;
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 16px;
+
+                    // 选中版本概览
+                    HorizontalLayout {
+                        width: 100%;
+                        spacing: 10px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            preferred-width: 0px;
+                            spacing: 5px;
+                            Text {
+                                text: root.sel-name;
+                                color: Theme.text-primary;
+                                font-size: Theme.font-title;
+                                font-weight: 600;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: root.sel-sub;
+                                color: Theme.text-muted;
+                                font-size: Theme.font-caption;
+                                overflow: elide;
+                            }
+                            HorizontalLayout {
+                                width: 100%;
+                                spacing: 6px;
+                                height: 22px;
+                                for b in root.sel-badges : Rectangle {
+                                    height: 22px;
+                                    border-radius: Theme.radius-sm;
+                                    background: Theme.surface-2;
+                                    border-width: 1px;
+                                    border-color: Theme.border-subtle;
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        Text {
+                                            text: b;
+                                            color: Theme.text-secondary;
+                                            font-size: Theme.font-caption;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                                Rectangle { }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                GhostButton { text: "Mod 管理"; clickable: root.has-sel; clicked => { root.nav(6); } }
+                                GhostButton { text: "版本设置"; clicked => { root.nav(3); } }
+                            }
+                        }
+                    }
+
+                    // 账号
+                    Rectangle {
+                        height: 60px;
+                        border-radius: Theme.radius-card;
+                        background: Theme.surface-2;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        HorizontalLayout {
+                            width: 100%;
+                            padding-left: 14px;
+                            padding-right: 12px;
+                            spacing: 12px;
+                            VerticalLayout {
+                                alignment: center;
+                                HeadAvatar {
+                                    sz: 34px;
+                                    src: root.acc-head-image;
+                                    has-head: root.acc-has-head;
+                                    initial: root.acc-initial;
+                                }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                spacing: 3px;
+                                Text { text: root.acc-name; color: Theme.text-primary; font-size: 13.5px; font-weight: 500; overflow: elide; }
+                                Text { text: root.acc-sub; color: Theme.text-muted; font-size: Theme.font-caption; overflow: elide; }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    GhostButton { text: "皮肤"; clicked => { root.nav(5); } }
+                                    GhostButton { text: "切换账号"; clicked => { root.open-account(); } }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+
+                    // 启动区
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 10px;
+                        if !root.game-running : Rectangle {
+                            height: 54px;
+                            width: 300px;
+                            border-radius: Theme.radius-panel;
+                            background: lbtn.has-hover ? @linear-gradient(180deg, #b89eff 0%, #9c80fb 100%) : @linear-gradient(180deg, #a98cff 0%, #8e6ff6 100%);
+                            Text {
+                                text: "启动游戏";
+                                color: Theme.text-on-accent;
+                                font-size: 16px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            lbtn := TouchArea { mouse-cursor: pointer; clicked => { root.launch(); } }
+                        }
+                        if root.game-running : Rectangle {
+                            height: 58px;
+                            width: 100%;
+                            border-radius: Theme.radius-card;
+                            background: Theme.surface-2;
+                            border-width: 1px;
+                            border-color: Theme.accent-border;
+                            HorizontalLayout {
+                                width: 100%;
+                                padding-left: 16px;
+                                padding-right: 10px;
+                                spacing: 10px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Theme.accent; }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 2px;
+                                    horizontal-stretch: 1;
+                                    Text { text: "游戏运行中"; color: Theme.text-primary; font-size: Theme.font-body; font-weight: 600; overflow: elide; }
+                                    Text {
+                                        text: root.game-ver + " · 已运行 " + root.game-time + " · PID " + root.game-pid;
+                                        color: Theme.text-muted;
+                                        font-size: Theme.font-caption;
+                                        overflow: elide;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 40px;
+                                        height: 40px;
+                                        border-radius: 20px;
+                                        background: sbtn.has-hover ? Theme.danger-soft-strong : Theme.danger-soft;
+                                        border-width: 1px;
+                                        border-color: Theme.danger-border;
+                                        Path {
+                                            width: 12px;
+                                            height: 12px;
+                                            x: 14px;
+                                            y: 14px;
+                                            commands: "M 0 0 L 12 0 L 12 12 L 0 12 Z";
+                                            fill: Theme.danger-text;
+                                        }
+                                        sbtn := TouchArea { mouse-cursor: pointer; clicked => { root.stop-game(); } }
+                                    }
+                                }
+                            }
+                        }
+                        Text {
+                            text: "以 " + root.acc-name + " 的身份启动 · 目录 " + root.sel-dir;
+                            color: Theme.text-muted;
+                            font-size: Theme.font-caption;
+                            horizontal-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
+                    // 快捷入口
+                    HorizontalLayout {
+                        width: 100%;
+                        spacing: 10px;
+                        QuickCard { label: "版本目录"; kind: 8; clickable: root.has-sel; clicked => { root.open-dir(0); } }
+                        QuickCard { label: "Mod 目录"; kind: 2; clickable: root.has-sel && root.sel-loader != ""; clicked => { root.open-dir(3); } }
+                        QuickCard { label: "存档目录"; kind: 11; clickable: root.has-sel; clicked => { root.open-dir(4); } }
+                        QuickCard { label: "截图目录"; kind: 12; clickable: root.has-sel; clicked => { root.open-dir(5); } }
+                    }
+
+                    // 日志：文字底对齐，永远露出最新几行（退出/崩溃定位就在最后）
+                    Rectangle {
+                        height: 116px;
+                        border-radius: Theme.radius-card;
+                        background: Theme.inset;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        clip: true;
+                        Text {
+                            x: 12px;
+                            y: 10px;
+                            text: "运行日志";
+                            color: Theme.text-muted;
+                            font-size: Theme.font-caption;
+                        }
+                        Rectangle {
+                            x: 12px;
+                            y: 31px;
+                            width: parent.width - 24px;
+                            height: 1px;
+                            background: Theme.border-subtle;
+                        }
+                        log-txt := Text {
+                            width: parent.width - 24px;
+                            x: 12px;
+                            // 内容比面板高时 y 为负，顶部被裁掉，留下的就是末尾；
+                            // 内容不满一屏时贴顶部显示，不要浮在面板底部
+                            y: min(40px, parent.height - self.height - 10px);
+                            text: root.log-text;
+                            color: Theme.text-secondary;
+                            font-size: 11.5px;
+                            font-family: "Consolas";
+                            wrap: word-wrap;
+                            vertical-alignment: top;
+                        }
+                    }
+                }
+            }
+        }
     }
 }

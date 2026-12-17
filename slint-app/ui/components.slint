@@ -1,5 +1,7 @@
 //! 通用组件库：图标、按钮、卡片、输入框、列表行。
-// 全部只依赖自身属性，不引用 AppWindow 的字段。
+// 全部只依赖自身属性与 Theme，不引用 AppWindow 的字段。
+
+import { Theme } from "theme.slint";
 
 /// 图标按钮的悬浮提示：组件把文字和锚点写进来，AppWindow 最后一层负责画
 export global Tip {
@@ -11,7 +13,7 @@ export global Tip {
 
 export component Ico inherits Rectangle {
     in property <int> kind: 0;
-    in property <color> tint: #8996aa;
+    in property <color> tint: Theme.text-muted;
     in property <length> size: 16px;
     width: root.size;
     height: root.size;
@@ -189,6 +191,24 @@ export component Ico inherits Rectangle {
         stroke: root.tint;
         stroke-width: 1.2px;
     }
+    // 16 搜索：放大镜
+    if root.kind == 16 : Path {
+        width: 100%; height: 100%;
+        viewbox-width: 16; viewbox-height: 16;
+        commands: "M 7 2.2 A 4.8 4.8 0 1 0 7 11.8 A 4.8 4.8 0 1 0 7 2.2 M 10.6 10.6 L 14 14";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.4px;
+    }
+    // 17 下拉箭头
+    if root.kind == 17 : Path {
+        width: 100%; height: 100%;
+        viewbox-width: 16; viewbox-height: 16;
+        commands: "M 3.4 5.8 L 8 10.4 L 12.6 5.8";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.5px;
+    }
 }
 
 export component IconButton inherits Rectangle {
@@ -198,17 +218,18 @@ export component IconButton inherits Rectangle {
     /// 鼠标是否正压在这个按钮上（行内操作按钮靠它保持显示，避免挪过去就消失）
     out property <bool> hot: ib.has-hover;
     callback clicked();
-    width: 26px;
-    height: 26px;
-    border-radius: 13px;
-    background: ib.has-hover ? #ffffff18 : #ffffff0a;
+    width: 28px;
+    height: 28px;
+    border-radius: Theme.radius-control;
+    background: ib.has-hover ? Theme.surface-4 : transparent;
     border-width: 1px;
-    border-color: #ffffff14;
-    animate background { duration: 120ms; }
+    border-color: ib.has-hover ? Theme.border-default : transparent;
+    animate background { duration: Theme.motion-fast; }
+    animate border-color { duration: Theme.motion-fast; }
     Ico {
         kind: root.kind;
         size: 14px;
-        tint: ib.has-hover ? #dbe6f5 : #93a6bf;
+        tint: ib.has-hover ? Theme.text-primary : Theme.text-secondary;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
     }
@@ -236,16 +257,24 @@ export component GhostButton inherits Rectangle {
     in property <string> text: "";
     /// 未选中版本之类的场景下置 false：变灰且不吃点击
     in property <bool> clickable: true;
+    /// 强调样式：主题紫浅底细边，用于次级主操作（如行内「下载」「搜索」）
+    in property <bool> accent: false;
+    /// 危险样式：红色浅底细边，用于删除类入口
+    in property <bool> danger: false;
     callback clicked();
-    height: 30px;
-    min-width: 62px;
-    border-radius: 9px;
-    background: (ta.has-hover && root.clickable) ? #ffffff1c : #ffffff0e;
+    height: 32px;
+    min-width: 64px;
+    border-radius: Theme.radius-control;
+    background: root.accent
+        ? ((ta.has-hover && root.clickable) ? Theme.accent-soft-strong : Theme.accent-soft)
+        : (root.danger
+            ? ((ta.has-hover && root.clickable) ? Theme.danger-soft-strong : Theme.danger-soft)
+            : ((ta.has-hover && root.clickable) ? Theme.control-bg-hover : Theme.control-bg));
     border-width: 1px;
-    border-color: #ffffff14;
-    opacity: root.clickable ? 1.0 : 0.38;
-    animate background { duration: 120ms; }
-    animate opacity { duration: 120ms; }
+    border-color: root.accent ? Theme.accent-border : (root.danger ? Theme.danger-border : Theme.border-default);
+    opacity: root.clickable ? 1.0 : 0.4;
+    animate background { duration: Theme.motion-fast; }
+    animate opacity { duration: Theme.motion-fast; }
 
     HorizontalLayout {
         width: 100%;
@@ -253,8 +282,8 @@ export component GhostButton inherits Rectangle {
         padding-right: 12px;
         Text {
             text: root.text;
-            color: #cfdaea;
-            font-size: 12px;
+            color: root.accent ? Theme.accent-text : (root.danger ? Theme.danger-text : Theme.text-primary);
+            font-size: 12.5px;
             horizontal-alignment: center;
             vertical-alignment: center;
             overflow: elide;
@@ -271,10 +300,11 @@ export component PrimaryButton inherits Rectangle {
     in property <string> text: "";
     callback clicked();
     height: 32px;
-    min-width: 84px;
-    border-radius: 9px;
-    background: ta.has-hover ? @linear-gradient(135deg, #63e8ff 0%, #7fb4ff 45%, #9d74ff 100%)
-                              : @linear-gradient(135deg, #4de1ff 0%, #6ea8fe 45%, #8b5cf6 100%);
+    min-width: 88px;
+    border-radius: Theme.radius-control;
+    background: ta.has-hover
+        ? @linear-gradient(180deg, #b89eff 0%, #9c80fb 100%)
+        : @linear-gradient(180deg, #a98cff 0%, #8e6ff6 100%);
 
     HorizontalLayout {
         width: 100%;
@@ -282,9 +312,9 @@ export component PrimaryButton inherits Rectangle {
         padding-right: 14px;
         Text {
             text: root.text;
-            color: #071018;
+            color: Theme.text-on-accent;
             font-size: 12.5px;
-            font-weight: 700;
+            font-weight: 600;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
@@ -299,9 +329,9 @@ export component DangerButton inherits Rectangle {
     in property <string> text: "";
     callback clicked();
     height: 32px;
-    min-width: 84px;
-    border-radius: 9px;
-    background: ta.has-hover ? #ef6a6a : #d9545a;
+    min-width: 88px;
+    border-radius: Theme.radius-control;
+    background: ta.has-hover ? Theme.danger-hover : Theme.danger;
 
     HorizontalLayout {
         width: 100%;
@@ -309,9 +339,9 @@ export component DangerButton inherits Rectangle {
         padding-right: 14px;
         Text {
             text: root.text;
-            color: #fff3f4;
+            color: #ffffff;
             font-size: 12.5px;
-            font-weight: 700;
+            font-weight: 600;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
@@ -328,31 +358,32 @@ export component QuickCard inherits Rectangle {
     /// 依赖选中版本的入口（如「版本目录」）在未选中时置 false
     in property <bool> clickable: true;
     callback clicked();
-    height: 62px;
-    border-radius: 10px;
-    background: (qc.has-hover && root.clickable) ? #ffffff12 : #ffffff09;
+    height: 66px;
+    border-radius: Theme.radius-card;
+    background: (qc.has-hover && root.clickable) ? Theme.surface-3 : Theme.surface-2;
     border-width: 1px;
-    border-color: #ffffff10;
+    border-color: (qc.has-hover && root.clickable) ? Theme.border-default : Theme.border-subtle;
     opacity: root.clickable ? 1.0 : 0.38;
-    animate background { duration: 120ms; }
-    animate opacity { duration: 120ms; }
+    animate background { duration: Theme.motion-fast; }
+    animate border-color { duration: Theme.motion-fast; }
+    animate opacity { duration: Theme.motion-fast; }
 
     VerticalLayout {
         alignment: center;
-        spacing: 5px;
+        spacing: 6px;
         HorizontalLayout {
             width: 100%;
             alignment: center;
             Ico {
                 kind: root.kind;
-                size: 17px;
-                tint: qc.has-hover ? #dbe6f5 : #8fa1b8;
+                size: 18px;
+                tint: (qc.has-hover && root.clickable) ? Theme.accent-text : Theme.text-muted;
             }
         }
         Text {
             text: root.label;
-            color: #a8b7cb;
-            font-size: 11px;
+            color: (qc.has-hover && root.clickable) ? Theme.text-primary : Theme.text-secondary;
+            font-size: Theme.font-caption;
             horizontal-alignment: center;
             overflow: elide;
         }
@@ -361,10 +392,10 @@ export component QuickCard inherits Rectangle {
 }
 
 export component Panel inherits Rectangle {
-    border-radius: 14px;
-    background: #ffffff0b;
+    border-radius: Theme.radius-panel;
+    background: Theme.surface-1;
     border-width: 1px;
-    border-color: #ffffff13;
+    border-color: Theme.border-subtle;
 }
 
 export component NavItem inherits Rectangle {
@@ -372,18 +403,19 @@ export component NavItem inherits Rectangle {
     in property <int> icon: 0;
     in property <bool> active: false;
     callback clicked();
-    height: 38px;
-    border-radius: 10px;
-    background: root.active ? #5ea8fe21 : (ta.has-hover ? #ffffff0d : transparent);
+    height: 40px;
+    border-radius: Theme.radius-control;
+    background: root.active ? Theme.accent-soft : (ta.has-hover ? Theme.surface-2 : transparent);
     animate background { duration: 140ms; }
 
+    // 左侧选中指示条：只选中项有主题紫竖条
     Rectangle {
         x: 0px;
-        y: 9px;
+        y: 10px;
         width: 3px;
-        height: parent.height - 18px;
+        height: parent.height - 20px;
         border-radius: 2px;
-        background: root.active ? #4de1ff : transparent;
+        background: root.active ? Theme.accent : transparent;
     }
 
     HorizontalLayout {
@@ -391,20 +423,20 @@ export component NavItem inherits Rectangle {
         padding-left: 14px;
         padding-right: 12px;
         spacing: 10px;
-        // 图标位：与原 SVG 线稿对应的手绘图标（外面套一层竖排布局做垂直居中）
         VerticalLayout {
             width: 16px;
             alignment: center;
             Ico {
                 kind: root.icon;
                 size: 16px;
-                tint: root.active ? #cfeeff : #7f8ea6;
+                tint: root.active ? Theme.accent-text : (ta.has-hover ? Theme.text-secondary : Theme.text-muted);
             }
         }
         Text {
             text: root.label;
-            color: root.active ? #eaf4ff : #8996aa;
-            font-size: 13px;
+            color: root.active ? Theme.text-primary : (ta.has-hover ? Theme.text-primary : Theme.text-secondary);
+            font-size: Theme.font-body;
+            font-weight: root.active ? 600 : 400;
             vertical-alignment: center;
             overflow: elide;
         }
@@ -422,23 +454,27 @@ export component SearchBox inherits Rectangle {
     callback accepted();
     /// 点了右侧的 × 把内容清空（需要重新查一次的页面自己接这个）
     callback cleared();
-    height: 32px;
-    border-radius: 9px;
-    background: #05080dcc;
+    height: 34px;
+    border-radius: Theme.radius-control;
+    background: Theme.inset;
     border-width: 1px;
-    border-color: #ffffff12;
+    border-color: Theme.border-default;
 
     HorizontalLayout {
         width: 100%;
-        padding-left: 12px;
-        padding-right: 8px;
-        spacing: 4px;
+        padding-left: 10px;
+        padding-right: 6px;
+        spacing: 6px;
+        VerticalLayout {
+            alignment: center;
+            Ico { kind: 16; size: 14px; tint: Theme.text-muted; }
+        }
         input := TextInput {
             horizontal-stretch: 1;
             single-line: true;
             text <=> root.text;
-            font-size: 12.5px;
-            color: #dbe6f5;
+            font-size: Theme.font-body;
+            color: Theme.text-primary;
             vertical-alignment: center;
             edited => { root.edited(input.text); }
             accepted => { root.accepted(); }
@@ -446,18 +482,18 @@ export component SearchBox inherits Rectangle {
         // 一键清空：有内容才出现，点了把 text 置空并通知外面重新搜索
         // 外层撑满整行高度，里面的 18x18 用绝对 y 居中（HorizontalLayout 不会帮子元素做垂直居中）
         if root.text != "" : Rectangle {
-            width: 18px;
+            width: 20px;
             height: 100%;
             bg := Rectangle {
                 width: 18px;
                 height: 18px;
                 y: (parent.height - self.height) / 2;
                 border-radius: 9px;
-                background: ca.has-hover ? #ffffff2e : transparent;
-                animate background { duration: 120ms; }
+                background: ca.has-hover ? Theme.surface-4 : transparent;
+                animate background { duration: Theme.motion-fast; }
                 Text {
                     text: "×";
-                    color: ca.has-hover ? #eaf4ff : #8b98ad;
+                    color: ca.has-hover ? Theme.text-primary : Theme.text-muted;
                     font-size: 13px;
                     width: 100%;
                     height: 100%;
@@ -477,9 +513,9 @@ export component SearchBox inherits Rectangle {
     }
     Text {
         text: root.placeholder;
-        color: #5b6a80;
-        font-size: 12.5px;
-        x: 12px;
+        color: Theme.text-muted;
+        font-size: Theme.font-body;
+        x: 30px;
         vertical-alignment: center;
         height: parent.height;
         visible: root.text == "";
@@ -491,20 +527,23 @@ export component Chip inherits Rectangle {
     in property <bool> active: false;
     callback clicked();
     height: 30px;
-    min-width: 62px;
-    border-radius: 9px;
-    background: root.active ? #5ea8fe29 : (ta.has-hover ? #ffffff14 : #ffffff0a);
+    min-width: 60px;
+    border-radius: Theme.radius-control;
+    background: root.active ? Theme.accent-soft : (ta.has-hover ? Theme.control-bg-hover : Theme.control-bg);
     border-width: 1px;
-    border-color: root.active ? #6ea8fe59 : #ffffff12;
+    border-color: root.active ? Theme.accent-border : Theme.border-subtle;
+    animate background { duration: Theme.motion-fast; }
+    animate border-color { duration: Theme.motion-fast; }
 
     HorizontalLayout {
         width: 100%;
-        padding-left: 14px;
-        padding-right: 14px;
+        padding-left: 12px;
+        padding-right: 12px;
         Text {
             text: root.text;
-            color: root.active ? #eaf4ff : #8996aa;
-            font-size: 12px;
+            color: root.active ? Theme.accent-text : Theme.text-secondary;
+            font-size: Theme.font-small;
+            font-weight: root.active ? 600 : 400;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
@@ -520,13 +559,15 @@ export component InsInput inherits Rectangle {
     in-out property <string> value: "";
     in property <string> placeholder: "";
     in property <bool> numeric: false;
+    in property <bool> secret: false;
     callback edited(string);
+    callback accepted();
     horizontal-stretch: 1;
-    height: 30px;
-    border-radius: 9px;
-    background: #05080dcc;
+    height: 32px;
+    border-radius: Theme.radius-control;
+    background: Theme.inset;
     border-width: 1px;
-    border-color: #ffffff12;
+    border-color: Theme.border-default;
     // 长内容（比如 API Key）只在框内滚动，别画到框外压住旁边的按钮
     clip: true;
     HorizontalLayout {
@@ -536,12 +577,13 @@ export component InsInput inherits Rectangle {
         TextInput {
             horizontal-stretch: 1;
             text <=> root.value;
-            color: #dbe6f5;
-            font-size: 12px;
+            color: Theme.text-primary;
+            font-size: 12.5px;
             vertical-alignment: center;
             single-line: true;
-            input-type: root.numeric ? number : text;
+            input-type: root.numeric ? number : (root.secret ? password : text);
             edited => { root.edited(self.text); }
+            accepted => { root.accepted(); }
         }
     }
     Text {
@@ -550,8 +592,8 @@ export component InsInput inherits Rectangle {
         width: parent.width - 20px;
         height: parent.height;
         text: root.value == "" ? root.placeholder : "";
-        color: #5b6a80;
-        font-size: 11.5px;
+        color: Theme.text-muted;
+        font-size: 12.5px;
         vertical-alignment: center;
         overflow: elide;
     }
@@ -565,19 +607,20 @@ export component Switch inherits Rectangle {
     in property <string> tip: "";
     /// 鼠标是否正压在这个开关上（行内控件靠它保持显示）
     out property <bool> hot: ta.has-hover;
-    callback toggled(bool);    width: 38px;
-    height: 21px;
+    callback toggled(bool);
+    width: 38px;
+    height: 22px;
     border-radius: 11px;
-    background: root.checked ? #4de1ffb3 : #ffffff1f;
+    background: root.checked ? Theme.accent : #ffffff1f;
     animate background { duration: 140ms; }
 
     Rectangle {
-        width: 15px;
-        height: 15px;
+        width: 16px;
+        height: 16px;
         y: 3px;
-        x: root.checked ? root.width - 18px : 3px;
+        x: root.checked ? root.width - 19px : 3px;
         border-radius: 8px;
-        background: root.checked ? #04121a : #ffffffb8;
+        background: root.checked ? Theme.text-on-accent : #c9d2cc;
         animate x { duration: 140ms; easing: ease-out; }
     }
     ta := TouchArea {
@@ -608,24 +651,25 @@ export component FieldRow inherits Rectangle {
     in property <string> label: "";
     in property <string> desc: "";
     background: transparent;
-    min-height: 52px;
+    min-height: 56px;
     HorizontalLayout {
         width: 100%;
-        padding-top: 8px;
-        padding-bottom: 8px;
-        spacing: 14px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 16px;
         VerticalLayout {
-            spacing: 3px;
+            spacing: 4px;
             Text {
                 text: root.label;
-                color: #dbe6f5;
-                font-size: 12.5px;
+                color: Theme.text-primary;
+                font-size: Theme.font-body;
+                font-weight: 500;
                 overflow: elide;
             }
             Text {
                 text: root.desc;
-                color: #61708a;
-                font-size: 11px;
+                color: Theme.text-muted;
+                font-size: Theme.font-caption;
                 wrap: word-wrap;
                 overflow: elide;
             }
@@ -636,6 +680,13 @@ export component FieldRow inherits Rectangle {
             spacing: 8px;
             @children
         }
+    }
+    // 行底细分隔线：让长列表读起来有节奏
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        width: 100%;
+        background: Theme.border-subtle;
     }
 }
 
@@ -673,23 +724,25 @@ export component VersionRow inherits Rectangle {
     property <bool> armed: false;
     property <length> press-y: 0px;
 
-    height: root.note == "" ? 56px : 70px;
-    border-radius: 10px;
-    background: root.is-dragging ? #5ea8fe2e : (root.is-target ? #ffffff17 : (root.active ? #5ea8fe1f : (ta.has-hover ? #ffffff0d : transparent)));
-    border-width: root.is-target ? 1px : 0px;
-    border-color: #6ea8fea6;
-    animate background { duration: 120ms; }
+    height: root.note == "" ? 58px : 72px;
+    border-radius: Theme.radius-card;
+    background: root.is-dragging ? Theme.accent-soft-strong
+        : (root.is-target ? Theme.surface-3
+        : (root.active ? Theme.accent-soft : (ta.has-hover ? Theme.surface-2 : transparent)));
+    border-width: (root.is-target || root.active) ? 1px : 0px;
+    border-color: root.is-target ? Theme.accent-border : Theme.accent-border;
+    animate background { duration: Theme.motion-fast; }
 
     // 左侧拖拽把手：悬停 / 拖动时露出来
     Path {
-        x: 5px;
+        x: 6px;
         y: (parent.height - 12px) / 2;
         width: 4px;
         height: 12px;
         viewbox-width: 4;
         viewbox-height: 12;
         commands: "M0 1 L4 1 M0 6 L4 6 M0 11 L4 11";
-        stroke: root.is-dragging ? #8ec5ff : #ffffff33;
+        stroke: root.is-dragging ? Theme.accent-text : Theme.border-strong;
         stroke-width: 1px;
         visible: ta.has-hover || root.is-dragging;
     }
@@ -706,15 +759,15 @@ export component VersionRow inherits Rectangle {
 
     Rectangle {
         x: 0px;
-        y: 12px;
+        y: 13px;
         width: 3px;
-        height: parent.height - 24px;
+        height: parent.height - 26px;
         border-radius: 2px;
-        background: root.active ? #4de1ff : transparent;
+        background: root.active ? Theme.accent : transparent;
     }
     HorizontalLayout {
         width: 100%;
-        padding-left: 12px;
+        padding-left: 14px;
         padding-right: 10px;
         spacing: 8px;
         VerticalLayout {
@@ -722,22 +775,22 @@ export component VersionRow inherits Rectangle {
             alignment: center;
             Text {
                 text: root.name;
-                color: root.active ? #eaf4ff : #dbe6f5;
-                font-size: 12.5px;
+                color: Theme.text-primary;
+                font-size: Theme.font-body;
                 font-weight: root.active ? 600 : 400;
                 overflow: elide;
             }
             Text {
                 text: root.sub;
-                color: #61708a;
-                font-size: 10.5px;
+                color: Theme.text-muted;
+                font-size: Theme.font-caption;
                 overflow: elide;
             }
             // 没有备注就整行不放进来（visible:false 仍会占一行高度，文字就被顶到上面去了）
             if root.note != "" : Text {
                 text: root.note;
-                color: #7e8ca3;
-                font-size: 10.5px;
+                color: Theme.text-secondary;
+                font-size: Theme.font-caption;
                 overflow: elide;
             }
         }
@@ -745,16 +798,22 @@ export component VersionRow inherits Rectangle {
             alignment: center;
             Rectangle {
                 width: 56px;
-                height: 18px;
-                border-radius: 6px;
+                height: 20px;
+                border-radius: Theme.radius-sm;
                 border-width: 1px;
-                background: root.badge-kind == 0 ? #7fe3c014 : (root.badge-kind == 1 ? #ffd28a12 : (root.badge-kind == 3 ? #b8a5ff18 : #ffffff10));
-                border-color: root.badge-kind == 0 ? #7fe3c047 : (root.badge-kind == 1 ? #ffd28a40 : (root.badge-kind == 3 ? #b8a5ff40 : #ffffff12));
+                background: root.badge-kind == 0 ? Theme.accent-soft
+                    : (root.badge-kind == 1 ? Theme.warning-soft
+                    : (root.badge-kind == 3 ? Theme.rose-soft : Theme.neutral-soft));
+                border-color: root.badge-kind == 0 ? Theme.accent-border
+                    : (root.badge-kind == 1 ? Theme.warning-border
+                    : (root.badge-kind == 3 ? Theme.rose-border : Theme.neutral-border));
                 visible: root.badge != "";
                 Text {
                     text: root.badge;
-                    color: root.badge-kind == 0 ? #7fe3c0 : (root.badge-kind == 1 ? #ffd28a : (root.badge-kind == 3 ? #cdb8ff : #a9b6c8));
-                    font-size: 10px;
+                    color: root.badge-kind == 0 ? Theme.accent-text
+                        : (root.badge-kind == 1 ? Theme.warning-text
+                        : (root.badge-kind == 3 ? Theme.rose-text : Theme.neutral-text));
+                    font-size: Theme.font-micro;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                     overflow: elide;
@@ -794,21 +853,23 @@ export component DlRow inherits Rectangle {
     in property <string> date: "";
     in property <string> state: "";
     callback clicked();
-    height: 44px;
-    border-radius: 10px;
-    background: ta.has-hover ? #ffffff0d : transparent;
+    height: 46px;
+    border-radius: Theme.radius-control;
+    background: ta.has-hover ? Theme.surface-2 : transparent;
+    animate background { duration: Theme.motion-fast; }
 
     HorizontalLayout {
         width: 100%;
-        padding-left: 12px;
+        padding-left: 14px;
         padding-right: 12px;
         spacing: 10px;
         Text {
             text: root.ver-id;
-            color: #dbe6f5;
-            font-size: 12.5px;
+            color: Theme.text-primary;
+            font-size: Theme.font-body;
+            font-weight: 500;
             vertical-alignment: center;
-            width: 170px;
+            width: 180px;
             overflow: elide;
         }
         // 类型徽章：布局里固定尺寸的子元素不自动居中，套一层 VerticalLayout
@@ -816,13 +877,21 @@ export component DlRow inherits Rectangle {
             alignment: center;
             Rectangle {
                 width: 56px;
-                height: 19px;
-                border-radius: 6px;
-                background: root.kind == "正式版" ? #4de1ff1f : (root.kind == "愚人节" ? #0ea5e93d : (root.kind == "旧版" ? #ffffff10 : #8b5cf61f));
+                height: 20px;
+                border-radius: Theme.radius-sm;
+                border-width: 1px;
+                background: root.kind == "正式版" ? Theme.accent-soft
+                    : (root.kind == "愚人节" ? Theme.info-soft
+                    : (root.kind == "旧版" ? Theme.neutral-soft : Theme.warning-soft));
+                border-color: root.kind == "正式版" ? Theme.accent-border
+                    : (root.kind == "愚人节" ? Theme.info-border
+                    : (root.kind == "旧版" ? Theme.neutral-border : Theme.warning-border));
                 Text {
                     text: root.kind;
-                    color: root.kind == "正式版" ? #7fe6ff : (root.kind == "愚人节" ? #38bdf8 : (root.kind == "旧版" ? #a9b6c8 : #b9a3ff));
-                    font-size: 10px;
+                    color: root.kind == "正式版" ? Theme.accent-text
+                        : (root.kind == "愚人节" ? Theme.info-text
+                        : (root.kind == "旧版" ? Theme.neutral-text : Theme.warning-text));
+                    font-size: Theme.font-micro;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                     overflow: elide;
@@ -832,23 +901,23 @@ export component DlRow inherits Rectangle {
         Rectangle { }
         Text {
             text: root.state;
-            color: #7fe6ff;
-            font-size: 10.5px;
+            color: Theme.accent-text;
+            font-size: Theme.font-caption;
             vertical-alignment: center;
             overflow: elide;
         }
         Text {
             text: root.date;
-            color: #61708a;
-            font-size: 11px;
+            color: Theme.text-muted;
+            font-size: Theme.font-caption;
             vertical-alignment: center;
             horizontal-alignment: right;
             width: 92px;
         }
-        // 固定高 30px 的按钮在 44px 行里同样不会自动居中，也套一层
+        // 固定高 32px 的按钮在 46px 行里同样不会自动居中，也套一层
         VerticalLayout {
             alignment: center;
-            GhostButton { text: "安装"; width: 62px; clicked => { root.clicked(); } }
+            GhostButton { text: "安装"; width: 64px; clicked => { root.clicked(); } }
         }
     }
     ta := TouchArea {
@@ -867,11 +936,11 @@ export component HeadAvatar inherits Rectangle {
 
     width: sz;
     height: sz;
-    border-radius: 3px;
+    border-radius: 4px;
     // 有皮肤时不描边、不铺底色：皮肤本身透明的地方直接透出面板背景，不出现黑框
     border-width: 0px;
     border-color: transparent;
-    background: has-head ? transparent : @linear-gradient(135deg, #4de1ff 0%, #8b5cf6 100%);
+    background: has-head ? transparent : @linear-gradient(135deg, #9b7cfa 0%, #5b45b8 100%);
     clip: true;
 
     // 脸层：缩到 84%，居中，外面留给帽子层
@@ -902,7 +971,7 @@ export component HeadAvatar inherits Rectangle {
     }
     if !has-head : Text {
         text: initial;
-        color: #04121a;
+        color: Theme.text-on-accent;
         font-size: sz * 0.44;
         font-weight: 700;
         width: 100%;
@@ -923,40 +992,41 @@ export component ResVerRow inherits Rectangle {
     in property <bool> installed: false;
     callback download-clicked();
 
-    height: 52px;
-    border-radius: 10px;
-    background: ta.has-hover ? #ffffff0c : #ffffff05;
+    height: 54px;
+    border-radius: Theme.radius-control;
+    background: ta.has-hover ? Theme.surface-3 : Theme.surface-2;
     border-width: 1px;
-    border-color: #ffffff0c;
-    animate background { duration: 120ms; }
+    border-color: ta.has-hover ? Theme.border-default : Theme.border-subtle;
+    animate background { duration: Theme.motion-fast; }
+    animate border-color { duration: Theme.motion-fast; }
     ta := TouchArea { }
 
     HorizontalLayout {
-        padding-left: 12px;
+        padding-left: 14px;
         padding-right: 12px;
         spacing: 10px;
         Text {
             text: root.num;
-            color: #eaf4ff;
-            font-size: 12.5px;
+            color: Theme.text-primary;
+            font-size: Theme.font-body;
             font-weight: 600;
-            min-width: 108px;
+            min-width: 110px;
             vertical-alignment: center;
             overflow: elide;
         }
         VerticalLayout {
             alignment: center;
             Rectangle {
-                width: 44px;
-                height: 18px;
-                border-radius: 5px;
-                background: root.kind == 0 ? #1e3a2c : (root.kind == 1 ? #3a3320 : #33203a);
+                width: 46px;
+                height: 20px;
+                border-radius: Theme.radius-sm;
                 border-width: 1px;
-                border-color: root.kind == 0 ? #2f6a4c : (root.kind == 1 ? #6a5a2f : #5a2f6a);
+                background: root.kind == 0 ? Theme.accent-soft : (root.kind == 1 ? Theme.warning-soft : Theme.rose-soft);
+                border-color: root.kind == 0 ? Theme.accent-border : (root.kind == 1 ? Theme.warning-border : Theme.rose-border);
                 Text {
                     text: root.kind == 0 ? "正式" : (root.kind == 1 ? "测试" : "预览");
-                    color: root.kind == 0 ? #7fd3a8 : (root.kind == 1 ? #d8c07f : #c39ff0);
-                    font-size: 10px;
+                    color: root.kind == 0 ? Theme.accent-text : (root.kind == 1 ? Theme.warning-text : Theme.rose-text);
+                    font-size: Theme.font-micro;
                     width: 100%;
                     height: 100%;
                     horizontal-alignment: center;
@@ -966,16 +1036,16 @@ export component ResVerRow inherits Rectangle {
         }
         Text {
             text: root.meta;
-            color: #61708a;
-            font-size: 11px;
-            min-width: 220px;
+            color: Theme.text-muted;
+            font-size: Theme.font-caption;
+            min-width: 210px;
             vertical-alignment: center;
             overflow: elide;
         }
         Text {
             text: root.file;
-            color: #8996aa;
-            font-size: 11px;
+            color: Theme.text-secondary;
+            font-size: Theme.font-caption;
             horizontal-stretch: 1;
             vertical-alignment: center;
             overflow: elide;
@@ -984,16 +1054,16 @@ export component ResVerRow inherits Rectangle {
         if root.installed : VerticalLayout {
             alignment: center;
             Rectangle {
-                width: 54px;
-                height: 19px;
-                border-radius: 5px;
-                background: #7fd3a81a;
+                width: 56px;
+                height: 20px;
+                border-radius: Theme.radius-sm;
+                background: Theme.accent-soft;
                 border-width: 1px;
-                border-color: #7fd3a899;
+                border-color: Theme.accent-border;
                 Text {
                     text: "已安装";
-                    color: #a9e8c5;
-                    font-size: 10px;
+                    color: Theme.accent-text;
+                    font-size: Theme.font-micro;
                     width: 100%;
                     height: 100%;
                     horizontal-alignment: center;
@@ -1003,15 +1073,16 @@ export component ResVerRow inherits Rectangle {
         }
         if root.state != "" : Text {
             text: root.state;
-            color: root.state == "下载中…" ? #8fc6ff : (root.state == "已下载" ? #7fd3a8 : #e08a8a);
-            font-size: 11px;
+            color: root.state == "下载中…" ? Theme.info-text : (root.state == "已下载" ? Theme.success-text : Theme.danger-text);
+            font-size: Theme.font-caption;
             vertical-alignment: center;
         }
         VerticalLayout {
             alignment: center;
             GhostButton {
                 text: "下载";
-                width: 66px;
+                width: 68px;
+                accent: true;
                 clickable: !root.installed;
                 clicked => { root.download-clicked(); }
             }
@@ -1031,12 +1102,13 @@ export component ResCard inherits Rectangle {
     in property <bool> has-icon: false;
     callback open-clicked();
 
-    height: 88px;
-    border-radius: 12px;
-    background: ta.has-hover ? #ffffff0c : #ffffff07;
+    height: 92px;
+    border-radius: Theme.radius-card;
+    background: ta.has-hover ? Theme.surface-3 : Theme.surface-2;
     border-width: 1px;
-    border-color: #ffffff0f;
-    animate background { duration: 120ms; }
+    border-color: ta.has-hover ? Theme.border-default : Theme.border-subtle;
+    animate background { duration: Theme.motion-fast; }
+    animate border-color { duration: Theme.motion-fast; }
 
     // 先声明 TouchArea，后面的下载按钮绘制在它上面，点按钮不会进详情
     ta := TouchArea {
@@ -1046,14 +1118,14 @@ export component ResCard inherits Rectangle {
 
     HorizontalLayout {
         width: 100%;
-        padding: 12px;
+        padding: 14px;
         spacing: 12px;
         Rectangle {
-            width: 56px;
-            height: 56px;
-            border-radius: 10px;
+            width: 58px;
+            height: 58px;
+            border-radius: Theme.radius-control;
             clip: true;
-            background: has-icon ? transparent : @linear-gradient(135deg, #ffffff14 0%, #ffffff08 100%);
+            background: has-icon ? transparent : @linear-gradient(135deg, #ffffff12 0%, #ffffff06 100%);
             if has-icon : Image {
                 width: 100%;
                 height: 100%;
@@ -1078,42 +1150,42 @@ export component ResCard inherits Rectangle {
                 spacing: 8px;
                 Text {
                     text: root.title;
-                    color: #eaf4ff;
-                    font-size: 13.5px;
+                    color: Theme.text-primary;
+                    font-size: Theme.font-section;
                     font-weight: 600;
                     overflow: elide;
                 }
                 if root.sub != "" : Text {
                     text: "|";
-                    color: #3c4a5e;
-                    font-size: 11.5px;
+                    color: Theme.text-faint;
+                    font-size: Theme.font-small;
                     vertical-alignment: center;
                 }
                 if root.sub != "" : Text {
                     text: root.sub;
-                    color: #9fb0c6;
-                    font-size: 12px;
+                    color: Theme.text-secondary;
+                    font-size: 12.5px;
                     vertical-alignment: center;
                     overflow: elide;
                 }
                 if root.tags != "" : Text {
                     text: root.tags;
-                    color: #7f8ea6;
-                    font-size: 11px;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-caption;
                     vertical-alignment: center;
                 }
                 Rectangle { }
                 if root.state != "" : Text {
                     text: root.state;
-                    color: root.state == "下载中…" ? #8fc6ff : (root.state == "已下载" ? #7fd3a8 : #e08a8a);
-                    font-size: 11px;
+                    color: root.state == "下载中…" ? Theme.info-text : (root.state == "已下载" ? Theme.success-text : Theme.danger-text);
+                    font-size: Theme.font-caption;
                     vertical-alignment: center;
                 }
             }
             Text {
                 text: root.desc;
-                color: #8996aa;
-                font-size: 11.5px;
+                color: Theme.text-secondary;
+                font-size: Theme.font-small;
                 overflow: elide;
                 wrap: no-wrap;
             }
@@ -1122,20 +1194,17 @@ export component ResCard inherits Rectangle {
                 spacing: 10px;
                 Text {
                     text: root.meta;
-                    color: #61708a;
-                    font-size: 11px;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-caption;
                 }
                 Rectangle { }
                 Text {
                     text: root.author;
-                    color: #4f5d72;
-                    font-size: 11px;
+                    color: Theme.text-faint;
+                    font-size: Theme.font-caption;
                     horizontal-alignment: right;
                 }
             }
         }
     }
 }
-
-// ---------- 主窗口 ----------
-

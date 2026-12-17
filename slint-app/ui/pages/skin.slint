@@ -1,7 +1,7 @@
 //! 皮肤页：正版/离线皮肤切换、上传与 3D 预览
 
-import { ListView, ScrollView } from "std-widgets.slint";
-import { Ico, IconButton, GhostButton, PrimaryButton, DangerButton, QuickCard, Panel, SearchBox, Chip, InsInput, Switch, FieldRow, VersionRow, DlRow, HeadAvatar, ResVerRow, ResCard } from "../components.slint";
+import { Theme } from "../theme.slint";
+import { GhostButton, PrimaryButton, Panel } from "../components.slint";
 
 export component SkinPage inherits Rectangle {
     // ---- 输入 ----
@@ -25,176 +25,180 @@ export component SkinPage inherits Rectangle {
 
     // ---- 视图 ----
     Rectangle {
+        width: 100%;
+        height: 100%;
+        HorizontalLayout {
+            visible: root.page == 5;
+            // 切页淡入，避免硬切
+            opacity: root.page == 5 ? 1 : 0;
+            animate opacity { duration: Theme.motion-base; easing: ease-out; }
+            width: 100%;
+            height: 100%;
+            padding: Theme.page-pad;
+            spacing: Theme.gap-lg;
+            Panel {
+                width: 100%;
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 16px;
                     HorizontalLayout {
-                        visible: root.page == 5;
-                        // 切页淡入，避免硬切
-                        opacity: root.page == 5 ? 1 : 0;
-                        animate opacity { duration: 160ms; easing: ease-out; }
-                        width: parent.width;
-                        height: parent.height;
-                        padding: 14px;
+                        width: 100%;
                         spacing: 14px;
-                        Panel {
-                            width: 100%;
-                            VerticalLayout {
-                                padding: 16px;
-                                spacing: 12px;
-                                HorizontalLayout {
-                                    width: 100%;
-                                    spacing: 10px;
-                                    GhostButton { text: "← 返回"; width: 78px; clicked => { root.nav(0); } }
-                                    VerticalLayout {
-                                        alignment: center;
-                                        spacing: 2px;
-                                        Text { text: "皮肤"; color: #eaf4ff; font-size: 15px; font-weight: 700; }
-                                        Text { text: root.acc-name + " · " + root.acc-sub; color: #61708a; font-size: 11px; }
+                        GhostButton { text: "← 返回"; width: 84px; clicked => { root.nav(0); } }
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 3px;
+                            Text { text: "皮肤"; color: Theme.text-primary; font-size: Theme.font-title; font-weight: 600; }
+                            Text { text: root.acc-name + " · " + root.acc-sub; color: Theme.text-muted; font-size: Theme.font-caption; }
+                        }
+                        Rectangle { }
+                    }
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+                    HorizontalLayout {
+                        width: 100%;
+                        spacing: 24px;
+                        vertical-stretch: 1;
+                        // 左：正面全身预览（宽度按比例固定，三类账号版式一致）
+                        VerticalLayout {
+                            width: 40%;
+                            min-width: 300px;
+                            vertical-stretch: 1;
+                            alignment: center;
+                            HorizontalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 260px;
+                                    height: 404px;
+                                    background: transparent;
+                                    Rectangle {
+                                        width: parent.width;
+                                        height: parent.height;
+                                        border-radius: 24px;
+                                        background: #9b7cfa08;
                                     }
-                                    Rectangle { }
-                                }
-                                Rectangle { height: 1px; background: #ffffff10; }
-                                HorizontalLayout {
-                                    width: 100%;
-                                    spacing: 18px;
-                                    vertical-stretch: 1;
-                                    // 左：正面全身预览（宽度按比例固定，三类账号版式一致）
-                                    VerticalLayout {
-                                        width: 42%;
-                                        min-width: 300px;
-                                        vertical-stretch: 1;
-                                        alignment: center;
-                                        HorizontalLayout {
-                                            alignment: center;
-                                            // 外层淡色光晕 + 内层渐变卡，避免纯色块显得死板
-                                            Rectangle {
-                                                width: 262px;
-                                                height: 410px;
-                                                background: transparent;
-                                                Rectangle {
-                                                    width: parent.width;
-                                                    height: parent.height;
-                                                    border-radius: 22px;
-                                                    background: #4de1ff07;
-                                                }
-                                                Rectangle {
-                                                    x: 6px;
-                                                    y: 6px;
-                                                    width: parent.width - 12px;
-                                                    height: parent.height - 12px;
-                                                    border-radius: 16px;
-                                                    background: @linear-gradient(180deg, #ffffff0d 0%, #ffffff05 62%, #6ea8fe0d 100%);
-                                                    border-width: 1px;
-                                                    border-color: #ffffff1c;
-                                                    if root.skin-full-has : Image {
-                                                        source: root.skin-full;
-                                                        image-fit: contain;
-                                                        x: 8px;
-                                                        y: 8px;
-                                                        width: parent.width - 16px;
-                                                        height: parent.height - 16px;
-                                                    }
-                                                    if !root.skin-full-has : Text {
-                                                        text: "还没有皮肤";
-                                                        color: #61708a;
-                                                        font-size: 12px;
-                                                        width: 100%;
-                                                        horizontal-alignment: center;
-                                                        vertical-alignment: center;
-                                                    }
-                                                }
-                                            }
+                                    Rectangle {
+                                        x: 6px;
+                                        y: 6px;
+                                        width: parent.width - 12px;
+                                        height: parent.height - 12px;
+                                        border-radius: 18px;
+                                        background: @linear-gradient(180deg, #ffffff0d 0%, #ffffff05 60%, #9b7cfa0e 100%);
+                                        border-width: 1px;
+                                        border-color: Theme.border-default;
+                                        if root.skin-full-has : Image {
+                                            source: root.skin-full;
+                                            image-fit: contain;
+                                            x: 10px;
+                                            y: 10px;
+                                            width: parent.width - 20px;
+                                            height: parent.height - 20px;
                                         }
-                                    }
-                                    Rectangle { width: 1px; background: #ffffff10; }
-                                    // 右：说明与操作
-                                    VerticalLayout {
-                                        horizontal-stretch: 6;
-                                        min-width: 0px;
-                                        vertical-stretch: 1;
-                                        spacing: 12px;                                        // 模型：一行紧凑展示，权重靠字号而不是靠底色
-                                        HorizontalLayout {
+                                        if !root.skin-full-has : Text {
+                                            text: "还没有皮肤";
+                                            color: Theme.text-muted;
+                                            font-size: Theme.font-small;
                                             width: 100%;
-                                            spacing: 8px;
-                                            height: 26px;
-                                            Text { text: "模型"; color: #61708a; font-size: 10.5px; vertical-alignment: center; }
-                                            Text { text: root.skin-model; color: #eaf4ff; font-size: 14px; font-weight: 700; vertical-alignment: center; }
-                                            Rectangle { }
-                                        }
-                                        // 状态：按账号类型上色，和左侧预览的色彩呼应
-                                        Text {
-                                            text: root.skin-note;
-                                            color: root.acc-kind == "microsoft" ? #6fd6a8
-                                                 : (root.acc-kind == "authlib" ? #8fb6e8 : #9aa6b8);
-                                            font-size: 11.5px;
-                                            wrap: word-wrap;
-                                            min-width: 0px;
-                                        }
-                                        // 三类账号的皮肤规则不同，说明卡统一呈现，只换标题与正文
-                                        Rectangle {
-                                            height: root.acc-kind == "authlib" ? 88px : 74px;
-                                            min-width: 0px;
-                                            border-radius: 12px;
-                                            background: @linear-gradient(135deg, #6ea8fe14 0%, #6ea8fe07 100%);
-                                            border-width: 1px;
-                                            border-color: #6ea8fe30;
-                                            // 左侧强调条：颜色跟账号类型走
-                                            Rectangle {
-                                                x: 0px;
-                                                y: 13px;
-                                                width: 3px;
-                                                height: parent.height - 26px;
-                                                border-radius: 2px;
-                                                background: root.acc-kind == "microsoft" ? #34d399
-                                                                  : (root.acc-kind == "authlib" ? #6ea8fe : #8b98ad);
-                                            }
-                                            VerticalLayout {
-                                                alignment: center;
-                                                padding-left: 18px;
-                                                padding-right: 14px;
-                                                padding-top: 11px;
-                                                padding-bottom: 11px;
-                                                spacing: 4px;
-                                                Text {
-                                                    text: root.acc-kind == "microsoft" ? "正版账号"
-                                                          : (root.acc-kind == "authlib" ? "外置账号" : "离线账号");
-                                                    color: root.acc-kind == "microsoft" ? #9fdcc0
-                                                           : (root.acc-kind == "authlib" ? #a9c4e8 : #b6c0d0);
-                                                    font-size: 11px;
-                                                    font-weight: 600;
-                                                }
-                                                Text {
-                                                    text: root.acc-kind == "microsoft"
-                                                        ? "皮肤与本账号绑定；在此选择 PNG 会自动上传到 Mojang，游戏内其他玩家可见。"
-                                                        : (root.acc-kind == "authlib"
-                                                            ? "该账号的皮肤由皮肤站统一管理，在启动器内无法修改；如需更换，请前往皮肤站操作，更换后点击下方「从皮肤站同步」按钮即可。"
-                                                            : "该账号未经正版验证，皮肤仅保存在本机，只有本人可见，其他玩家无法看到。");
-                                                    color: #8794a9;
-                                                    font-size: 11px;
-                                                    wrap: word-wrap;
-                                                    min-width: 0px;
-                                                }
-                                            }
-                                        }
-                                        Rectangle { vertical-stretch: 1; }
-                                        // 主操作统一：仅保留一个主按钮，三类账号同尺寸（120×32）
-                                        HorizontalLayout {
-                                            width: 100%;
-                                            spacing: 8px;
-                                            if root.acc-kind != "authlib" : PrimaryButton {
-                                                text: "选择 PNG";
-                                                width: 120px;
-                                                clicked => { root.pick-skin(); }
-                                            }
-                                            if root.acc-kind == "authlib" : PrimaryButton {
-                                                text: "从皮肤站同步";
-                                                width: 120px;
-                                                clicked => { root.sync-skin(); }
-                                            }
-                                            Rectangle { }
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
                                         }
                                     }
                                 }
                             }
                         }
+                        Rectangle { width: 1px; background: Theme.border-subtle; }
+                        // 右：说明与操作
+                        VerticalLayout {
+                            horizontal-stretch: 6;
+                            min-width: 0px;
+                            vertical-stretch: 1;
+                            spacing: 14px;
+                            // 模型：一行紧凑展示，权重靠字号而不是靠底色
+                            HorizontalLayout {
+                                width: 100%;
+                                spacing: 8px;
+                                height: 28px;
+                                Text { text: "模型"; color: Theme.text-muted; font-size: Theme.font-caption; vertical-alignment: center; }
+                                Text { text: root.skin-model; color: Theme.text-primary; font-size: 14px; font-weight: 600; vertical-alignment: center; }
+                                Rectangle { }
+                            }
+                            // 状态：按账号类型上色，和左侧预览的色彩呼应
+                            Text {
+                                text: root.skin-note;
+                                color: root.acc-kind == "microsoft" ? Theme.success-text
+                                     : (root.acc-kind == "authlib" ? Theme.info-text : Theme.text-secondary);
+                                font-size: 12.5px;
+                                wrap: word-wrap;
+                                min-width: 0px;
+                            }
+                            // 三类账号的皮肤规则不同，说明卡统一呈现，只换标题与正文
+                            Rectangle {
+                                height: root.acc-kind == "authlib" ? 92px : 78px;
+                                min-width: 0px;
+                                border-radius: Theme.radius-card;
+                                background: Theme.surface-2;
+                                border-width: 1px;
+                                border-color: Theme.border-subtle;
+                                // 左侧强调条：颜色跟账号类型走
+                                Rectangle {
+                                    x: 0px;
+                                    y: 14px;
+                                    width: 3px;
+                                    height: parent.height - 28px;
+                                    border-radius: 2px;
+                                    background: root.acc-kind == "microsoft" ? Theme.accent
+                                                      : (root.acc-kind == "authlib" ? #6fa8dc : Theme.text-muted);
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    padding-left: 18px;
+                                    padding-right: 14px;
+                                    padding-top: 12px;
+                                    padding-bottom: 12px;
+                                    spacing: 5px;
+                                    Text {
+                                        text: root.acc-kind == "microsoft" ? "正版账号"
+                                              : (root.acc-kind == "authlib" ? "外置账号" : "离线账号");
+                                        color: root.acc-kind == "microsoft" ? Theme.accent-text
+                                               : (root.acc-kind == "authlib" ? Theme.info-text : Theme.text-secondary);
+                                        font-size: Theme.font-small;
+                                        font-weight: 600;
+                                    }
+                                    Text {
+                                        text: root.acc-kind == "microsoft"
+                                            ? "皮肤与本账号绑定；在此选择 PNG 会自动上传到 Mojang，游戏内其他玩家可见。"
+                                            : (root.acc-kind == "authlib"
+                                                ? "该账号的皮肤由皮肤站统一管理，在启动器内无法修改；如需更换，请前往皮肤站操作，更换后点击下方「从皮肤站同步」按钮即可。"
+                                                : "该账号未经正版验证，皮肤仅保存在本机，只有本人可见，其他玩家无法看到。");
+                                        color: Theme.text-secondary;
+                                        font-size: Theme.font-small;
+                                        wrap: word-wrap;
+                                        min-width: 0px;
+                                    }
+                                }
+                            }
+                            Rectangle { vertical-stretch: 1; }
+                            // 主操作统一：仅保留一个主按钮，三类账号同尺寸
+                            HorizontalLayout {
+                                width: 100%;
+                                spacing: 8px;
+                                if root.acc-kind != "authlib" : PrimaryButton {
+                                    text: "选择 PNG";
+                                    width: 124px;
+                                    height: 34px;
+                                    clicked => { root.pick-skin(); }
+                                }
+                                if root.acc-kind == "authlib" : PrimaryButton {
+                                    text: "从皮肤站同步";
+                                    width: 124px;
+                                    height: 34px;
+                                    clicked => { root.sync-skin(); }
+                                }
+                                Rectangle { }
+                            }
+                        }
                     }
+                }
+            }
+        }
     }
 }
