@@ -297,14 +297,6 @@ export component HomePage inherits Rectangle {
                                 Rectangle { }
                             }
                         }
-                        VerticalLayout {
-                            alignment: center;
-                            HorizontalLayout {
-                                spacing: 8px;
-                                GhostButton { text: "Mod 管理"; clickable: root.has-sel; clicked => { root.nav(6); } }
-                                GhostButton { text: "版本设置"; clicked => { root.nav(3); } }
-                            }
-                        }
                     }
 
                     // 账号
@@ -352,6 +344,12 @@ export component HomePage inherits Rectangle {
                     VerticalLayout {
                         alignment: center;
                         spacing: 10px;
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 8px;
+                            GhostButton { text: "Mod 管理"; clickable: root.has-sel; clicked => { root.nav(6); } }
+                            GhostButton { text: "版本设置"; clicked => { root.nav(3); } }
+                        }
                         if !root.game-running : HorizontalLayout {
                             width: 100%;
                             alignment: center;
