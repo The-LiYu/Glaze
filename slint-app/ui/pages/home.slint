@@ -113,6 +113,10 @@ export component HomePage inherits Rectangle {
                         border-width: 1px;
                         border-color: root.show-roots ? Theme.accent-border : Theme.border-subtle;
                         clip: true;
+                        // 展开/收起：高度缓动 + 列表淡入，背景与描边跟着柔和过渡
+                        animate height { duration: 210ms; easing: cubic-bezier(0.22, 0.61, 0.36, 1); }
+                        animate background { duration: 160ms; easing: ease-out; }
+                        animate border-color { duration: 160ms; easing: ease-out; }
                         VerticalLayout {
                             width: 100%;
                             spacing: 0px;
@@ -152,13 +156,16 @@ export component HomePage inherits Rectangle {
                                             height: 5px;
                                             commands: root.show-roots ? "M 0 5 L 9 5 L 4.5 0 Z" : "M 0 0 L 9 0 L 4.5 5 Z";
                                             fill: root.show-roots ? Theme.accent-text : Theme.text-muted;
+                                            animate fill { duration: 160ms; easing: ease-out; }
                                         }
                                     }
                                 }
                             }
-                            if root.show-roots : VerticalLayout {
+                            VerticalLayout {
                                 width: 100%;
                                 spacing: 0px;
+                                opacity: root.show-roots ? 1 : 0;
+                                animate opacity { duration: 160ms; easing: ease-out; }
                                 for r[index] in root.roots : Rectangle {
                                     height: 32px;
                                     background: rh.has-hover ? Theme.surface-3 : transparent;
@@ -183,7 +190,8 @@ export component HomePage inherits Rectangle {
                                         }
                                     }
                                     rh := TouchArea {
-                                        mouse-cursor: pointer;
+                                        enabled: root.show-roots;
+                                        mouse-cursor: root.show-roots ? pointer : default;
                                         clicked => { root.switch-root(r.id); root.show-roots = false; }
                                     }
                                 }
