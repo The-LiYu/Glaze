@@ -88,16 +88,91 @@ pub fn load_merged(id: &str) -> Result<VersionJson, String> {
     }
 }
 
-/// 已装版本在共享目录里缺多少文件（依赖库 / 客户端 jar / 资源索引与资源对象 / log4j 配置）。
+/// 单个文件与版本清单比对的结果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileState {
+    Ok,
+    Missing,
+    Corrupt,
+}
+
+/// 校验一个文件：`deep=false` 只比存在与大小；`deep=true` 再按 sha1 比对内容
+fn check_file(path: &Path, size: u64, sha1: &str, deep: bool) -> FileState {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return FileState::Missing;
+    };
+    if !meta.is_file() {
+        return FileState::Corrupt;
+    }
+    if size > 0 && meta.len() != size {
+        return FileState::Corrupt;
+    }
+    if deep {
+        let expected = sha1.trim();
+        if !expected.is_empty() {
+            match net::sha1_of(path) {
+                Some(actual) if actual.eq_ignore_ascii_case(expected) => {}
+                _ => return FileState::Corrupt,
+            }
+        }
+    }
+    FileState::Ok
+}
+
+/// 一次文件完整性检查的统计结果
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct VerifyReport {
+    /// 检查过的文件条目数
+    pub checked: usize,
+    /// 不存在的文件数
+    pub missing: usize,
+    /// 存在但内容不对的文件数（大小或 sha1 与清单不符）
+    pub corrupt: usize,
+    /// 损坏文件的路径，修复前先删掉让下载层重下
+    pub corrupt_files: Vec<PathBuf>,
+}
+
+impl VerifyReport {
+    /// 缺失 + 损坏的问题总数
+    pub fn bad(&self) -> usize {
+        self.missing + self.corrupt
+    }
+
+    /// 删除校验判为损坏的文件，返回删掉的数量
+    pub fn remove_corrupt(&self) -> usize {
+        let mut removed = 0usize;
+        for p in &self.corrupt_files {
+            if std::fs::remove_file(p).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    fn record(&mut self, path: &Path, size: u64, sha1: &str, deep: bool) {
+        self.checked += 1;
+        match check_file(path, size, sha1, deep) {
+            FileState::Ok => {}
+            FileState::Missing => self.missing += 1,
+            FileState::Corrupt => {
+                self.corrupt += 1;
+                self.corrupt_files.push(path.to_path_buf());
+            }
+        }
+    }
+}
+
+/// 校验已装版本的文件完整性。
 ///
-/// 只看「在不在」，不校验哈希：调用方拿它判断要不要补一遍 `install`（`install` 会对
-/// 已存在的文件做 sha1 比对并跳过，所以重跑是幂等的）。返回 0 表示齐全。
-pub fn missing_files(id: &str) -> usize {
+/// `deep=false` 只查「在不在 + 大小对不对」（启动前自检用，快）；
+/// `deep=true` 再对每个文件算 SHA1（版本设置里的「校验文件」用，慢但能揪出同大小的坏文件）。
+pub fn verify_files(id: &str, deep: bool) -> VerifyReport {
+    let mut report = VerifyReport::default();
     let Ok(merged) = load_merged(id) else {
-        return 1;
+        report.missing += 1;
+        return report;
     };
     let features: HashMap<String, bool> = HashMap::new();
-    let mut missing = 0usize;
 
     for lib in &merged.libraries {
         if !rules_allow(&lib.rules, &features) {
@@ -105,50 +180,87 @@ pub fn missing_files(id: &str) -> usize {
         }
         let Some(art) = lib.artifact() else { continue };
         let rel = art.path.clone().unwrap_or_else(|| Library::maven_path(&lib.name));
-        if !paths::libraries_dir().join(&rel).exists() {
-            missing += 1;
-        }
+        report.record(
+            &paths::libraries_dir().join(&rel),
+            art.size.unwrap_or(0),
+            art.sha1.as_deref().unwrap_or(""),
+            deep,
+        );
     }
 
-    let jar = paths::versions_dir().join(id).join(format!("{id}.jar"));
-    if !jar.exists() {
-        missing += 1;
-    }
+    let client = merged.downloads.as_ref().and_then(|d| d.client.as_ref());
+    report.record(
+        &paths::versions_dir().join(id).join(format!("{id}.jar")),
+        client.and_then(|c| c.size).unwrap_or(0),
+        client.and_then(|c| c.sha1.as_deref()).unwrap_or(""),
+        deep,
+    );
 
     if !merged.assets.is_empty() {
-        let index = paths::assets_dir().join("indexes").join(format!("{}.json", merged.assets));
-        match std::fs::read_to_string(&index) {
-            Ok(text) => match serde_json::from_str::<AssetIndexFile>(&text) {
-                Ok(data) => {
-                    for obj in data.objects.values() {
-                        if obj.hash.len() < 2 {
-                            continue;
-                        }
-                        let p = paths::assets_dir()
-                            .join("objects")
-                            .join(&obj.hash[0..2])
-                            .join(&obj.hash);
-                        if !p.exists() {
-                            missing += 1;
+        let index_path = paths::assets_dir().join("indexes").join(format!("{}.json", merged.assets));
+        let ref_meta = merged.asset_index.as_ref();
+        let index_sha = ref_meta.and_then(|r| r.sha1.as_deref()).unwrap_or("");
+        let index_size = ref_meta.and_then(|r| r.size).unwrap_or(0);
+        match check_file(&index_path, index_size, index_sha, deep) {
+            FileState::Missing => {
+                report.checked += 1;
+                report.missing += 1;
+            }
+            FileState::Corrupt => {
+                report.checked += 1;
+                report.corrupt += 1;
+                report.corrupt_files.push(index_path);
+            }
+            FileState::Ok => {
+                report.checked += 1;
+                match std::fs::read_to_string(&index_path)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<AssetIndexFile>(&text).ok())
+                {
+                    Some(data) => {
+                        for obj in data.objects.values() {
+                            if obj.hash.len() < 2 {
+                                continue;
+                            }
+                            let p = paths::assets_dir()
+                                .join("objects")
+                                .join(&obj.hash[0..2])
+                                .join(&obj.hash);
+                            report.record(&p, obj.size, &obj.hash, deep);
                         }
                     }
+                    None => {
+                        // 大小对但解析不出来：按损坏处理
+                        report.corrupt += 1;
+                        report.corrupt_files.push(index_path);
+                    }
                 }
-                Err(_) => missing += 1,
-            },
-            Err(_) => missing += 1,
+            }
         }
     }
 
     if let Some(client) = merged.logging.as_ref().and_then(|l| l.client.as_ref()) {
         if !client.file.url.is_empty() {
             let name = client.file.path.clone().unwrap_or_else(|| format!("{id}.xml"));
-            if !paths::assets_dir().join("log_configs").join(name).exists() {
-                missing += 1;
-            }
+            let p = paths::assets_dir().join("log_configs").join(name);
+            report.record(
+                &p,
+                client.file.size.unwrap_or(0),
+                client.file.sha1.as_deref().unwrap_or(""),
+                deep,
+            );
         }
     }
 
-    missing
+    report
+}
+
+/// 已装版本在共享目录里缺/坏了多少文件（依赖库 / 客户端 jar / 资源索引与资源对象 / log4j 配置）。
+///
+/// 快速模式只查存在与大小，够触发一次重装修复（`install` 会按 SHA1 校验下载）；
+/// 要揪出同大小的坏文件用 `verify_files(id, true)`。返回 0 表示齐全。
+pub fn missing_files(id: &str) -> usize {
+    verify_files(id, false).bad()
 }
 
 fn detect_loader(id: &str, json: &VersionJson) -> String {
@@ -225,7 +337,11 @@ async fn ensure_asset_index(mirror: &Mirror, index: &AssetIndexRef) -> Result<As
     let path = paths::assets_dir().join("indexes").join(format!("{}.json", index.id));
     if let Ok(text) = std::fs::read_to_string(&path) {
         if let Ok(f) = serde_json::from_str::<AssetIndexFile>(&text) {
-            return Ok(f);
+            // 缓存与版本 json 里的 sha1/大小对不上就重新下载，不能盲信本地文件
+            let sha = index.sha1.as_deref().unwrap_or("");
+            if check_file(&path, index.size.unwrap_or(0), sha, true) == FileState::Ok {
+                return Ok(f);
+            }
         }
     }
     let data: AssetIndexFile = net::get_json(mirror, &index.url).await?;
@@ -361,7 +477,8 @@ pub async fn install(
             }
             let sub = &obj.hash[0..2];
             let path = paths::assets_dir().join("objects").join(sub).join(&obj.hash);
-            if path.exists() {
+            // 已有的文件先按大小快速判断；大小不对交给下载层重新下（下载层还会做 SHA1 校验）
+            if std::fs::metadata(&path).map(|m| m.is_file() && m.len() == obj.size).unwrap_or(false) {
                 continue;
             }
             let url = format!("https://resources.download.minecraft.net/{sub}/{}", obj.hash);
@@ -652,6 +769,57 @@ mod tests {
         assert!(!is_april_first("2026-04-11T10:00:00+00:00"));
         assert!(!is_april_first("2026-03-01T10:00:00+00:00"));
         assert!(!is_april_first(""));
+    }
+
+    fn temp_case_dir(tag: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("Temp")
+            .join(format!("verify-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 快速模式只比大小；深查才做 SHA1，能揪出大小相同但内容坏掉的文件
+    #[test]
+    fn check_file_quick_checks_size_and_deep_checks_sha1() {
+        let dir = temp_case_dir("check-file");
+        let path = dir.join("a.jar");
+        let data = b"hello minecraft";
+        std::fs::write(&path, data).unwrap();
+        let good = net::sha1_of(&path).unwrap();
+        let bad = "0".repeat(40);
+
+        assert_eq!(check_file(&path, data.len() as u64, &good, false), FileState::Ok);
+        assert_eq!(check_file(&path, data.len() as u64, &good, true), FileState::Ok);
+        // 大小一样但哈希不对：快速模式放过，深查判损坏
+        assert_eq!(check_file(&path, data.len() as u64, &bad, false), FileState::Ok);
+        assert_eq!(check_file(&path, data.len() as u64, &bad, true), FileState::Corrupt);
+        // 大小不对：两种模式都判损坏
+        assert_eq!(check_file(&path, data.len() as u64 + 1, &good, false), FileState::Corrupt);
+        assert_eq!(check_file(&path, data.len() as u64 + 1, &good, true), FileState::Corrupt);
+        // 找不到算缺失
+        assert_eq!(check_file(&dir.join("missing.jar"), 10, &good, false), FileState::Missing);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_report_counts_and_removes_only_corrupt_files() {
+        let dir = temp_case_dir("report");
+        let bad = dir.join("bad.bin");
+        std::fs::write(&bad, b"x").unwrap();
+        let mut r = VerifyReport::default();
+        r.record(&bad, 2, "", false); // 大小不对 -> 损坏
+        r.record(&dir.join("missing.bin"), 1, "", false); // 缺失
+        assert_eq!((r.checked, r.missing, r.corrupt), (2, 1, 1));
+        assert_eq!(r.bad(), 2);
+        assert_eq!(r.corrupt_files, vec![bad.clone()]);
+
+        assert_eq!(r.remove_corrupt(), 1);
+        assert!(!bad.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

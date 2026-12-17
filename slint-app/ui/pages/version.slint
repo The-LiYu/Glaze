@@ -82,6 +82,7 @@ export component VersionPage inherits Rectangle {
     callback select-version(string);
     callback open-dir(int);
     callback repair-version();
+    callback verify-version();
     callback open-ins();
     callback export-pack();
 
@@ -192,7 +193,12 @@ export component VersionPage inherits Rectangle {
                                 HorizontalLayout {
                                     width: 100%;
                                     spacing: 8px;
+                                    GhostButton { text: "校验文件"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.verify-version(); } }
                                     GhostButton { text: "重装修复"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.repair-version(); } }
+                                }
+                                HorizontalLayout {
+                                    width: 100%;
+                                    spacing: 8px;
                                     GhostButton { text: "实例设置"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.open-ins(); } }
                                     GhostButton { text: "导出整合包"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.export-pack(); } }
                                     GhostButton { text: "删除版本"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.show-del = true; } }

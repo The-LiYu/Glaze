@@ -353,6 +353,7 @@ export component AppWindow inherits Window {
     callback edit-confirm();
     callback confirm-root-edit();
     callback repair-version();
+    callback verify-version();
     callback delete-version();
     callback ms-login();
     /// 关闭账号弹窗：同时清掉设备码等待状态，下次打开回到初始界面
@@ -719,6 +720,7 @@ export component AppWindow inherits Window {
                     select-version(a) => { root.select-version(a); }
                     open-dir(a) => { root.open-dir(a); }
                     repair-version() => { root.repair-version(); }
+                    verify-version() => { root.verify-version(); }
                     open-ins() => { root.open-ins(); }
                     export-pack() => { root.open-export(); }
                 }
