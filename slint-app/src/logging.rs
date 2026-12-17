@@ -422,9 +422,7 @@ mod tests {
 
     #[test]
     fn rotate_keeps_newest_files() {
-        let dir = std::env::temp_dir().join("glaze-log-rotate");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::util::temp_test_dir("log-rotate");
         for i in 0..5 {
             std::fs::write(dir.join(format!("launcher-2026010{i}-000000.log")), b"x").unwrap();
         }

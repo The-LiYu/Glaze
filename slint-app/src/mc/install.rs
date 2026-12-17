@@ -772,13 +772,7 @@ mod tests {
     }
 
     fn temp_case_dir(tag: &str) -> PathBuf {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("Temp")
-            .join(format!("verify-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        crate::util::temp_test_dir(&format!("verify-{tag}"))
     }
 
     /// 快速模式只比大小；深查才做 SHA1，能揪出大小相同但内容坏掉的文件

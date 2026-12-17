@@ -296,13 +296,7 @@ mod tests {
     use std::io::Write as _;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let d = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("Temp")
-            .join(format!("glaze-rollback-{tag}"));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+        crate::util::temp_test_dir(&format!("rollback-{tag}"))
     }
 
     /// 在 `dir/<id>/glaze/install.json` 写一个最小清单

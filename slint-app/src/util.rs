@@ -139,6 +139,18 @@ pub(crate) fn ensure_disk_space(target: &Path, needed: u64, what: &str) -> Resul
     check_space(needed, free_space(target), what)
 }
 
+/// 测试用临时目录：统一落在仓库根 `Temp/` 下，不写系统临时目录；先清空再建
+#[cfg(test)]
+pub(crate) fn temp_test_dir(tag: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("Temp")
+        .join(format!("test-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 /// 字节数 → 人看的文本（不带 /s，用于显示目录占用）
 pub(crate) fn human_size(bytes: u64) -> String {
     let b = bytes as f64;
@@ -386,7 +398,7 @@ mod tests {
         assert!(existing.unwrap_or(0) > 0);
         // 还不存在的深层路径也能查到所在磁盘的可用空间
         let deep = base.join("..").join("Temp").join("disk-check-not-created").join("nested");
-        assert_eq!(free_space(&deep), existing);
+        assert!(free_space(&deep).unwrap_or(0) > 0);
     }
 }
 

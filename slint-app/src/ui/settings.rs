@@ -339,8 +339,7 @@ mod tests {
 
     #[test]
     fn clear_dir_contents_keeps_dir_and_reports_freed() {
-        let d = std::env::temp_dir().join("glaze-clear-cache-test");
-        let _ = std::fs::remove_dir_all(&d);
+        let d = crate::util::temp_test_dir("clear-cache");
         std::fs::create_dir_all(d.join("sub")).unwrap();
         std::fs::write(d.join("a.bin"), vec![0u8; 1024]).unwrap();
         std::fs::write(d.join("sub").join("b.bin"), vec![0u8; 2048]).unwrap();

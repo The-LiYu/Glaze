@@ -1134,9 +1134,7 @@ mod tests {
             .map(|i| (i % 251) as u8)
             .collect();
         let mut zip = make_zip(&[("overrides/config/test.bin", &data)]);
-        let root = std::env::temp_dir().join(format!("glaze-modpack-copy-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+        let root = crate::util::temp_test_dir("modpack-copy");
 
         assert_eq!(
             extract_dirs(&mut zip, &root, &["overrides/"], &Progress::default()).unwrap(),

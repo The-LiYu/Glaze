@@ -1300,9 +1300,7 @@ mod tests {
     #[test]
     fn v2_splits_when_slow() {
         let data: Vec<u8> = (0..1_200_000u32).map(|i| (i % 241) as u8).collect();
-        let dir = std::env::temp_dir().join("glaze-v2-split");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::util::temp_test_dir("v2-split");
         let target = dir.join("big.jar");
         let size = data.len() as u64;
 

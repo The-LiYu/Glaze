@@ -807,9 +807,7 @@ mod tests {
 
     #[test]
     fn window_mode_writes_options() {
-        let dir = std::env::current_dir().unwrap().join("Temp").join(format!("opt-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::util::temp_test_dir("opt");
         std::fs::write(
             dir.join("options.txt"),
             "fov:0.5\nfullscreen:false\noverrideWidth:800\noverrideHeight:600\n",
@@ -847,12 +845,7 @@ mod tests {
 
     #[test]
     fn options_default_to_chinese_without_overriding_existing_language() {
-        let dir = std::env::current_dir()
-            .unwrap()
-            .join("Temp")
-            .join(format!("lang-options-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::util::temp_test_dir("lang-options");
         let settings = Settings::default();
 
         apply_window_mode(&dir, &settings);

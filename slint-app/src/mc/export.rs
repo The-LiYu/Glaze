@@ -743,10 +743,7 @@ mod tests {
     use crate::mc::manifest::{InstallManifest, LoaderInfo};
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("glaze-export-test-{tag}"));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+        crate::util::temp_test_dir(&format!("export-{tag}"))
     }
 
     fn touch(p: &Path, bytes: usize) {

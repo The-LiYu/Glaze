@@ -987,10 +987,7 @@ mod tests {
     #[ignore]
     async fn downloads_injector_jar() {
         // 把启动器根指到 Temp 下，别把 jar 落进工程目录
-        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("Temp")
-            .join("injector_test");
+        let base = crate::util::temp_test_dir("injector");
         std::env::set_var("GLAZE_ROOT", &base);
         crate::paths::init();
         let prog = crate::net::Progress::new("test");
@@ -999,5 +996,6 @@ mod tests {
         assert!(len > 100 * 1024, "{len}");
         assert!(p.starts_with(&base), "{}", p.display());
         let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

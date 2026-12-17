@@ -257,10 +257,7 @@ mod tests {
 
     /// 测试产物落到仓库根的 Temp/（全局约定：不写系统临时目录）
     fn temp_dir(tag: &str) -> PathBuf {
-        let d = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("Temp").join(format!("glaze-prefetch-{tag}"));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+        crate::util::temp_test_dir(&format!("prefetch-{tag}"))
     }
 
     fn build_installer(path: &Path, profile: &str, version: Option<&str>) {

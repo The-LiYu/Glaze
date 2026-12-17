@@ -241,8 +241,7 @@ mod tests {
 
     #[test]
     fn export_zip_scrubs_secrets() {
-        let dir = std::env::current_dir().unwrap().join("Temp").join("glaze-error-report-test");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::util::temp_test_dir("error-report");
         std::fs::create_dir_all(dir.join("game").join("logs")).unwrap();
         std::fs::create_dir_all(dir.join("game").join("crash-reports")).unwrap();
         std::fs::write(
