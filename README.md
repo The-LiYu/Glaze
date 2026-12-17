@@ -125,10 +125,13 @@ The script creates a ZIP and SHA-256 file under `dist\`, containing the launcher
 privacy policy, and license. Extract it to a user-writable folder; the portable launcher stores its
 configuration and logs beside the executable.
 
-The UI is a single `.slint` file compiled at build time:
+The UI is plain `.slint` source compiled into the executable at build time:
 
 ```
-slint-app/ui/app.slint
+slint-app/ui/app.slint          window shell, imports pages/components/types
+slint-app/ui/components.slint   shared widgets (buttons, cards, inputs, icons)
+slint-app/ui/types.slint        structs/models shared across pages
+slint-app/ui/pages/*.slint      one file per page
 ```
 
 ## Project layout
@@ -136,9 +139,10 @@ slint-app/ui/app.slint
 ```
 slint-app/
   Cargo.toml        package "glaze-slint"
-  ui/app.slint      the whole window: layout, components, callbacks
+  ui/               app.slint window shell, components.slint, types.slint, pages/*.slint
   src/
-    main.rs         entry point, state, every UI callback
+    main.rs         entry point, state, startup wiring and debug hooks
+    ui/             per-page callback bindings (bind(ui, state)) and common emitter
     paths.rs        directory conventions (game root / cache / logs)
     settings.rs     settings + account persistence
     net.rs          mirror mapping, concurrent downloads, progress reporting
@@ -298,10 +302,13 @@ powershell -NoProfile -File scripts\package-release.ps1
 脚本会在 `dist\` 生成便携 ZIP 和 SHA-256 校验文件，包内包含启动器、README、隐私说明和许可证。
 请解压到当前用户可写目录；配置与日志保存在 exe 同级。
 
-界面只有一个 `.slint` 文件，编译期生成代码：
+界面是普通 `.slint` 源码，编译期生成代码：
 
 ```
-slint-app/ui/app.slint
+slint-app/ui/app.slint         窗口外壳，import 各页面与公共组件
+slint-app/ui/components.slint  公共控件（按钮、卡片、输入框、图标）
+slint-app/ui/types.slint       各页共用的结构体/数据模型
+slint-app/ui/pages/*.slint     每页一个文件
 ```
 
 ## 目录结构
@@ -319,9 +326,10 @@ D:\Projects\Glaze_Dev
 │  ├─ assets\
 │  └─ runtime\             # 自动下载的 Java
 └─ slint-app\              # Rust + Slint 工程
-   ├─ ui\app.slint         # 整个窗口：布局、组件、回调
+   ├─ ui\                  # app.slint 窗口外壳、components.slint、types.slint、pages\*.slint
    └─ src\
-      ├─ main.rs           # 入口、状态、所有 UI 回调
+      ├─ main.rs           # 入口、状态、启动接线与调试钩子
+      ├─ ui\               # 各页回调注册（bind(ui, state)）与公共 emitter
       ├─ paths.rs          # 目录约定
       ├─ settings.rs       # 配置与账号持久化
       ├─ net.rs            # 镜像映射 / 并发下载 / 进度上报
