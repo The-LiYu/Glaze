@@ -29,7 +29,7 @@ windows-sys = { version = "0.59", features = ["Win32_Security", "Win32_System_Sy
 
 # Linux 上 rfd 必须选一个后端：xdg-portal 纯 Rust，不依赖 GTK 开发包
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-rfd = { version = "0.15", default-features = false, features = ["xdg-portal"] }
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 
 [build-dependencies]
 slint-build = "1"
