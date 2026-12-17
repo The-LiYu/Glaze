@@ -33,7 +33,7 @@ impl reqwest::dns::Resolve for PreferIpv4 {
     }
 }
 
-fn build_client(pinned: Option<(&str, IpAddr)>) -> Client {
+fn build_client(pinned: Option<(&str, IpAddr)>, proxy: Option<&str>) -> Client {
     let mut b = Client::builder()
         .dns_resolver(Arc::new(PreferIpv4))
         .connect_timeout(Duration::from_secs(20))
@@ -46,15 +46,63 @@ fn build_client(pinned: Option<(&str, IpAddr)>) -> Client {
         .http1_only()
         .user_agent(crate::USER_AGENT)
         .pool_max_idle_per_host(32);
+    if let Some(raw) = proxy.filter(|p| !p.trim().is_empty()) {
+        match reqwest::Proxy::all(raw) {
+            Ok(p) => b = b.proxy(p),
+            Err(e) => crate::log_warn!("代理地址无效，按直连处理：{e}"),
+        }
+    }
     if let Some((host, ip)) = pinned {
         b = b.resolve(host, std::net::SocketAddr::new(ip, 443));
     }
     b.build().expect("failed to build http client")
 }
 
-pub fn client() -> &'static Client {
-    static C: OnceCell<Client> = OnceCell::new();
-    C.get_or_init(|| build_client(None))
+/// 当前全局 HTTP client 以及它绑定的代理地址；代理设置变更时重建
+struct ClientSlot {
+    proxy: String,
+    client: Client,
+}
+
+fn client_slot() -> &'static Mutex<ClientSlot> {
+    static S: OnceCell<Mutex<ClientSlot>> = OnceCell::new();
+    S.get_or_init(|| {
+        Mutex::new(ClientSlot {
+            proxy: String::new(),
+            client: build_client(None, None),
+        })
+    })
+}
+
+/// 全局 HTTP client（带当前代理配置）；返回克隆，内部共享同一个连接池
+pub fn client() -> Client {
+    client_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .client
+        .clone()
+}
+
+/// 是否配置了代理（配了代理就不再挑 CDN 边缘 IP 钉住，交给代理解析）
+pub fn proxy_active() -> bool {
+    !client_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .proxy
+        .is_empty()
+}
+
+/// 应用代理设置；地址非法时返回错误并保留原设置
+pub fn set_proxy(raw: &str) -> Result<(), String> {
+    let normalized = crate::settings::normalize_proxy(raw)?;
+    let mut slot = client_slot().lock().unwrap_or_else(|e| e.into_inner());
+    if slot.proxy == normalized {
+        return Ok(());
+    }
+    let proxy = if normalized.is_empty() { None } else { Some(normalized.as_str()) };
+    slot.client = build_client(None, proxy);
+    slot.proxy = normalized;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -89,7 +137,7 @@ fn pinned_client(host: &str, ip: IpAddr) -> Client {
     let mut guard = m.lock().unwrap();
     guard
         .entry((host.to_string(), ip))
-        .or_insert_with(|| build_client(Some((host, ip))))
+        .or_insert_with(|| build_client(Some((host, ip)), None))
         .clone()
 }
 
@@ -169,10 +217,10 @@ async fn probe_edge(host: &str, ip: IpAddr, url: &str) -> u64 {
 /// 同一个域名只会探一次（持锁期间探测，后来者直接拿缓存），失败则退回默认 client 并在下次重试。
 pub async fn download_client(url: &str) -> Client {
     let Some(host) = host_of(url) else {
-        return client().clone();
+        return client();
     };
-    if !needs_edge_pick(&host) {
-        return client().clone();
+    if !needs_edge_pick(&host) || proxy_active() {
+        return client();
     }
     let mut cache = edge_cache().lock().await;
     if let Some(p) = cache.get(&host) {
@@ -198,7 +246,7 @@ pub async fn download_client(url: &str) -> Client {
         }
     }
     if cands.is_empty() {
-        return client().clone();
+        return client();
     }
 
     let mut best: Option<(u64, IpAddr)> = None;
@@ -227,7 +275,7 @@ pub async fn download_client(url: &str) -> Client {
         }
         _ => {
             crate::log_warn!("[edge] {host} 无可用候选，退回默认解析");
-            client().clone()
+            client()
         }
     }
 }

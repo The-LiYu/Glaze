@@ -262,6 +262,14 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         ui.on_cfg_changed(move || {
             let Some(u) = u.upgrade() else { return };
             let mut cfg = settings::Settings::load();
+            let proxy = match settings::normalize_proxy(&u.get_cfg_proxy()) {
+                Ok(v) => v,
+                Err(e) => {
+                    show_error_brief(&u, format!("代理地址无效：{e}"));
+                    u.set_cfg_proxy(SharedString::from(cfg.proxy.as_str()));
+                    return;
+                }
+            };
             let thread_text = u.get_cfg_threads();
             let (threads, empty_threads, invalid_threads) =
                 match settings::parse_download_threads(&thread_text) {
@@ -278,6 +286,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             cfg.optimize_jvm = u.get_cfg_optimize();
             cfg.version_isolation = u.get_cfg_isolation();
             cfg.mirror = u.get_cfg_mirror().to_string();
+            cfg.proxy = proxy;
             // CurseForge key：去掉粘贴时带进来的空白，空串表示不限（资源页会给提示）
             cfg.curseforge_key = u.get_cfg_cf_key().trim().to_string();
             let mode = u.get_cfg_window_mode().to_string();
@@ -294,6 +303,11 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     // key 立刻生效：资源页提示条、详情页请求都用新值，不用重启
                     curseforge::set_key(&cfg.curseforge_key);
                     u.set_cf_key_set(!cfg.curseforge_key.is_empty());
+                    // 代理配置变了就重建全局 HTTP client，立即生效
+                    if let Err(e) = net::set_proxy(&cfg.proxy) {
+                        show_error_brief(&u, format!("应用代理失败：{e}"));
+                    }
+                    u.set_cfg_proxy(SharedString::from(cfg.proxy.as_str()));
                     // 下载页右上角的“下载源：…”要跟着立刻变，不用重启
                     u.set_mirror_tip(SharedString::from(mirror_tip_text(&cfg.mirror)));
                     if empty_threads {

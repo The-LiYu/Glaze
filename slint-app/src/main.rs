@@ -171,6 +171,11 @@ fn main() -> Result<(), slint::PlatformError> {
     // CurseForge 用配置里用户自己的 key：灌进全局，界面同时记一份「填没填」
     curseforge::set_key(&settings.curseforge_key);
     ui.set_cfg_cf_key(SharedString::from(settings.curseforge_key.as_str()));
+    // HTTP 代理：启动时套用配置里的值，非法配置记录告警后按直连跑
+    if let Err(e) = net::set_proxy(&settings.proxy) {
+        log_warn!("代理设置无效，按直连处理：{e}");
+    }
+    ui.set_cfg_proxy(SharedString::from(settings.proxy.as_str()));
     ui.set_cf_key_set(curseforge::has_key());
     ui.set_cfg_cache(SharedString::from(settings.cache_dir.as_str()));
     ui.set_cfg_java(SharedString::from(settings.java_path.as_str()));
