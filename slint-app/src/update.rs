@@ -5,15 +5,14 @@
 //! zip 根目录含 `Glaze.exe`。
 
 use crate::prelude::*;
+use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
-use std::io::Read;
+use std::io::{Read, Write};
 
 /// GitHub 仓库（公开 Release）：The-LiYu/Glaze
 const API_LATEST: &str = "https://api.github.com/repos/The-LiYu/Glaze/releases/latest";
 /// Gitee 镜像仓库：用于国内下载更新包
 const GITEE_REPO: &str = "https://gitee.com/The_Liyu/glaze";
-/// 更新包同时打开的下载连接上限（单文件动态拆分）
-const UPDATE_CONNECTIONS: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Release {
@@ -269,6 +268,51 @@ fn expected_sha256(rel: &Release) -> Result<String, String> {
     Err(last_err.unwrap_or_else(|| "Release 没有提供 SHA256 校验信息".into()))
 }
 
+/// 单连接下载一个地址到 `dest`，完成后校验长度
+fn download_source<F: FnMut(u64, u64)>(
+    rt: &tokio::runtime::Runtime,
+    url: &str,
+    dest: &Path,
+    total_hint: u64,
+    on_prog: &mut F,
+) -> Result<(), String> {
+    on_prog(0, total_hint);
+    rt.block_on(async {
+        let resp = net::client()
+            .get(url)
+            .timeout(Duration::from_secs(600))
+            .send()
+            .await
+            .map_err(|e| format!("下载更新包失败：{e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("下载更新包失败：HTTP {}", resp.status()));
+        }
+        let total = resp
+            .content_length()
+            .filter(|n| *n > 0)
+            .unwrap_or(total_hint);
+        let mut f = std::fs::File::create(dest).map_err(|e| format!("创建更新包文件失败：{e}"))?;
+        let mut got = 0u64;
+        on_prog(0, total);
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| format!("下载更新包中断：{e}"))?;
+            f.write_all(&chunk).map_err(|e| format!("写入更新包失败：{e}"))?;
+            got += chunk.len() as u64;
+            on_prog(got, total);
+        }
+        f.flush().map_err(|e| format!("写入更新包失败：{e}"))?;
+        f.sync_all().ok();
+        if got == 0 {
+            return Err("下载到的更新包是空的".into());
+        }
+        if total > 0 && got != total {
+            return Err(format!("更新包下载不完整（{} / {} 字节）", got, total));
+        }
+        Ok(())
+    })
+}
+
 /// 下载更新 zip 到缓存目录、校验 SHA256、抽出 `Glaze.new.exe`；返回待替换的新 exe 路径。
 ///
 /// `on_prog(已下载字节, 总字节)` 用于刷新界面进度。
@@ -283,51 +327,51 @@ pub(crate) fn download_and_stage<F: FnMut(u64, u64)>(
 
     let zip_path = dir.join(&rel.zip_name);
     let part_path = dir.join(format!("{}.part", rel.zip_name));
-    // v2 下载器在目标路径旁写 `.part` 后再改名，先清掉上次可能残留的旧文件
     let _ = std::fs::remove_file(&zip_path);
     let _ = std::fs::remove_file(&part_path);
-
-    let prog = net::Progress::new("正在下载更新包…");
-    let task = net::DlTask {
-        url: gitee_mirror_url(rel, &rel.zip_name),
-        alt_url: Some(rel.zip_url.clone()),
-        path: zip_path.clone(),
-        sha1: None,
-        size: rel.size,
-    };
-    let total_hint = rel.size;
-    on_prog(0, total_hint);
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("无法创建运行时：{e}"))?;
-    rt.block_on(async {
-        // 复用 v2 调度器：Gitee 作为主源支持动态分段多连接，GitHub 作为备用源。
-        let mut download =
-            Box::pin(net::download_all_v2(None, vec![task], &prog, UPDATE_CONNECTIONS));
-        let mut tick = tokio::time::interval(Duration::from_millis(100));
-        loop {
-            tokio::select! {
-                res = &mut download => break res,
-                _ = tick.tick() => {
-                    let got = prog.bytes_done.load(Ordering::Relaxed);
-                    let total = prog.bytes_total.load(Ordering::Relaxed);
-                    on_prog(got, if total > 0 { total } else { total_hint });
-                }
+
+    // Gitee 镜像不支持 Range，直接单连接；失败或校验不对再回退 GitHub
+    let mut sources = vec![gitee_mirror_url(rel, &rel.zip_name)];
+    if rel.zip_url != sources[0] {
+        sources.push(rel.zip_url.clone());
+    }
+    let mut last_err = None;
+    let mut ready = false;
+    for url in &sources {
+        if let Err(e) = download_source(&rt, url, &part_path, rel.size, &mut on_prog) {
+            log_warn!("更新包下载失败（{url}）：{e}");
+            let _ = std::fs::remove_file(&part_path);
+            last_err = Some(e);
+            continue;
+        }
+        match sha256_of_file(&part_path) {
+            Ok(actual) if actual == expected => {
+                std::fs::rename(&part_path, &zip_path)
+                    .map_err(|e| format!("保存更新包失败：{e}"))?;
+                ready = true;
+                break;
+            }
+            Ok(actual) => {
+                let _ = std::fs::remove_file(&part_path);
+                let msg = format!(
+                    "更新包校验失败（SHA256 不匹配），已丢弃下载内容。期望 {expected}，实际 {actual}"
+                );
+                log_warn!("{msg}（{url}）");
+                last_err = Some(msg);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&part_path);
+                last_err = Some(e);
             }
         }
-    })?;
-    let got = prog.bytes_done.load(Ordering::Relaxed);
-    let total = prog.bytes_total.load(Ordering::Relaxed);
-    on_prog(got, if total > 0 { total } else { total_hint });
-
-    let actual = sha256_of_file(&zip_path)?;
-    if actual != expected {
-        let _ = std::fs::remove_file(&zip_path);
-        return Err(format!(
-            "更新包校验失败（SHA256 不匹配），已丢弃下载内容。期望 {expected}，实际 {actual}"
-        ));
+    }
+    if !ready {
+        return Err(last_err.unwrap_or_else(|| "下载更新包失败".into()));
     }
 
     let staged = dir.join("Glaze.new.exe");
