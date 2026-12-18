@@ -544,7 +544,7 @@ pub(crate) fn refresh_skin(ui: &AppWindow, cfg: &settings::Settings) {
     if local.exists() {
         ui.set_skin_image(slint::Image::load_from_path(&local).unwrap_or_default()); ui.set_skin_has(true);
         ui.set_skin_note(SharedString::from(if online {
-            "皮肤已上传"
+            if a.skin_url.is_empty() { "仅本机生效" } else { "皮肤已上传" }
         } else if from_site {
             "已从皮肤站同步"
         } else {
