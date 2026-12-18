@@ -165,6 +165,28 @@ fn sync_rows(u: &AppWindow) -> bool {
     true
 }
 
+/// 只同步勾选状态：就地改选中标记，不重建列表，也不重算图标
+fn sync_selection(u: &AppWindow) {
+    let sel: Vec<usize> = {
+        let guard = lock();
+        match guard.as_ref() {
+            Some(st) => st.sel.clone(),
+            None => return,
+        }
+    };
+    let model = u.get_mod_items();
+    for row in 0..model.row_count() {
+        if let Some(mut it) = model.row_data(row) {
+            let want = sel.contains(&(it.idx.max(0) as usize));
+            if it.selected != want {
+                it.selected = want;
+                model.set_row_data(row, it);
+            }
+        }
+    }
+    u.set_mod_sel_count(sel.len() as i32);
+}
+
 /// 进页时调用：读当前选中版本的 mods
 pub(crate) fn enter(u: &AppWindow) {
     let name = u.get_sel_name().to_string();
@@ -382,7 +404,7 @@ pub(crate) fn bind(ui: &AppWindow) {
                     }
                 }
             }
-            rebuild(&u);
+            sync_selection(&u);
         });
     }
     // 全选 / 取消全选（按当前搜索结果）
@@ -402,7 +424,7 @@ pub(crate) fn bind(ui: &AppWindow) {
                     }
                 }
             }
-            rebuild(&u);
+            sync_selection(&u);
         });
     }
     // 清空勾选
@@ -413,7 +435,7 @@ pub(crate) fn bind(ui: &AppWindow) {
             if let Some(st) = lock().as_mut() {
                 st.sel.clear();
             }
-            rebuild(&u);
+            sync_selection(&u);
         });
     }
     // 详情：跳到「资源下载」里这个 Mod 的 Modrinth 页面（先按 jar 反查项目）

@@ -1,7 +1,7 @@
 //! Mod 管理页：列出选中实例已安装的 Mod，支持搜索、禁用/启用、卸载、从文件安装。
 
 import { ModItem } from "../types.slint";
-import { ScrollView } from "std-widgets.slint";
+import { ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Ico, IconButton, GhostButton, DangerButton, Panel, SearchBox, Chip, Switch } from "../components.slint";
 
@@ -208,6 +208,7 @@ export component ModsPage inherits Rectangle {
     in property <int> vis-count: 0;
     in property <int> sel-count: 0;
     in property <string> state: "";
+    property <bool> loading: root.state == "正在读取 mods…";
     in-out property <string> q;
     in-out property <int> filter: 0;
     in-out property <int> page;
@@ -224,6 +225,17 @@ export component ModsPage inherits Rectangle {
     callback toggle(int);
     callback remove(int);
     callback batch(int);
+
+    // 批量操作条收起时保留可见，等高度动画播完再移除出布局
+    property <bool> bar-closing: false;
+    changed sel-count => {
+        root.bar-closing = root.sel-count == 0;
+    }
+    Timer {
+        interval: 200ms;
+        running: root.bar-closing;
+        triggered => { root.bar-closing = false; }
+    }
 
     visible: root.page == 6;
     opacity: root.page == 6 ? 1 : 0;
@@ -312,11 +324,18 @@ export component ModsPage inherits Rectangle {
             Rectangle { }
         }
 
-        // 批量操作条：有勾选才出现
-        if root.sel-count > 0 : Panel {
-            height: 50px;
+        // 批量操作条：有勾选才出现，展开/收起用高度缓动 + 淡入淡出
+        Panel {
+            visible: root.sel-count > 0 || root.bar-closing;
+            height: root.sel-count > 0 ? 50px : 0px;
+            clip: true;
             border-color: Theme.accent-border;
+            opacity: root.sel-count > 0 ? 1 : 0;
+            animate height { duration: 200ms; easing: cubic-bezier(0.22, 0.61, 0.36, 1); }
+            animate opacity { duration: 180ms; easing: ease-out; }
             VerticalLayout {
+                width: 100%;
+                height: 50px;
                 alignment: center;
                 HorizontalLayout {
                     width: 100%;
@@ -352,26 +371,32 @@ export component ModsPage inherits Rectangle {
                     Ico { kind: 2; size: 28px; tint: Theme.text-faint; }
                 }
                 Text {
-                    text: !root.has-sel ? "先回主页选一个版本" : (root.q != "" ? "没有匹配的 Mod" : (root.filter == 2 ? "没有已禁用的 Mod" : (root.filter == 1 ? "没有启用中的 Mod" : "这个版本还没装 Mod")));
+                    text: root.loading ? "正在读取 Mod…" : (!root.has-sel ? "先回主页选一个版本" : (root.q != "" ? "没有匹配的 Mod" : (root.filter == 2 ? "没有已禁用的 Mod" : (root.filter == 1 ? "没有启用中的 Mod" : "这个版本还没装 Mod"))));
                     color: Theme.text-secondary;
                     font-size: Theme.font-section;
                     horizontal-alignment: center;
                 }
                 Text {
-                    text: !root.has-sel ? "" : (root.q != "" ? "换个关键词试试" : (root.filter == 2 ? "在「全部」里点禁用，Mod 会挪到这里，随时能再启用" : (root.filter == 1 ? "切到「已禁用」可以找到被禁用的 Mod" : "点上面的「从文件安装」选一个 .jar，或者去资源下载页装")));
+                    text: root.loading ? "正在扫描 mods 目录，请稍候" : (!root.has-sel ? "" : (root.q != "" ? "换个关键词试试" : (root.filter == 2 ? "在「全部」里点禁用，Mod 会挪到这里，随时能再启用" : (root.filter == 1 ? "切到「已禁用」可以找到被禁用的 Mod" : "点上面的「从文件安装」选一个 .jar，或者去资源下载页装"))));
                     color: Theme.text-muted;
                     font-size: Theme.font-caption;
                     horizontal-alignment: center;
                 }
             }
 
-            if root.items.length > 0 : ScrollView {
-                width: 100%;
-                height: 100%;
-                VerticalLayout {
-                    padding: 8px;
-                    spacing: 2px;
-                    for it in root.items : ModRow {
+            // 用 ListView 按视口创建行，别用 ScrollView 一次性铺满整表
+            if root.items.length > 0 : ListView {
+                x: 8px;
+                y: 8px;
+                width: parent.width - 16px;
+                height: parent.height - 16px;
+                for it in root.items : Rectangle {
+                    height: 70px;
+                    background: transparent;
+                    ModRow {
+                        y: 1px;
+                        width: 100%;
+                        height: 68px;
                         idx: it.idx;
                         name: it.name;
                         id: it.id;
