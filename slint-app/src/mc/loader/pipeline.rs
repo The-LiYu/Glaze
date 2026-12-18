@@ -139,7 +139,8 @@ pub(crate) async fn install_profile(
             sha1: art.sha1.clone().unwrap_or_default(),
             size: art.size.unwrap_or(0),
         });
-        tasks.push(DlTask::new(
+        // 加载器库始终保留官方与 BMCLAPI 两个地址：官方 maven 慢或不可达时自动切镜像
+        tasks.push(DlTask::loader(
             &mirror,
             &art.url,
             abs,

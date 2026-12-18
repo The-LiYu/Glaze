@@ -471,103 +471,139 @@ async fn fetch_segment(run: &SegRun, pos: &mut u64, got: &mut bool) -> SegResult
     if *pos > end {
         return SegResult::Done;
     }
-    let resp = download_client(&run.url)
+    // 和 PCL 的首线程一样：整份文件请求不带 Range，避免不认识 Range 的源（BMCLAPI 跳转的
+    // 高校镜像）回 200 后被误判成「不支持分段」再整份重下一次
+    let full_range = *pos == 0 && end + 1 == run.job.task.size;
+    let mut req = download_client(&run.url)
         .await
         .get(&run.url)
-        .header(reqwest::header::ACCEPT_ENCODING, "identity")
-        .header("Range", format!("bytes={}-{}", *pos, end))
-        .send()
-        .await;
+        .header(reqwest::header::ACCEPT_ENCODING, "identity");
+    if !full_range {
+        req = req.header("Range", format!("bytes={}-{}", *pos, end));
+    }
+    let resp = req.send().await;
     let resp = match resp {
         Ok(r) => r,
         Err(e) => return SegResult::Retry(e.to_string()),
     };
     let status = resp.status();
-    if status == reqwest::StatusCode::OK || status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-        return SegResult::NoRange;
-    }
-    if status != reqwest::StatusCode::PARTIAL_CONTENT {
-        let msg = format!("HTTP {status}");
-        return if permanent_status(status) {
-            SegResult::BadSource(msg)
-        } else {
-            SegResult::Retry(msg)
-        };
-    }
-    // 有的源会忽略 Range 的起点，回一份从 0 开始的内容；这时不能往中间写
-    if let Some(start) = resp
-        .headers()
-        .get(reqwest::header::CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(content_range_start)
-    {
-        if start != *pos {
+    if full_range {
+        if status != reqwest::StatusCode::OK && status != reqwest::StatusCode::PARTIAL_CONTENT {
+            let msg = format!("HTTP {status}");
+            return if permanent_status(status) {
+                SegResult::BadSource(msg)
+            } else {
+                SegResult::Retry(msg)
+            };
+        }
+    } else {
+        if status == reqwest::StatusCode::OK
+            || status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+        {
             return SegResult::NoRange;
+        }
+        if status != reqwest::StatusCode::PARTIAL_CONTENT {
+            let msg = format!("HTTP {status}");
+            return if permanent_status(status) {
+                SegResult::BadSource(msg)
+            } else {
+                SegResult::Retry(msg)
+            };
+        }
+        // 有的源会忽略 Range 的起点，回一份从 0 开始的内容；这时不能往中间写
+        if let Some(start) = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(content_range_start)
+        {
+            if start != *pos {
+                return SegResult::NoRange;
+            }
+        }
+        // 和 PCL 一样核对返回的分段长度：Content-Length 不等于请求区间说明源没按 Range 给数据
+        let want_len = end - *pos + 1;
+        if let Some(len) = resp.content_length() {
+            if len != want_len {
+                return SegResult::NoRange;
+            }
         }
     }
 
-    let mut stream = resp.bytes_stream();
-    loop {
-        if run.stop.load(Ordering::Relaxed) {
-            return SegResult::Stopped;
-        }
-        if run.job.single.load(Ordering::Relaxed) {
-            return SegResult::Stopped;
-        }
-        if run.prog.cancelled() {
-            return SegResult::Cancelled;
+    let outcome: SegResult = async {
+        let mut stream = resp.bytes_stream();
+        let mut first_chunk = true;
+        loop {
+            if run.stop.load(Ordering::Relaxed) {
+                return SegResult::Stopped;
+            }
+            if run.job.single.load(Ordering::Relaxed) {
+                return SegResult::Stopped;
+            }
+            if run.prog.cancelled() {
+                return SegResult::Cancelled;
+            }
+            let cur_end = run.end.load(Ordering::Relaxed);
+            if *pos > cur_end {
+                return SegResult::Done;
+            }
+            let wait_start = Instant::now();
+            let next = match tokio::time::timeout(read_timeout(run.attempt as u64), stream.next()).await
+            {
+                Ok(v) => v,
+                Err(_) => {
+                    return SegResult::Retry(format!(
+                        "连接 {} 秒无数据",
+                        read_timeout(run.attempt as u64).as_secs()
+                    ))
+                }
+            };
+            let Some(chunk) = next else { break };
+            let bytes = match chunk {
+                Ok(b) => b,
+                Err(e) => return SegResult::Retry(e.to_string()),
+            };
+            let remain = cur_end + 1 - *pos;
+            let take = (bytes.len() as u64).min(remain) as usize;
+            if take > 0 {
+                if file.write_all(&bytes[..take]).await.is_err() {
+                    return SegResult::Retry("写入失败".into());
+                }
+                *pos += take as u64;
+                run.pos.store(*pos, Ordering::Relaxed);
+                if !*got {
+                    *got = true;
+                    run.got_data.store(true, Ordering::Relaxed);
+                }
+                run.prog.add_bytes(take as u64);
+                run.job.counted.fetch_add(take as u64, Ordering::Relaxed);
+                // PCL 的慢速判定：数据包间隔超过 5 秒，且速度低于 1 KB/s。
+                // 首个数据包不计：建连 / TLS 慢不算传输过慢，否则会把慢热连接反复掐死。
+                let waited = wait_start.elapsed();
+                if !first_chunk
+                    && waited > Duration::from_secs(5)
+                    && (take as u64) < waited.as_millis() as u64
+                {
+                    return SegResult::Retry("连接过慢".into());
+                }
+                first_chunk = false;
+            }
+            if take < bytes.len() {
+                // 已经收到本段末尾之后的数据，剩下的留给下一段
+                break;
+            }
         }
         let cur_end = run.end.load(Ordering::Relaxed);
         if *pos > cur_end {
-            return SegResult::Done;
-        }
-        let wait_start = Instant::now();
-        let next = match tokio::time::timeout(read_timeout(run.attempt as u64), stream.next()).await
-        {
-            Ok(v) => v,
-            Err(_) => {
-                return SegResult::Retry(format!(
-                    "连接 {} 秒无数据",
-                    read_timeout(run.attempt as u64).as_secs()
-                ))
-            }
-        };
-        let Some(chunk) = next else { break };
-        let bytes = match chunk {
-            Ok(b) => b,
-            Err(e) => return SegResult::Retry(e.to_string()),
-        };
-        let remain = cur_end + 1 - *pos;
-        let take = (bytes.len() as u64).min(remain) as usize;
-        if take > 0 {
-            if file.write_all(&bytes[..take]).await.is_err() {
-                return SegResult::Retry("写入失败".into());
-            }
-            *pos += take as u64;
-            run.pos.store(*pos, Ordering::Relaxed);
-            if !*got {
-                *got = true;
-                run.got_data.store(true, Ordering::Relaxed);
-            }
-            run.prog.add_bytes(take as u64);
-            run.job.counted.fetch_add(take as u64, Ordering::Relaxed);
-            // PCL 的慢速判定：数据包间隔超过 5 秒，且速度低于 1 KB/s
-            let waited = wait_start.elapsed();
-            if waited > Duration::from_secs(5) && (take as u64) < waited.as_millis() as u64 {
-                return SegResult::Retry("连接过慢".into());
-            }
-        }
-        if take < bytes.len() {
-            // 已经收到本段末尾之后的数据，剩下的留给下一段
-            break;
+            SegResult::Done
+        } else {
+            SegResult::Retry(format!("分段未完成（{} / {}）", *pos, cur_end + 1))
         }
     }
-    let cur_end = run.end.load(Ordering::Relaxed);
-    if *pos > cur_end {
-        SegResult::Done
-    } else {
-        SegResult::Retry(format!("分段未完成（{} / {}）", *pos, cur_end + 1))
-    }
+    .await;
+    // tokio::fs::File 可能还有缓冲没落盘；直接 drop 会丢尾部字节，哈希校验随之失败
+    let _ = file.flush().await;
+    outcome
 }
 
 async fn finalize(job: &Job) -> Result<(), FinalErr> {
@@ -1018,6 +1054,10 @@ impl Manager {
                 }
             }
             SegResult::Retry(msg) => {
+                crate::log_trace!(
+                    "[download] 分段重试 {}：{msg}",
+                    job.task.path.display()
+                );
                 if !got_data {
                     sources[src].fails += 1;
                 }
@@ -1053,6 +1093,10 @@ impl Manager {
             return;
         }
         if s.attempts >= SEG_ATTEMPTS {
+            crate::log_warn!(
+                "[download] 分段多次重试失败，改单连接：{}",
+                job.task.path.display()
+            );
             job.single.store(true, Ordering::SeqCst);
             return;
         }
@@ -1120,19 +1164,28 @@ pub(super) async fn run(
     prog.begin_batch();
     let workers = concurrency.clamp(1, WORKERS_MAX);
     let mut tasks = tasks;
-    // 大小未知的任务（安装器 jar 这类）先探一次大小：有了 size 才能预分配、分段，
-    // 否则会被当成「未知大小只能单连接」一路慢到底。探不到就保持原样走单连接。
-    for t in tasks.iter_mut() {
-        if t.size == 0 {
-            let mut urls = vec![t.url.clone()];
-            if let Some(alt) = &t.alt_url {
-                if *alt != t.url {
+    // 大小未知的任务（安装器 jar、Fabric loader 这类）先探一次大小：有了 size 才能预分配、分段，
+    // 否则会被当成「未知大小只能单连接」一路慢到底。多个未知任务并发探，别让每个 10 秒超时串起来。
+    let pending: Vec<usize> = tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.size == 0)
+        .map(|(i, _)| i)
+        .collect();
+    if !pending.is_empty() {
+        let mut futs = FuturesUnordered::new();
+        for i in pending {
+            let mut urls = vec![tasks[i].url.clone()];
+            if let Some(alt) = &tasks[i].alt_url {
+                if *alt != tasks[i].url {
                     urls.push(alt.clone());
                 }
             }
-            let n = super::probe_size(&urls).await;
+            futs.push(async move { (i, super::probe_size(&urls).await) });
+        }
+        while let Some((i, n)) = futs.next().await {
             if n > 0 {
-                t.size = n;
+                tasks[i].size = n;
             }
         }
     }

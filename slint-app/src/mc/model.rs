@@ -171,6 +171,11 @@ pub struct Library {
     pub extract: Option<Extract>,
     #[serde(default)]
     pub url: Option<String>,
+    /// Fabric / Quilt 的 profile JSON 把校验信息放在库条目顶层，而不是 downloads.artifact
+    #[serde(default)]
+    pub sha1: Option<String>,
+    #[serde(default)]
+    pub size: Option<u64>,
 }
 
 impl Library {
@@ -216,8 +221,8 @@ impl Library {
         Some(Artifact {
             path: Some(path.clone()),
             url: format!("{}/{}", base.trim_end_matches('/'), path),
-            sha1: None,
-            size: None,
+            sha1: self.sha1.clone(),
+            size: self.size,
         })
     }
 
@@ -453,3 +458,29 @@ impl VersionJson {
 }
 
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_reads_top_level_fabric_sha1_and_size() {
+        // Fabric / Quilt profile 把 sha1、size 放在库条目顶层，而不是 downloads.artifact
+        let lib: Library = serde_json::from_str(
+            r#"{"name":"org.ow2.asm:asm:9.10.1","url":"https://maven.fabricmc.net/","sha1":"ada2141c0cc52ee8f5c48cd5fa4ce0e794f22236","size":126151}"#,
+        )
+        .unwrap();
+        let art = lib.artifact().unwrap();
+        assert_eq!(art.url, "https://maven.fabricmc.net/org/ow2/asm/asm/9.10.1/asm-9.10.1.jar");
+        assert_eq!(art.sha1.as_deref(), Some("ada2141c0cc52ee8f5c48cd5fa4ce0e794f22236"));
+        assert_eq!(art.size, Some(126151));
+
+        // 没有顶层校验信息时仍保持未知
+        let lib: Library =
+            serde_json::from_str(r#"{"name":"net.fabricmc:fabric-loader:0.20.1","url":"https://maven.fabricmc.net/"}"#)
+                .unwrap();
+        let art = lib.artifact().unwrap();
+        assert!(art.sha1.is_none());
+        assert!(art.size.is_none());
+    }
+}
