@@ -135,6 +135,8 @@ pub struct Settings {
     /// 关闭启动器时是不是最大化状态
     pub launcher_max: bool,
     pub last_version: String,
+    /// 上次启动时对应的启动器版本；用于首次打开新版本时弹出更新日志
+    pub seen_version: String,
     pub ms_client_id: String,
     pub curseforge_key: String,
     pub modrinth_ua: String,
@@ -177,6 +179,7 @@ impl Default for Settings {
             launcher_h: 0,
             launcher_max: false,
             last_version: String::new(),
+            seen_version: String::new(),
             ms_client_id: String::new(),
             curseforge_key: String::new(),
             modrinth_ua: crate::USER_AGENT.into(),
