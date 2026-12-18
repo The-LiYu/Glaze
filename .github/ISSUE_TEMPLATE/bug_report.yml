@@ -1,0 +1,60 @@
+name: "Bug 反馈"
+description: "报告启动器中的问题"
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。请先搜索已有 Issues，避免重复提交。
+
+        **请勿上传 `config.json`，也不要粘贴账号令牌、密码、API Key 或其他个人信息。分享日志前请先脱敏。**
+  - type: input
+    id: glaze-version
+    attributes:
+      label: Glaze 版本
+      description: 可在下载的发布包名称或应用信息中确认。
+      placeholder: 例如 1.0.0
+    validations:
+      required: true
+  - type: dropdown
+    id: windows-architecture
+    attributes:
+      label: Windows 架构
+      options:
+        - x64
+        - x86（32 位）
+        - ARM64
+        - 不确定
+    validations:
+      required: true
+  - type: input
+    id: minecraft-version
+    attributes:
+      label: Minecraft 版本与加载器
+      description: 若与游戏启动或安装无关，可留空。
+      placeholder: 例如 1.21.4 / Fabric
+  - type: textarea
+    id: problem
+    attributes:
+      label: 问题描述
+      description: 说明发生了什么，以及你预期发生什么。
+      placeholder: 请尽量描述清楚问题现象。
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 复现步骤
+      description: 按顺序列出触发问题的操作。
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志或截图
+      description: 可粘贴错误信息或附上截图；分享前请移除令牌、API Key、用户名及其他个人信息。
+      render: text
