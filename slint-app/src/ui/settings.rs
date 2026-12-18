@@ -277,6 +277,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             cfg.memory_mb = u.get_cfg_memory().clamp(512, 65536) as u32;
             cfg.optimize_jvm = u.get_cfg_optimize();
             cfg.version_isolation = u.get_cfg_isolation();
+            cfg.update_dialog = u.get_cfg_update_dialog();
             cfg.mirror = u.get_cfg_mirror().to_string();
             // CurseForge key：去掉粘贴时带进来的空白，空串表示不限（资源页会给提示）
             cfg.curseforge_key = u.get_cfg_cf_key().trim().to_string();

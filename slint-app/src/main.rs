@@ -201,6 +201,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_cfg_memory(settings.memory_mb as i32);
     ui.set_cfg_optimize(settings.optimize_jvm);
     ui.set_cfg_isolation(settings.version_isolation);
+    ui.set_cfg_update_dialog(settings.update_dialog);
     ui.set_cfg_window_mode(SharedString::from(settings.window_mode.as_str()));
     ui.set_cfg_win_w(SharedString::from(settings.width.max(320).to_string()));
     ui.set_cfg_win_h(SharedString::from(settings.height.max(240).to_string()));

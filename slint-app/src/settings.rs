@@ -3,6 +3,10 @@ use std::path::PathBuf;
 
 use crate::paths;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum DownloadThreadsInput {
     Empty,
@@ -142,6 +146,9 @@ pub struct Settings {
     pub modrinth_ua: String,
     pub close_on_launch: bool,
     pub show_snapshots: bool,
+    /// 启动时发现新版本是否弹窗提示；关闭后退化为 toast
+    #[serde(default = "default_true")]
+    pub update_dialog: bool,
     pub accounts: Vec<Account>,
     pub selected_account: i64,
     /// 已登记的游戏根目录
@@ -185,6 +192,7 @@ impl Default for Settings {
             modrinth_ua: crate::USER_AGENT.into(),
             close_on_launch: false,
             show_snapshots: false,
+            update_dialog: true,
             accounts: Vec::new(),
             selected_account: -1,
             game_roots: Vec::new(),

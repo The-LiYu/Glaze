@@ -26,6 +26,15 @@ pub(crate) fn startup_check(ui: &AppWindow) {
                         u.set_update_version(SharedString::from(rel.tag.as_str()));
                         u.set_update_notes(SharedString::from(rel.notes.as_str()));
                         u.set_update_msg(SharedString::from(format!("发现新版本 {}", rel.tag)));
+                        if u.get_cfg_update_dialog() {
+                            u.set_show_update(true);
+                        } else {
+                            u.set_toast_text(SharedString::from(format!(
+                                "发现新版本 {}，可在设置页更新",
+                                rel.tag
+                            )));
+                            u.set_show_toast(true);
+                        }
                     }
                 }
                 Err(e) => {

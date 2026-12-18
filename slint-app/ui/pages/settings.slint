@@ -64,6 +64,7 @@ export component SettingsPage inherits Rectangle {
     in-out property <string> cfg-win-h;
     in-out property <bool> cfg-optimize;
     in-out property <bool> cfg-isolation;
+    in-out property <bool> cfg-update-dialog;
     in-out property <string> cfg-cache;
     in-out property <string> cfg-cache-size;
     in-out property <string> cfg-java;
@@ -287,6 +288,11 @@ export component SettingsPage inherits Rectangle {
                             if root.update-msg != "" : FieldRow {
                                 label: "更新状态";
                                 desc: root.update-msg;
+                            }
+                            FieldRow {
+                                label: "启动时发现新版本";
+                                desc: root.cfg-update-dialog ? "弹窗提示是否立即更新" : "不弹窗，仅用底部提示条（toast）提醒";
+                                Switch { checked: root.cfg-update-dialog; toggled(v) => { root.cfg-update-dialog = v; root.cfg-changed(); } }
                             }
                         }
 

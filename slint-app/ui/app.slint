@@ -231,6 +231,7 @@ export component AppWindow inherits Window {
     in-out property <int> cfg-memory: 4096;
     in-out property <bool> cfg-optimize: true;
     in-out property <bool> cfg-isolation: true;
+    in-out property <bool> cfg-update-dialog: true;
     in-out property <string> cfg-mirror: "official";
     // 设置页里填的个人 CurseForge API Key
     in-out property <string> cfg-cf-key: "";
@@ -846,6 +847,7 @@ export component AppWindow inherits Window {
                     cfg-win-h <=> root.cfg-win-h;
                     cfg-optimize <=> root.cfg-optimize;
                     cfg-isolation <=> root.cfg-isolation;
+                    cfg-update-dialog <=> root.cfg-update-dialog;
                     cfg-cache <=> root.cfg-cache;
                     cfg-cache-size <=> root.cfg-cache-size;
                     cfg-java <=> root.cfg-java;
