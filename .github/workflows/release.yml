@@ -81,3 +81,52 @@ jobs:
             echo "upload failed (attempt $attempt), retrying..."
             sleep 10
           done
+
+  gitee:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Sync code and tag to Gitee
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_GLAZE }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git push "https://The_Liyu:${GITEE_TOKEN}@gitee.com/The_Liyu/glaze.git" \
+            "HEAD:refs/heads/main" "refs/tags/${TAG}:refs/tags/${TAG}"
+
+      - name: Publish Gitee Release
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_GLAZE }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          api="https://gitee.com/api/v5/repos/The_Liyu/glaze"
+
+          # 重跑时先删旧 Release，避免同名附件重复
+          old=$(curl -fsS "${api}/releases/tags/${TAG}?access_token=${GITEE_TOKEN}" 2>/dev/null | jq -r '.id // empty' || true)
+          if [ -n "$old" ]; then
+            curl -fsS -X DELETE "${api}/releases/${old}?access_token=${GITEE_TOKEN}" >/dev/null
+          fi
+
+          rid=$(curl -fsS -X POST "${api}/releases" \
+            -d "access_token=${GITEE_TOKEN}" \
+            -d "tag_name=${TAG}" \
+            -d "name=${TAG}" \
+            -d "target_commitish=main" \
+            -d "body=GitHub Release ${TAG}" | jq -r '.id')
+
+          while IFS= read -r f; do
+            curl -fsS -X POST "${api}/releases/${rid}/attach_files?access_token=${GITEE_TOKEN}" \
+              -F "file=@${f}" >/dev/null
+          done < <(find dist -type f -name 'Glaze-*' | sort)

@@ -1149,7 +1149,7 @@ mod v2;
 /// 具体实现在 `net/v2.rs`：连接数按实际吞吐动态增长，单条连接持续下完一整段，
 /// 不再为每个 1 MiB 发一次 Range 请求；服务端不支持 Range 时先停掉该文件的
 /// 所有分段，再独占退回单连接，避免多个写入者同时改同一个 `.part`。
-async fn download_all_v2(
+pub(crate) async fn download_all_v2(
     app: Option<Emitter>,
     tasks: Vec<DlTask>,
     prog: &Progress,

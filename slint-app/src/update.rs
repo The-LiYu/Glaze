@@ -5,12 +5,15 @@
 //! zip 根目录含 `Glaze.exe`。
 
 use crate::prelude::*;
-use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use std::io::Read;
 
 /// GitHub 仓库（公开 Release）：The-LiYu/Glaze
 const API_LATEST: &str = "https://api.github.com/repos/The-LiYu/Glaze/releases/latest";
+/// Gitee 镜像仓库：用于国内下载更新包
+const GITEE_REPO: &str = "https://gitee.com/The_Liyu/glaze";
+/// 更新包同时打开的下载连接上限（单文件动态拆分）
+const UPDATE_CONNECTIONS: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Release {
@@ -240,6 +243,32 @@ fn fetch_sha_text(url: &str) -> Result<String, String> {
     })
 }
 
+/// Gitee 镜像下指定发行版附件的地址
+fn gitee_mirror_url(rel: &Release, file_name: &str) -> String {
+    format!("{GITEE_REPO}/releases/download/{}/{}", rel.tag, file_name)
+}
+
+/// 取期望的 SHA256：优先用 GitHub API 返回的资产 digest，避免再走一次代理访问；
+/// 没有 digest 时依次尝试 Gitee 镜像和 GitHub 的 `.sha256` 附件。
+fn expected_sha256(rel: &Release) -> Result<String, String> {
+    if let Some(d) = &rel.sha_digest {
+        return Ok(d.clone());
+    }
+    let mut last_err = None;
+    if let Some(url) = &rel.sha_url {
+        let mirror_url = gitee_mirror_url(rel, &format!("{}.sha256", rel.zip_name));
+        for candidate in [mirror_url.as_str(), url.as_str()] {
+            match fetch_sha_text(candidate).and_then(|text| {
+                parse_sha_text(&text).ok_or_else(|| "校验文件格式不正确".to_string())
+            }) {
+                Ok(hash) => return Ok(hash),
+                Err(e) => last_err = Some(e),
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "Release 没有提供 SHA256 校验信息".into()))
+}
+
 /// 下载更新 zip 到缓存目录、校验 SHA256、抽出 `Glaze.new.exe`；返回待替换的新 exe 路径。
 ///
 /// `on_prog(已下载字节, 总字节)` 用于刷新界面进度。
@@ -250,72 +279,63 @@ pub(crate) fn download_and_stage<F: FnMut(u64, u64)>(
     let dir = paths::cache_dir().join("update");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建更新缓存目录失败：{e}"))?;
 
-    // 期望的 SHA256：优先下载官方 .sha256 文件，其次用 GitHub 资产 digest
-    let expected = if let Some(url) = &rel.sha_url {
-        let text = fetch_sha_text(url)?;
-        parse_sha_text(&text).ok_or_else(|| "校验文件格式不正确".to_string())?
-    } else if let Some(d) = &rel.sha_digest {
-        d.clone()
-    } else {
-        return Err("Release 没有提供 SHA256 校验信息".into());
-    };
+    let expected = expected_sha256(rel)?;
 
     let zip_path = dir.join(&rel.zip_name);
     let part_path = dir.join(format!("{}.part", rel.zip_name));
+    // v2 下载器在目标路径旁写 `.part` 后再改名，先清掉上次可能残留的旧文件
+    let _ = std::fs::remove_file(&zip_path);
     let _ = std::fs::remove_file(&part_path);
+
+    let prog = net::Progress::new("正在下载更新包…");
+    let task = net::DlTask {
+        url: gitee_mirror_url(rel, &rel.zip_name),
+        alt_url: Some(rel.zip_url.clone()),
+        path: zip_path.clone(),
+        sha1: None,
+        size: rel.size,
+    };
+    let total_hint = rel.size;
+    on_prog(0, total_hint);
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("无法创建运行时：{e}"))?;
     rt.block_on(async {
-        let resp = net::client()
-            .get(&rel.zip_url)
-            .timeout(Duration::from_secs(600))
-            .send()
-            .await
-            .map_err(|e| format!("下载更新包失败：{e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("下载更新包失败：HTTP {}", resp.status()));
+        // 复用 v2 调度器：Gitee 作为主源支持动态分段多连接，GitHub 作为备用源。
+        let mut download =
+            Box::pin(net::download_all_v2(None, vec![task], &prog, UPDATE_CONNECTIONS));
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            tokio::select! {
+                res = &mut download => break res,
+                _ = tick.tick() => {
+                    let got = prog.bytes_done.load(Ordering::Relaxed);
+                    let total = prog.bytes_total.load(Ordering::Relaxed);
+                    on_prog(got, if total > 0 { total } else { total_hint });
+                }
+            }
         }
-        let total = resp
-            .content_length()
-            .filter(|n| *n > 0)
-            .unwrap_or(rel.size);
-        let mut f = std::fs::File::create(&part_path).map_err(|e| format!("创建更新包文件失败：{e}"))?;
-        let mut got = 0u64;
-        on_prog(0, total);
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| format!("下载更新包中断：{e}"))?;
-            f.write_all(&chunk).map_err(|e| format!("写入更新包失败：{e}"))?;
-            got += chunk.len() as u64;
-            on_prog(got, total);
-        }
-        f.sync_all().ok();
-        if got == 0 {
-            return Err("下载到的更新包是空的".into());
-        }
-        if total > 0 && got != total {
-            return Err(format!("更新包下载不完整（{} / {} 字节）", got, total));
-        }
-        Ok(())
     })?;
+    let got = prog.bytes_done.load(Ordering::Relaxed);
+    let total = prog.bytes_total.load(Ordering::Relaxed);
+    on_prog(got, if total > 0 { total } else { total_hint });
 
-    let actual = sha256_of_file(&part_path)?;
+    let actual = sha256_of_file(&zip_path)?;
     if actual != expected {
-        let _ = std::fs::remove_file(&part_path);
+        let _ = std::fs::remove_file(&zip_path);
         return Err(format!(
             "更新包校验失败（SHA256 不匹配），已丢弃下载内容。期望 {expected}，实际 {actual}"
         ));
     }
-    std::fs::rename(&part_path, &zip_path).map_err(|e| format!("保存更新包失败：{e}"))?;
 
     let staged = dir.join("Glaze.new.exe");
     match extract_exe_from_zip(&zip_path, &staged) {
         Ok(_) => {}
         Err(e) => {
             let _ = std::fs::remove_file(&staged);
+            let _ = std::fs::remove_file(&zip_path);
             return Err(e);
         }
     }
@@ -358,6 +378,7 @@ pub(crate) fn cleanup_old_exe() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn version_compare_handles_prefix_and_suffix() {
@@ -399,6 +420,24 @@ mod tests {
         assert_eq!(r.sha_digest.as_deref(), Some("abcd"));
         assert_eq!(r.size, 1234);
         assert!(is_newer(&r.version, "1.1.0"));
+    }
+
+    #[test]
+    fn builds_gitee_mirror_url() {
+        let rel = Release {
+            version: "1.0.1".into(),
+            tag: "v1.0.1".into(),
+            notes: String::new(),
+            zip_name: "Glaze-v1.0.1-windows-x64.zip".into(),
+            zip_url: "https://github.com/x/y.zip".into(),
+            sha_url: None,
+            sha_digest: None,
+            size: 1,
+        };
+        assert_eq!(
+            gitee_mirror_url(&rel, "Glaze-v1.0.1-windows-x64.zip"),
+            "https://gitee.com/The_Liyu/glaze/releases/download/v1.0.1/Glaze-v1.0.1-windows-x64.zip"
+        );
     }
 
     #[test]
