@@ -143,6 +143,9 @@ pub struct Settings {
     pub seen_version: String,
     pub ms_client_id: String,
     pub curseforge_key: String,
+    /// CurseForge API Key 来源：builtin（内置托管代理，默认）| personal（个人 Key）
+    #[serde(default)]
+    pub curseforge_key_mode: String,
     pub modrinth_ua: String,
     pub close_on_launch: bool,
     pub show_snapshots: bool,
@@ -189,6 +192,7 @@ impl Default for Settings {
             seen_version: String::new(),
             ms_client_id: String::new(),
             curseforge_key: String::new(),
+            curseforge_key_mode: "builtin".into(),
             modrinth_ua: crate::USER_AGENT.into(),
             close_on_launch: false,
             show_snapshots: false,
@@ -224,6 +228,10 @@ impl Settings {
         // 老配置里没有这个字段（serde 补成空串），按“窗口”处理
         if !matches!(s.window_mode.as_str(), "window" | "maximized" | "fullscreen") {
             s.window_mode = "window".into();
+        }
+        // 老配置没有 Key 来源，默认用内置托管 Key
+        if !matches!(s.curseforge_key_mode.as_str(), "builtin" | "personal") {
+            s.curseforge_key_mode = "builtin".into();
         }
         s.ensure_roots();
         // 老配置只有一份全局 version_order，认作当前根目录的顺序

@@ -190,9 +190,11 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     }
     ui.set_cfg_mirror(SharedString::from(settings.mirror.as_str()));
-    // CurseForge 用配置里用户自己的 key：灌进全局，界面同时记一份「填没填」
+    // CurseForge Key 来源与个人 key：灌进全局，界面同时记一份「填没填」
+    curseforge::set_mode(&settings.curseforge_key_mode);
     curseforge::set_key(&settings.curseforge_key);
     ui.set_cfg_cf_key(SharedString::from(settings.curseforge_key.as_str()));
+    ui.set_cfg_cf_mode(SharedString::from(settings.curseforge_key_mode.as_str()));
     ui.set_cf_key_set(curseforge::has_key());
     ui.set_cfg_cache(SharedString::from(settings.cache_dir.as_str()));
     ui.set_cfg_java(SharedString::from(settings.java_path.as_str()));

@@ -156,7 +156,7 @@ fn fetch_page(ui: &AppWindow, state: &Rc<RefCell<AppState>>, page: i32) {
         )
     };
     let offset = (page as u32 - 1).saturating_mul(RES_PAGE);
-    // CurseForge 要用户自己的 key：没填就不发请求，状态栏直接说清怎么办
+    // 个人 Key 模式下没填 key 就不发请求，状态栏直接说清怎么办
     if src == 1 && !curseforge::has_key() {
         ui.set_res_page(page);
         ui.set_res_items(ModelRc::new(VecModel::from(Vec::<ResItem>::new())));

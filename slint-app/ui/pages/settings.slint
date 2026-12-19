@@ -58,6 +58,8 @@ export component SettingsPage inherits Rectangle {
     in-out property <string> cfg-mirror;
     // 个人 CurseForge API Key（只写进本机配置文件）
     in-out property <string> cfg-cf-key;
+    // CurseForge API Key 来源：builtin（内置托管，默认）| personal
+    in-out property <string> cfg-cf-mode;
     in-out property <bool> cfg-auto-memory;
     in-out property <string> cfg-window-mode;
     in-out property <string> cfg-win-w;
@@ -160,8 +162,18 @@ export component SettingsPage inherits Rectangle {
                         Section {
                             title: "CurseForge 接口";
                             FieldRow {
+                                label: "API Key 来源";
+                                desc: root.cfg-cf-mode == "personal" ? "使用你自己的个人 API Key，只存在本机配置文件；不受内置服务限流影响。" : "使用 Glaze 服务器托管的内置 Key（有限流：每 IP 60 次/分钟）；失败时不会自动切换到个人 Key。";
+                                HorizontalLayout {
+                                    width: 100%;
+                                    spacing: 6px;
+                                    Chip { text: "内置 Key"; active: root.cfg-cf-mode != "personal"; clicked => { root.cfg-cf-mode = "builtin"; root.cfg-changed(); } }
+                                    Chip { text: "个人 Key"; active: root.cfg-cf-mode == "personal"; clicked => { root.cfg-cf-mode = "personal"; root.cfg-changed(); } }
+                                }
+                            }
+                            if root.cfg-cf-mode == "personal" : FieldRow {
                                 label: "个人 API Key";
-                                desc: root.cfg-cf-key == "" ? "在 console.curseforge.com 免费申请。留空则资源页的 CurseForge 源不可用，Modrinth 不受影响。" : "已填写，点「保存」后立即生效；只存在本机配置文件。";
+                                desc: root.cfg-cf-key == "" ? "在 console.curseforge.com 免费申请。留空则个人 Key 模式不可用，可切回内置 Key。" : "已填写，点「保存」后立即生效；只存在本机配置文件。";
                                 HorizontalLayout {
                                     width: 100%;
                                     spacing: 8px;

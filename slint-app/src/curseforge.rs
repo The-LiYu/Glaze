@@ -1,7 +1,8 @@
 //! CurseForge 资源搜索与下载。
 //!
-//! 直连官方接口 `api.curseforge.com/v1`，鉴权用用户自己在设置页填的个人 API Key
-//! （`x-api-key` 头）。key 只落在本机配置文件里，不编译进二进制。
+//! 两种 Key 来源：内置托管代理（默认，`cf.glazerain.icu:8443/v1`，由服务器注入真实 Key）
+//! 或用户自己在设置页填的个人 API Key 直连 `api.curseforge.com/v1`（`x-api-key` 头）。
+//! 个人 key 只落在本机配置文件里，不编译进二进制。
 // 接口响应模型按官方文档保留完整字段，暂时没全部用上
 #![allow(dead_code)]
 
@@ -12,23 +13,52 @@ use std::time::Duration;
 
 /// 官方接口根地址
 const ENDPOINT: &str = "https://api.curseforge.com/v1";
+/// 内置 Key 托管代理根地址（服务器注入真实 Key 并做限流/缓存）
+const BUILTIN_ENDPOINT: &str = "https://cf.glazerain.icu:8443/v1";
 
 /// 没填 key 时的统一提示（资源页、详情页、错误分支都用这一句）
-pub const NO_KEY: &str = "请填写个人 CurseForge 的 API Key";
+pub const NO_KEY: &str = "请填写个人 CurseForge 的 API Key，或在设置页切换为内置 API Key";
 
 const GAME_ID: u32 = 432; // Minecraft
 
 /// 当前生效的 API Key：启动时从配置灌进来，设置页保存后再刷新
 static KEY: once_cell::sync::OnceCell<Mutex<String>> = once_cell::sync::OnceCell::new();
+/// 当前 Key 来源：builtin | personal
+static MODE: once_cell::sync::OnceCell<Mutex<String>> = once_cell::sync::OnceCell::new();
 
 fn key_slot() -> &'static Mutex<String> {
     KEY.get_or_init(|| Mutex::new(String::new()))
+}
+
+fn mode_slot() -> &'static Mutex<String> {
+    MODE.get_or_init(|| Mutex::new(String::new()))
 }
 
 /// 设置页保存后调用：key 立刻生效，不用重启
 pub fn set_key(k: &str) {
     let mut slot = key_slot().lock().unwrap_or_else(|e| e.into_inner());
     *slot = k.trim().to_string();
+}
+
+/// 设置页保存后调用：Key 来源立刻生效，不用重启
+pub fn set_mode(m: &str) {
+    let mut slot = mode_slot().lock().unwrap_or_else(|e| e.into_inner());
+    *slot = if m == "personal" { "personal".into() } else { "builtin".into() };
+}
+
+/// 当前是否用服务器托管的内置 Key
+pub fn use_builtin() -> bool {
+    let cached = {
+        let slot = mode_slot().lock().unwrap_or_else(|e| e.into_inner());
+        slot.clone()
+    };
+    if !cached.is_empty() {
+        return cached != "personal";
+    }
+    let from_cfg = crate::settings::Settings::load().curseforge_key_mode;
+    let mode = if from_cfg == "personal" { "personal" } else { "builtin" };
+    set_mode(mode);
+    mode == "builtin"
 }
 
 /// 取当前 key；进程里还没有就回落到配置文件（调试钩子、改配置后直接重开也靠这条）
@@ -48,7 +78,7 @@ pub fn api_key() -> String {
 }
 
 pub fn has_key() -> bool {
-    !api_key().is_empty()
+    use_builtin() || !api_key().is_empty()
 }
 
 pub fn client() -> &'static reqwest::Client {
@@ -273,22 +303,24 @@ pub struct Query {
 }
 
 async fn fetch<T: DeserializeOwned>(path: &str, params: Vec<(String, String)>) -> Result<T, String> {
-    // 没填 key 就不发请求：官方接口必然 401，直接给能看懂的提示
-    let key = api_key();
-    if key.is_empty() {
+    // 个人 Key 模式下没填就不发请求：官方接口必然 401，直接给能看懂的提示
+    let builtin = use_builtin();
+    let key = if builtin { String::new() } else { api_key() };
+    if !builtin && key.is_empty() {
         return Err(NO_KEY.to_string());
     }
-    let mut req = client()
-        .get(format!("{ENDPOINT}{path}"))
-        .header("x-api-key", key)
-        .header("accept", "application/json");
+    let base = if builtin { BUILTIN_ENDPOINT } else { ENDPOINT };
+    let mut req = client().get(format!("{base}{path}")).header("accept", "application/json");
+    if !builtin {
+        req = req.header("x-api-key", key);
+    }
     if !params.is_empty() {
         req = req.query(&params);
     }
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("连不上 CurseForge：{e}"))?;
+        .map_err(|e| if builtin { format!("连不上内置 CurseForge 服务：{e}") } else { format!("连不上 CurseForge：{e}") })?;
     let code = resp.status().as_u16();
     if !resp.status().is_success() {
         let body = resp.text().await.unwrap_or_default();
@@ -303,9 +335,11 @@ async fn fetch<T: DeserializeOwned>(path: &str, params: Vec<(String, String)>) -
             })
             .unwrap_or_default();
         return Err(match code {
-            401 => "CurseForge API Key 无效（401），去设置页重新填一次".to_string(),
+            401 if !builtin => "CurseForge API Key 无效（401），去设置页重新填一次".to_string(),
+            403 if builtin => "内置 CurseForge 服务拒绝了请求（403）".to_string(),
             403 => "这个 CurseForge API Key 没权限（403）".to_string(),
             404 => "CurseForge 没找到这个项目（404）".to_string(),
+            429 if builtin => "内置 CurseForge 服务请求过于频繁，稍后再试".to_string(),
             429 => "请求太频繁了，等十几秒再点一次".to_string(),
             _ if detail.is_empty() => format!("CurseForge 返回 HTTP {code}"),
             _ => detail,

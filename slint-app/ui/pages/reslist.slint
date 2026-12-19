@@ -102,7 +102,7 @@ export component ResListPage inherits Rectangle {
                 }
             }
 
-            // 没填个人 API Key 时 CurseForge 源用不了：直接在这提示，省得点了搜索才报错
+            // 个人 Key 模式下没填 Key 时 CurseForge 源用不了：直接在这提示，省得点了搜索才报错
             if root.res-src == 1 && !root.cf-key-set : Rectangle {
                 width: 100%;
                 height: 36px;
@@ -115,14 +115,14 @@ export component ResListPage inherits Rectangle {
                     padding-right: 12px;
                     spacing: 8px;
                     Text {
-                        text: "请填写个人 CurseForge 的 API Key";
+                        text: "个人 Key 模式还没填 CurseForge API Key";
                         color: Theme.warning-text;
                         font-size: Theme.font-small;
                         vertical-alignment: center;
                     }
                     Rectangle { }
                     Text {
-                        text: "去「设置 → CurseForge 接口」填一下，回来就能搜了";
+                        text: "去「设置 → CurseForge 接口」填写，或切换为内置 Key";
                         color: Theme.text-muted;
                         font-size: Theme.font-caption;
                         vertical-alignment: center;

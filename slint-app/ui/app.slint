@@ -235,6 +235,8 @@ export component AppWindow inherits Window {
     in-out property <string> cfg-mirror: "official";
     // 设置页里填的个人 CurseForge API Key
     in-out property <string> cfg-cf-key: "";
+    // CurseForge API Key 来源：builtin | personal
+    in-out property <string> cfg-cf-mode: "builtin";
     // 标题栏版本号，启动时由 Rust 按 Cargo.toml 填，避免 UI 里再写死一份
     in-out property <string> ver-text: "v0.0.0";
     // ---- 自动更新 ----
@@ -839,6 +841,7 @@ export component AppWindow inherits Window {
                     page <=> root.page;
                     cfg-mirror <=> root.cfg-mirror;
                     cfg-cf-key <=> root.cfg-cf-key;
+                    cfg-cf-mode <=> root.cfg-cf-mode;
                     open-cf-console() => { root.open-cf-console(); }
                     open-logs() => { root.open-logs(); }
                     cfg-auto-memory <=> root.cfg-auto-memory;

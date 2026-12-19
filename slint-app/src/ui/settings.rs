@@ -281,6 +281,8 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             cfg.mirror = u.get_cfg_mirror().to_string();
             // CurseForge key：去掉粘贴时带进来的空白，空串表示不限（资源页会给提示）
             cfg.curseforge_key = u.get_cfg_cf_key().trim().to_string();
+            let cf_mode = u.get_cfg_cf_mode().to_string();
+            cfg.curseforge_key_mode = if cf_mode == "personal" { "personal".into() } else { "builtin".into() };
             let mode = u.get_cfg_window_mode().to_string();
             cfg.window_mode =
                 if matches!(mode.as_str(), "window" | "maximized" | "fullscreen") { mode } else { "window".into() };
@@ -292,9 +294,10 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             cfg.height = num(u.get_cfg_win_h(), cfg.height.max(240), 240, 4320);
             let show_toast = match cfg.save() {
                 Ok(_) => {
-                    // key 立刻生效：资源页提示条、详情页请求都用新值，不用重启
+                    // key 与来源立刻生效：资源页提示条、详情页请求都用新值，不用重启
+                    curseforge::set_mode(&cfg.curseforge_key_mode);
                     curseforge::set_key(&cfg.curseforge_key);
-                    u.set_cf_key_set(!cfg.curseforge_key.is_empty());
+                    u.set_cf_key_set(curseforge::has_key());
                     // 下载页右上角的“下载源：…”要跟着立刻变，不用重启
                     u.set_mirror_tip(SharedString::from(mirror_tip_text(&cfg.mirror)));
                     if empty_threads {
