@@ -1,207 +1,9 @@
 # Glaze
 
-An unofficial, non-commercial Minecraft: Java Edition launcher written in Rust + Slint 1.
-The whole UI is compiled into a single `Glaze.exe`: Slint draws the window natively on the GPU, so
-there is no WebView2, no HTML/JS layer and no runtime assets to ship. Prebuilt portable packages
-are available for Windows 10/11 x64, x86 (32-bit) and ARM64.
-
-> **Unofficial project.** Glaze is not affiliated with, endorsed by, or approved by Mojang Studios
-> or Microsoft. "Minecraft" is a trademark of Mojang Synergies AB. This repository contains no
-> Mojang artwork, logos, or game assets.
-
-## Who it is for
-
-Glaze primarily signs users in with **their own Microsoft account** and launches a Minecraft: Java
-Edition installation **they already own**. Ownership is verified during sign-in: if
-`GET https://api.minecraftservices.com/minecraft/profile` returns 404, the account does not own
-Java Edition and the launcher stops. Glaze does not provide, unlock, patch, or distribute the game,
-and it does not bypass any account or ownership check. Optional local/offline and Yggdrasil-compatible
-profiles are also available; they do not create a Microsoft or Minecraft Services session.
-
-## What it does
-
-- **Vanilla install** — version manifest read from Mojang's official launcher metadata. Download
-  host switchable between official / BMCLAPI / a custom mirror, with automatic fallback; every file
-  is SHA1-verified against the official manifest.
-- **Download page filters** — release / snapshot / April Fools / all. April Fools versions are
-  recognised by their 1 April release time in the Mojang manifest (15w14a, 20w14infinite,
-  24w14potato, …).
-- **Mod loaders** — Fabric, Quilt, Forge and NeoForge. Fabric/Quilt libraries are fetched directly;
-  Forge/NeoForge run the official installer and the produced version directory is renamed into the
-  local instance.
-- **Custom install names** — install the same version as many times as you like under different
-  local names; repair and rename live in *Version settings*.
-- **Automatic memory** — Xmx tiered by physical RAM, or set it manually; JVM flags (G1, pause
-  targets, string dedup) are derived from heap size and Java version.
-- **Java handling** — detects existing runtimes, otherwise downloads the matching Mojang runtime
-  (8 / 17 / 21 / 25).
-- **Launching** — classpath, natives, asset index, logging config, resolution, custom JVM arguments,
-  per-version isolation; legacy versions such as 1.7.10 are supported.
-- **Skin page** — 3D character preview rendered on the CPU by a small software rasteriser, using
-  the account's own skin or a local PNG.
-- **Resource page** — search, filter and download mods, resource packs, shaders, data packs and
-  modpacks, with Chinese names layered on top of the English ones and per-version lists filtered to
-  the selected instance's Minecraft version and loader.
-  - **Modrinth** is queried directly through its v2 API.
-  - **CurseForge** is queried directly through its official API. You must provide your own API key
-    in Settings; it is stored in the local `config.json` and sent to CurseForge, never embedded in
-    the executable.
-- **Modpack import** — `.mrpack` and CurseForge `.zip` modpacks are parsed and installed into a
-  new instance; CurseForge file metadata is queried concurrently before downloads begin.
-- **Configurable cache directory** (default `cache` next to the launcher).
-
-## First launch
-
-1. Download a ZIP from [GitHub Releases](https://github.com/The-LiYu/Glaze/releases/latest) and
-   extract it into a folder your Windows account can write to; avoid `Program Files`. Choose the
-   package matching your Windows architecture (x64, x86 or ARM64).
-   Glaze keeps its config and launcher logs beside `Glaze.exe`.
-2. Start `Glaze.exe` and add a Microsoft account in the account panel. Online play requires an
-   account that owns Java Edition.
-3. Choose a Minecraft version and install it. Glaze downloads the matching Java runtime when needed.
-4. Modrinth works without a key. CurseForge requires your own API key, entered in Settings and sent
-   directly to CurseForge.
-
-Glaze does not auto-update. To update, exit it and replace `Glaze.exe` with the new release; keep
-`config.json`, game data, saves, and other user files.
-
-## Authentication details
-
-```
-Microsoft OAuth 2.0 (device code, authority "consumers", scope "XboxLive.signin offline_access")
-  → Xbox Live user authentication  (user.auth.xboxlive.com)
-  → XSTS authorization             (xsts.auth.xboxlive.com, relying party rp://api.minecraftservices.com/)
-  → POST api.minecraftservices.com/authentication/login_with_xbox
-  → GET  api.minecraftservices.com/minecraft/profile
-```
-
-- Client ID: `580685e9-eb8e-465a-bd4c-917ca73eb643` — public client (no client secret), personal
-  Microsoft accounts only, device code flow (no redirect URI required).
-- Microsoft sign-in never asks for or handles the user's password; authorization happens in the
-  browser at `https://microsoft.com/link`. If the optional Yggdrasil login is used, its credentials
-  are sent to the authentication server the user configures.
-- Access / refresh tokens stay on the local machine — see [PRIVACY.md](PRIVACY.md).
-
-## Status: Minecraft Services allow-list
-
-Minecraft Services restricts third-party applications. A client ID that has not been reviewed gets
-`403 Invalid app registration` from `login_with_xbox`. Access is granted per client ID through
-Mojang's *Java Edition Game Service API Review or Application Process* (allow-list).
-
-For this client ID, Microsoft sign-in, Xbox Live authentication and XSTS authorization succeed.
-The client ID was submitted to Mojang's allow-list review on 2026-11-30 and **approved on
-2026-12-01** (review batch 11.30.2026), so `login_with_xbox` is authorized. The submitted project
-information is in [docs/application.md](docs/application.md).
-
-## Build
-
-Requires the MSVC toolchain (Rust `x86_64-pc-windows-msvc`) and a Windows SDK. On this machine the
-toolchain lives in `E:\Env` and `RUSTUP_HOME` / `CARGO_HOME` / MSVC + SDK paths are already persisted
-in the user environment variables (see `E:\Env\README.md`), so a fresh terminal builds directly:
-
-```powershell
-cd slint-app
-cargo build --release
-```
-
-Output: `slint-app\target\release\glaze-slint.exe`. Copy it to the project root as `Glaze.exe` (the
-launcher resolves its data directories relative to wherever the exe sits, which is why the release
-build keeps the game data out of `target`).
-
-GitHub Actions builds and publishes portable Windows packages for x64, x86 and ARM64 on each
-version tag. For local regression checks, run the script below (clippy + unit tests; add `-Fmt`
-to also check rustfmt):
-
-```powershell
-powershell -NoProfile -File scripts\check.ps1
-```
-
-## Windows release package
-
-For a portable release, build from `slint-app`, then run:
-
-```powershell
-cargo build --release
-powershell -NoProfile -File scripts\package-release.ps1
-```
-
-The script creates a local x64 ZIP and SHA-256 file under `dist\`, containing the launcher and its
-README, privacy policy, and license. GitHub Releases also provides x64, x86 and ARM64 packages.
-Extract a package to a user-writable folder; the portable launcher stores its configuration and
-logs beside the executable.
-
-The UI is plain `.slint` source compiled into the executable at build time:
-
-```
-slint-app/ui/app.slint          window shell, imports pages/components/types
-slint-app/ui/components.slint   shared widgets (buttons, cards, inputs, icons)
-slint-app/ui/types.slint        structs/models shared across pages
-slint-app/ui/pages/*.slint      one file per page
-```
-
-## Project layout
-
-```
-slint-app/
-  Cargo.toml        package "glaze-slint"
-  ui/               app.slint window shell, components.slint, types.slint, pages/*.slint
-  src/
-    main.rs         entry point, state, startup wiring and debug hooks
-    ui/             per-page callback bindings (bind(ui, state)) and common emitter
-    paths.rs        directory conventions (game root / cache / logs)
-    settings.rs     settings + account persistence
-    net.rs          mirror mapping, concurrent downloads, progress reporting
-    java.rs         Java detection and runtime download
-    auth.rs         offline UUID + Microsoft sign-in chain (built-in client ID)
-    instance.rs     installed instance list and metadata
-    skin.rs         skin parsing + head rendering for account cards
-    skin3d.rs       CPU software rasteriser for the 3D skin preview
-    modrinth.rs     Modrinth v2 client, icon cache
-    curseforge.rs   direct CurseForge API client (user-provided API key)
-    localize.rs     Chinese name tables, category translation, Chinese search hints
-    mcmod.rs        MC百科 (mcmod.cn) page resolution
-    report.rs       progress event plumbing between worker threads and the UI
-    mc/             version model, install, launch, loaders, modpacks
-```
-
-## Data directories
-
-```
-Glaze.exe
-config.json          settings + local account tokens (created on first save)
-cache\               download cache, version manifest cache, icon cache
-logs\                launch command log
-skins\               locally stored skin PNGs
-.minecraft\          game data, next to the exe by default
-  versions\<name>\
-  libraries\
-  assets\
-  runtime\           auto-downloaded Java
-```
-
-## What Glaze does not do
-
-- No piracy, no cracked accounts, no offline authentication bypass.
-- No redistribution of Minecraft client jars, assets, or any other Mojang content.
-- No scraping of Mojang / Microsoft account data; no telemetry, ads, analytics, or third-party
-  crash reporting.
-- No use of Mojang or Microsoft logos, icons, or branding.
-
-## License & privacy
-
-- Code: [MIT](LICENSE)
-- Data handling: [PRIVACY.md](PRIVACY.md)
-- Contributing: [CONTRIBUTING.md](CONTRIBUTING.md)
-- Security policy: [SECURITY.md](SECURITY.md)
-
-## Contact
-
-GitHub Issues — <https://github.com/The-LiYu/Glaze/issues>
-Security vulnerabilities — see [SECURITY.md](SECURITY.md) (do not open a public issue).
-
----
-
-# Glaze（中文）
+![release](https://img.shields.io/github/v/release/The-LiYu/Glaze?label=release)
+![license](https://img.shields.io/github/license/The-LiYu/Glaze)
+![platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64%20%7C%20x86%20%7C%20ARM64-blue)
+![stack](https://img.shields.io/badge/Rust%20%2B%20Slint-1e1e1e?logo=rust)
 
 使用 Rust + Slint 1 编写的**非官方、非商业** Minecraft: Java Edition 启动器。界面用 Slint 直接
 在 GPU 上原生绘制，整个程序就是一个 `Glaze.exe`——没有 WebView2、没有 HTML/JS 层、不依赖任何
@@ -209,6 +11,36 @@ Security vulnerabilities — see [SECURITY.md](SECURITY.md) (do not open a publi
 
 > **非官方项目。** Glaze 与 Mojang Studios、Microsoft 没有任何隶属、背书或授权关系。
 > "Minecraft" 是 Mojang Synergies AB 的商标。本仓库不包含任何 Mojang 的美术资源、图标或游戏本体文件。
+
+## 目录
+
+- [下载安装](#下载安装)
+- [面向谁](#面向谁)
+- [功能](#功能)
+- [登录链路](#登录链路)
+- [当前状态：Minecraft Services 白名单](#当前状态minecraft-services-白名单)
+- [构建](#构建)
+- [发布包](#发布包)
+- [目录结构](#目录结构)
+- [数据目录](#数据目录)
+- [备注](#备注)
+- [明确不做的事](#明确不做的事)
+- [贡献与安全](#贡献与安全)
+- [开源许可与隐私](#开源许可与隐私)
+- [更新日志](#更新日志)
+
+## 下载安装
+
+- 从 [Releases](https://github.com/The-LiYu/Glaze/releases/latest) 下载 ZIP，选择匹配 Windows 架构
+  （x64、x86 或 ARM64）的版本。
+- 解压到当前 Windows 用户可写的目录，不要放进 `Program Files`；配置和启动器日志会保存在
+  `Glaze.exe` 同级目录。
+- 启动 `Glaze.exe`，在账号面板添加微软账号；在线游玩需要已购买 Java 版的账号。
+- 选择 Minecraft 版本并安装；缺少对应 Java 运行时时启动器会自动下载。
+- Modrinth 无需 API Key；CurseForge 需要在设置页填写自己的 Key，并由客户端直连发送给 CurseForge。
+
+升级可等启动器检查到新版后按弹窗提示更新（可在设置页关闭「启动时发现新版本」），也可退出程序后
+下载新版 ZIP 覆盖 `Glaze.exe`；保留 `config.json`、游戏目录、存档及其他用户文件。
 
 ## 面向谁
 
@@ -218,7 +50,7 @@ Security vulnerabilities — see [SECURITY.md](SECURITY.md) (do not open a publi
 另外提供可选的本地离线档案与 Yggdrasil 认证服务器登录；这两种方式不会创建微软或
 Minecraft Services 会话。
 
-## 现在能做什么
+## 功能
 
 - **原版安装**：读 Mojang 官方版本清单；下载源可在 官方 / BMCLAPI / 自定义镜像 之间切换，
   失败自动回落，所有文件按官方清单做 SHA1 校验。
@@ -240,20 +72,7 @@ Minecraft Services 会话。
     并发送给 CurseForge，不会编译进启动器。
 - **整合包导入**：解析 `.zip` 整合包并装成新实例。
 - **缓存目录可自定义**（默认启动器目录下 `cache`）。
-
-## 首次启动
-
-1. 从 [GitHub Releases](https://github.com/The-LiYu/Glaze/releases/latest) 下载 ZIP，选择匹配
-   Windows 架构（x64、x86 或 ARM64）的版本，并解压到当前 Windows 用户可写的目录，不要放进
-   `Program Files`；配置和启动器日志
-   会保存在 `Glaze.exe` 同级目录。
-2. 启动 `Glaze.exe`，在账号面板添加微软账号；在线游玩需要已购买 Java 版的账号。
-3. 选择 Minecraft 版本并安装；缺少对应 Java 运行时时启动器会自动下载。
-4. Modrinth 无需 API Key；CurseForge 需要在设置页填写自己的 Key，并由客户端直连发送给
-   CurseForge。
-
-启动器不会自动更新。升级前先退出程序，再用新版替换 `Glaze.exe`；保留 `config.json`、游戏目录、
-存档及其他用户文件。
+- **自动更新**：启动时检查 GitHub 最新 Release，校验 SHA-256 后替换并重启；另有 Gitee 镜像源。
 
 ## 登录链路
 
@@ -301,7 +120,16 @@ GitHub Actions 会在每个版本标签发布时构建并上传 Windows x64、x8
 powershell -NoProfile -File scripts\check.ps1
 ```
 
-### Windows 发布包
+界面是普通 `.slint` 源码，编译期生成代码：
+
+```
+slint-app/ui/app.slint         窗口外壳，import 各页面与公共组件
+slint-app/ui/components.slint  公共控件（按钮、卡片、输入框、图标）
+slint-app/ui/types.slint       各页共用的结构体/数据模型
+slint-app/ui/pages/*.slint     每页一个文件
+```
+
+## 发布包
 
 在 `slint-app` 下构建后运行：
 
@@ -312,15 +140,6 @@ powershell -NoProfile -File scripts\package-release.ps1
 
 脚本会在 `dist\` 生成本地 x64 便携 ZIP 和 SHA-256 校验文件，包内包含启动器、README、隐私说明和许可证。
 GitHub Releases 另提供 x86 与 ARM64 包。请解压到当前用户可写目录；配置与日志保存在 exe 同级。
-
-界面是普通 `.slint` 源码，编译期生成代码：
-
-```
-slint-app/ui/app.slint         窗口外壳，import 各页面与公共组件
-slint-app/ui/components.slint  公共控件（按钮、卡片、输入框、图标）
-slint-app/ui/types.slint       各页共用的结构体/数据模型
-slint-app/ui/pages/*.slint     每页一个文件
-```
 
 ## 目录结构
 
@@ -357,6 +176,21 @@ Glaze（仓库根目录）
       └─ mc\               # 版本模型、安装、启动、加载器、整合包
 ```
 
+## 数据目录
+
+```
+Glaze.exe
+config.json          # 设置与本地账号令牌（首次保存时创建）
+cache\               # 下载缓存、版本清单缓存、图标缓存
+logs\                # 启动命令日志
+skins\               # 本地皮肤 PNG
+.minecraft\          # 默认在 exe 同级
+  versions\<版本>\
+  libraries\
+  assets\
+  runtime\           # 自动下载的 Java
+```
+
 ## 备注
 
 - 单窗口无系统边框，拖标题栏移动，右上角是最小化 / 最大化 / 关闭。
@@ -368,20 +202,22 @@ Glaze（仓库根目录）
 
 ## 明确不做的事
 
-- 不做盗版、破解登录、离线认证绕过。
-- 离线档案仅使用本地用户名启动，不提供在线认证或任何所有权绕过。
+- 不做盗版、破解登录、离线认证绕过；离线档案仅用本地用户名启动，不提供在线认证或所有权绕过。
 - 不分发 Minecraft 客户端 jar、资源文件或其他 Mojang 内容。
 - 不抓取 Mojang / Microsoft 账号数据，无遥测、无广告、无分析、无第三方崩溃上报。
 - 不使用 Mojang 或 Microsoft 的徽标、图标与品牌元素。
 
-## 许可与隐私
+## 贡献与安全
+
+- 参与开发与提交 PR：[CONTRIBUTING.md](CONTRIBUTING.md)
+- 漏洞私下上报：[SECURITY.md](SECURITY.md)（不要公开提 Issue）
+- 普通问题与建议：[GitHub Issues](https://github.com/The-LiYu/Glaze/issues)
+
+## 开源许可与隐私
 
 - 代码：[MIT](LICENSE)
 - 数据处理：[PRIVACY.md](PRIVACY.md)
-- 参与贡献：[CONTRIBUTING.md](CONTRIBUTING.md)
-- 安全策略：[SECURITY.md](SECURITY.md)
 
-## 联系
+## 更新日志
 
-GitHub Issues — <https://github.com/The-LiYu/Glaze/issues>
-安全漏洞上报 — 见 [SECURITY.md](SECURITY.md)（不要公开提 Issue）。
+各版本变更见 [CHANGELOG.md](CHANGELOG.md)；最新版本为 `v1.0.3`。
