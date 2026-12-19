@@ -25,6 +25,16 @@ if [ -z "$rid" ]; then
     -d "name=${TAG}" \
     -d "target_commitish=main" \
     --data-urlencode "body@${NOTES}" | jq -r '.id')
+else
+  # 已有 Release 时同步更新正文，避免重跑同步后说明还是旧版
+  if [ -n "$NOTES" ] && [ -s "$NOTES" ]; then
+    curl -fsS -X PATCH "${API}/releases/${rid}" \
+      -d "access_token=${GITEE_TOKEN}" \
+      -d "tag_name=${TAG}" \
+      -d "name=${TAG}" \
+      --data-urlencode "body@${NOTES}" >/dev/null
+    echo "Gitee release notes updated"
+  fi
 fi
 echo "Gitee release id: ${rid}"
 
