@@ -21,6 +21,4 @@ Temp/
 # 账号本地皮肤（运行时数据）
 /skins/
 
-# 本地 AI 助手配置，不随仓库发布
-/CLAUDE.md
 docs/download-engine-plan.md
