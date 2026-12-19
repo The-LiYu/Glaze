@@ -191,10 +191,13 @@ skins\               locally stored skin PNGs
 
 - Code: [MIT](LICENSE)
 - Data handling: [PRIVACY.md](PRIVACY.md)
+- Contributing: [CONTRIBUTING.md](CONTRIBUTING.md)
+- Security policy: [SECURITY.md](SECURITY.md)
 
 ## Contact
 
 GitHub Issues — <https://github.com/The-LiYu/Glaze/issues>
+Security vulnerabilities — see [SECURITY.md](SECURITY.md) (do not open a public issue).
 
 ---
 
@@ -375,7 +378,10 @@ Glaze（仓库根目录）
 
 - 代码：[MIT](LICENSE)
 - 数据处理：[PRIVACY.md](PRIVACY.md)
+- 参与贡献：[CONTRIBUTING.md](CONTRIBUTING.md)
+- 安全策略：[SECURITY.md](SECURITY.md)
 
 ## 联系
 
 GitHub Issues — <https://github.com/The-LiYu/Glaze/issues>
+安全漏洞上报 — 见 [SECURITY.md](SECURITY.md)（不要公开提 Issue）。
