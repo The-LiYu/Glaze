@@ -13,7 +13,6 @@
 
 - <https://github.com/The-LiYu/Glaze/security/advisories/new>
 
-
 请在报告中尽量包含：
 
 - 受影响的版本与 Windows 架构；
