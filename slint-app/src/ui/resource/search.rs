@@ -141,6 +141,13 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
 /// 拉第 page 页（1 起）并刷到界面
 fn fetch_page(ui: &AppWindow, state: &Rc<RefCell<AppState>>, page: i32) {
     let page = page.max(1);
+    let my = res_gen().fetch_add(1, Ordering::Relaxed) + 1;
+    ui.set_res_loading(true);
+    ui.set_res_items(ModelRc::new(VecModel::from(Vec::<ResItem>::new())));
+    {
+        let mut store = res_store().lock().unwrap_or_else(|e| e.into_inner());
+        store.clear();
+    }
     let cfg = settings::Settings::load();
     let (src, query) = {
         let mut s = state.borrow_mut();
@@ -160,9 +167,9 @@ fn fetch_page(ui: &AppWindow, state: &Rc<RefCell<AppState>>, page: i32) {
     // 个人 Key 模式下没填 key 就不发请求，状态栏直接说清怎么办
     if src == 1 && !curseforge::has_key() {
         ui.set_res_page(page);
-        ui.set_res_items(ModelRc::new(VecModel::from(Vec::<ResItem>::new())));
         ui.set_res_pages(0);
         ui.set_res_has_next(false);
+        ui.set_res_loading(false);
         ui.set_res_state(SharedString::from(curseforge::NO_KEY));
         return;
     }
@@ -173,11 +180,21 @@ fn fetch_page(ui: &AppWindow, state: &Rc<RefCell<AppState>>, page: i32) {
     } else {
         "正在查询 Modrinth…"
     }));
-    let my = res_gen().fetch_add(1, Ordering::Relaxed) + 1;
     let weak = ui.as_weak();
     std::thread::spawn(move || {
-        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
-            return;
+        let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(rt) => rt,
+            Err(e) => {
+                let _ = slint::invoke_from_event_loop(move || {
+                    if res_gen().load(Ordering::Relaxed) != my {
+                        return;
+                    }
+                    let Some(u) = weak.upgrade() else { return };
+                    u.set_res_loading(false);
+                    u.set_res_state(SharedString::from(format!("启动资源搜索失败：{e}")));
+                });
+                return;
+            }
         };
         let out = rt.block_on(async {
             if src == 1 {
@@ -206,6 +223,7 @@ fn fetch_page(ui: &AppWindow, state: &Rc<RefCell<AppState>>, page: i32) {
             match out {
                 Ok((hits, total)) => apply_results(&u, src, my, page, offset, hits, total),
                 Err(e) => {
+                    u.set_res_loading(false);
                     u.set_res_state(SharedString::from(format!("搜索失败：{e}")));
                 }
             }
@@ -250,6 +268,8 @@ fn apply_results(
             });
         }
     }
+    u.set_res_loading(false);
+    u.set_res_scroll_y(0.0);
     u.set_res_page(page);
     let pages = total.map(page_count).unwrap_or(0);
     u.set_res_pages(pages);

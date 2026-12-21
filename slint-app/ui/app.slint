@@ -76,6 +76,8 @@ export component AppWindow inherits Window {
     in-out property <[ResItem]> res-items;
     in-out property <string> res-q: "";
     in-out property <string> res-state: "";
+    in-out property <bool> res-loading: false;
+    in-out property <length> res-scroll-y: 0px;
     in-out property <string> res-mc-label: "全部版本";
     in-out property <string> res-loader-label: "加载器：自动";
     in-out property <string> res-sort-label: "排序：相关度";
@@ -728,6 +730,7 @@ export component AppWindow inherits Window {
                     width: parent.width;
                     height: parent.height;
                     res-state: root.res-state;
+                    res-loading: root.res-loading;
                     res-mc-label: root.res-mc-label;
                     res-loader-label: root.res-loader-label;
                     res-sort-label: root.res-sort-label;
@@ -742,6 +745,7 @@ export component AppWindow inherits Window {
                     res-page <=> root.res-page;
                     res-pages <=> root.res-pages;
                     res-has-next: root.res-has-next;
+                    res-scroll-y <=> root.res-scroll-y;
                     res-src-set(a) => { root.res-src-set(a); }
                     res-search() => { root.res-search(); }
                     pick-pack() => { root.pick-pack(); }
