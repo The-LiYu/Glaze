@@ -7,13 +7,19 @@ export global Theme {
 
     // ---- 背景与表面 ----
     out property <color> bg: palette == "light" ? #fff5f9 : (palette == "paper" ? #f8f1f1 : (palette == "ocean" ? #f1f8ff : (palette == "ice" ? #eef9fa : (palette == "lavender" ? #f5f1ff : (palette == "sakura" ? #140b12 : (palette == "sunset" ? #130d19 : (palette == "amber" ? #101218 : (palette == "graphite" ? #0d0f12 : #0b0a10))))))));
-    out property <brush> window-background: palette == "light" ? @linear-gradient(135deg, #fff5f9 0%, #f9eaf3 48%, #eeeaff 100%)
-        : (palette == "ocean" ? @linear-gradient(135deg, #f7fbff 0%, #e8f4ff 52%, #e1f0fc 100%)
-        : (palette == "ice" ? @linear-gradient(135deg, #f6fcfd 0%, #e8f7f8 52%, #e0f1f2 100%)
-        : (palette == "paper" ? @linear-gradient(135deg, #fff9f7 0%, #f7ecee 52%, #f2e7ed 100%)
-        : (palette == "lavender" ? @linear-gradient(135deg, #fcfaff 0%, #f1ebff 52%, #eae8fa 100%)
+    out property <brush> window-background: palette == "light" ? @linear-gradient(135deg, #fff0f6 0%, #f6e3f0 48%, #e6e2fb 100%)
+        : (palette == "ocean" ? @linear-gradient(135deg, #f2f8ff 0%, #dfedff 52%, #d4e8fb 100%)
+        : (palette == "ice" ? @linear-gradient(135deg, #f0fbfc 0%, #dff3f3 52%, #d2e8ed 100%)
+        : (palette == "paper" ? @linear-gradient(135deg, #fff5f1 0%, #f3e3e7 52%, #e9deec 100%)
+        : (palette == "lavender" ? @linear-gradient(135deg, #faf6ff 0%, #eae2fb 52%, #dedcf4 100%)
         : bg))));
     out property <color> bg-sidebar: palette == "light" ? #fff0f6 : (palette == "paper" ? #f4e9ec : (palette == "ocean" ? #e8f4ff : (palette == "ice" ? #e3f4f6 : (palette == "lavender" ? #eee8ff : (palette == "sakura" ? #1b1019 : (palette == "sunset" ? #191321 : (palette == "amber" ? #151821 : (palette == "graphite" ? #111419 : #0e0d14))))))));
+    out property <brush> sidebar-background: palette == "light" ? @linear-gradient(180deg, #fff0f6 0%, #f8eaf3 52%, #eee7fb 100%)
+        : (palette == "ocean" ? @linear-gradient(180deg, #f2f8ff 0%, #e5f1fc 52%, #d9eafb 100%)
+        : (palette == "ice" ? @linear-gradient(180deg, #f0fbfc 0%, #e3f3f4 52%, #d0e9ed 100%)
+        : (palette == "paper" ? @linear-gradient(180deg, #fff5f1 0%, #f5e9ec 52%, #ebdfe9 100%)
+        : (palette == "lavender" ? @linear-gradient(180deg, #faf6ff 0%, #eee8fc 52%, #e1def5 100%)
+        : bg-sidebar))));
     out property <color> inset: palette == "light" ? #faeaf1 : (palette == "paper" ? #ebdde1 : (palette == "ocean" ? #e1effb : (palette == "ice" ? #dceff1 : (palette == "lavender" ? #e8e0f8 : (palette == "sakura" ? #120a11 : (palette == "sunset" ? #110b16 : (palette == "amber" ? #0d1016 : (palette == "graphite" ? #0a0c0f : #0c0b12))))))));
     out property <color> surface-1: palette == "light" ? #fffafd : (palette == "paper" ? #fff9f8 : (palette == "ocean" ? #f8fbff : (palette == "ice" ? #f8fcfc : (palette == "lavender" ? #fcfaff : (palette == "sakura" ? #21151f : (palette == "sunset" ? #211827 : (palette == "amber" ? #191c24 : (palette == "graphite" ? #171a1f : #13121a))))))));
     out property <color> surface-2: palette == "light" ? #fff4f8 : (palette == "paper" ? #f9eff0 : (palette == "ocean" ? #eff7ff : (palette == "ice" ? #edf8f9 : (palette == "lavender" ? #f4f0ff : (palette == "sakura" ? #291b27 : (palette == "sunset" ? #2b1d32 : (palette == "amber" ? #20242e : (palette == "graphite" ? #1c2026 : #181623))))))));
