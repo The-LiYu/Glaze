@@ -397,7 +397,13 @@ export component HomePage inherits Rectangle {
                                 height: 54px;
                                 width: 300px;
                                 border-radius: Theme.radius-panel;
-                                background: lbtn.has-hover ? @linear-gradient(180deg, Theme.accent-hover 0%, Theme.accent 100%) : @linear-gradient(180deg, Theme.accent 0%, Theme.accent-press 100%);
+                                background: lbtn.has-hover
+                                    ? (Theme.light-theme
+                                        ? @linear-gradient(180deg, Theme.accent 0%, Theme.accent-hover 100%)
+                                        : @linear-gradient(180deg, Theme.accent-hover 0%, Theme.accent 100%))
+                                    : (Theme.light-theme
+                                        ? @linear-gradient(180deg, Theme.accent-hover 0%, Theme.accent-press 100%)
+                                        : @linear-gradient(180deg, Theme.accent 0%, Theme.accent-press 100%));
                                 Text {
                                     text: "启动游戏";
                                     color: Theme.text-on-accent;

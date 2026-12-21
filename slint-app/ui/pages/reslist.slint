@@ -206,7 +206,7 @@ export component ResListPage inherits Rectangle {
                             Ico {
                                 kind: root.res-loading ? 6 : 2;
                                 size: 28px;
-                                tint: root.res-loading ? Theme.accent : Theme.text-faint;
+                                tint: root.res-loading ? (Theme.light-theme ? Theme.accent-hover : Theme.accent) : Theme.text-faint;
                                 transform-origin: { x: 14px, y: 14px };
                                 transform-rotation: root.spinner-angle;
                             }
