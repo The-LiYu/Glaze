@@ -100,9 +100,9 @@ export component VersionPage inherits Rectangle {
             padding: Theme.page-pad;
             spacing: Theme.gap-lg;
             Panel {
-                width: 300px;
+                width: 288px;
                 VerticalLayout {
-                    padding: 16px;
+                    padding: 14px;
                     spacing: 12px;
                     HorizontalLayout {
                         width: 100%;
@@ -134,7 +134,15 @@ export component VersionPage inherits Rectangle {
                         Rectangle { }
                         GhostButton { text: "刷新"; height: 28px; min-width: 56px; clicked => { root.version-search(""); } }
                     }
-                    ScrollView {
+                    if root.versions.length == 0 : Text {
+                        text: "当前目录没有已安装的版本";
+                        color: Theme.text-muted;
+                        font-size: Theme.font-small;
+                        vertical-stretch: 1;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    if root.versions.length > 0 : ScrollView {
                         width: 100%;
                         vertical-stretch: 1;
                         VerticalLayout {
@@ -153,7 +161,16 @@ export component VersionPage inherits Rectangle {
                     }
                 }
             }
-            Panel {
+            if !root.has-sel : Panel {
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 8px;
+                    Text { text: "尚未选择版本"; color: Theme.text-primary; font-size: Theme.font-section; font-weight: 600; horizontal-alignment: center; }
+                    Text { text: root.ver-count > 0 ? "从左侧选择要管理的版本" : "请先在「游戏下载」安装一个版本"; color: Theme.text-muted; font-size: Theme.font-body; horizontal-alignment: center; }
+                }
+            }
+            if root.has-sel : Panel {
                 horizontal-stretch: 1;
                 VerticalLayout {
                     ScrollView {
@@ -176,7 +193,7 @@ export component VersionPage inherits Rectangle {
                                     font-weight: 600;
                                     overflow: elide;
                                 }
-                                Text { text: root.sel-sub; color: Theme.text-muted; font-size: Theme.font-caption; }
+                                Text { text: root.sel-sub; color: Theme.text-muted; font-size: Theme.font-caption; overflow: elide; }
                             }
 
                             // 分区标题
@@ -247,13 +264,13 @@ export component VersionPage inherits Rectangle {
                             spacing: 8px;
                             GhostButton { text: "打开版本目录"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.open-dir(0); } }
                             GhostButton { text: "重命名"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.edit-note = false; root.edit-title = "重命名版本"; root.edit-value = root.sel-name; root.show-edit = true; } }
-                            GhostButton { text: "改备注"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.edit-note = true; root.edit-title = "版本备注"; root.edit-value = root.sel-note; root.show-edit = true; } }
+                            GhostButton { text: "编辑备注"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.edit-note = true; root.edit-title = "版本备注"; root.edit-value = root.sel-note; root.show-edit = true; } }
                         }
                         HorizontalLayout {
                             width: 100%;
                             spacing: 8px;
                             GhostButton { text: "重装修复"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.repair-version(); } }
-                            GhostButton { text: "实例设置"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.open-ins(); } }
+                            GhostButton { text: "实例设置"; accent: true; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.open-ins(); } }
                             GhostButton { text: "导出整合包"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.export-pack(); } }
                         }
                         GhostButton { text: "删除版本"; danger: true; width: 100%; clickable: root.has-sel; clicked => { root.show-del = true; } }

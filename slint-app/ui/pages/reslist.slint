@@ -3,7 +3,7 @@
 import { ResItem } from "../types.slint";
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
-import { Ico, GhostButton, Panel, SearchBox, Chip, ResCard } from "../components.slint";
+import { Ico, GhostButton, PrimaryButton, Panel, SearchBox, Chip, ResCard } from "../components.slint";
 
 export component ResListPage inherits Rectangle {
     property <angle> spinner-angle: 0deg;
@@ -77,7 +77,7 @@ export component ResListPage inherits Rectangle {
                     vertical-alignment: center;
                 }
                 Text {
-                    text: "Modrinth 与 CurseForge 双源";
+                    text: "按游戏版本和加载器筛选";
                     color: Theme.text-muted;
                     font-size: Theme.font-caption;
                     vertical-alignment: center;
@@ -161,6 +161,7 @@ export component ResListPage inherits Rectangle {
                     vertical-alignment: center;
                     horizontal-alignment: right;
                     min-width: 120px;
+                    overflow: elide;
                 }
                 if root.res-cat == 1 : GhostButton {
                     text: "导入整合包";
@@ -174,22 +175,24 @@ export component ResListPage inherits Rectangle {
                 width: 100%;
                 spacing: 8px;
                 SearchBox {
-                    width: 300px;
+                    min-width: 160px;
+                    preferred-width: 280px;
+                    horizontal-stretch: 1;
                     placeholder: "搜索名称、作者或关键词…";
                     text <=> root.res-q;
                     accepted => { root.res-search(); }
                     // 清空后立刻回到未筛选的结果，不用再点一次「搜索」
                     cleared => { root.res-search(); }
                 }
-                GhostButton { text: "搜索"; width: 72px; accent: true; clicked => { root.res-search(); } }
-                Chip { text: root.res-mc-label; clicked => { root.res-mc-toggle(); } }
+                PrimaryButton { text: "搜索"; height: 34px; width: 72px; clicked => { root.res-search(); } }
+                Chip { height: 34px; text: root.res-mc-label; clicked => { root.res-mc-toggle(); } }
                 // 加载器只对模组 / 整合包有意义，其他分类不显示这个筛选器
                 if root.res-cat == 0 || root.res-cat == 1 : Chip {
+                    height: 34px;
                     text: root.res-loader-label;
                     clicked => { root.res-loader-cycle(); }
                 }
-                Chip { text: root.res-sort-label; clicked => { root.res-sort-cycle(); } }
-                Rectangle { }
+                Chip { height: 34px; text: root.res-sort-label; clicked => { root.res-sort-cycle(); } }
             }
 
             Panel {

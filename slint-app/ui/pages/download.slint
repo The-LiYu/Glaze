@@ -72,15 +72,15 @@ export component DownloadPage inherits Rectangle {
             HorizontalLayout {
                 width: 100%;
                 spacing: 8px;
-                SearchBox {
-                    width: 280px;
+                search := SearchBox {
+                    width: 300px;
                     placeholder: "搜索版本号，例如 1.21 / 1.8.9";
                     edited(t) => { root.dl-search-set(t); }
                 }
-                Chip { text: "正式版"; active: root.dl-filter == "release"; clicked => { root.dl-filter-set("release"); } }
-                Chip { text: "预览版"; active: root.dl-filter == "snapshot"; clicked => { root.dl-filter-set("snapshot"); } }
-                Chip { text: "愚人节版"; active: root.dl-filter == "april_fools"; clicked => { root.dl-filter-set("april_fools"); } }
-                Chip { text: "全部"; active: root.dl-filter == "all"; clicked => { root.dl-filter-set("all"); } }
+                Chip { height: 34px; text: "正式版"; active: root.dl-filter == "release"; clicked => { root.dl-filter-set("release"); } }
+                Chip { height: 34px; text: "预览版"; active: root.dl-filter == "snapshot"; clicked => { root.dl-filter-set("snapshot"); } }
+                Chip { height: 34px; text: "愚人节版"; active: root.dl-filter == "april_fools"; clicked => { root.dl-filter-set("april_fools"); } }
+                Chip { height: 34px; text: "全部"; active: root.dl-filter == "all"; clicked => { root.dl-filter-set("all"); } }
                 Rectangle { }
             }
 
@@ -152,8 +152,8 @@ export component DownloadPage inherits Rectangle {
             Panel {
                 vertical-stretch: 1;
                 VerticalLayout {
-                    padding-top: 12px;
-                    spacing: 6px;
+                    padding-top: 14px;
+                    spacing: 10px;
                     HorizontalLayout {
                         width: 100%;
                         padding-left: 16px;
@@ -186,8 +186,9 @@ export component DownloadPage inherits Rectangle {
                         Rectangle { }
                         Text { text: root.mirror-tip; color: Theme.text-muted; font-size: Theme.font-caption; vertical-alignment: center; }
                     }
+                    Rectangle { height: 1px; background: Theme.border-default; }
                     if root.dl-items.length == 0 : Text {
-                        text: "正在获取版本列表…";
+                        text: search.text == "" ? "正在获取版本列表…" : "没有匹配的版本，试试其他版本号或切换分类";
                         color: Theme.text-muted;
                         font-size: Theme.font-small;
                         horizontal-alignment: center;

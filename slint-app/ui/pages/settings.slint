@@ -45,12 +45,17 @@ component ThemeOption inherits Rectangle {
     in property <color> swatch;
     in property <bool> selected;
     callback clicked();
-    width: 132px;
+    min-width: 112px;
+    preferred-width: 0px;
+    horizontal-stretch: 1;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
     height: 40px;
     border-radius: Theme.radius-control;
     border-width: 1px;
-    border-color: root.selected ? Theme.accent-border : Theme.border-subtle;
-    background: root.selected ? Theme.accent-soft : Theme.surface-2;
+    border-color: root.selected ? Theme.accent : (choice.has-hover ? Theme.accent-border : Theme.border-subtle);
+    background: root.selected || choice.has-hover ? Theme.accent-soft : Theme.surface-2;
     animate background { duration: Theme.motion-fast; }
     HorizontalLayout {
         width: 100%;
@@ -79,7 +84,16 @@ component ThemeOption inherits Rectangle {
             vertical-alignment: center;
         }
     }
-    TouchArea {
+    if root.selected : Path {
+        width: 11px; height: 8px;
+        x: parent.width - 22px;
+        y: 16px;
+        commands: "M 0 3 L 4 7 L 11 0";
+        stroke: Theme.accent;
+        stroke-width: 2px;
+        fill: transparent;
+    }
+    choice := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
@@ -149,7 +163,7 @@ export component SettingsPage inherits Rectangle {
                     spacing: 0px;
                     Rectangle { horizontal-stretch: 1; }
                     VerticalLayout {
-                        width: 780px;
+                        width: min(920px, root.width - 2 * Theme.page-pad - 16px);
                         spacing: 14px;
                         alignment: start;
 
@@ -158,13 +172,13 @@ export component SettingsPage inherits Rectangle {
                             spacing: 4px;
                             alignment: start;
                             Text {
-                                text: "设置";
+                                text: "启动器设置";
                                 color: Theme.text-primary;
                                 font-size: Theme.font-title;
                                 font-weight: 600;
                             }
                             Text {
-                                text: "下载、启动与运行时配置";
+                                text: "管理外观、下载与游戏运行环境";
                                 color: Theme.text-muted;
                                 font-size: Theme.font-caption;
                             }
@@ -177,15 +191,11 @@ export component SettingsPage inherits Rectangle {
                                 padding-top: 8px;
                                 padding-bottom: 8px;
                                 spacing: 8px;
-                                VerticalLayout {
-                                    spacing: 3px;
-                                    Text { text: "配色方案"; color: Theme.text-primary; font-size: Theme.font-body; font-weight: 500; }
-                                    Text { text: "选择一套整体配色，立即应用并保存。"; color: Theme.text-muted; font-size: Theme.font-caption; }
-                                }
+                                Text { text: "上排为深色，下排为浅色。选择后自动保存。"; color: Theme.text-muted; font-size: Theme.font-caption; }
                                 HorizontalLayout {
                                     width: 100%;
                                     spacing: 8px;
-                                    ThemeOption { label: "曜石紫"; swatch: #9b7cfa; selected: root.cfg-theme == "obsidian"; clicked => { root.cfg-theme = "obsidian"; root.cfg-changed(); } }
+                                    ThemeOption { label: "曜石紫"; swatch: #ad94ff; selected: root.cfg-theme == "obsidian"; clicked => { root.cfg-theme = "obsidian"; root.cfg-changed(); } }
                                     ThemeOption { label: "极夜灰"; swatch: #a6b0c2; selected: root.cfg-theme == "graphite"; clicked => { root.cfg-theme = "graphite"; root.cfg-changed(); } }
                                     ThemeOption { label: "樱花粉"; swatch: #ed78ad; selected: root.cfg-theme == "sakura"; clicked => { root.cfg-theme = "sakura"; root.cfg-changed(); } }
                                     ThemeOption { label: "霞光橘"; swatch: #f28a85; selected: root.cfg-theme == "sunset"; clicked => { root.cfg-theme = "sunset"; root.cfg-changed(); } }
@@ -194,11 +204,11 @@ export component SettingsPage inherits Rectangle {
                                 HorizontalLayout {
                                     width: 100%;
                                     spacing: 8px;
-                                    ThemeOption { label: "海湾蓝"; swatch: #75b7e9; selected: root.cfg-theme == "ocean"; clicked => { root.cfg-theme = "ocean"; root.cfg-changed(); } }
-                                    ThemeOption { label: "极光冰"; swatch: #69bfc8; selected: root.cfg-theme == "ice"; clicked => { root.cfg-theme = "ice"; root.cfg-changed(); } }
-                                    ThemeOption { label: "云霞粉"; swatch: #e998b8; selected: root.cfg-theme == "light"; clicked => { root.cfg-theme = "light"; root.cfg-changed(); } }
-                                    ThemeOption { label: "蜜桃奶油"; swatch: #c77b8f; selected: root.cfg-theme == "paper"; clicked => { root.cfg-theme = "paper"; root.cfg-changed(); } }
-                                    ThemeOption { label: "雾紫"; swatch: #a48ad6; selected: root.cfg-theme == "lavender"; clicked => { root.cfg-theme = "lavender"; root.cfg-changed(); } }
+                                    ThemeOption { label: "海湾蓝"; swatch: #2465a0; selected: root.cfg-theme == "ocean"; clicked => { root.cfg-theme = "ocean"; root.cfg-changed(); } }
+                                    ThemeOption { label: "极光冰"; swatch: #096d76; selected: root.cfg-theme == "ice"; clicked => { root.cfg-theme = "ice"; root.cfg-changed(); } }
+                                    ThemeOption { label: "云霞粉"; swatch: #ad386c; selected: root.cfg-theme == "light"; clicked => { root.cfg-theme = "light"; root.cfg-changed(); } }
+                                    ThemeOption { label: "蜜桃奶油"; swatch: #a13e56; selected: root.cfg-theme == "paper"; clicked => { root.cfg-theme = "paper"; root.cfg-changed(); } }
+                                    ThemeOption { label: "雾紫"; swatch: #7051ac; selected: root.cfg-theme == "lavender"; clicked => { root.cfg-theme = "lavender"; root.cfg-changed(); } }
                                 }
                             }
                         }

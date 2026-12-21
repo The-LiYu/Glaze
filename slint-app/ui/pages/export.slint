@@ -180,7 +180,10 @@ export component ExportPage inherits Rectangle {
         border-radius: Theme.radius-modal;
         background: Theme.modal;
         border-width: 1px;
-        border-color: Theme.border-default;
+        border-color: Theme.border-strong;
+        drop-shadow-blur: 24px;
+        drop-shadow-offset-y: 8px;
+        drop-shadow-color: Theme.shadow;
         VerticalLayout {
             padding: 20px;
             spacing: 12px;
@@ -191,12 +194,13 @@ export component ExportPage inherits Rectangle {
                 Text {
                     text: "导出整合包";
                     color: Theme.text-primary;
-                    font-size: 18px;
+                    font-size: Theme.font-title;
                     font-weight: 600;
                     vertical-alignment: center;
                 }
                 Text {
                     text: root.ver-name;
+                    overflow: elide;
                     color: Theme.text-muted;
                     font-size: Theme.font-caption;
                     vertical-alignment: center;

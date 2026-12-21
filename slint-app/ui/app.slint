@@ -40,7 +40,10 @@ component Dialog inherits Rectangle {
                 border-radius: Theme.radius-modal;
                 background: Theme.modal;
                 border-width: 1px;
-                border-color: Theme.border-default;
+                border-color: Theme.border-strong;
+                drop-shadow-blur: 24px;
+                drop-shadow-offset-y: 8px;
+                drop-shadow-color: Theme.shadow;
                 TouchArea { }
                 VerticalLayout {
                     padding: 20px;
@@ -64,7 +67,7 @@ export component AppWindow inherits Window {
     resize-border-width: 4px;
     background: Theme.window-background;
     default-font-family: "Microsoft YaHei UI";
-    default-font-size: 13px;
+    default-font-size: Theme.font-body;
 
     // ---- 数据 ----
     in-out property <int> page: 0;
@@ -581,7 +584,7 @@ export component AppWindow inherits Window {
             vertical-stretch: 1;
             // 侧栏
             Rectangle {
-                width: 208px;
+                width: 176px;
                 horizontal-stretch: 0;
                 background: Theme.sidebar-background;
                 // 右侧细分隔线
@@ -602,18 +605,33 @@ export component AppWindow inherits Window {
                         padding-left: 10px;
                         height: 22px;
                         Text {
-                            text: "导航";
+                            text: "游戏";
                             color: Theme.text-faint;
                             font-size: Theme.font-micro;
                             letter-spacing: 1px;
                             vertical-alignment: center;
                         }
                     }
-                    NavItem { icon: 0; label: "主页"; active: root.page == 0 || root.page == 5; clicked => { root.nav(0); } }
+                    NavItem { icon: 0; label: "主页"; active: root.page == 0; clicked => { root.nav(0); } }
                     NavItem { icon: 1; label: "游戏下载"; active: root.page == 1; clicked => { root.nav(1); } }
                     NavItem { icon: 2; label: "资源下载"; active: root.page == 2; clicked => { root.nav(2); } }
+                    Rectangle { height: 8px; }
+                    Rectangle { height: 1px; background: Theme.border-default; }
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        Text {
+                            text: "管理";
+                            height: 34px;
+                            color: Theme.text-faint;
+                            font-size: Theme.font-micro;
+                            letter-spacing: 1px;
+                            vertical-alignment: center;
+                        }
+                    }
                     NavItem { icon: 3; label: "版本设置"; active: root.page == 3; clicked => { root.nav(3); } }
-                    NavItem { icon: 4; label: "设置"; active: root.page == 4; clicked => { root.nav(4); } }
+                    NavItem { icon: 9; label: "Mod 管理"; active: root.page == 6; clicked => { root.nav(6); } }
+                    NavItem { icon: 18; label: "皮肤"; active: root.page == 5; clicked => { root.nav(5); } }
+                    NavItem { icon: 4; label: "启动器设置"; active: root.page == 4; clicked => { root.nav(4); } }
                     Rectangle { }
                     VerticalLayout {
                         padding-left: 10px;
@@ -641,8 +659,7 @@ export component AppWindow inherits Window {
                             text: root.game-path;
                             color: Theme.text-faint;
                             font-size: Theme.font-micro;
-                            wrap: word-wrap;
-                            max-height: 30px;
+                            wrap: no-wrap;
                             overflow: elide;
                         }
                     }
@@ -652,7 +669,7 @@ export component AppWindow inherits Window {
             // 内容区
             content-rect := Rectangle {
                 clip: true;
-                // 侧栏固定 208px，剩下的横向空间归内容区（同样避免 parent.width - 208px 的绑定环）
+                // 侧栏固定 176px，剩下的横向空间归内容区（避免计算宽度时形成绑定环）
                 horizontal-stretch: 1;
                 height: 100%;
                 background: transparent;
@@ -668,12 +685,12 @@ export component AppWindow inherits Window {
                     root-name: root.root-name;
                     versions: root.versions;
                     sel-name: root.sel-name;
-                    sel-sub: root.sel-sub;
                     sel-badges: root.sel-badges;
                     acc-head-image: root.acc-head-image;
                     acc-has-head: root.acc-has-head;
                     acc-initial: root.acc-initial;
                     acc-name: root.acc-name;
+                    acc-kind: root.acc-kind;
                     acc-sub: root.acc-sub;
                     game-running: root.game-running;
                     game-ver: root.game-ver;
@@ -886,6 +903,7 @@ export component AppWindow inherits Window {
                     skin-has: root.skin-has;
                     page <=> root.page;
                     nav(a) => { root.nav(a); }
+                    open-account() => { root.open-account(); }
                     pick-skin() => { root.pick-skin(); }
                     clear-skin() => { root.clear-skin(); }
                     sync-skin() => { root.sync-skin(); }
@@ -1672,7 +1690,7 @@ export component AppWindow inherits Window {
                 height: 52px;
                 border-radius: Theme.radius-control;
                 clip: true;
-                background: root.mod-d-has-icon ? transparent : @linear-gradient(135deg, #ffffff12 0%, #ffffff06 100%);
+                background: root.mod-d-has-icon ? transparent : Theme.accent-soft;
                 if root.mod-d-has-icon : Image {
                     width: 100%;
                     height: 100%;
@@ -1681,7 +1699,7 @@ export component AppWindow inherits Window {
                 }
                 if !root.mod-d-has-icon : Text {
                     text: "◆";
-                    color: #ffffff26;
+                    color: Theme.accent-text;
                     font-size: 20px;
                     width: 100%;
                     height: 100%;

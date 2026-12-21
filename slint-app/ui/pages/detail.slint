@@ -82,7 +82,7 @@ export component DetailPage inherits Rectangle {
                             height: 72px;
                             border-radius: Theme.radius-card;
                             clip: true;
-                            background: root.res-d-has-icon ? transparent : @linear-gradient(135deg, #ffffff12 0%, #ffffff06 100%);
+                            background: root.res-d-has-icon ? transparent : Theme.accent-soft;
                             if root.res-d-has-icon : Image {
                                 width: 100%;
                                 height: 100%;
@@ -91,7 +91,7 @@ export component DetailPage inherits Rectangle {
                             }
                             if !root.res-d-has-icon : Text {
                                 text: "◆";
-                                color: #ffffff26;
+                                color: Theme.accent-text;
                                 font-size: 26px;
                                 width: 100%;
                                 height: 100%;

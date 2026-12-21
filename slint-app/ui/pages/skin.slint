@@ -18,6 +18,7 @@ export component SkinPage inherits Rectangle {
     in-out property <int> page;
     // ---- 动作（父级转发到 AppWindow） ----
     callback nav(int);
+    callback open-account();
     callback pick-skin();
     callback clear-skin();
     /// 外置账号：从皮肤站重新拉取皮肤，无需重新登录
@@ -44,7 +45,7 @@ export component SkinPage inherits Rectangle {
                     HorizontalLayout {
                         width: 100%;
                         spacing: 14px;
-                        GhostButton { text: "← 返回"; width: 84px; clicked => { root.nav(0); } }
+                        GhostButton { text: "返回"; width: 84px; clicked => { root.nav(0); } }
                         VerticalLayout {
                             alignment: center;
                             spacing: 3px;
@@ -74,7 +75,7 @@ export component SkinPage inherits Rectangle {
                                         width: parent.width;
                                         height: parent.height;
                                         border-radius: 24px;
-                                        background: #9b7cfa08;
+                                        background: Theme.accent-soft;
                                     }
                                     Rectangle {
                                         x: 6px;
@@ -146,7 +147,7 @@ export component SkinPage inherits Rectangle {
                                     height: parent.height - 28px;
                                     border-radius: 2px;
                                     background: root.acc-kind == "microsoft" ? Theme.accent
-                                                      : (root.acc-kind == "authlib" ? #6fa8dc : Theme.text-muted);
+                                                      : (root.acc-kind == "authlib" ? Theme.info-text : Theme.text-muted);
                                 }
                                 VerticalLayout {
                                     alignment: center;
@@ -156,7 +157,7 @@ export component SkinPage inherits Rectangle {
                                     padding-bottom: 12px;
                                     spacing: 5px;
                                     Text {
-                                        text: root.acc-kind == "microsoft" ? "正版账号"
+                                        text: root.acc-kind == "" ? "尚未登录" : root.acc-kind == "microsoft" ? "正版账号"
                                               : (root.acc-kind == "authlib" ? "外置账号" : "离线账号");
                                         color: root.acc-kind == "microsoft" ? Theme.accent-text
                                                : (root.acc-kind == "authlib" ? Theme.info-text : Theme.text-secondary);
@@ -164,7 +165,7 @@ export component SkinPage inherits Rectangle {
                                         font-weight: 600;
                                     }
                                     Text {
-                                        text: root.acc-kind == "microsoft"
+                                        text: root.acc-kind == "" ? "请先添加账号，再为该账号设置皮肤。" : root.acc-kind == "microsoft"
                                             ? "皮肤与本账号绑定；在此选择 PNG 会自动上传到 Mojang，游戏内其他玩家可见。"
                                             : (root.acc-kind == "authlib"
                                                 ? "该账号的皮肤由皮肤站统一管理，在启动器内无法修改；如需更换，请前往皮肤站操作，更换后点击下方「从皮肤站同步」按钮即可。"
@@ -182,10 +183,10 @@ export component SkinPage inherits Rectangle {
                                 width: 100%;
                                 spacing: 8px;
                                 if root.acc-kind != "authlib" : PrimaryButton {
-                                    text: "选择 PNG";
+                                    text: root.acc-kind == "" ? "添加账号" : "选择 PNG";
                                     width: 124px;
                                     height: 34px;
-                                    clicked => { root.pick-skin(); }
+                                    clicked => { if (root.acc-kind == "") { root.open-account(); } else { root.pick-skin(); } }
                                 }
                                 if root.acc-kind == "authlib" : PrimaryButton {
                                     text: "从皮肤站同步";
