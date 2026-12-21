@@ -104,16 +104,16 @@ export global Theme {
     // ---- 语义状态 ----
     out property <color> success-text: #7fe0b0;
     out property <color> warning: #e2a75b;
-    out property <color> warning-text: #edc28c;
+    out property <color> warning-text: light-theme ? #925610 : #edc28c;
     out property <color> warning-soft: #e2a75b1a;
     out property <color> warning-border: #e2a75b45;
     out property <color> danger: #be403c;
     out property <color> danger-hover: #cb4a45;
-    out property <color> danger-text: #f19590;
-    out property <color> danger-soft: #e5645e1f;
-    out property <color> danger-soft-strong: #e5645e33;
-    out property <color> danger-border: #e5645e4d;
-    out property <color> info-text: #a9c6f5;
+    out property <color> danger-text: light-theme ? #ad3440 : #f19590;
+    out property <color> danger-soft: light-theme ? #d934441f : #e5645e1f;
+    out property <color> danger-soft-strong: light-theme ? #d9344438 : #e5645e33;
+    out property <color> danger-border: light-theme ? #c02d3d70 : #e5645e4d;
+    out property <color> info-text: light-theme ? #426ba5 : #a9c6f5;
     out property <color> info-soft: #7aa7f01f;
     out property <color> info-border: #7aa7f045;
     out property <color> rose-text: #f2a6dc;
