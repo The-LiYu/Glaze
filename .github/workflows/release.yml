@@ -4,19 +4,12 @@ on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "只把该 tag 的 GitHub Release 资产补传到 Gitee（留空则正常构建）"
-        required: false
-        default: ""
 
 permissions:
   contents: write
 
 jobs:
   build:
-    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.tag != '') }}
     strategy:
       fail-fast: false
       matrix:
@@ -67,7 +60,6 @@ jobs:
           path: dist/Glaze-*
 
       - name: Publish to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -104,85 +96,3 @@ jobs:
             echo "upload failed (attempt $attempt), retrying..."
             sleep 10
           done
-
-  gitee:
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Sync code and tag to Gitee
-        env:
-          GITEE_TOKEN: ${{ secrets.GITEE_GLAZE }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          git push "https://The_Liyu:${GITEE_TOKEN}@gitee.com/The_Liyu/glaze.git" \
-            "HEAD:refs/heads/main" "refs/tags/${TAG}:refs/tags/${TAG}"
-
-      - name: Publish Gitee Release
-        env:
-          GITEE_TOKEN: ${{ secrets.GITEE_GLAZE }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          awk -v tag="$TAG" '
-            /^## / {
-              heading=$0
-              sub(/^##[[:space:]]+/, "", heading)
-              sub(/[[:space:]].*$/, "", heading)
-              gsub(/^\[/, "", heading)
-              sub(/\].*$/, "", heading)
-              on = (heading == tag)
-              next
-            }
-            on { print }
-          ' CHANGELOG.md > release-notes.md
-          if [ ! -s release-notes.md ]; then
-            echo "CHANGELOG.md 缺少 ${TAG} 的更新日志" >&2
-            exit 1
-          fi
-          bash scripts/sync-gitee-release.sh dist release-notes.md
-
-  gitee-sync:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Download GitHub release assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'Glaze-*' --dir dist --clobber
-
-      - name: Publish Gitee Release
-        env:
-          GITEE_TOKEN: ${{ secrets.GITEE_GLAZE }}
-          TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          awk -v tag="$TAG" '
-            /^## / {
-              heading=$0
-              sub(/^##[[:space:]]+/, "", heading)
-              sub(/[[:space:]].*$/, "", heading)
-              gsub(/^\[/, "", heading)
-              sub(/\].*$/, "", heading)
-              on = (heading == tag)
-              next
-            }
-            on { print }
-          ' CHANGELOG.md > release-notes.md
-          bash scripts/sync-gitee-release.sh dist release-notes.md

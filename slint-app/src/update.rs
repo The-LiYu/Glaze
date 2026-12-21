@@ -11,8 +11,12 @@ use std::io::{Read, Write};
 
 /// GitHub 仓库（公开 Release）：The-LiYu/Glaze
 const API_LATEST: &str = "https://api.github.com/repos/The-LiYu/Glaze/releases/latest";
-/// Gitee 镜像仓库：用于国内下载更新包
-const GITEE_REPO: &str = "https://gitee.com/The_Liyu/glaze";
+/// 依次尝试的 GitHub Release 下载加速站，最后回退到 GitHub 原始地址
+const RELEASE_ACCELERATORS: [&str; 3] = [
+    "https://gh-proxy.com/",
+    "https://ghproxy.net/",
+    "https://ghfast.top/",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Release {
@@ -242,30 +246,25 @@ fn fetch_sha_text(url: &str) -> Result<String, String> {
     })
 }
 
-/// Gitee 镜像下指定发行版附件的地址
-fn gitee_mirror_url(rel: &Release, file_name: &str) -> String {
-    format!("{GITEE_REPO}/releases/download/{}/{}", rel.tag, file_name)
+fn release_download_sources(url: &str) -> Vec<String> {
+    let mut sources = Vec::with_capacity(RELEASE_ACCELERATORS.len() + 1);
+    if url.starts_with("https://github.com/") {
+        sources.extend(RELEASE_ACCELERATORS.iter().map(|prefix| format!("{prefix}{url}")));
+    }
+    sources.push(url.to_string());
+    sources
 }
 
-/// 取期望的 SHA256：优先用 GitHub API 返回的资产 digest，避免再走一次代理访问；
-/// 没有 digest 时依次尝试 Gitee 镜像和 GitHub 的 `.sha256` 附件。
+/// 取期望的 SHA256：优先用 GitHub API 返回的资产 digest；缺失时从 GitHub 下载 `.sha256`。
 fn expected_sha256(rel: &Release) -> Result<String, String> {
     if let Some(d) = &rel.sha_digest {
         return Ok(d.clone());
     }
-    let mut last_err = None;
     if let Some(url) = &rel.sha_url {
-        let mirror_url = gitee_mirror_url(rel, &format!("{}.sha256", rel.zip_name));
-        for candidate in [mirror_url.as_str(), url.as_str()] {
-            match fetch_sha_text(candidate).and_then(|text| {
-                parse_sha_text(&text).ok_or_else(|| "校验文件格式不正确".to_string())
-            }) {
-                Ok(hash) => return Ok(hash),
-                Err(e) => last_err = Some(e),
-            }
-        }
+        return fetch_sha_text(url)
+            .and_then(|text| parse_sha_text(&text).ok_or_else(|| "校验文件格式不正确".to_string()));
     }
-    Err(last_err.unwrap_or_else(|| "Release 没有提供 SHA256 校验信息".into()))
+    Err("Release 没有提供 SHA256 校验信息".into())
 }
 
 /// 单连接下载一个地址到 `dest`，完成后校验长度
@@ -335,11 +334,7 @@ pub(crate) fn download_and_stage<F: FnMut(u64, u64)>(
         .build()
         .map_err(|e| format!("无法创建运行时：{e}"))?;
 
-    // Gitee 镜像不支持 Range，直接单连接；失败或校验不对再回退 GitHub
-    let mut sources = vec![gitee_mirror_url(rel, &rel.zip_name)];
-    if rel.zip_url != sources[0] {
-        sources.push(rel.zip_url.clone());
-    }
+    let sources = release_download_sources(&rel.zip_url);
     let mut last_err = None;
     let mut ready = false;
     for url in &sources {
@@ -467,20 +462,19 @@ mod tests {
     }
 
     #[test]
-    fn builds_gitee_mirror_url() {
-        let rel = Release {
-            version: "1.0.1".into(),
-            tag: "v1.0.1".into(),
-            notes: String::new(),
-            zip_name: "Glaze-v1.0.1-windows-x64.zip".into(),
-            zip_url: "https://github.com/x/y.zip".into(),
-            sha_url: None,
-            sha_digest: None,
-            size: 1,
-        };
+    fn release_download_sources_try_accelerators_then_github() {
         assert_eq!(
-            gitee_mirror_url(&rel, "Glaze-v1.0.1-windows-x64.zip"),
-            "https://gitee.com/The_Liyu/glaze/releases/download/v1.0.1/Glaze-v1.0.1-windows-x64.zip"
+            release_download_sources("https://github.com/The-LiYu/Glaze/releases/download/v1.0.1/Glaze.zip"),
+            [
+                "https://gh-proxy.com/https://github.com/The-LiYu/Glaze/releases/download/v1.0.1/Glaze.zip",
+                "https://ghproxy.net/https://github.com/The-LiYu/Glaze/releases/download/v1.0.1/Glaze.zip",
+                "https://ghfast.top/https://github.com/The-LiYu/Glaze/releases/download/v1.0.1/Glaze.zip",
+                "https://github.com/The-LiYu/Glaze/releases/download/v1.0.1/Glaze.zip",
+            ]
+        );
+        assert_eq!(
+            release_download_sources("https://example.com/Glaze.zip"),
+            ["https://example.com/Glaze.zip"]
         );
     }
 

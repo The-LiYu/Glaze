@@ -72,7 +72,7 @@ Minecraft Services 会话。
     并发送给 CurseForge，不会编译进启动器。
 - **整合包导入**：解析 `.zip` 整合包并装成新实例。
 - **缓存目录可自定义**（默认启动器目录下 `cache`）。
-- **自动更新**：启动时检查 GitHub 最新 Release，校验 SHA-256 后替换并重启；另有 Gitee 镜像源。
+- **自动更新**：启动时检查 GitHub 最新 Release，按 gh-proxy.com、ghproxy.net、ghfast.top 顺序下载并校验 SHA-256，失败时回退到 GitHub 直连后替换并重启。
 
 ## 登录链路
 

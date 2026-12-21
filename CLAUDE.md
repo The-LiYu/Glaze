@@ -23,12 +23,11 @@ Copy-Item slint-app\target\release\glaze-slint.exe .\Glaze.exe -Force
 # 本地发布包：先 cargo build --release，再生成 dist\Glaze-v<ver>-windows-x64.zip + .sha256（已存在则拒绝覆盖）
 powershell -NoProfile -File scripts\package-release.ps1
 
-# 远端发布/补传（推 v* tag 触发 release.yml：3 架构构建 + GitHub Release + Gitee 同步）
+# 远端发布（推 v* tag 触发 release.yml：3 架构构建 + GitHub Release）
 git push github v<ver>
-gh workflow run release.yml -f tag=v<ver>   # 仅补传 GitHub 资产到 Gitee / 刷新 Gitee Release 说明
 ```
 
-- 无测试 CI，回归只靠 `scripts\check.ps1`；GitHub Actions 负责发布（`release.yml`）与 main 同步 Gitee（`gitee-mirror.yml`）。
+- 无测试 CI，回归只靠 `scripts\check.ps1`；GitHub Actions 通过 `release.yml` 构建并发布 GitHub Release。
 - 全仓**未**统一 rustfmt（`cargo fmt` 会产生数千行 diff）。不要顺手全仓格式化；只格式化自己改的行。
 - 版本号唯一来源是 `slint-app/Cargo.toml` 的 `version`：界面 `ver_text`、`USER_AGENT`、exe 文件版本都从 `CARGO_PKG_VERSION` 取。
 - 发版流程：改 `Cargo.toml` 与 `Cargo.lock` 版本 → 写 `CHANGELOG.md` → 提交 `chore(release): bump package version` → 打轻量 tag `v<ver>` 并推送。
