@@ -215,7 +215,7 @@ skins\               # 本地皮肤 PNG
 
 ## 开源许可与隐私
 
-- 代码：[MIT](LICENSE)
+- 代码：[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)
 - 数据处理：[PRIVACY.md](PRIVACY.md)
 
 ## 更新日志

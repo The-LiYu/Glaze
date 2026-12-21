@@ -2,6 +2,7 @@
 name = "glaze-slint"
 version = "1.0.4"
 edition = "2021"
+license-file = "../LICENSE"
 
 [workspace]
 

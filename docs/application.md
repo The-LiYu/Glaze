@@ -19,7 +19,7 @@ form answers to the public source code.
 | Commercial | No — non-commercial personal project |
 | Source | <https://github.com/The-LiYu/Glaze> |
 | Contact | GitHub Issues — <https://github.com/The-LiYu/Glaze/issues> |
-| License | MIT (code only; no rights to Minecraft assets or trademarks) |
+| License | MIT + NO CLAUDE License (MITNC-1.0) (code only; no rights to Minecraft assets or trademarks) |
 
 ## Purpose
 

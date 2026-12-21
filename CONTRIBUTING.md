@@ -63,5 +63,5 @@ powershell -NoProfile -File scripts\check.ps1 -Fmt   # 额外检查 rustfmt（�
 
 ## 许可
 
-向本仓库提交贡献即表示你同意以 [MIT](LICENSE) 许可发布你的改动。请勿提交来自 Mojang/Microsoft
+向本仓库提交贡献即表示你同意以 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) 许可发布你的改动。请勿提交来自 Mojang/Microsoft
 的美术资源、图标、游戏文件或任何受版权保护的第三方素材。
