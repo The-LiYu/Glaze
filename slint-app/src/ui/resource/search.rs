@@ -1,6 +1,7 @@
 //! 资源下载页 - search
 
 use crate::prelude::*;
+use futures_util::StreamExt;
 
 /// 一页多少条（两个数据源单次请求上限都是 50，24 条刚好三列八行）
 const RES_PAGE: u32 = 24;
@@ -281,52 +282,70 @@ fn spawn_icons(weak: slint::Weak<AppWindow>, src: i32, my: u64, jobs: Vec<(Strin
         let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
             return;
         };
-        let icons = rt.block_on(async {
-            futures_util::future::join_all(jobs.iter().map(|(id, key, url)| async {
-                let got = if src == 1 {
-                    curseforge::icon(url, key).await
-                } else {
-                    modrinth::fetch_icon(url, key).await
-                };
-                (id.clone(), got)
-            }))
-            .await
-        });
-        let _ = slint::invoke_from_event_loop(move || {
-            if res_gen().load(Ordering::Relaxed) != my {
-                return;
-            }
-            let Some(u) = weak.upgrade() else { return };
-            {
-                let mut store = res_store().lock().unwrap_or_else(|e| e.into_inner());
-                for (id, path) in icons {
-                    if let Some(e) = store.iter_mut().find(|e| e.hit.project_id == id) {
-                        if e.icon.is_none() {
-                            e.icon = path;
-                        }
+        rt.block_on(async {
+            futures_util::stream::iter(jobs)
+                .map(|(id, key, url)| async move {
+                    if res_gen().load(Ordering::Relaxed) != my {
+                        return (id, None);
                     }
-                }
-            }
-            u.set_res_items(ModelRc::new(VecModel::from(res_items())));
-            // 详情页可能在图标回来之前就点开了，这里顺手补一次
-            let cur = u.get_res_detail().to_string();
-            if !cur.is_empty() {
-                let path = {
-                    let store = res_store().lock().unwrap_or_else(|e| e.into_inner());
-                    store
-                        .iter()
-                        .find(|e| e.hit.project_id == cur)
-                        .and_then(|e| e.icon.clone())
-                };
-                if let Some(p) = path {
-                    if let Ok(img) = slint::Image::load_from_path(&p) {
-                        if img.size().width > 0 {
-                            u.set_res_d_icon(img);
-                            u.set_res_d_has_icon(true);
+                    let got = if src == 1 {
+                        curseforge::icon(&url, &key).await
+                    } else {
+                        modrinth::fetch_icon(&url, &key).await
+                    };
+                    (id, got)
+                })
+                .buffer_unordered(8)
+                .chunks(4)
+                .for_each(|icons| {
+                    let weak = weak.clone();
+                    async move {
+                        let icons: Vec<(String, PathBuf)> = icons
+                            .into_iter()
+                            .filter_map(|(id, path)| path.map(|path| (id, path)))
+                            .collect();
+                        if icons.is_empty() {
+                            return;
                         }
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if res_gen().load(Ordering::Relaxed) != my {
+                                return;
+                            }
+                            let Some(u) = weak.upgrade() else { return };
+                            {
+                                let mut store = res_store().lock().unwrap_or_else(|e| e.into_inner());
+                                for (id, path) in icons {
+                                    if let Some(e) = store.iter_mut().find(|e| e.hit.project_id == id) {
+                                        if e.icon.is_none() {
+                                            e.icon = Some(path);
+                                        }
+                                    }
+                                }
+                            }
+                            u.set_res_items(ModelRc::new(VecModel::from(res_items())));
+                            // 详情页可能在图标回来之前就点开了，这里顺手补一次
+                            let cur = u.get_res_detail().to_string();
+                            if !cur.is_empty() {
+                                let path = {
+                                    let store = res_store().lock().unwrap_or_else(|e| e.into_inner());
+                                    store
+                                        .iter()
+                                        .find(|e| e.hit.project_id == cur)
+                                        .and_then(|e| e.icon.clone())
+                                };
+                                if let Some(p) = path {
+                                    if let Ok(img) = slint::Image::load_from_path(&p) {
+                                        if img.size().width > 0 {
+                                            u.set_res_d_icon(img);
+                                            u.set_res_d_has_icon(true);
+                                        }
+                                    }
+                                }
+                            }
+                        });
                     }
-                }
-            }
+                })
+                .await;
         });
     });
 }
