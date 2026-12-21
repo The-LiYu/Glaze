@@ -24,10 +24,18 @@ pub(crate) fn res_slot() -> &'static std::sync::Mutex<Option<net::Progress>> {
     RES_PROG.get_or_init(|| std::sync::Mutex::new(None))
 }
 
-/// 一行搜索结果：原始数据 + 图标本地路径 + 卡片上的状态文字
+#[derive(Clone)]
+pub(crate) struct ResIconPixels {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Vec<u8>,
+}
+
+/// 一行搜索结果：原始数据、图标缓存和卡片上的状态文字
 pub(crate) struct ResEntry {
     pub(crate) hit: modrinth::Hit,
     pub(crate) icon: Option<PathBuf>,
+    pub(crate) icon_pixels: Option<ResIconPixels>,
     pub(crate) state: String,
 }
 
@@ -78,7 +86,7 @@ pub(crate) struct ResRow {
     pub(crate) desc: String,
     pub(crate) meta: String,
     pub(crate) state: String,
-    pub(crate) icon: Option<PathBuf>,
+    pub(crate) icon_pixels: Option<ResIconPixels>,
 }
 
 pub(crate) fn res_vers() -> &'static Mutex<Vec<ResVer>> {

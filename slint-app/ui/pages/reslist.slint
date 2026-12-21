@@ -6,8 +6,22 @@ import { Theme } from "../theme.slint";
 import { Ico, GhostButton, Panel, SearchBox, Chip, ResCard } from "../components.slint";
 
 export component ResListPage inherits Rectangle {
+    property <angle> spinner-angle: 0deg;
+    Timer {
+        interval: 16ms;
+        running: root.res-loading;
+        triggered => {
+            if root.spinner-angle >= 354deg {
+                root.spinner-angle = 0deg;
+            } else {
+                root.spinner-angle = root.spinner-angle + 6deg;
+            }
+        }
+    }
+
     // ---- 输入 ----
     in property <string> res-state;
+    in property <bool> res-loading;
     in property <string> res-mc-label;
     in property <string> res-loader-label;
     in property <string> res-sort-label;
@@ -25,7 +39,7 @@ export component ResListPage inherits Rectangle {
     in-out property <int> res-src;
     in-out property <int> res-cat;
     in-out property <string> res-q;
-    // 结果列表的滚动位置：翻页时清零回顶部
+    // 结果列表的滚动位置：新页加载完成后回到顶部
     in-out property <length> res-scroll-y: 0;
     // ---- 动作（父级转发到 AppWindow） ----
     callback res-src-set(int);
@@ -189,10 +203,18 @@ export component ResListPage inherits Rectangle {
                         spacing: 10px;
                         HorizontalLayout {
                             alignment: center;
-                            Ico { kind: 2; size: 28px; tint: Theme.text-faint; }
+                            Ico {
+                                kind: root.res-loading ? 6 : 2;
+                                size: 28px;
+                                tint: root.res-loading ? Theme.accent : Theme.text-faint;
+                                transform-origin: { x: 14px, y: 14px };
+                                transform-rotation: root.spinner-angle;
+                            }
                         }
                         Text {
-                            text: root.res-cat-name + "：输入关键词回车搜索，或直接点分类看热门";
+                            text: root.res-loading
+                                ? "加载中"
+                                : (root.res-state != "" ? root.res-state : root.res-cat-name + "：输入关键词回车搜索，或直接点分类看热门");
                             color: Theme.text-muted;
                             font-size: Theme.font-small;
                             horizontal-alignment: center;
@@ -233,7 +255,6 @@ export component ResListPage inherits Rectangle {
                                 clickable: root.res-page > 1;
                                 clicked => {
                                     root.res-page-go(-1);
-                                    root.res-scroll-y = 0;
                                 }
                             }
                             GhostButton {
@@ -242,7 +263,6 @@ export component ResListPage inherits Rectangle {
                                 clickable: root.res-has-next;
                                 clicked => {
                                     root.res-page-go(1);
-                                    root.res-scroll-y = 0;
                                 }
                             }
                             Text {

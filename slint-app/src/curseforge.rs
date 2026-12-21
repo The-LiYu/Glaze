@@ -437,15 +437,16 @@ pub async fn search_page(
     // 合并多词表时要取到 offset+limit 才能切出这一页
     let need = offset.saturating_add(limit).clamp(1, 50);
     let mut all: Vec<Mod> = Vec::new();
-    for hint in hints {
+    let searches = hints.into_iter().map(|hint| {
         let mut sub = q.clone();
         // CF 的搜索是按名字模糊匹配，slug 里的连字符换成空格命中率更高
         sub.text = hint.replace('-', " ");
-        if let Ok((list, _)) = search_raw(&sub, need, 0).await {
-            for m in list {
-                if !all.iter().any(|x| x.id == m.id) {
-                    all.push(m);
-                }
+        async move { search_raw(&sub, need, 0).await }
+    });
+    for (list, _) in futures_util::future::join_all(searches).await.into_iter().flatten() {
+        for m in list {
+            if !all.iter().any(|x| x.id == m.id) {
+                all.push(m);
             }
         }
     }

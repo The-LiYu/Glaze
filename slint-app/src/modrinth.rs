@@ -446,12 +446,13 @@ pub async fn search_cn_page(
             .collect();
         return Ok((page_slice(merged, limit, offset), Some(total)));
     }
-    for hint in hints {
+    let searches = hints.into_iter().map(|hint| {
         let mut sub = q.clone();
         sub.text = hint;
-        if let Ok((mut hits, _)) = search_page(ua, &sub, need.clamp(1, 50), 0).await {
-            merged.append(&mut hits);
-        }
+        async move { search_page(ua, &sub, need.clamp(1, 50), 0).await }
+    });
+    for (mut hits, _) in futures_util::future::join_all(searches).await.into_iter().flatten() {
+        merged.append(&mut hits);
     }
     let mut seen: Vec<String> = Vec::new();
     merged.retain(|h| {

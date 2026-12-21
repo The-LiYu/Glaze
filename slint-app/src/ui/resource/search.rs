@@ -1,6 +1,7 @@
 //! 资源下载页 - search
 
 use crate::prelude::*;
+use futures_util::StreamExt;
 
 /// 一页多少条（两个数据源单次请求上限都是 50，24 条刚好三列八行）
 const RES_PAGE: u32 = 24;
@@ -140,6 +141,13 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
 /// 拉第 page 页（1 起）并刷到界面
 fn fetch_page(ui: &AppWindow, state: &Rc<RefCell<AppState>>, page: i32) {
     let page = page.max(1);
+    let my = res_gen().fetch_add(1, Ordering::Relaxed) + 1;
+    ui.set_res_loading(true);
+    ui.set_res_items(ModelRc::new(VecModel::from(Vec::<ResItem>::new())));
+    {
+        let mut store = res_store().lock().unwrap_or_else(|e| e.into_inner());
+        store.clear();
+    }
     let cfg = settings::Settings::load();
     let (src, query) = {
         let mut s = state.borrow_mut();
@@ -159,9 +167,9 @@ fn fetch_page(ui: &AppWindow, state: &Rc<RefCell<AppState>>, page: i32) {
     // 个人 Key 模式下没填 key 就不发请求，状态栏直接说清怎么办
     if src == 1 && !curseforge::has_key() {
         ui.set_res_page(page);
-        ui.set_res_items(ModelRc::new(VecModel::from(Vec::<ResItem>::new())));
         ui.set_res_pages(0);
         ui.set_res_has_next(false);
+        ui.set_res_loading(false);
         ui.set_res_state(SharedString::from(curseforge::NO_KEY));
         return;
     }
@@ -172,11 +180,21 @@ fn fetch_page(ui: &AppWindow, state: &Rc<RefCell<AppState>>, page: i32) {
     } else {
         "正在查询 Modrinth…"
     }));
-    let my = res_gen().fetch_add(1, Ordering::Relaxed) + 1;
     let weak = ui.as_weak();
     std::thread::spawn(move || {
-        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
-            return;
+        let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(rt) => rt,
+            Err(e) => {
+                let _ = slint::invoke_from_event_loop(move || {
+                    if res_gen().load(Ordering::Relaxed) != my {
+                        return;
+                    }
+                    let Some(u) = weak.upgrade() else { return };
+                    u.set_res_loading(false);
+                    u.set_res_state(SharedString::from(format!("启动资源搜索失败：{e}")));
+                });
+                return;
+            }
         };
         let out = rt.block_on(async {
             if src == 1 {
@@ -205,6 +223,7 @@ fn fetch_page(ui: &AppWindow, state: &Rc<RefCell<AppState>>, page: i32) {
             match out {
                 Ok((hits, total)) => apply_results(&u, src, my, page, offset, hits, total),
                 Err(e) => {
+                    u.set_res_loading(false);
                     u.set_res_state(SharedString::from(format!("搜索失败：{e}")));
                 }
             }
@@ -244,10 +263,13 @@ fn apply_results(
             store.push(ResEntry {
                 hit: h,
                 icon: None,
+                icon_pixels: None,
                 state: String::new(),
             });
         }
     }
+    u.set_res_loading(false);
+    u.set_res_scroll_y(0.0);
     u.set_res_page(page);
     let pages = total.map(page_count).unwrap_or(0);
     u.set_res_pages(pages);
@@ -281,52 +303,81 @@ fn spawn_icons(weak: slint::Weak<AppWindow>, src: i32, my: u64, jobs: Vec<(Strin
         let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
             return;
         };
-        let icons = rt.block_on(async {
-            futures_util::future::join_all(jobs.iter().map(|(id, key, url)| async {
-                let got = if src == 1 {
-                    curseforge::icon(url, key).await
-                } else {
-                    modrinth::fetch_icon(url, key).await
-                };
-                (id.clone(), got)
-            }))
-            .await
-        });
-        let _ = slint::invoke_from_event_loop(move || {
-            if res_gen().load(Ordering::Relaxed) != my {
-                return;
-            }
-            let Some(u) = weak.upgrade() else { return };
-            {
-                let mut store = res_store().lock().unwrap_or_else(|e| e.into_inner());
-                for (id, path) in icons {
-                    if let Some(e) = store.iter_mut().find(|e| e.hit.project_id == id) {
-                        if e.icon.is_none() {
-                            e.icon = path;
-                        }
+        rt.block_on(async {
+            futures_util::stream::iter(jobs)
+                .map(|(id, key, url)| async move {
+                    if res_gen().load(Ordering::Relaxed) != my {
+                        return (id, None);
                     }
-                }
-            }
-            u.set_res_items(ModelRc::new(VecModel::from(res_items())));
-            // 详情页可能在图标回来之前就点开了，这里顺手补一次
-            let cur = u.get_res_detail().to_string();
-            if !cur.is_empty() {
-                let path = {
-                    let store = res_store().lock().unwrap_or_else(|e| e.into_inner());
-                    store
-                        .iter()
-                        .find(|e| e.hit.project_id == cur)
-                        .and_then(|e| e.icon.clone())
-                };
-                if let Some(p) = path {
-                    if let Ok(img) = slint::Image::load_from_path(&p) {
-                        if img.size().width > 0 {
-                            u.set_res_d_icon(img);
-                            u.set_res_d_has_icon(true);
+                    let got = if src == 1 {
+                        curseforge::icon(&url, &key).await
+                    } else {
+                        modrinth::fetch_icon(&url, &key).await
+                    };
+                    let decoded = got.and_then(|path| {
+                        let img = image::open(&path).ok()?.into_rgba8();
+                        let (width, height) = img.dimensions();
+                        Some((
+                            path,
+                            ResIconPixels {
+                                width,
+                                height,
+                                rgba: img.into_raw(),
+                            },
+                        ))
+                    });
+                    (id, decoded)
+                })
+                .buffer_unordered(8)
+                .chunks(4)
+                .for_each(|icons| {
+                    let weak = weak.clone();
+                    async move {
+                        let icons: Vec<(String, PathBuf, ResIconPixels)> = icons
+                            .into_iter()
+                            .filter_map(|(id, decoded)| {
+                                decoded.map(|(path, pixels)| (id, path, pixels))
+                            })
+                            .collect();
+                        if icons.is_empty() {
+                            return;
                         }
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if res_gen().load(Ordering::Relaxed) != my {
+                                return;
+                            }
+                            let Some(u) = weak.upgrade() else { return };
+                            {
+                                let mut store = res_store().lock().unwrap_or_else(|e| e.into_inner());
+                                for (id, path, pixels) in icons {
+                                    if let Some(e) = store.iter_mut().find(|e| e.hit.project_id == id) {
+                                        if e.icon.is_none() {
+                                            e.icon = Some(path);
+                                            e.icon_pixels = Some(pixels);
+                                        }
+                                    }
+                                }
+                            }
+                            u.set_res_items(ModelRc::new(VecModel::from(res_items())));
+                            // 详情页可能在图标回来之前就点开了，这里顺手补一次
+                            let cur = u.get_res_detail().to_string();
+                            if !cur.is_empty() {
+                                let pixels = {
+                                    let store = res_store().lock().unwrap_or_else(|e| e.into_inner());
+                                    store
+                                        .iter()
+                                        .find(|e| e.hit.project_id == cur)
+                                        .and_then(|e| e.icon_pixels.clone())
+                                };
+                                if let Some(img) = pixels.as_ref().and_then(res_icon_image) {
+                                    u.set_res_d_icon(img);
+                                    u.set_res_d_has_icon(true);
+                                }
+                            }
+                        });
                     }
-                }
-            }
+                })
+                .await;
         });
     });
 }

@@ -136,7 +136,17 @@ pub(crate) fn res_tags(h: &modrinth::Hit) -> String {
     out.join(" · ")
 }
 
-/// 从全局 store 生成 UI 模型（图像解码放在锁外面）
+pub(crate) fn res_icon_image(icon: &ResIconPixels) -> Option<slint::Image> {
+    let len = (icon.width as usize).checked_mul(icon.height as usize)?.checked_mul(4)?;
+    if icon.width == 0 || icon.height == 0 || icon.rgba.len() != len {
+        return None;
+    }
+    let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(icon.width, icon.height);
+    buffer.make_mut_bytes().copy_from_slice(&icon.rgba);
+    Some(slint::Image::from_rgba8(buffer))
+}
+
+/// 从全局 store 生成 UI 模型（图像解码在图标后台任务中完成）
 pub(crate) fn res_items() -> Vec<ResItem> {
     let rows: Vec<ResRow> = {
         let store = res_store().lock().unwrap_or_else(|e| e.into_inner());
@@ -154,20 +164,14 @@ pub(crate) fn res_items() -> Vec<ResItem> {
                     desc: short_text(&e.hit.description, 78),
                     meta: res_meta(&e.hit),
                     state: e.state.clone(),
-                    icon: e.icon.clone(),
+                    icon_pixels: e.icon_pixels.clone(),
                 }
             })
             .collect()
     };
     rows.into_iter()
         .map(|r| {
-            let (has_icon, img) = match r.icon {
-                Some(p) => match slint::Image::load_from_path(&p) {
-                    Ok(i) if i.size().width > 0 => (true, i),
-                    _ => (false, slint::Image::default()),
-                },
-                None => (false, slint::Image::default()),
-            };
+            let img = r.icon_pixels.as_ref().and_then(res_icon_image);
             ResItem {
                 id: SharedString::from(r.id),
                 title: SharedString::from(r.title),
@@ -177,8 +181,8 @@ pub(crate) fn res_items() -> Vec<ResItem> {
                 desc: SharedString::from(r.desc),
                 meta: SharedString::from(r.meta),
                 state: SharedString::from(r.state),
-                has_icon,
-                icon: img,
+                has_icon: img.is_some(),
+                icon: img.unwrap_or_default(),
             }
         })
         .collect()
