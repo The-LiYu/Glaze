@@ -245,6 +245,7 @@ fn apply_results(
             store.push(ResEntry {
                 hit: h,
                 icon: None,
+                icon_pixels: None,
                 state: String::new(),
             });
         }
@@ -293,16 +294,30 @@ fn spawn_icons(weak: slint::Weak<AppWindow>, src: i32, my: u64, jobs: Vec<(Strin
                     } else {
                         modrinth::fetch_icon(&url, &key).await
                     };
-                    (id, got)
+                    let decoded = got.and_then(|path| {
+                        let img = image::open(&path).ok()?.into_rgba8();
+                        let (width, height) = img.dimensions();
+                        Some((
+                            path,
+                            ResIconPixels {
+                                width,
+                                height,
+                                rgba: img.into_raw(),
+                            },
+                        ))
+                    });
+                    (id, decoded)
                 })
                 .buffer_unordered(8)
                 .chunks(4)
                 .for_each(|icons| {
                     let weak = weak.clone();
                     async move {
-                        let icons: Vec<(String, PathBuf)> = icons
+                        let icons: Vec<(String, PathBuf, ResIconPixels)> = icons
                             .into_iter()
-                            .filter_map(|(id, path)| path.map(|path| (id, path)))
+                            .filter_map(|(id, decoded)| {
+                                decoded.map(|(path, pixels)| (id, path, pixels))
+                            })
                             .collect();
                         if icons.is_empty() {
                             return;
@@ -314,10 +329,11 @@ fn spawn_icons(weak: slint::Weak<AppWindow>, src: i32, my: u64, jobs: Vec<(Strin
                             let Some(u) = weak.upgrade() else { return };
                             {
                                 let mut store = res_store().lock().unwrap_or_else(|e| e.into_inner());
-                                for (id, path) in icons {
+                                for (id, path, pixels) in icons {
                                     if let Some(e) = store.iter_mut().find(|e| e.hit.project_id == id) {
                                         if e.icon.is_none() {
                                             e.icon = Some(path);
+                                            e.icon_pixels = Some(pixels);
                                         }
                                     }
                                 }
@@ -326,20 +342,16 @@ fn spawn_icons(weak: slint::Weak<AppWindow>, src: i32, my: u64, jobs: Vec<(Strin
                             // 详情页可能在图标回来之前就点开了，这里顺手补一次
                             let cur = u.get_res_detail().to_string();
                             if !cur.is_empty() {
-                                let path = {
+                                let pixels = {
                                     let store = res_store().lock().unwrap_or_else(|e| e.into_inner());
                                     store
                                         .iter()
                                         .find(|e| e.hit.project_id == cur)
-                                        .and_then(|e| e.icon.clone())
+                                        .and_then(|e| e.icon_pixels.clone())
                                 };
-                                if let Some(p) = path {
-                                    if let Ok(img) = slint::Image::load_from_path(&p) {
-                                        if img.size().width > 0 {
-                                            u.set_res_d_icon(img);
-                                            u.set_res_d_has_icon(true);
-                                        }
-                                    }
+                                if let Some(img) = pixels.as_ref().and_then(res_icon_image) {
+                                    u.set_res_d_icon(img);
+                                    u.set_res_d_has_icon(true);
                                 }
                             }
                         });
