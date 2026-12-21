@@ -117,7 +117,7 @@ export component DownloadPage inherits Rectangle {
                                 border-radius: 2px;
                                 x: root.install-indeterminate && root.progress-phase ? parent.width - self.width : 0px;
                                 width: root.install-indeterminate ? parent.width * 0.24 : parent.width * root.install-prog;
-                                background: @linear-gradient(90deg, #a98cff 0%, #7f5ff0 100%);
+                                background: @linear-gradient(90deg, Theme.accent-hover 0%, Theme.accent-press 100%);
                                 animate x { duration: 700ms; easing: ease-in-out; }
                                 animate width { duration: 160ms; easing: ease-out; }
                             }

@@ -245,17 +245,19 @@ pub(crate) fn rescan_into(ui: &AppWindow, st: &mut AppState) {
         let cfg = settings::Settings::load();
         apply_version_order(&mut st.versions, cfg.version_order_of(&cfg.active_root));
     }
-    if let Some(i) = st.sel {
-        if i >= st.versions.len() {
-            st.sel = None;
-        }
-    }
+    st.sel = selection_or_first(st.sel, st.versions.len());
     ui.set_versions(ModelRc::new(VecModel::from(version_items(
         &st.versions,
         st.sel,
     ))));
     ui.set_ver_count(st.versions.len() as i32);
     fill_sel(ui, st);
+}
+
+fn selection_or_first(selection: Option<usize>, version_count: usize) -> Option<usize> {
+    selection
+        .filter(|&i| i < version_count)
+        .or_else(|| (version_count > 0).then_some(0))
 }
 
 /// 右侧详情面板：把当前选中的版本信息（含版本 JSON 详情）写进 UI
@@ -323,7 +325,7 @@ pub(crate) fn fill_sel(ui: &AppWindow, st: &AppState) {
 }
 
 pub(crate) fn clear_sel(ui: &AppWindow) {
-    ui.set_sel_name(SharedString::from("未选择版本"));
+    ui.set_sel_name(SharedString::default());
     ui.set_sel_sub(SharedString::default());
     ui.set_sel_dir(SharedString::default());
     ui.set_sel_note(SharedString::default());
@@ -675,7 +677,15 @@ pub(crate) fn make_res_dl_emitter(weak: slint::Weak<AppWindow>) -> report::Emitt
 
 #[cfg(test)]
 mod tests {
-    use super::dl_items_of;
+    use super::{dl_items_of, selection_or_first};
+
+    #[test]
+    fn rescanning_selects_first_version_when_selection_is_missing_or_invalid() {
+        assert_eq!(selection_or_first(None, 3), Some(0));
+        assert_eq!(selection_or_first(Some(8), 3), Some(0));
+        assert_eq!(selection_or_first(Some(2), 3), Some(2));
+        assert_eq!(selection_or_first(None, 0), None);
+    }
 
     #[test]
     fn april_fools_versions_are_excluded_from_snapshot_filter() {

@@ -273,6 +273,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 u.set_cfg_threads(SharedString::from("32"));
             }
             cfg.download_threads = threads;
+            cfg.theme = settings::normalize_theme(&u.get_cfg_theme().to_string()).into();
             cfg.auto_memory = u.get_cfg_auto_memory();
             cfg.memory_mb = u.get_cfg_memory().clamp(512, 65536) as u32;
             cfg.optimize_jvm = u.get_cfg_optimize();

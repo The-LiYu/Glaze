@@ -2,41 +2,104 @@
 //! 所有页面与通用组件统一从这里取色、字号、圆角；不要再散落硬编码色值。
 
 export global Theme {
-    // ---- 背景与表面（由深到浅，带一点紫调） ----
-    out property <color> bg: #0b0a10;
-    out property <color> bg-sidebar: #0e0d14;
-    out property <color> inset: #0c0b12;
-    out property <color> surface-1: #13121a;
-    out property <color> surface-2: #181623;
-    out property <color> surface-3: #201e2e;
-    out property <color> surface-4: #29263c;
-    out property <color> overlay: #06050ad9;
-    out property <color> modal: #15131ff7;
-    out property <color> toast: #1c1a2af7;
+    in-out property <string> palette: "obsidian";
+    out property <bool> light-theme: palette == "ocean" || palette == "ice" || palette == "light" || palette == "paper" || palette == "lavender";
+
+    // ---- 背景与表面 ----
+    out property <color> bg: palette == "light" ? #fff5f9 : (palette == "paper" ? #f8f1f1 : (palette == "ocean" ? #f1f8ff : (palette == "ice" ? #eef9fa : (palette == "lavender" ? #f5f1ff : (palette == "sakura" ? #140b12 : (palette == "sunset" ? #130d19 : (palette == "amber" ? #101218 : (palette == "graphite" ? #0d0f12 : #0b0a10))))))));
+    out property <brush> window-background: palette == "light" ? @linear-gradient(135deg, #fff5f9 0%, #f9eaf3 48%, #eeeaff 100%)
+        : (palette == "ocean" ? @linear-gradient(135deg, #f7fbff 0%, #e8f4ff 52%, #e1f0fc 100%)
+        : (palette == "ice" ? @linear-gradient(135deg, #f6fcfd 0%, #e8f7f8 52%, #e0f1f2 100%)
+        : (palette == "paper" ? @linear-gradient(135deg, #fff9f7 0%, #f7ecee 52%, #f2e7ed 100%)
+        : (palette == "lavender" ? @linear-gradient(135deg, #fcfaff 0%, #f1ebff 52%, #eae8fa 100%)
+        : bg))));
+    out property <color> bg-sidebar: palette == "light" ? #fff0f6 : (palette == "paper" ? #f4e9ec : (palette == "ocean" ? #e8f4ff : (palette == "ice" ? #e3f4f6 : (palette == "lavender" ? #eee8ff : (palette == "sakura" ? #1b1019 : (palette == "sunset" ? #191321 : (palette == "amber" ? #151821 : (palette == "graphite" ? #111419 : #0e0d14))))))));
+    out property <color> inset: palette == "light" ? #faeaf1 : (palette == "paper" ? #ebdde1 : (palette == "ocean" ? #e1effb : (palette == "ice" ? #dceff1 : (palette == "lavender" ? #e8e0f8 : (palette == "sakura" ? #120a11 : (palette == "sunset" ? #110b16 : (palette == "amber" ? #0d1016 : (palette == "graphite" ? #0a0c0f : #0c0b12))))))));
+    out property <color> surface-1: palette == "light" ? #fffafd : (palette == "paper" ? #fff9f8 : (palette == "ocean" ? #f8fbff : (palette == "ice" ? #f8fcfc : (palette == "lavender" ? #fcfaff : (palette == "sakura" ? #21151f : (palette == "sunset" ? #211827 : (palette == "amber" ? #191c24 : (palette == "graphite" ? #171a1f : #13121a))))))));
+    out property <color> surface-2: palette == "light" ? #fff4f8 : (palette == "paper" ? #f9eff0 : (palette == "ocean" ? #eff7ff : (palette == "ice" ? #edf8f9 : (palette == "lavender" ? #f4f0ff : (palette == "sakura" ? #291b27 : (palette == "sunset" ? #2b1d32 : (palette == "amber" ? #20242e : (palette == "graphite" ? #1c2026 : #181623))))))));
+    out property <color> surface-3: palette == "light" ? #f9eaf1 : (palette == "paper" ? #f1e3e6 : (palette == "ocean" ? #e2f0fd : (palette == "ice" ? #dff1f3 : (palette == "lavender" ? #eae3fb : (palette == "sakura" ? #382233 : (palette == "sunset" ? #392540 : (palette == "amber" ? #2c313c : (palette == "graphite" ? #282d35 : #201e2e))))))));
+    out property <color> surface-4: palette == "light" ? #f2dce8 : (palette == "paper" ? #e9d8dd : (palette == "ocean" ? #d1e5f7 : (palette == "ice" ? #cde7e9 : (palette == "lavender" ? #dcd2f2 : (palette == "sakura" ? #493044 : (palette == "sunset" ? #49304e : (palette == "amber" ? #3a404d : (palette == "graphite" ? #363c46 : #29263c))))))));
+    out property <color> overlay: light-theme ? #281b2870 : (palette == "sakura" ? #0c050bd9 : (palette == "sunset" ? #09060ed9 : (palette == "amber" ? #07090ed9 : (palette == "graphite" ? #050608d9 : #06050ad9))));
+    out property <color> modal: palette == "light" ? #fffafdFA : (palette == "paper" ? #fff9f8fa : (palette == "ocean" ? #f8fbfffa : (palette == "ice" ? #f8fcfcfa : (palette == "lavender" ? #fcfafffa : (palette == "sakura" ? #261923f7 : (palette == "sunset" ? #251b2cf7 : (palette == "amber" ? #1c2029f7 : (palette == "graphite" ? #191d23f7 : #15131ff7))))))));
+    out property <color> toast: palette == "light" ? #fff5f9fa : (palette == "paper" ? #f7eeeeFA : (palette == "ocean" ? #f3f9fffa : (palette == "ice" ? #f0fafbfa : (palette == "lavender" ? #f7f3fffa : (palette == "sakura" ? #30202df7 : (palette == "sunset" ? #30213bf7 : (palette == "amber" ? #252a35f7 : (palette == "graphite" ? #22262df7 : #1c1a2af7))))))));
     // 中性控件的填充（按钮、未选中筛选项）
-    out property <color> control-bg: #ffffff0d;
-    out property <color> control-bg-hover: #ffffff17;
+    out property <color> control-bg: light-theme ? #34263a0a : #ffffff0d;
+    out property <color> control-bg-hover: light-theme ? #34263a17 : #ffffff17;
 
     // ---- 描边（叠在深色表面上的细线） ----
-    out property <color> border-subtle: #ffffff0d;
-    out property <color> border-default: #ffffff17;
-    out property <color> border-strong: #ffffff26;
+    out property <color> border-subtle: light-theme ? #34263a0d : #ffffff0d;
+    out property <color> border-default: light-theme ? #34263a17 : #ffffff17;
+    out property <color> border-strong: light-theme ? #34263a26 : #ffffff26;
 
     // ---- 文字 ----
-    out property <color> text-primary: #eeebf7;
-    out property <color> text-secondary: #aaa5bd;
-    out property <color> text-muted: #8a85a0;
-    out property <color> text-faint: #625d78;
-    out property <color> text-on-accent: #0e0a1c;
+    out property <color> text-primary: light-theme ? #352a36 : (palette == "graphite" ? #eceef2 : #eeebf7);
+    out property <color> text-secondary: light-theme ? #655966 : (palette == "graphite" ? #b4bac4 : #aaa5bd);
+    out property <color> text-muted: light-theme ? #857887 : (palette == "graphite" ? #8d95a2 : #8a85a0);
+    out property <color> text-faint: light-theme ? #a090a0 : (palette == "graphite" ? #646d7a : #625d78);
+    out property <color> text-on-accent: light-theme ? #ffffff : #0e0a1c;
+    out property <color> avatar-backdrop: light-theme ? #77727f : transparent;
+    out property <color> avatar-border: light-theme ? #5c5664 : transparent;
 
-    // ---- 主强调色：遐蝶紫 ----
-    out property <color> accent: #9b7cfa;
-    out property <color> accent-hover: #b294ff;
-    out property <color> accent-press: #8466ea;
-    out property <color> accent-text: #cbb9ff;
-    out property <color> accent-soft: #9b7cfa1f;
-    out property <color> accent-soft-strong: #9b7cfa33;
-    out property <color> accent-border: #9b7cfa59;
+    // ---- 强调色与主题色 ----
+    out property <color> accent: palette == "light" ? #df83a5
+        : (palette == "paper" ? #c77b8f
+        : (palette == "ocean" ? #75aadd
+        : (palette == "ice" ? #5faab5
+        : (palette == "lavender" ? #967bd0
+        : (palette == "sakura" ? #ed78ad
+        : (palette == "sunset" ? #f28a85
+        : (palette == "amber" ? #d8b15f
+        : (palette == "graphite" ? #a6b0c2 : #9b7cfa))))))));
+    out property <color> accent-hover: palette == "light" ? #cd6f93
+        : (palette == "paper" ? #ae667c
+        : (palette == "ocean" ? #6599c8
+        : (palette == "ice" ? #4e949e
+        : (palette == "lavender" ? #8067b8
+        : (palette == "sakura" ? #f18dbb
+        : (palette == "sunset" ? #f6a19d
+        : (palette == "amber" ? #e7c372
+        : (palette == "graphite" ? #c0c8d4 : #b294ff))))))));
+    out property <color> accent-press: palette == "light" ? #b95d81
+        : (palette == "paper" ? #98566a
+        : (palette == "ocean" ? #4d86b6
+        : (palette == "ice" ? #458a94
+        : (palette == "lavender" ? #7259a8
+        : (palette == "sakura" ? #d75f96
+        : (palette == "sunset" ? #d97470
+        : (palette == "amber" ? #b99448
+        : (palette == "graphite" ? #8994a6 : #8466ea))))))));
+    out property <color> accent-text: light-theme ? #945c76
+        : (palette == "sakura" ? #f4b4d2
+        : (palette == "sunset" ? #ffc0b8
+        : (palette == "amber" ? #f0d99b
+        : (palette == "graphite" ? #c9d0dc : #cbb9ff))));
+    out property <color> accent-soft: palette == "light" ? #df83a51f
+        : (palette == "paper" ? #c77b8f1f
+        : (palette == "ocean" ? #75aadd1f
+        : (palette == "ice" ? #5faab51f
+        : (palette == "lavender" ? #967bd01f
+        : (palette == "sakura" ? #ed78ad1f
+        : (palette == "sunset" ? #f28a851f
+        : (palette == "amber" ? #d8b15f1f
+        : (palette == "graphite" ? #a6b0c21f : #9b7cfa1f))))))));
+    out property <color> accent-soft-strong: palette == "light" ? #df83a533
+        : (palette == "paper" ? #c77b8f33
+        : (palette == "ocean" ? #75aadd33
+        : (palette == "ice" ? #5faab533
+        : (palette == "lavender" ? #967bd033
+        : (palette == "sakura" ? #ed78ad33
+        : (palette == "sunset" ? #f28a8533
+        : (palette == "amber" ? #d8b15f33
+        : (palette == "graphite" ? #a6b0c233 : #9b7cfa33))))))));
+    out property <color> accent-border: palette == "light" ? #df83a559
+        : (palette == "paper" ? #c77b8f59
+        : (palette == "ocean" ? #75aadd59
+        : (palette == "ice" ? #5faab559
+        : (palette == "lavender" ? #967bd059
+        : (palette == "sakura" ? #ed78ad59
+        : (palette == "sunset" ? #f28a8559
+        : (palette == "amber" ? #d8b15f59
+        : (palette == "graphite" ? #a6b0c259 : #9b7cfa59))))))));
 
     // ---- 语义状态 ----
     out property <color> success-text: #7fe0b0;

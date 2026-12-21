@@ -258,7 +258,6 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             u.set_roots(ModelRc::new(VecModel::from(root_items(&cfg))));
             u.set_root_name(SharedString::from(root_name_of(&cfg, &gr)));
             u.set_game_path(SharedString::from(gr.to_string_lossy().to_string()));
-            clear_sel(&u);
             u.set_toast_text(SharedString::from(format!("已切换到 {label}")));
             u.set_show_toast(true);
         });
@@ -271,7 +270,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             match kind {
                 0 => {
                     let n = u.get_sel_name().to_string();
-                    if n.trim().is_empty() || n == "未选择版本" {
+                    if n.trim().is_empty() {
                         u.set_toast_text(SharedString::from("先在左边选一个版本"));
                         u.set_show_toast(true);
                         return;
@@ -283,7 +282,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 // 3 mods / 4 saves / 5 screenshots：都在实例目录下（按是否版本隔离取根）
                 3..=5 => {
                     let n = u.get_sel_name().to_string();
-                    if n.trim().is_empty() || n == "未选择版本" {
+                    if n.trim().is_empty() {
                         u.set_toast_text(SharedString::from("先在左边选一个版本"));
                         u.set_show_toast(true);
                         return;

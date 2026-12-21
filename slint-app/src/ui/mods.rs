@@ -190,7 +190,7 @@ fn sync_selection(u: &AppWindow) {
 /// 进页时调用：读当前选中版本的 mods
 pub(crate) fn enter(u: &AppWindow) {
     let name = u.get_sel_name().to_string();
-    if name.trim().is_empty() || name == "未选择版本" {
+    if name.trim().is_empty() {
         let gen = GEN.fetch_add(1, Ordering::Relaxed) + 1;
         *lock() = Some(ModsState {
             entries: Vec::new(),
@@ -259,7 +259,7 @@ fn scan(u: &AppWindow, name: &str) {
 
 fn rescan(u: &AppWindow) {
     let name = u.get_sel_name().to_string();
-    if name.trim().is_empty() || name == "未选择版本" {
+    if name.trim().is_empty() {
         enter(u);
         return;
     }
@@ -330,7 +330,7 @@ pub(crate) fn bind(ui: &AppWindow) {
         ui.on_mod_open_dir(move || {
             let Some(u) = u.upgrade() else { return };
             let name = u.get_sel_name().to_string();
-            if name.trim().is_empty() || name == "未选择版本" {
+            if name.trim().is_empty() {
                 toast(&u, "先在主页选一个版本");
                 return;
             }
@@ -343,7 +343,7 @@ pub(crate) fn bind(ui: &AppWindow) {
         ui.on_mod_pick_file(move || {
             let Some(u) = u.upgrade() else { return };
             let name = u.get_sel_name().to_string();
-            if name.trim().is_empty() || name == "未选择版本" {
+            if name.trim().is_empty() {
                 toast(&u, "先在主页选一个版本");
                 return;
             }

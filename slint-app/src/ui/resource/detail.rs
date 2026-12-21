@@ -208,7 +208,7 @@ fn open_detail(u: &AppWindow, st: &Rc<RefCell<AppState>>, id: String, src: i32, 
         None => (false, slint::Image::default()),
     };
     u.set_res_d_tip(SharedString::from(if version.is_empty() {
-        "未选择版本：下面列出全部文件".to_string()
+        "下面列出全部文件".to_string()
     } else {
         format!("只显示 {version}（MC {mc}{}）可用的版本", if loader.is_empty() { "".to_string() } else { format!(" · {loader}") })
     }));

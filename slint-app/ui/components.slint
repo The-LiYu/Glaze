@@ -303,8 +303,8 @@ export component PrimaryButton inherits Rectangle {
     min-width: 88px;
     border-radius: Theme.radius-control;
     background: ta.has-hover
-        ? @linear-gradient(180deg, #b89eff 0%, #9c80fb 100%)
-        : @linear-gradient(180deg, #a98cff 0%, #8e6ff6 100%);
+        ? @linear-gradient(180deg, Theme.accent-hover 0%, Theme.accent 100%)
+        : @linear-gradient(180deg, Theme.accent 0%, Theme.accent-press 100%);
 
     HorizontalLayout {
         width: 100%;
@@ -937,10 +937,10 @@ export component HeadAvatar inherits Rectangle {
     width: sz;
     height: sz;
     border-radius: 4px;
-    // 有皮肤时不描边、不铺底色：皮肤本身透明的地方直接透出面板背景，不出现黑框
-    border-width: 0px;
-    border-color: transparent;
-    background: has-head ? transparent : @linear-gradient(135deg, #9b7cfa 0%, #5b45b8 100%);
+    // 浅色背景上给皮肤透明区域加中性底色，避免脸部浅色像素和页面融在一起
+    border-width: has-head && Theme.light-theme ? 1px : 0px;
+    border-color: Theme.avatar-border;
+    background: has-head ? Theme.avatar-backdrop : @linear-gradient(135deg, Theme.accent-hover 0%, Theme.accent-press 100%);
     clip: true;
 
     // 脸层：缩到 84%，居中，外面留给帽子层

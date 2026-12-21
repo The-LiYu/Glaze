@@ -28,6 +28,13 @@ pub(crate) fn parse_download_threads(value: &str) -> DownloadThreadsInput {
     }
 }
 
+pub(crate) fn normalize_theme(value: &str) -> &str {
+    match value {
+        "obsidian" | "graphite" | "sakura" | "sunset" | "amber" | "ocean" | "ice" | "light" | "paper" | "lavender" => value,
+        _ => "obsidian",
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Account {
     #[serde(default)]
@@ -116,6 +123,8 @@ pub struct Settings {
     pub mirror: String,
     pub custom_mirror: String,
     pub download_threads: u32,
+    /// Launcher appearance palette
+    pub theme: String,
     /// 下载引擎：v2（全局调度，默认）| v1（旧的分段下载，出问题可切回）
     pub download_engine: String,
     pub memory_mb: u32,
@@ -173,6 +182,7 @@ impl Default for Settings {
             mirror: "official".into(),
             custom_mirror: String::new(),
             download_threads: 32,
+            theme: "obsidian".into(),
             download_engine: "v2".into(),
             memory_mb: 4096,
             auto_memory: true,
@@ -229,6 +239,7 @@ impl Settings {
         if !matches!(s.window_mode.as_str(), "window" | "maximized" | "fullscreen") {
             s.window_mode = "window".into();
         }
+        s.theme = normalize_theme(&s.theme).into();
         // 老配置没有 Key 来源，默认用内置托管 Key
         if !matches!(s.curseforge_key_mode.as_str(), "builtin" | "personal") {
             s.curseforge_key_mode = "builtin".into();
@@ -304,7 +315,20 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_download_threads, DownloadThreadsInput};
+    use super::{normalize_theme, parse_download_threads, DownloadThreadsInput, Settings};
+
+    #[test]
+    fn legacy_config_defaults_to_obsidian_theme() {
+        let settings: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.theme, "obsidian");
+    }
+
+    #[test]
+    fn removed_or_unknown_theme_values_fall_back_to_supported_defaults() {
+        assert_eq!(normalize_theme("forest"), "obsidian");
+        assert_eq!(normalize_theme("custom"), "obsidian");
+        assert_eq!(normalize_theme("paper"), "paper");
+    }
 
     #[test]
     fn download_threads_classify_empty_valid_and_invalid_input() {

@@ -62,7 +62,7 @@ export component AppWindow inherits Window {
     title: "Glaze";
     no-frame: true;
     resize-border-width: 4px;
-    background: Theme.bg;
+    background: Theme.window-background;
     default-font-family: "Microsoft YaHei UI";
     default-font-size: 13px;
 
@@ -112,9 +112,9 @@ export component AppWindow inherits Window {
     in-out property <int> ver-count: 0;
     in-out property <string> root-name: ".minecraft";
     in-out property <string> game-path: "";
-    in-out property <string> sel-name: "未选择版本";
+    in-out property <string> sel-name: "";
     // 有没有真正选中一个版本：依赖选中项的按钮（版本目录 / 重命名 / 删除…）一律看它
-    property <bool> has-sel: root.sel-name != "未选择版本" && root.sel-name != "";
+    property <bool> has-sel: root.sel-name != "";
     in-out property <string> sel-sub: "";
     in-out property <string> sel-dir: "";
     in-out property <string> sel-note: "";
@@ -227,6 +227,7 @@ export component AppWindow inherits Window {
     in-out property <string> error-detail: "";
     in-out property <string> error-diag: "";
     in-out property <string> cfg-threads: "32";
+    in-out property <string> cfg-theme: "obsidian";
     in-out property <bool> cfg-auto-memory: true;
     in-out property <int> cfg-memory: 4096;
     in-out property <bool> cfg-optimize: true;
@@ -256,6 +257,7 @@ export component AppWindow inherits Window {
     in-out property <string> cfg-window-mode: "window";
     in-out property <string> cfg-win-w: "1280";
     in-out property <string> cfg-win-h: "720";
+    changed cfg-theme => { Theme.palette = root.cfg-theme; }
     in-out property <string> java-hint: "";
     in-out property <[JavaItem]> java-items;
     // 游戏运行中
@@ -840,6 +842,7 @@ export component AppWindow inherits Window {
                     acc-sub: root.acc-sub;
                     page <=> root.page;
                     cfg-mirror <=> root.cfg-mirror;
+                    cfg-theme <=> root.cfg-theme;
                     cfg-cf-key <=> root.cfg-cf-key;
                     cfg-cf-mode <=> root.cfg-cf-mode;
                     open-cf-console() => { root.open-cf-console(); }
@@ -1630,8 +1633,8 @@ export component AppWindow inherits Window {
                     height: 116px;
                     border-radius: 58px;
                     border-width: 1px;
-                    border-color: #9b7cfa33;
-                    background: #9b7cfa0d;
+                    border-color: Theme.accent-border;
+                    background: Theme.accent-soft;
                     opacity: ov.breath ? 0.55 : 1;
                     animate opacity { duration: 1000ms; easing: ease-in-out; }
 
@@ -1956,7 +1959,7 @@ export component AppWindow inherits Window {
         x: min(max(Tip.tx - (tip-label.preferred-width + 20px) / 2, 6px), max(root.width - tip-label.preferred-width - 26px, 6px));
         y: min(Tip.ty + 8px, root.height - 30px);
         border-radius: Theme.radius-sm;
-        background: #0c1211fa;
+        background: Theme.surface-4;
         border-width: 1px;
         border-color: Theme.border-strong;
         tip-label := Text {

@@ -49,7 +49,7 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
         ui.on_launch(move || {
             let Some(u) = u.upgrade() else { return };
             let name = u.get_sel_name().to_string();
-            if name.is_empty() || name == "未选择版本" {
+            if name.is_empty() {
                 u.set_toast_text(SharedString::from("先从左侧选一个版本"));
                 u.set_show_toast(true);
                 return;

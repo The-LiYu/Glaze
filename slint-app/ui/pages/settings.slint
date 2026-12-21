@@ -40,6 +40,51 @@ component Section inherits Rectangle {
     }
 }
 
+component ThemeOption inherits Rectangle {
+    in property <string> label;
+    in property <color> swatch;
+    in property <bool> selected;
+    callback clicked();
+    width: 132px;
+    height: 40px;
+    border-radius: Theme.radius-control;
+    border-width: 1px;
+    border-color: root.selected ? Theme.accent-border : Theme.border-subtle;
+    background: root.selected ? Theme.accent-soft : Theme.surface-2;
+    animate background { duration: Theme.motion-fast; }
+    HorizontalLayout {
+        width: 100%;
+        height: 100%;
+        padding-left: 9px;
+        padding-right: 9px;
+        spacing: 8px;
+        VerticalLayout {
+            width: 18px;
+            height: 100%;
+            alignment: center;
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: 9px;
+                background: root.swatch;
+                border-width: 2px;
+                border-color: root.selected ? Theme.accent : Theme.border-strong;
+            }
+        }
+        Text {
+            text: root.label;
+            color: root.selected ? Theme.accent-text : Theme.text-secondary;
+            font-size: Theme.font-small;
+            font-weight: root.selected ? 600 : 400;
+            vertical-alignment: center;
+        }
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 export component SettingsPage inherits Rectangle {
     // ---- 输入 ----
     in-out property <string> cfg-threads;
@@ -56,6 +101,7 @@ export component SettingsPage inherits Rectangle {
     // ---- 页面内可写（双向） ----
     in-out property <int> page;
     in-out property <string> cfg-mirror;
+    in-out property <string> cfg-theme;
     // 个人 CurseForge API Key（只写进本机配置文件）
     in-out property <string> cfg-cf-key;
     // CurseForge API Key 来源：builtin（内置托管，默认）| personal
@@ -121,6 +167,39 @@ export component SettingsPage inherits Rectangle {
                                 text: "下载、启动与运行时配置";
                                 color: Theme.text-muted;
                                 font-size: Theme.font-caption;
+                            }
+                        }
+
+                        Section {
+                            title: "外观主题";
+                            VerticalLayout {
+                                width: 100%;
+                                padding-top: 8px;
+                                padding-bottom: 8px;
+                                spacing: 8px;
+                                VerticalLayout {
+                                    spacing: 3px;
+                                    Text { text: "配色方案"; color: Theme.text-primary; font-size: Theme.font-body; font-weight: 500; }
+                                    Text { text: "选择一套整体配色，立即应用并保存。"; color: Theme.text-muted; font-size: Theme.font-caption; }
+                                }
+                                HorizontalLayout {
+                                    width: 100%;
+                                    spacing: 8px;
+                                    ThemeOption { label: "曜石紫"; swatch: #9b7cfa; selected: root.cfg-theme == "obsidian"; clicked => { root.cfg-theme = "obsidian"; root.cfg-changed(); } }
+                                    ThemeOption { label: "极夜灰"; swatch: #a6b0c2; selected: root.cfg-theme == "graphite"; clicked => { root.cfg-theme = "graphite"; root.cfg-changed(); } }
+                                    ThemeOption { label: "樱花粉"; swatch: #ed78ad; selected: root.cfg-theme == "sakura"; clicked => { root.cfg-theme = "sakura"; root.cfg-changed(); } }
+                                    ThemeOption { label: "霞光橘"; swatch: #f28a85; selected: root.cfg-theme == "sunset"; clicked => { root.cfg-theme = "sunset"; root.cfg-changed(); } }
+                                    ThemeOption { label: "琥珀金"; swatch: #d8b15f; selected: root.cfg-theme == "amber"; clicked => { root.cfg-theme = "amber"; root.cfg-changed(); } }
+                                }
+                                HorizontalLayout {
+                                    width: 100%;
+                                    spacing: 8px;
+                                    ThemeOption { label: "海湾蓝"; swatch: #75b7e9; selected: root.cfg-theme == "ocean"; clicked => { root.cfg-theme = "ocean"; root.cfg-changed(); } }
+                                    ThemeOption { label: "极光冰"; swatch: #69bfc8; selected: root.cfg-theme == "ice"; clicked => { root.cfg-theme = "ice"; root.cfg-changed(); } }
+                                    ThemeOption { label: "浅粉渐变"; swatch: #e998b8; selected: root.cfg-theme == "light"; clicked => { root.cfg-theme = "light"; root.cfg-changed(); } }
+                                    ThemeOption { label: "蜜桃奶油"; swatch: #c77b8f; selected: root.cfg-theme == "paper"; clicked => { root.cfg-theme = "paper"; root.cfg-changed(); } }
+                                    ThemeOption { label: "雾紫"; swatch: #a48ad6; selected: root.cfg-theme == "lavender"; clicked => { root.cfg-theme = "lavender"; root.cfg-changed(); } }
+                                }
                             }
                         }
 
