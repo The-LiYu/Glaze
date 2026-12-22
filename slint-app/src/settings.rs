@@ -3,6 +3,9 @@ use std::path::PathBuf;
 
 use crate::paths;
 
+pub(crate) const DEFAULT_LAUNCHER_W: u32 = 1743;
+pub(crate) const DEFAULT_LAUNCHER_H: u32 = 1177;
+
 fn default_true() -> bool {
     true
 }
@@ -195,8 +198,8 @@ impl Default for Settings {
             height: 720,
             fullscreen: false,
             window_mode: "window".into(),
-            launcher_w: 0,
-            launcher_h: 0,
+            launcher_w: DEFAULT_LAUNCHER_W,
+            launcher_h: DEFAULT_LAUNCHER_H,
             launcher_max: false,
             last_version: String::new(),
             seen_version: String::new(),

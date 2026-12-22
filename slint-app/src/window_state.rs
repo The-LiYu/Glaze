@@ -1,7 +1,7 @@
 //! 启动器窗口的大小记忆：关闭时记录，下次打开按原尺寸居中显示
 
 use crate::prelude::*;
-use crate::settings::Settings;
+use crate::settings::{Settings, DEFAULT_LAUNCHER_H, DEFAULT_LAUNCHER_W};
 
 /// 太小/太大的尺寸不恢复（多半是插拔显示器或改了缩放导致的脏数据）
 const MIN_W: u32 = 640;
@@ -30,10 +30,11 @@ fn screen_size() -> (u32, u32) {
 /// 目标尺寸：上次关闭时记的；屏幕变小了就压回屏幕内
 fn target_size(s: &Settings) -> Option<(u32, u32)> {
     let (sw, sh) = screen_size();
-    let (mut w, mut h) = (s.launcher_w, s.launcher_h);
-    if w == 0 || h == 0 {
-        return None;
-    }
+    let (mut w, mut h) = if s.launcher_w == 0 || s.launcher_h == 0 {
+        (DEFAULT_LAUNCHER_W, DEFAULT_LAUNCHER_H)
+    } else {
+        (s.launcher_w, s.launcher_h)
+    };
     if sw > 0 && sh > 0 {
         w = w.min(sw);
         h = h.min(sh);
