@@ -131,11 +131,14 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                     u.set_toast_text(SharedString::from("正在关闭游戏…"));
                 }
                 Err(e) => {
-                    // 进程已经没了，只是卡片还挂着：直接清状态
-                    u.set_game_running(false);
-                    u.set_game_time(SharedString::from("00:00"));
                     push_log(&u, &format!("[Glaze] 关闭失败：{e}"));
-                    u.set_toast_text(SharedString::from("游戏进程其实已经退出了，已清理运行状态"));
+                    if mc::launch::game_info().is_some() {
+                        u.set_toast_text(SharedString::from(format!("结束游戏失败：{e}")));
+                    } else {
+                        u.set_game_running(false);
+                        u.set_game_time(SharedString::from("00:00"));
+                        u.set_toast_text(SharedString::from("游戏进程已退出"));
+                    }
                 }
             }
             u.set_show_toast(true);

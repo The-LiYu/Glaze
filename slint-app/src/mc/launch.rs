@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -28,9 +28,32 @@ pub struct GameLog {
 pub struct GameRunInfo {
     pub pid: u32,
     pub version: String,
+    stopped: bool,
 }
 
 static GAME: Mutex<Option<GameRunInfo>> = Mutex::new(None);
+
+#[derive(Serialize, Deserialize, Debug)]
+pub(crate) struct GameExit {
+    pub code: i64,
+    pub stopped: bool,
+}
+
+impl GameExit {
+    pub fn is_crash(&self) -> bool {
+        self.code != 0 && !self.stopped
+    }
+}
+
+fn finish_game(pid: u32, code: i64) -> GameExit {
+    let mut game = GAME.lock().unwrap_or_else(|e| e.into_inner());
+    let stopped = if game.as_ref().map(|info| info.pid) == Some(pid) {
+        game.take().is_some_and(|info| info.stopped)
+    } else {
+        false
+    };
+    GameExit { code, stopped }
+}
 
 /// 最近一次启动实际用的游戏目录（版本隔离时是 versions/<版本名>），崩溃定位得找这里
 static LAST_DIR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
@@ -47,27 +70,26 @@ pub fn game_info() -> Option<GameRunInfo> {
 /// 结束游戏进程（含子进程树）。
 /// 直接在进程内调用 Win32，不创建子进程，所以不会弹控制台、也不会阻塞界面线程。
 pub fn stop_game() -> Result<(), String> {
-    let Some(info) = game_info() else {
+    let mut game = GAME.lock().map_err(|e| format!("读取游戏状态失败：{e}"))?;
+    let Some(info) = game.as_mut() else {
         return Err("当前没有由启动器启动的游戏".to_string());
     };
-    stop_pid_tree(info.pid)
+    if !info.stopped {
+        // 与退出处理共用锁，确保进程退出事件读取到成功终止的标记。
+        stop_pid_tree(info.pid)?;
+        info.stopped = true;
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
 fn stop_pid_tree(root: u32) -> Result<(), String> {
     let mut targets = descendant_pids(root);
     targets.reverse();
-    targets.push(root);
-    let mut last_err: Option<String> = None;
-    let mut killed = 0;
+    // 先终止主进程，避免它因子进程先退出而被误判为主动结束失败。
+    terminate_pid(root)?;
     for pid in targets {
-        match terminate_pid(pid) {
-            Ok(()) => killed += 1,
-            Err(e) => last_err = Some(e),
-        }
-    }
-    if killed == 0 {
-        return Err(last_err.unwrap_or_else(|| "进程已经退出".to_string()));
+        let _ = terminate_pid(pid);
     }
     Ok(())
 }
@@ -624,7 +646,7 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
         spawn_maximize(pid);
     }
     if let Ok(mut g) = GAME.lock() {
-        *g = Some(GameRunInfo { pid, version: version.to_string() });
+        *g = Some(GameRunInfo { pid, version: version.to_string(), stopped: false });
     }
 
     // 输出转发：logs 目录不一定存在（新建的根目录、游戏没起来就崩），先建出来再写
@@ -705,17 +727,15 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        if let Ok(mut g) = GAME.lock() {
-            if g.as_ref().map(|i| i.pid) == Some(pid) {
-                *g = None;
-            }
-        }
-        if code == 0 {
-            crate::log_info!("游戏退出：pid={pid} code={code}");
-        } else {
+        let exit = finish_game(pid, i64::from(code));
+        if exit.stopped {
+            crate::log_info!("游戏已主动结束：pid={pid} code={code}");
+        } else if exit.is_crash() {
             crate::log_warn!("游戏异常退出：pid={pid} code={code}");
+        } else {
+            crate::log_info!("游戏退出：pid={pid} code={code}");
         }
-        if let Some(a) = &app3 { a.emit("game-exit", code); }
+        if let Some(a) = &app3 { a.emit("game-exit", exit); }
     });
 
     Ok(LaunchResult { pid, command: display.join(" ") })
@@ -882,14 +902,22 @@ mod tests {
             .expect("spawn dummy");
         let pid = child.id();
         if let Ok(mut g) = GAME.lock() {
-            *g = Some(GameRunInfo { pid, version: "test".to_string() });
+            *g = Some(GameRunInfo { pid, version: "test".to_string(), stopped: false });
         }
         stop_game().expect("stop ok");
         std::thread::sleep(std::time::Duration::from_millis(800));
-        let st = child.try_wait().expect("try_wait");
-        assert!(st.is_some(), "进程应已被 taskkill 结束");
-        if let Ok(mut g) = GAME.lock() { *g = None; }
-        let _ = child.kill();
+        let status = child.try_wait().expect("try_wait").expect("进程应已结束");
+        let exit = finish_game(pid, i64::from(status.code().unwrap_or(-1)));
+        assert!(exit.stopped);
+        assert!(!exit.is_crash());
+        assert!(game_info().is_none());
+        // 下一局自然异常退出时不继承主动结束标记。
+        let mut child = Command::new("cmd").args(["/C", "exit 1"]).spawn().unwrap();
+        let pid = child.id();
+        *GAME.lock().unwrap() = Some(GameRunInfo { pid, version: "test".into(), stopped: false });
+        let status = child.wait().unwrap();
+        let exit = finish_game(pid, i64::from(status.code().unwrap_or(-1)));
+        assert!(exit.is_crash());
     }
 }
 

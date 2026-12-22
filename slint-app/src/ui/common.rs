@@ -83,16 +83,24 @@ pub(crate) fn make_emitter(weak: slint::Weak<AppWindow>) -> report::Emitter {
                     }
                 }
                 "game-exit" => {
-                    let code = v.as_i64().unwrap_or(-1);
-                    log_info!("游戏退出事件：code={code}");
+                    let exit = serde_json::from_value::<mc::launch::GameExit>(v)
+                        .unwrap_or(mc::launch::GameExit { code: -1, stopped: false });
+                    let code = exit.code;
+                    log_info!("游戏退出事件：code={code} stopped={}", exit.stopped);
                     if let Ok(mut g) = LAST_EXIT.lock() {
                         *g = Some(code);
                     }
                     u.set_game_running(false);
                     u.set_game_time(SharedString::from("00:00"));
-                    push_log(&u, &format!("[Glaze] 游戏已退出（code={code}）"));
-                    if code != 0 {
-                        report_crash(&u, code);
+                    if exit.stopped {
+                        push_log(&u, &format!("[Glaze] 已主动结束游戏（code={code}）"));
+                        u.set_toast_text(SharedString::from("游戏已结束"));
+                        u.set_show_toast(true);
+                    } else {
+                        push_log(&u, &format!("[Glaze] 游戏已退出（code={code}）"));
+                        if exit.is_crash() {
+                            report_crash(&u, code);
+                        }
                     }
                 }
                 _ => {}
