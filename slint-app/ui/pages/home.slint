@@ -257,10 +257,12 @@ export component HomePage inherits Rectangle {
                                     root.drag-over = i;
                                 }
                                 drag-end() => {
+                                    if (root.drag-from >= 0) {
+                                        root.just-dragged = true;
+                                    }
                                     if (root.drag-from >= 0 && root.drag-over >= 0
                                         && root.drag-over != root.drag-from) {
                                         root.ver-reorder(root.drag-from, root.drag-over);
-                                        root.just-dragged = true;
                                     }
                                     root.drag-from = -1;
                                     root.drag-over = -1;
