@@ -98,8 +98,31 @@ pub fn set_disabled(entry: &ModEntry, disabled: bool) -> Result<PathBuf, String>
         .parent()
         .map(|p| p.join(&target))
         .ok_or_else(|| "找不到 Mod 所在目录".to_string())?;
-    std::fs::rename(&entry.path, &to).map_err(|e| format!("改文件名失败：{e}"))?;
+    rename_without_overwrite(&entry.path, &to).map_err(|e| format!("改文件名失败：{e}"))?;
     Ok(to)
+}
+
+#[cfg(windows)]
+fn rename_without_overwrite(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+    let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn rename_without_overwrite(from: &Path, to: &Path) -> std::io::Result<()> {
+    // 硬链接在目标已存在时失败，避免 Unix rename 覆盖文件。
+    std::fs::hard_link(from, to)?;
+    if let Err(e) = std::fs::remove_file(from) {
+        let _ = std::fs::remove_file(to);
+        return Err(e);
+    }
+    Ok(())
 }
 
 pub fn remove(entry: &ModEntry) -> Result<(), String> {
@@ -477,6 +500,25 @@ fn clean_text(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn toggle_rejects_existing_destination() {
+        let dir = std::env::temp_dir().join(format!("glaze-mod-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("example.jar");
+        let target = dir.join("example.jar.disabled");
+        std::fs::write(&source, b"source").unwrap();
+        std::fs::write(&target, b"target").unwrap();
+        let entry = super::ModEntry { file: "example.jar".into(), path: source.clone(), ..Default::default() };
+        assert!(super::set_disabled(&entry, true).is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), b"source");
+        assert_eq!(std::fs::read(&target).unwrap(), b"target");
+        std::fs::remove_file(&target).unwrap();
+        assert_eq!(super::set_disabled(&entry, true).unwrap(), target);
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"source");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     use super::*;
 
     #[test]
