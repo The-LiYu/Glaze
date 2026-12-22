@@ -570,24 +570,55 @@ pub fn rename_version(old: &str, new: &str) -> Result<(), String> {
         return Ok(());
     }
     validate_name(new)?;
-    let src = paths::versions_dir().join(old);
-    if !src.join(format!("{old}.json")).exists() {
+    rename_version_in(&paths::versions_dir(), old, new, |from, to| std::fs::rename(from, to))
+}
+
+fn rename_version_in(
+    versions: &Path,
+    old: &str,
+    new: &str,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let src = versions.join(old);
+    let dst = versions.join(new);
+    if !src.join(format!("{old}.json")).is_file() {
         return Err(format!("找不到版本 {old}"));
     }
-    let dst = paths::versions_dir().join(new);
     if dst.exists() {
         return Err(format!("已经有一个叫 {new} 的版本了"));
     }
-    if let Some(parent) = dst.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    std::fs::rename(&src, &dst).map_err(|e| format!("重命名目录失败：{e}"))?;
+    let mut files = Vec::new();
     for ext in ["json", "jar"] {
-        let from = dst.join(format!("{old}.{ext}"));
+        let from = src.join(format!("{old}.{ext}"));
+        let to = src.join(format!("{new}.{ext}"));
         if from.exists() {
-            std::fs::rename(&from, dst.join(format!("{new}.{ext}")))
-                .map_err(|e| format!("重命名 {ext} 失败：{e}"))?;
+            if to.exists() {
+                return Err(format!("目标文件已存在：{}", to.display()));
+            }
+            files.push((from, to));
         }
+    }
+    // 先处理原目录内的文件，目录最后改名；任何一步失败时恢复已改名的文件。
+    let mut completed = 0;
+    let result = (|| -> std::io::Result<()> {
+        for (from, to) in &files {
+            rename(from, to)?;
+            completed += 1;
+        }
+        rename(&src, &dst)
+    })();
+    if let Err(e) = result {
+        let mut rollback_errors = Vec::new();
+        for (from, to) in files[..completed].iter().rev() {
+            if let Err(error) = rename(to, from) {
+                rollback_errors.push(format!("{}：{error}", from.display()));
+            }
+        }
+        return if rollback_errors.is_empty() {
+            Err(format!("重命名失败，已恢复原版本：{e}"))
+        } else {
+            Err(format!("重命名失败：{e}，恢复失败：{}", rollback_errors.join("；")))
+        };
     }
     Ok(())
 }
@@ -639,6 +670,31 @@ pub fn detail(id: &str) -> Result<VersionDetail, String> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn version_rename_rolls_back_after_partial_failure() {
+        let dir = std::env::temp_dir().join(format!("glaze-rename-{}", uuid::Uuid::new_v4()));
+        let old = dir.join("old");
+        let new = dir.join("new");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("old.json"), b"json").unwrap();
+        std::fs::write(old.join("old.jar"), b"jar").unwrap();
+        let result = super::rename_version_in(&dir, "old", "new", |from, to| {
+            if from.ends_with("old.jar") {
+                return Err(std::io::Error::other("simulated failure"));
+            }
+            std::fs::rename(from, to)
+        });
+        assert!(result.unwrap_err().contains("已恢复"));
+        assert_eq!(std::fs::read(old.join("old.json")).unwrap(), b"json");
+        assert_eq!(std::fs::read(old.join("old.jar")).unwrap(), b"jar");
+        assert!(!new.exists());
+        super::rename_version_in(&dir, "old", "new", |from, to| std::fs::rename(from, to)).unwrap();
+        assert!(!old.exists());
+        assert_eq!(std::fs::read(new.join("new.json")).unwrap(), b"json");
+        assert_eq!(std::fs::read(new.join("new.jar")).unwrap(), b"jar");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn version_inheritance_rejects_cycles_and_excessive_depth() {
         let cycle = super::load_merged_with("a", |id| Ok(super::VersionJson {
