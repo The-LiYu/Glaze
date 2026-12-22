@@ -78,14 +78,33 @@ pub fn read_local_version(id: &str) -> Result<VersionJson, String> {
 
 /// 沿 inheritsFrom 链向上合并
 pub fn load_merged(id: &str) -> Result<VersionJson, String> {
-    let child = read_local_version(id)?;
-    match child.inherits_from.clone() {
-        Some(parent_id) if !parent_id.is_empty() => {
-            let parent = load_merged(&parent_id)?;
-            Ok(VersionJson::merge(child, parent))
+    load_merged_with(id, read_local_version)
+}
+
+fn load_merged_with(id: &str, mut read: impl FnMut(&str) -> Result<VersionJson, String>) -> Result<VersionJson, String> {
+    let mut visited = std::collections::HashSet::new();
+    let mut chain = Vec::new();
+    let mut current = id.to_string();
+    loop {
+        if !visited.insert(current.clone()) {
+            return Err(format!("版本继承存在循环：{current}"));
         }
-        _ => Ok(child),
+        if chain.len() >= 128 {
+            return Err("版本继承层数过多".into());
+        }
+        let child = read(&current)?;
+        let parent = child.inherits_from.clone().filter(|id| !id.is_empty());
+        chain.push(child);
+        match parent {
+            Some(id) => current = id,
+            None => break,
+        }
     }
+    let mut merged = chain.pop().expect("至少读取了一个版本");
+    while let Some(child) = chain.pop() {
+        merged = VersionJson::merge(child, merged);
+    }
+    Ok(merged)
 }
 
 /// 已装版本在共享目录里缺多少文件（依赖库 / 客户端 jar / 资源索引与资源对象 / log4j 配置）。
@@ -620,6 +639,26 @@ pub fn detail(id: &str) -> Result<VersionDetail, String> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn version_inheritance_rejects_cycles_and_excessive_depth() {
+        let cycle = super::load_merged_with("a", |id| Ok(super::VersionJson {
+            inherits_from: Some(if id == "a" { "b" } else { "a" }.into()),
+            ..Default::default()
+        }));
+        assert!(cycle.err().unwrap().contains("循环"));
+        let deep = super::load_merged_with("0", |id| Ok(super::VersionJson {
+            inherits_from: Some((id.parse::<usize>().unwrap() + 1).to_string()),
+            ..Default::default()
+        }));
+        assert!(deep.err().unwrap().contains("层数"));
+        let valid = super::load_merged_with("child", |id| Ok(super::VersionJson {
+            id: id.into(),
+            inherits_from: (id == "child").then(|| "parent".into()),
+            ..Default::default()
+        }));
+        assert_eq!(valid.unwrap().id, "child");
+    }
+
     use super::*;
 
     #[test]
