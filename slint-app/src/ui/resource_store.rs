@@ -389,7 +389,9 @@ pub(crate) fn spawn_res_file_download(ui: &AppWindow, job: ResFileJob) {
             let mirror = net::Mirror::new("official", "");
             let sha = if sha1.trim().is_empty() { None } else { Some(sha1.clone()) };
             let task = net::DlTask::new(&mirror, &url, dest, sha, size);
-            net::download_all(Some(emitter.clone()), vec![task], &prog2, 2).await
+            let _report = prog2.keep_reporting(Some(emitter.clone()), "install-progress");
+            let threads = settings::Settings::load().download_threads as usize;
+            net::download_all(Some(emitter.clone()), vec![task], &prog2, threads).await
         });
         let _ = slint::invoke_from_event_loop(move || {
             let Some(u) = weak.upgrade() else { return };

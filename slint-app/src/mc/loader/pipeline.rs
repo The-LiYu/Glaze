@@ -37,7 +37,7 @@ pub(crate) async fn ensure_vanilla(
 
     // 库 / 资源缺了就按原版完整装一遍（已存在的文件会被 sha1 校验后跳过，不会重下）
     if json.exists() && jar.exists() {
-        if install::missing_files(mc) == 0 {
+        if restored && install::missing_files(mc) == 0 {
             return Ok(restored);
         }
         prog.set_label(&format!("补齐原版 {mc} 的依赖库与资源"));
@@ -57,6 +57,12 @@ pub(crate) async fn ensure_vanilla(
 
 pub(crate) fn vanilla_cache_dir(mc: &str) -> PathBuf {
     paths::cache_dir().join("vanilla").join(mc)
+}
+
+fn installer_usable(path: &Path) -> bool {
+    std::fs::File::open(path).ok()
+        .and_then(|file| zip::ZipArchive::new(file).ok())
+        .is_some_and(|mut archive| archive.by_name("install_profile.json").is_ok())
 }
 
 /// 把底座的原版 json 与客户端 jar 留一份在缓存里（失败不影响安装）
@@ -192,20 +198,38 @@ pub(crate) async fn install_forgelike(
         ),
     };
     let installer = paths::cache_dir().join("loaders").join(&installer_name);
-    let usable = std::fs::metadata(&installer).map(|m| m.len() > 1024).unwrap_or(false);
+    let usable = installer_usable(&installer);
     if !usable {
         prog.set_label(&format!("下载 {label} 安装器"));
         // installer jar 的 profile 里没有 size，先探一下总大小（知道大小才能预分配、分段）；
         // 镜像和官方两个地址并发探，谁先报出来用谁
-        let mut task = DlTask::loader(&mirror, &url, installer.clone(), None, 0);
-        let mut probe_urls = vec![task.url.clone()];
-        if let Some(alt) = &task.alt_url {
-            probe_urls.push(alt.clone());
+        let target = if installer.exists() {
+            installer.with_extension("jar.repair")
+        } else {
+            installer.clone()
+        };
+        if target != installer && target.exists() && !installer_usable(&target) {
+            tokio::fs::remove_file(&target).await
+                .map_err(|e| format!("清理损坏安装器临时文件失败：{e}"))?;
         }
-        task.size = net::probe_size(&probe_urls).await;
+        let mut task = DlTask::loader(&mirror, &url, target.clone(), None, 0);
+        if settings.download_engine == "v1" {
+            let mut probe_urls = vec![task.url.clone()];
+            if let Some(alt) = &task.alt_url {
+                probe_urls.push(alt.clone());
+            }
+            task.size = net::probe_size(&probe_urls).await;
+        }
         // 之前这里固定传 1 线程，v2 的全局连接上限就变成了 1，慢的时候也没法拆段
         let threads = settings.download_threads.max(1) as usize;
         net::download_all(app.cloned(), vec![task], prog, threads).await?;
+        if !installer_usable(&target) {
+            return Err(format!("{label} 安装器文件损坏，无法读取安装描述"));
+        }
+        if target != installer {
+            tokio::fs::rename(&target, &installer).await
+                .map_err(|e| format!("替换安装器失败：{e}"))?;
+        }
     }
 
     // 2. Java（installer 与里面跑的 processor 用同一份）

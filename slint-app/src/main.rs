@@ -332,10 +332,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let before = mc::install::missing_files(&id);
         eprintln!("[repair] {id} 缺失 {before} 项");
         log_info!("[repair] {id} 缺失 {before} 项");
-        if before > 0 {
+        {
             let rt = tokio::runtime::Runtime::new().expect("build runtime");
             let prog = net::Progress::new("补齐缺失文件");
-            match rt.block_on(mc::install::install(None, &cfg, &id, &id, &prog)) {
+            match rt.block_on(mc::install::repair(None, &cfg, &id, &prog)) {
                 Ok(_) => {
                     let left = mc::install::missing_files(&id);
                     eprintln!("[repair] 完成，剩余缺失 {left}");

@@ -547,7 +547,13 @@ async fn import_mrpack<R: Read + Seek>(
             continue;
         };
         let sha1 = f.hashes.get("sha1").cloned().filter(|s| !s.is_empty());
-        tasks.push(DlTask::new(&mirror, url, dest, sha1, f.file_size));
+        let mut task = DlTask::new(&mirror, url, dest, sha1, f.file_size);
+        if task.sha1.is_none() {
+            task.sha512 = f.hashes.get("sha512").cloned().filter(|s| !s.is_empty());
+        }
+        task.extra_urls = f.downloads.iter().filter(|u| !u.trim().is_empty() && *u != url)
+            .cloned().collect();
+        tasks.push(task);
     }
 
     prog.set_label("下载整合包文件");
@@ -644,12 +650,22 @@ async fn import_curseforge<R: Read + Seek>(
     prog.clear_percent();
     let total = m.files.len();
     let mirror = Mirror::from_settings(settings);
-    let results: Vec<(usize, Result<Option<DlTask>, String>)> = stream::iter(m.files.iter().cloned())
-        .map(|f| async move {
-            let meta = curseforge::file_meta(f.project_id, f.file_id).await;
-            (meta, f)
+    let mut classes = HashMap::new();
+    let mut seen = HashSet::new();
+    let files: Vec<_> = m.files.iter().filter(|f| seen.insert((f.project_id, f.file_id))).cloned().collect();
+    for f in &files {
+        classes.entry(f.project_id).or_insert_with(tokio::sync::OnceCell::new);
+    }
+    let file_count = files.len();
+    let results = stream::iter(files)
+        .map(|f| {
+            let class = &classes[&f.project_id];
+            async move {
+                let meta = curseforge::file_meta(f.project_id, f.file_id, class).await;
+                (meta, f)
+            }
         })
-        .buffer_unordered(settings.download_threads.max(1) as usize)
+        .buffer_unordered((settings.download_threads as usize).clamp(1, 4))
         .enumerate()
         .map(|(i, (meta, f))| {
             let res = match meta {
@@ -662,7 +678,8 @@ async fn import_curseforge<R: Read + Seek>(
                         match &meta.url {
                             Some(url) if !url.trim().is_empty() => {
                                 let dest = inst_dir.join(sub).join(&file);
-                                Ok(Some(DlTask::new(&mirror, url, dest, None, meta.size)))
+                                let sha1 = (!meta.sha1.is_empty()).then(|| meta.sha1.clone());
+                                Ok(Some(DlTask::new(&mirror, url, dest, sha1, meta.size)))
                             }
                             _ => Ok(None),
                         }
@@ -671,32 +688,58 @@ async fn import_curseforge<R: Read + Seek>(
                 Err(e) => Err(format!("项目 {}/文件 {}：{e}", f.project_id, f.file_id)),
             };
             (i, res)
-        })
-        .collect()
-        .await;
+        });
 
-    let mut tasks = Vec::new();
     let mut missing = Vec::new();
-    for (_i, res) in results.into_iter() {
-        match res {
-            Ok(Some(t)) => {
-                if let Some(dir) = t.path.parent() {
-                    let _ = std::fs::create_dir_all(dir);
+    let mut ok = 0;
+    if settings.download_engine == "v2" {
+        let mut destinations = HashMap::<PathBuf, (u64, Option<String>, String)>::new();
+        let source = results.map(|(_i, res)| {
+            match res {
+                Ok(Some(t)) => {
+                    if let Some(previous) = destinations.get(&t.path) {
+                        if previous.0 != t.size || previous.1 != t.sha1
+                            || (t.sha1.is_none() && previous.2 != t.url)
+                        {
+                            return Err(format!("整合包下载目标冲突：{}", t.path.display()));
+                        }
+                        return Ok(None);
+                    }
+                    crate::util::ensure_disk_space(&paths::game_dir(), t.size, "导入整合包")?;
+                    destinations.insert(t.path.clone(), (t.size, t.sha1.clone(), t.url.clone()));
+                    ok += 1;
+                    Ok(Some(t))
                 }
-                tasks.push(t);
+                Ok(None) => {
+                    missing.push("（作者未授权分发，需要手动下载）".to_string());
+                    Ok(None)
+                }
+                Err(e) => {
+                    missing.push(e);
+                    Ok(None)
+                }
             }
-            Ok(None) => missing.push("（作者未授权分发，需要手动下载）".to_string()),
-            Err(e) => missing.push(e),
+        });
+        prog.set_label("查询并下载整合包文件");
+        net::download_stream(source, file_count, prog, settings.download_threads as usize).await?;
+    } else {
+        let mut tasks = Vec::new();
+        futures_util::pin_mut!(results);
+        while let Some((_i, res)) = results.next().await {
+            match res {
+                Ok(Some(t)) => tasks.push(t),
+                Ok(None) => missing.push("（作者未授权分发，需要手动下载）".to_string()),
+                Err(e) => missing.push(e),
+            }
         }
-    }
-
-    prog.set_label("下载整合包文件");
-    prog.ensure_not_cancelled()?;
-    let pack_bytes: u64 = tasks.iter().map(|t| t.size).sum();
-    crate::util::ensure_disk_space(&paths::game_dir(), pack_bytes, "导入整合包")?;
-    let ok = tasks.len();
-    if ok > 0 {
-        net::download_all(Some(app.clone()), tasks, prog, settings.download_threads as usize).await?;
+        prog.set_label("下载整合包文件");
+        prog.ensure_not_cancelled()?;
+        let pack_bytes: u64 = tasks.iter().map(|t| t.size).sum();
+        crate::util::ensure_disk_space(&paths::game_dir(), pack_bytes, "导入整合包")?;
+        ok = tasks.len();
+        if ok > 0 {
+            net::download_all(Some(app.clone()), tasks, prog, settings.download_threads as usize).await?;
+        }
     }
 
     finish_pack(

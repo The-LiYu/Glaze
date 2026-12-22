@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::report::Emitter;
 
 pub const BMCLAPI: &str = "https://bmclapi2.bangbang93.com";
+const DOWNLOAD_WRITE_BUFFER: usize = 128 * 1024;
 
 /// 自定义 DNS 解析：IPv4 地址排在前面，IPv6 只作后备。
 ///
@@ -175,8 +176,27 @@ pub async fn download_client(url: &str) -> Client {
     if !needs_edge_pick(&host) {
         return client();
     }
-    let mut cache = edge_cache().lock().await;
-    if let Some(p) = cache.get(&host) {
+    if let Some(p) = edge_cache().lock().await.get(&host).copied() {
+        if p.at.elapsed() < EDGE_TTL {
+            return pinned_client(&host, p.ip);
+        }
+    }
+    // 只让同一域名的一次选点持有网络探测锁，不阻塞其他域名。
+    type Locks = Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>;
+    static LOCKS: OnceCell<Locks> = OnceCell::new();
+    let host_lock = {
+        let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap();
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(&host).and_then(std::sync::Weak::upgrade) {
+            lock
+        } else {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            locks.insert(host.clone(), Arc::downgrade(&lock));
+            lock
+        }
+    };
+    let _guard = host_lock.lock().await;
+    if let Some(p) = edge_cache().lock().await.get(&host).copied() {
         if p.at.elapsed() < EDGE_TTL {
             return pinned_client(&host, p.ip);
         }
@@ -223,7 +243,7 @@ pub async fn download_client(url: &str) -> Client {
     match best {
         Some((got, ip)) if got >= EDGE_MIN_BYTES => {
             crate::log_info!("[edge] {host} 选定 {ip}（探测 {got} B）");
-            cache.insert(host.clone(), EdgePick { ip, at: Instant::now() });
+            edge_cache().lock().await.insert(host.clone(), EdgePick { ip, at: Instant::now() });
             pinned_client(&host, ip)
         }
         _ => {
@@ -352,6 +372,7 @@ pub struct Progress {
     pub files_done: Arc<AtomicU64>,
     pub bytes_total: Arc<AtomicU64>,
     pub bytes_done: Arc<AtomicU64>,
+    pub network_bytes: Arc<AtomicU64>,
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -398,6 +419,10 @@ impl Progress {
         self.bytes_done.fetch_add(n, Ordering::Relaxed);
     }
 
+    pub fn add_network_bytes(&self, n: u64) {
+        self.network_bytes.fetch_add(n, Ordering::Relaxed);
+    }
+
     /// 分段下载失败回退单连接时，把已计入的字节退回去，免得百分比与速度翻倍
     pub fn discard_bytes(&self, n: u64) {
         self.bytes_done.fetch_sub(n, Ordering::Relaxed);
@@ -423,6 +448,7 @@ impl Progress {
         self.files_done.store(0, Ordering::Relaxed);
         self.bytes_total.store(0, Ordering::Relaxed);
         self.bytes_done.store(0, Ordering::Relaxed);
+        self.network_bytes.store(0, Ordering::Relaxed);
     }
 
     pub fn cancelled(&self) -> bool {
@@ -495,7 +521,7 @@ impl Progress {
             loop {
                 tokio::time::sleep(Duration::from_millis(220)).await;
                 let now = Instant::now();
-                let bytes = me.bytes_done.load(Ordering::Relaxed);
+                let bytes = me.network_bytes.load(Ordering::Relaxed);
                 let dt = now.duration_since(last_t).as_secs_f64().max(0.001);
                 let speed = ((bytes.saturating_sub(last_bytes)) as f64 / dt) as u64;
                 last_bytes = bytes;
@@ -538,6 +564,8 @@ pub struct DlTask {
     pub alt_url: Option<String>,
     pub path: PathBuf,
     pub sha1: Option<String>,
+    pub sha512: Option<String>,
+    pub extra_urls: Vec<String>,
     pub size: u64,
 }
 
@@ -545,7 +573,39 @@ impl DlTask {
     pub fn new(mirror: &Mirror, official_url: &str, path: PathBuf, sha1: Option<String>, size: u64) -> Self {
         let mapped = mirror.map(official_url);
         let alt_url = if mapped != official_url { Some(official_url.to_string()) } else { None };
-        Self { url: mapped, alt_url, path, sha1, size }
+        Self { url: mapped, alt_url, path, sha1, sha512: None, extra_urls: Vec::new(), size }
+    }
+
+    pub(crate) fn urls(&self) -> Vec<String> {
+        let mut urls = vec![self.url.clone()];
+        for url in self.alt_url.iter().chain(self.extra_urls.iter()) {
+            if !urls.contains(url) {
+                urls.push(url.clone());
+            }
+        }
+        urls
+    }
+
+    fn has_digest(&self) -> bool {
+        self.sha1.is_some() || self.sha512.is_some()
+    }
+
+    fn digest_identity(&self) -> Option<String> {
+        self.sha1.as_ref().map(|hash| format!("sha1:{hash}"))
+            .or_else(|| self.sha512.as_ref().map(|hash| format!("sha512:{hash}")))
+    }
+
+    fn verify_file(&self, path: &Path) -> bool {
+        if let Some(expected) = &self.sha1 {
+            return sha1_of(path).is_some_and(|actual| actual.eq_ignore_ascii_case(expected));
+        }
+        if let Some(expected) = &self.sha512 {
+            let Ok(mut file) = std::fs::File::open(path) else { return false };
+            let mut hash = sha2::Sha512::new();
+            return std::io::copy(&mut file, &mut hash).is_ok()
+                && format!("{:x}", hash.finalize()).eq_ignore_ascii_case(expected);
+        }
+        false
     }
 
     /// 加载器下载用：主地址按用户的镜像设置，另一个地址做备用。
@@ -630,13 +690,11 @@ async fn download_one_inner(task: &DlTask, prog: &Progress, allow_segments: bool
     }
     // 已有文件校验
     if task.path.exists() {
-        if let Some(expected) = &task.sha1 {
-            if let Some(actual) = sha1_of(&task.path) {
-                if actual.eq_ignore_ascii_case(expected) {
-                    prog.add_done_file();
-                    prog.add_bytes(task.size);
-                    return Ok(());
-                }
+        if task.has_digest() {
+            if task.verify_file(&task.path) {
+                prog.add_done_file();
+                prog.add_bytes(task.size);
+                return Ok(());
             }
         } else if task.size > 0
             && std::fs::metadata(&task.path)
@@ -653,32 +711,36 @@ async fn download_one_inner(task: &DlTask, prog: &Progress, allow_segments: bool
     // 有些任务建的时候不知道大小（installer jar 就没给 size），第一次拿到响应头就把总补上，
     // 否则 bytes_total 一直是 0，进度条永远是 0%
     let mut size_patched = false;
-    // 续传时 .part 里已有的字节要计入进度；只计一次，免得每次重试都重复累加
-    let mut resume_counted = false;
+    // 跟踪本文件已经计入进度的长度，整份重试时退回旧数据。
+    let mut counted = 0u64;
     let tmp = part_path(&task.path);
-    for attempt in 0..4u64 {
+    let urls = task.urls();
+    for attempt in 0..4u64.max(urls.len() as u64) {
         if prog.cancelled() {
             return Err("已取消".into());
+        }
+        if attempt > 0 && urls.len() > 1 && !task.has_digest() {
+            // 不能证明源间内容一致时，换源必须从头获取文件。
+            let _ = tokio::fs::remove_file(&tmp).await;
+            prog.discard_bytes(counted);
+            counted = 0;
         }
         // 上一次可能刚好写完、只差改名：直接收尾，别重下
         if let Ok(meta) = std::fs::metadata(&tmp) {
             let len = meta.len();
-            let acceptable = match &task.sha1 {
-                Some(expected) => sha1_of(&tmp)
-                    .map(|a| a.eq_ignore_ascii_case(expected))
-                    .unwrap_or(false),
-                None => task.size > 0 && len == task.size,
+            let acceptable = if task.has_digest() {
+                task.verify_file(&tmp)
+            } else {
+                task.size > 0 && len == task.size
             };
             if acceptable && rename_with_retry(&tmp, &task.path).await.is_ok() {
+                prog.add_bytes(len.saturating_sub(counted));
                 prog.add_done_file();
                 return Ok(());
             }
         }
         // 偶数次走主地址（镜像），奇数次切备用地址（官方），避免单向失效
-        let target = match (attempt % 2, &task.alt_url) {
-            (1, Some(alt)) => alt.clone(),
-            _ => task.url.clone(),
-        };
+        let target = urls[attempt as usize % urls.len()].clone();
         // 有半截文件就带 Range 接着下；比目标还大说明这份 .part 不可信，从头来
         let have = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
         let resume_at = if have > 0 && (task.size == 0 || have < task.size) {
@@ -709,8 +771,16 @@ async fn download_one_inner(task: &DlTask, prog: &Progress, allow_segments: bool
             Ok(r) => {
                 let status = r.status();
                 last_err = format!("HTTP {status}");
-                let wait = if status.as_u16() == 429 { 1200 * (attempt + 1) } else { 500 * (attempt + 1) };
-                tokio::time::sleep(Duration::from_millis(wait)).await;
+                let wait = if status.as_u16() == 429 {
+                    r.headers().get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .map(Duration::from_secs)
+                        .unwrap_or_else(|| Duration::from_millis(1200 * (attempt + 1)))
+                } else {
+                    Duration::from_millis(500 * (attempt + 1))
+                };
+                tokio::time::sleep(wait).await;
                 continue;
             }
             Err(e) => {
@@ -734,7 +804,7 @@ async fn download_one_inner(task: &DlTask, prog: &Progress, allow_segments: bool
         use tokio::io::AsyncWriteExt;
         // 206 才说明服务端接受了 Range；200 意味着不支持续传，只能整份重下
         let append = resume_at.is_some() && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
-        let mut file = if append {
+        let file = if append {
             tokio::fs::OpenOptions::new()
                 .append(true)
                 .open(&tmp)
@@ -743,12 +813,16 @@ async fn download_one_inner(task: &DlTask, prog: &Progress, allow_segments: bool
         } else {
             tokio::fs::File::create(&tmp).await.map_err(|e| format!("写入失败：{e}"))?
         };
-        if append && !resume_counted {
-            if let Some(from) = resume_at {
-                prog.add_bytes(from);
-            }
-            resume_counted = true;
+        let mut file = tokio::io::BufWriter::with_capacity(DOWNLOAD_WRITE_BUFFER, file);
+        let retained = if append { resume_at.unwrap_or(0) } else { 0 };
+        if retained >= counted {
+            prog.add_bytes(retained - counted);
+        } else {
+            prog.discard_bytes(counted - retained);
         }
+        counted = retained;
+        let mut hash = (!append && task.sha1.is_some()).then(Sha1::new);
+        let mut hash512 = (!append && task.sha1.is_none() && task.sha512.is_some()).then(sha2::Sha512::new);
         let mut stream = resp.bytes_stream();
         let mut ok = true;
         // 一条连接超过阈值没有数据就认作死连接；阈值随失败次数放宽（15→30 秒），
@@ -771,10 +845,18 @@ async fn download_one_inner(task: &DlTask, prog: &Progress, allow_segments: bool
             }
             match chunk {
                 Ok(bytes) => {
+                    prog.add_network_bytes(bytes.len() as u64);
                     if file.write_all(&bytes).await.is_err() {
                         ok = false;
                         break;
                     }
+                    if let Some(hash) = &mut hash {
+                        hash.update(&bytes);
+                    }
+                    if let Some(hash) = &mut hash512 {
+                        hash.update(&bytes);
+                    }
+                    counted += bytes.len() as u64;
                     prog.add_bytes(bytes.len() as u64);
                 }
                 Err(_) => {
@@ -783,8 +865,15 @@ async fn download_one_inner(task: &DlTask, prog: &Progress, allow_segments: bool
                 }
             }
         }
-        let _ = file.flush().await;
+        let flush = file.flush().await;
         drop(file);
+        if let Err(e) = flush {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            prog.discard_bytes(counted);
+            counted = 0;
+            last_err = format!("写入失败：{e}");
+            continue;
+        }
         if stalled {
             invalidate_edge(&target).await;
         }
@@ -806,15 +895,17 @@ async fn download_one_inner(task: &DlTask, prog: &Progress, allow_segments: bool
             }
         }
         // 校验
-        if let Some(expected) = &task.sha1 {
-            match sha1_of(&tmp) {
-                Some(actual) if actual.eq_ignore_ascii_case(expected) => {}
-                _ => {
+        if task.has_digest() {
+            let valid = match (hash, hash512) {
+                (Some(h), _) => task.sha1.as_ref().is_some_and(|expected| format!("{:x}", h.finalize()).eq_ignore_ascii_case(expected)),
+                (_, Some(h)) => task.sha512.as_ref().is_some_and(|expected| format!("{:x}", h.finalize()).eq_ignore_ascii_case(expected)),
+                _ => task.verify_file(&tmp),
+            };
+            if !valid {
                     // 内容不对，续传也没意义，整份丢弃
                     let _ = tokio::fs::remove_file(&tmp).await;
                     last_err = "哈希校验失败".into();
                     continue;
-                }
             }
         }
         rename_with_retry(&tmp, &task.path).await?;
@@ -926,6 +1017,7 @@ async fn download_segment(
                     return Err("写入失败".into());
                 }
                 written += bytes.len() as u64;
+                prog.add_network_bytes(bytes.len() as u64);
                 prog.add_bytes(bytes.len() as u64);
             }
             Err(_) => {
@@ -1017,14 +1109,9 @@ async fn download_segmented(task: &DlTask, prog: &Progress, segs: u64) -> Result
     }
     cleanup(&parts).await;
 
-    if let Some(expected) = &task.sha1 {
-        let ok = sha1_of(&tmp)
-            .map(|a| a.eq_ignore_ascii_case(expected))
-            .unwrap_or(false);
-        if !ok {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err("哈希校验失败".into());
-        }
+    if task.has_digest() && !task.verify_file(&tmp) {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err("哈希校验失败".into());
     }
     rename_with_retry(&tmp, &task.path).await?;
     prog.add_done_file();
@@ -1041,18 +1128,29 @@ fn seg_part_path(path: &Path, i: usize) -> PathBuf {
 /// 下载批次计时写盘（仅调试用）。
 ///
 /// 设了 `GLAZE_DL_BENCH=<文件路径>` 才写，一行一批：
-/// `unix秒  文件数  字节数  耗时秒  平均MB/s  是否成功`。
+/// 一行 JSON，包含逻辑字节、实际下载字节及吞吐。
 /// 用来对比改动前后的真实吞吐，不参与任何业务逻辑，也不记录 URL 与账号信息。
-fn bench_write(path: &str, files: usize, bytes: u64, ok: bool, t0: Instant) {
+fn bench_write(path: &str, files: usize, prog: &Progress, ok: bool, t0: Instant) {
     use std::io::Write as _;
     let secs = t0.elapsed().as_secs_f64().max(0.001);
-    let mbs = bytes as f64 / 1048576.0 / secs;
+    let bytes = prog.bytes_done.load(Ordering::Relaxed);
+    let network = prog.network_bytes.load(Ordering::Relaxed);
+    let mbs = network as f64 / 1048576.0 / secs;
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "{now}\t{files}\t{bytes}\t{secs:.1}\t{mbs:.2}\t{ok}");
+        let record = serde_json::json!({
+            "unix_seconds": now,
+            "files": files,
+            "logical_bytes": bytes,
+            "network_bytes": network,
+            "elapsed_seconds": secs,
+            "network_mib_per_second": mbs,
+            "ok": ok,
+        });
+        let _ = writeln!(f, "{record}");
     }
 }
 
@@ -1071,9 +1169,29 @@ pub async fn download_all(app: Option<Emitter>, tasks: Vec<DlTask>, prog: &Progr
         download_all_v2(app, tasks, prog, concurrency).await
     };
     let secs = started.elapsed().as_secs_f64();
+    if let Ok(path) = std::env::var("GLAZE_DL_BENCH") {
+        bench_write(&path, files, prog, result.is_ok(), started);
+    }
     match &result {
         Ok(()) => crate::log_info!("下载完成：{files} 个文件，耗时 {secs:.1}s"),
         Err(e) => crate::log_error!("下载失败：{e}（{files} 个文件，耗时 {secs:.1}s）"),
+    }
+    result
+}
+
+pub(crate) async fn download_stream<S>(
+    source: S,
+    count: usize,
+    prog: &Progress,
+    concurrency: usize,
+) -> Result<(), String>
+where
+    S: futures_util::Stream<Item = Result<Option<DlTask>, String>>,
+{
+    let started = Instant::now();
+    let result = v2::run_stream(source, count, prog, concurrency).await;
+    if let Ok(path) = std::env::var("GLAZE_DL_BENCH") {
+        bench_write(&path, count, prog, result.is_ok(), started);
     }
     result
 }
@@ -1090,9 +1208,6 @@ pub(crate) async fn download_all_v1(app: Option<Emitter>, tasks: Vec<DlTask>, pr
         }
     }
     let stop = prog.spawn_reporter(app.clone(), "install-progress");
-    let bench = std::env::var("GLAZE_DL_BENCH").ok();
-    let bench_t0 = Instant::now();
-    let bench_n = tasks.len();
     let mut futs = FuturesUnordered::new();
     let mut iter = tasks.into_iter();
     let conc = concurrency.max(1);
@@ -1127,10 +1242,6 @@ pub(crate) async fn download_all_v1(app: Option<Emitter>, tasks: Vec<DlTask>, pr
     }
     stop.store(true, Ordering::Relaxed);
     tokio::time::sleep(Duration::from_millis(260)).await;
-    let bench_bytes = prog.bytes_done.load(Ordering::Relaxed);
-    if let Some(path) = bench.as_deref() {
-        bench_write(path, bench_n, bench_bytes, first_err.is_none(), bench_t0);
-    }
     if prog.cancelled() {
         return Err("已取消".into());
     }
@@ -1727,8 +1838,87 @@ mod tests {
             let prog = Progress::default();
             // 地址不可达也不该发请求：文件已完整就直接记账跳过
             download_all_v2(None, vec![task], &prog, 4).await.unwrap();
+            assert_eq!(prog.network_bytes.load(Ordering::Relaxed), 0);
         });
 
+        assert_eq!(std::fs::read(&target).unwrap(), data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_downloads_prepared_unknown_task_and_deduplicates_paths() {
+        let data = vec![42u8; 4096];
+        let dir = crate::util::temp_test_dir("v2-prepared");
+        let known = dir.join("known.jar");
+        let unknown = dir.join("unknown.jar");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let port = spawn_range_server(data.clone(), true).await;
+            let mirror = Mirror::new("official", "");
+            let url = format!("http://127.0.0.1:{port}/file");
+            let known_task = DlTask::new(&mirror, &url, known.clone(), None, data.len() as u64);
+            let unknown_task = DlTask::new(&mirror, &url, unknown.clone(), None, 0);
+            let progress = Progress::default();
+            download_all_v2(None, vec![known_task.clone(), known_task, unknown_task], &progress, 4)
+                .await
+                .unwrap();
+        });
+        assert_eq!(std::fs::read(&known).unwrap(), data);
+        assert_eq!(std::fs::read(&unknown).unwrap(), data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streamed_tasks_download_before_metadata_finishes() {
+        let data = vec![7u8; 4096];
+        let dir = crate::util::temp_test_dir("v2-stream");
+        let first = dir.join("first.jar");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let port = spawn_range_server(data.clone(), true).await;
+            let source = futures_util::stream::iter(0..2).then(|i| {
+                let first = first.clone();
+                async move {
+                    if i == 0 {
+                        let mirror = Mirror::new("official", "");
+                        Ok(Some(DlTask::new(&mirror, &format!("http://127.0.0.1:{port}/file"),
+                            first, None, 4096)))
+                    } else {
+                        tokio::time::timeout(Duration::from_secs(3), async {
+                            while !first.exists() {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        }).await.map_err(|_| "首个文件没有开始下载".to_string())?;
+                        Ok(None)
+                    }
+                }
+            });
+            let progress = Progress::default();
+            download_stream(source, 2, &progress, 2).await.unwrap();
+            assert_eq!(progress.files_done.load(Ordering::Relaxed), 2);
+        });
+        assert_eq!(std::fs::read(first).unwrap(), data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sha512_only_task_uses_backup_url() {
+        let data = vec![23u8; 4096];
+        let dir = crate::util::temp_test_dir("v2-sha512");
+        let target = dir.join("file.jar");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let port = spawn_range_server(data.clone(), true).await;
+            let mirror = Mirror::new("official", "");
+            let mut task = DlTask::new(&mirror, "http://127.0.0.1:1/unreachable",
+                target.clone(), None, data.len() as u64);
+            task.sha512 = Some(format!("{:x}", sha2::Sha512::digest(&data)));
+            task.extra_urls.push(format!("http://127.0.0.1:{port}/file"));
+            download_all_v2(None, vec![task], &Progress::default(), 2).await.unwrap();
+        });
         assert_eq!(std::fs::read(&target).unwrap(), data);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -53,7 +53,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 };
                 let prog = net::Progress::new("准备补全");
                 *install_slot().lock().unwrap() = Some(prog.clone());
-                let res = rt.block_on(mc::install::install(Some(&emitter), &cfg, &name, &name, &prog));
+                let res = rt.block_on(mc::install::repair(Some(&emitter), &cfg, &name, &prog));
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(u) = weak.upgrade() else { return };
                     u.set_install_busy(false);

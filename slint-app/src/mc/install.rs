@@ -124,7 +124,9 @@ pub fn missing_files(id: &str) -> usize {
         }
         let Some(art) = lib.artifact() else { continue };
         let rel = art.path.clone().unwrap_or_else(|| Library::maven_path(&lib.name));
-        if !paths::libraries_dir().join(&rel).exists() {
+        if !std::fs::metadata(paths::libraries_dir().join(&rel))
+            .is_ok_and(|m| art.size.filter(|&n| n > 0).is_none_or(|n| m.len() == n))
+        {
             missing += 1;
         }
     }
@@ -147,7 +149,7 @@ pub fn missing_files(id: &str) -> usize {
                             .join("objects")
                             .join(&obj.hash[0..2])
                             .join(&obj.hash);
-                        if !p.exists() {
+                        if !std::fs::metadata(&p).is_ok_and(|m| m.len() == obj.size) {
                             missing += 1;
                         }
                     }
@@ -161,7 +163,9 @@ pub fn missing_files(id: &str) -> usize {
     if let Some(client) = merged.logging.as_ref().and_then(|l| l.client.as_ref()) {
         if !client.file.url.is_empty() {
             let name = client.file.path.clone().unwrap_or_else(|| format!("{id}.xml"));
-            if !paths::assets_dir().join("log_configs").join(name).exists() {
+            if !std::fs::metadata(paths::assets_dir().join("log_configs").join(name))
+                .is_ok_and(|m| client.file.size.filter(|&n| n > 0).is_none_or(|n| m.len() == n))
+            {
                 missing += 1;
             }
         }
@@ -263,6 +267,26 @@ pub async fn install(
     target: &str,
     prog: &Progress,
 ) -> Result<(), String> {
+    install_inner(app, settings, id, target, prog, false).await
+}
+
+pub async fn repair(
+    app: Option<&Emitter>,
+    settings: &crate::settings::Settings,
+    id: &str,
+    prog: &Progress,
+) -> Result<(), String> {
+    install_inner(app, settings, id, id, prog, true).await
+}
+
+async fn install_inner(
+    app: Option<&Emitter>,
+    settings: &crate::settings::Settings,
+    id: &str,
+    target: &str,
+    prog: &Progress,
+    deep: bool,
+) -> Result<(), String> {
     // 整段安装常驻上报：中途有不开下载的阶段（Java、安装器），没有它界面就收不到进度
     let _keep = prog.keep_reporting(app.cloned(), "install-progress");
     prog.ensure_not_cancelled()?;
@@ -292,7 +316,7 @@ pub async fn install(
     // 继承版本先装父版本
     if let Some(parent) = vjson.inherits_from.clone() {
         if !parent.is_empty() {
-            Box::pin(install(app, settings, &parent, &parent, prog)).await?;
+            Box::pin(install_inner(app, settings, &parent, &parent, prog, deep)).await?;
         }
     }
 
@@ -374,13 +398,14 @@ pub async fn install(
         let data = ensure_asset_index(&mirror, index).await?;
         let mut objs: Vec<(&String, &AssetObject)> = data.objects.iter().collect();
         objs.sort_by(|a, b| a.1.hash.cmp(&b.1.hash));
+        objs.dedup_by(|a, b| a.1.hash == b.1.hash);
         for (_, obj) in objs {
             if obj.hash.len() < 2 {
                 continue;
             }
             let sub = &obj.hash[0..2];
             let path = paths::assets_dir().join("objects").join(sub).join(&obj.hash);
-            if path.exists() {
+            if !deep && std::fs::metadata(&path).is_ok_and(|m| m.len() == obj.size) {
                 continue;
             }
             let url = format!("https://resources.download.minecraft.net/{sub}/{}", obj.hash);

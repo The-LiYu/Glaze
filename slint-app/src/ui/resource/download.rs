@@ -159,7 +159,8 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     let prog = net::Progress::new(&name);
                     let sha1 = file.hashes.get("sha1").cloned().filter(|s| !s.is_empty());
                     let task = net::DlTask::new(&mirror, &file.url, dest.clone(), sha1, file.size);
-                    net::download_all(None, vec![task], &prog, 2).await?;
+                    let threads = settings::Settings::load().download_threads as usize;
+                    net::download_all(None, vec![task], &prog, threads).await?;
                     Ok::<String, String>(name)
                 });
                 let _ = slint::invoke_from_event_loop(move || {

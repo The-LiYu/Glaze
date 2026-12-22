@@ -501,18 +501,26 @@ pub async fn download_url(id: &str, file_id: u64) -> Option<String> {
 /// 整合包只给了 projectID / fileID，也得据此还原「文件名 + 直链 + 分类」
 pub struct FileMeta {
     pub file_name: String,
+    pub sha1: String,
     pub url: Option<String>,
     pub size: u64,
     /// 6 模组 / 12 资源包 / 6552 光影 / 6945 数据包
     pub class_id: u32,
 }
 
-pub async fn file_meta(project_id: u64, file_id: u64) -> Result<FileMeta, String> {
+pub async fn file_meta(
+    project_id: u64,
+    file_id: u64,
+    class: &tokio::sync::OnceCell<u32>,
+) -> Result<FileMeta, String> {
     let file_path = format!("/mods/{project_id}/files/{file_id}");
     let project_path = format!("/mods/{project_id}");
-    let (f, m): (One<CfFile>, One<Mod>) = tokio::try_join!(
+    let (f, class_id): (One<CfFile>, &u32) = tokio::try_join!(
         fetch(&file_path, Vec::new()),
-        fetch(&project_path, Vec::new()),
+        class.get_or_try_init(|| async {
+            let project: One<Mod> = fetch(&project_path, Vec::new()).await?;
+            Ok::<_, String>(project.data.class_id.unwrap_or(6))
+        }),
     )?;
     let file = f.data;
     let url = match &file.download_url {
@@ -520,10 +528,11 @@ pub async fn file_meta(project_id: u64, file_id: u64) -> Result<FileMeta, String
         _ => download_url(&project_id.to_string(), file_id).await,
     };
     Ok(FileMeta {
+        sha1: file.sha1(),
         file_name: file.file_name,
         url,
         size: file.file_length,
-        class_id: m.data.class_id.unwrap_or(6),
+        class_id: *class_id,
     })
 }
 

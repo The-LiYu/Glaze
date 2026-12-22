@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
+use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
 use crate::report::Emitter;
@@ -42,6 +43,30 @@ const SPEED_FLOOR: u64 = 256 * 1024;
 /// BMCLAPI 的请求间隔，避免高频请求被 403 / 429。
 const BMCL_GAP: Duration = Duration::from_millis(100);
 
+fn process_slots() -> &'static tokio::sync::Semaphore {
+    static SLOTS: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    SLOTS.get_or_init(|| tokio::sync::Semaphore::new(WORKERS_MAX))
+}
+
+fn verify_slots() -> &'static tokio::sync::Semaphore {
+    static SLOTS: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    SLOTS.get_or_init(|| tokio::sync::Semaphore::new(4))
+}
+
+fn host_slots(url: &str) -> Arc<tokio::sync::Semaphore> {
+    type HostSlots = Mutex<HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>>;
+    static HOSTS: OnceLock<HostSlots> = OnceLock::new();
+    let mut hosts = HOSTS.get_or_init(Default::default).lock().unwrap();
+    hosts.retain(|_, slots| slots.strong_count() > 0);
+    let host = url_host(url);
+    if let Some(slots) = hosts.get(&host).and_then(std::sync::Weak::upgrade) {
+        return slots;
+    }
+    let slots = Arc::new(tokio::sync::Semaphore::new(16));
+    hosts.insert(host, Arc::downgrade(&slots));
+    slots
+}
+
 /// 这些源同时开多条连接容易限流或直接拒绝，按单线程下。
 const RESTRICTED_HOSTS: [&str; 7] = [
     "bmclapi",
@@ -64,6 +89,71 @@ fn is_restricted(url: &str) -> bool {
 
 fn is_bmclapi(url: &str) -> bool {
     url_host(url).contains("bmclapi")
+}
+
+fn host_throttles() -> &'static Mutex<HashMap<String, Instant>> {
+    static HOSTS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    HOSTS.get_or_init(Default::default)
+}
+
+fn host_available(url: &str) -> bool {
+    let mut hosts = host_throttles().lock().unwrap();
+    hosts.retain(|_, until| *until > Instant::now());
+    !hosts.contains_key(&url_host(url))
+}
+
+fn throttle_host(url: &str, delay: Duration) {
+    let now = Instant::now();
+    if let Some(until) = now.checked_add(delay) {
+        let mut hosts = host_throttles().lock().unwrap();
+        let entry = hosts.entry(url_host(url)).or_insert(until);
+        *entry = (*entry).max(until);
+    }
+}
+
+// 预分配文件的长度不代表有效字节数，不能让 v1 当成连续断点使用。
+fn v2_part_path(path: &std::path::Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".v2.part");
+    PathBuf::from(name)
+}
+
+fn resume_path(path: &std::path::Path) -> PathBuf {
+    let mut name = v2_part_path(path).into_os_string();
+    name.push(".meta");
+    PathBuf::from(name)
+}
+
+#[derive(Serialize, Deserialize)]
+struct ResumeState {
+    version: u32,
+    size: u64,
+    digest: String,
+    ranges: Vec<(u64, u64, u64)>,
+}
+
+fn load_resume(task: &DlTask) -> Option<Vec<Seg>> {
+    let digest = task.digest_identity()?;
+    let file = v2_part_path(&task.path);
+    if std::fs::metadata(file).ok()?.len() != task.size {
+        return None;
+    }
+    let state: ResumeState = serde_json::from_slice(&std::fs::read(resume_path(&task.path)).ok()?).ok()?;
+    if state.version != 1 || state.size != task.size || !state.digest.eq_ignore_ascii_case(&digest)
+        || state.ranges.is_empty()
+    {
+        return None;
+    }
+    let mut next = 0;
+    let mut segs = Vec::new();
+    for (start, end, pos) in state.ranges {
+        if start != next || end < start || end >= task.size || pos < start || pos > end + 1 {
+            return None;
+        }
+        segs.push(Seg::new(start, end, pos));
+        next = end + 1;
+    }
+    (next == task.size).then_some(segs)
 }
 
 /// 多源下载的测速结果缓存（host 优先级 + 探测时间）。
@@ -97,14 +187,15 @@ fn host_key(a: &str, b: &str) -> String {
 /// 自动跟随 302（BMCLAPI 会跳到随机节点），只看实际到手多少数据。
 async fn probe_speed(url: &str) -> f64 {
     let started = Instant::now();
-    let Ok(resp) = download_client(url)
-        .await
-        .get(url)
-        .header(reqwest::header::ACCEPT_ENCODING, "identity")
-        .header("Range", format!("bytes=0-{}", PROBE_BYTES - 1))
-        .timeout(Duration::from_secs(6))
-        .send()
-        .await
+    let Ok(Ok(resp)) = tokio::time::timeout(PROBE_TIME, async {
+        download_client(url)
+            .await
+            .get(url)
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+            .header("Range", format!("bytes=0-{}", PROBE_BYTES - 1))
+            .send()
+            .await
+    }).await
     else {
         return 0.0;
     };
@@ -178,15 +269,17 @@ async fn rank_sources(tasks: &mut [DlTask]) {
     if groups.is_empty() {
         return;
     }
-    let mut orders: HashMap<String, Vec<String>> = HashMap::new();
-    for (key, (idx, _)) in &groups {
-        let t = &tasks[*idx];
+    let orders = futures_util::stream::iter(groups.into_iter().map(|(key, (idx, _))| {
+        let t = &tasks[idx];
         let mut urls = vec![t.url.clone()];
         if let Some(alt) = &t.alt_url {
             urls.push(alt.clone());
         }
-        orders.insert(key.clone(), host_order(key, &urls).await);
-    }
+        async move {
+            let order = host_order(&key, &urls).await;
+            (key, order)
+        }
+    })).buffer_unordered(4).collect::<HashMap<_, _>>().await;
     for t in tasks.iter_mut() {
         let Some(alt) = t.alt_url.clone() else { continue };
         let Some(order) = orders.get(&host_key(&t.url, &alt)) else { continue };
@@ -199,14 +292,16 @@ async fn rank_sources(tasks: &mut [DlTask]) {
 }
 
 fn permanent_status(status: reqwest::StatusCode) -> bool {
-    matches!(status.as_u16(), 401 | 403 | 404 | 410 | 429 | 502)
+    matches!(status.as_u16(), 401 | 403 | 404 | 410)
 }
 
-/// `Content-Range: bytes 100-199/200` 里的起点
-fn content_range_start(value: &str) -> Option<u64> {
+/// 解析并检查实际响应的区间及完整文件大小。
+fn content_range(value: &str) -> Option<(u64, u64, u64)> {
     let rest = value.trim().strip_prefix("bytes")?.trim_start();
-    let (start, _) = rest.split_once('-')?;
-    start.trim().parse().ok()
+    let (range, total) = rest.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let (start, end, total) = (start.parse().ok()?, end.parse().ok()?, total.parse().ok()?);
+    (start <= end && end < total).then_some((start, end, total))
 }
 
 /// 把 `[pos, end]` 里正在下载的尾部按比例切出来。
@@ -238,13 +333,31 @@ struct Source {
 }
 
 struct Seg {
+    start: u64,
     end: Arc<AtomicU64>,
     pos: Arc<AtomicU64>,
+    confirmed: Arc<AtomicU64>,
     got_data: Arc<AtomicBool>,
     attempts: u32,
     free: bool,
     done: bool,
     not_before: Option<Instant>,
+}
+
+impl Seg {
+    fn new(start: u64, end: u64, pos: u64) -> Self {
+        Self {
+            start,
+            end: Arc::new(AtomicU64::new(end)),
+            pos: Arc::new(AtomicU64::new(pos)),
+            confirmed: Arc::new(AtomicU64::new(pos)),
+            got_data: Arc::new(AtomicBool::new(pos > start)),
+            attempts: 0,
+            free: true,
+            done: pos > end,
+            not_before: None,
+        }
+    }
 }
 
 struct Job {
@@ -261,11 +374,24 @@ struct Job {
     /// 本文件经分段写进磁盘、已计入进度的字节
     counted: AtomicU64,
     active: AtomicUsize,
-    no_split: bool,
+    no_split: AtomicBool,
     unknown: bool,
+    last_checkpoint: Mutex<(Instant, u64)>,
 }
 
 impl Job {
+    fn from_task(task: DlTask) -> Arc<Self> {
+        let unknown = task.size == 0;
+        let urls = task.urls();
+        let sources = urls.into_iter().map(|url| Source {
+            bmclapi: is_bmclapi(&url),
+            url,
+            disabled: false,
+            fails: 0,
+        }).collect();
+        Arc::new(Self::new(task, sources, unknown))
+    }
+
     fn new(task: DlTask, sources: Vec<Source>, unknown: bool) -> Self {
         let size = task.size;
         let primary_restricted = sources.first().map(|s| is_restricted(&s.url)).unwrap_or(true);
@@ -273,33 +399,31 @@ impl Job {
         // 主源不限流（比如官方）时才拆，额外分段也只用不限流的源。
         let can_parallel = sources.iter().any(|s| !is_restricted(&s.url));
         let no_split = unknown || size < SPLIT_MIN || primary_restricted || !can_parallel;
+        let resumed = if unknown { None } else { load_resume(&task) };
+        let started = resumed.is_some();
         let segs = if unknown {
             Vec::new()
+        } else if let Some(segs) = resumed {
+            segs
         } else {
-            vec![Seg {
-                end: Arc::new(AtomicU64::new(size.saturating_sub(1))),
-                pos: Arc::new(AtomicU64::new(0)),
-                got_data: Arc::new(AtomicBool::new(false)),
-                attempts: 0,
-                free: true,
-                done: false,
-                not_before: None,
-            }]
+            vec![Seg::new(0, size.saturating_sub(1), 0)]
         };
+        let counted = segs.iter().map(|s| s.pos.load(Ordering::Relaxed) - s.start).sum();
         Self {
             task,
             sources: Mutex::new(sources),
             segs: Mutex::new(segs),
-            single: AtomicBool::new(unknown),
+            single: AtomicBool::new(unknown || size < 256 * 1024),
             single_started: AtomicBool::new(false),
-            started: AtomicBool::new(false),
+            started: AtomicBool::new(started),
             finalizing: AtomicBool::new(false),
             done: AtomicBool::new(false),
             failed: Mutex::new(None),
-            counted: AtomicU64::new(0),
+            counted: AtomicU64::new(counted),
             active: AtomicUsize::new(0),
-            no_split,
+            no_split: AtomicBool::new(no_split),
             unknown,
+            last_checkpoint: Mutex::new((Instant::now(), counted)),
         }
     }
 
@@ -307,11 +431,70 @@ impl Job {
         self.failed.lock().ok().and_then(|g| g.clone())
     }
 
+    fn refresh_source_order(&self) {
+        if self.started.load(Ordering::Relaxed) || self.single_started.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(alt) = &self.task.alt_url else { return };
+        let key = host_key(&self.task.url, alt);
+        let order = speed_cache().lock().ok().and_then(|cache| {
+            cache.get(&key).filter(|(_, at)| at.elapsed() < SPEED_TTL).map(|(order, _)| order.clone())
+        });
+        if let Some(order) = order {
+            let Ok(mut sources) = self.sources.lock() else { return };
+            sources.sort_by_key(|source| {
+                order.iter().position(|host| *host == url_host(&source.url)).unwrap_or(usize::MAX)
+            });
+            let restricted = sources.first().is_none_or(|s| is_restricted(&s.url));
+            self.no_split.store(self.unknown || self.task.size < SPLIT_MIN || restricted, Ordering::Relaxed);
+        }
+    }
+
     fn fail(&self, msg: String) {
         if let Ok(mut slot) = self.failed.lock() {
             if slot.is_none() {
                 *slot = Some(msg);
             }
+        }
+    }
+
+    fn checkpoint(&self, force: bool) {
+        let Some(digest) = self.task.digest_identity() else { return };
+        if self.task.size < 8 * 1024 * 1024 || self.single.load(Ordering::Relaxed)
+            || !self.started.load(Ordering::Relaxed) || self.finalizing.load(Ordering::Relaxed)
+            || self.done.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        let Ok(segs) = self.segs.lock() else { return };
+        let mut ranges: Vec<_> = segs.iter().map(|s| {
+            let end = s.end.load(Ordering::Relaxed);
+            (s.start, end, s.confirmed.load(Ordering::Acquire).min(end + 1))
+        }).collect();
+        ranges.sort_unstable_by_key(|r| r.0);
+        let bytes: u64 = ranges.iter().map(|(s, _, p)| p - s).sum();
+        let Ok(mut checkpoint) = self.last_checkpoint.lock() else { return };
+        if bytes == checkpoint.1 || (!force && bytes.saturating_sub(checkpoint.1) < 8 * 1024 * 1024
+            && checkpoint.0.elapsed() < Duration::from_secs(2))
+        {
+            return;
+        }
+        let state = ResumeState { version: 1, size: self.task.size, digest, ranges };
+        let path = resume_path(&self.task.path);
+        let tmp = path.with_extension("meta.new");
+        let result = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)?;
+            serde_json::to_writer(&mut file, &state)?;
+            file.flush()?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, &path)
+        })();
+        if let Err(e) = result {
+            crate::log_warn!("保存下载断点失败：{e}");
+        } else {
+            *checkpoint = (Instant::now(), bytes);
         }
     }
 }
@@ -324,7 +507,7 @@ fn pick_source_where(sources: &[Source], attempt: u32, allow: impl Fn(&Source) -
     }
     for k in 0..n {
         let i = (attempt as usize + k) % n;
-        if !sources[i].disabled && allow(&sources[i]) {
+        if !sources[i].disabled && host_available(&sources[i].url) && allow(&sources[i]) {
             return Some(i);
         }
     }
@@ -346,6 +529,7 @@ struct Speed {
     last_bytes: u64,
     last_at: Instant,
     samples: VecDeque<u64>,
+    rate: u64,
 }
 
 impl Speed {
@@ -354,11 +538,15 @@ impl Speed {
             last_bytes: bytes,
             last_at: Instant::now(),
             samples: VecDeque::new(),
+            rate: 0,
         }
     }
 
     fn sample(&mut self, bytes: u64) -> u64 {
         let now = Instant::now();
+        if now.duration_since(self.last_at) < TICK {
+            return self.rate;
+        }
         let dt = now.duration_since(self.last_at).as_secs_f64().max(0.001);
         let inst = (bytes.saturating_sub(self.last_bytes) as f64 / dt) as u64;
         self.last_bytes = bytes;
@@ -375,7 +563,8 @@ impl Speed {
             div += weight;
             weight = weight.saturating_sub(1);
         }
-        sum.checked_div(div).unwrap_or(0)
+        self.rate = sum.checked_div(div).unwrap_or(0);
+        self.rate
     }
 
     /// 低于它才值得加连接：样本够多时按近 2 秒均速的 85% 算，否则用固定下限。
@@ -395,6 +584,7 @@ enum SegResult {
     Cancelled,
     NoRange,
     BadSource(String),
+    Throttled(Duration),
     Retry(String),
 }
 
@@ -404,6 +594,11 @@ enum FinalErr {
 }
 
 enum Ev {
+    Prepared(DlTask),
+    Incoming {
+        item: Option<(DlTask, bool)>,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    },
     Seg {
         job: usize,
         seg: usize,
@@ -431,6 +626,7 @@ struct SegRun {
     part: PathBuf,
     end: Arc<AtomicU64>,
     pos: Arc<AtomicU64>,
+    confirmed: Arc<AtomicU64>,
     got_data: Arc<AtomicBool>,
     job: Arc<Job>,
     prog: Progress,
@@ -439,6 +635,9 @@ struct SegRun {
 }
 
 async fn seg_worker(run: SegRun) {
+    let host = host_slots(&run.url);
+    let _host_slot = host.acquire().await.expect("主机下载连接池不会关闭");
+    let _slot = process_slots().acquire().await.expect("进程下载连接池不会关闭");
     let mut pos = run.pos.load(Ordering::Relaxed);
     let mut got = run.got_data.load(Ordering::Relaxed);
     let result = fetch_segment(&run, &mut pos, &mut got).await;
@@ -464,9 +663,12 @@ async fn fetch_segment(run: &SegRun, pos: &mut u64, got: &mut bool) -> SegResult
         Ok(f) => f,
         Err(e) => return SegResult::Retry(format!("写入失败：{e}")),
     };
+    let resumable = run.job.task.size >= 8 * 1024 * 1024 && run.job.task.has_digest();
+    let mut last_sync = Instant::now();
     if let Err(e) = file.seek(SeekFrom::Start(*pos)).await {
         return SegResult::Retry(format!("定位失败：{e}"));
     }
+    let mut file = tokio::io::BufWriter::with_capacity(super::DOWNLOAD_WRITE_BUFFER, file);
     let end = run.end.load(Ordering::Relaxed);
     if *pos > end {
         return SegResult::Done;
@@ -487,6 +689,13 @@ async fn fetch_segment(run: &SegRun, pos: &mut u64, got: &mut bool) -> SegResult
         Err(e) => return SegResult::Retry(e.to_string()),
     };
     let status = resp.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let seconds = resp.headers().get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(2).max(1);
+        return SegResult::Throttled(Duration::from_secs(seconds));
+    }
     if full_range {
         if status != reqwest::StatusCode::OK && status != reqwest::StatusCode::PARTIAL_CONTENT {
             let msg = format!("HTTP {status}");
@@ -511,15 +720,13 @@ async fn fetch_segment(run: &SegRun, pos: &mut u64, got: &mut bool) -> SegResult
             };
         }
         // 有的源会忽略 Range 的起点，回一份从 0 开始的内容；这时不能往中间写
-        if let Some(start) = resp
+        let actual_range = resp
             .headers()
             .get(reqwest::header::CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
-            .and_then(content_range_start)
-        {
-            if start != *pos {
-                return SegResult::NoRange;
-            }
+            .and_then(content_range);
+        if actual_range != Some((*pos, end, run.job.task.size)) {
+            return SegResult::NoRange;
         }
         // 和 PCL 一样核对返回的分段长度：Content-Length 不等于请求区间说明源没按 Range 给数据
         let want_len = end - *pos + 1;
@@ -563,6 +770,7 @@ async fn fetch_segment(run: &SegRun, pos: &mut u64, got: &mut bool) -> SegResult
                 Ok(b) => b,
                 Err(e) => return SegResult::Retry(e.to_string()),
             };
+            run.prog.add_network_bytes(bytes.len() as u64);
             let remain = cur_end + 1 - *pos;
             let take = (bytes.len() as u64).min(remain) as usize;
             if take > 0 {
@@ -571,6 +779,16 @@ async fn fetch_segment(run: &SegRun, pos: &mut u64, got: &mut bool) -> SegResult
                 }
                 *pos += take as u64;
                 run.pos.store(*pos, Ordering::Relaxed);
+                if resumable && (last_sync.elapsed() >= Duration::from_secs(2)
+                    || pos.saturating_sub(run.confirmed.load(Ordering::Relaxed)) >= 8 * 1024 * 1024)
+                {
+                    if file.flush().await.is_err() || file.get_mut().sync_data().await.is_err() {
+                        run.job.single.store(true, Ordering::SeqCst);
+                        return SegResult::Retry("保存断点失败".into());
+                    }
+                    run.confirmed.store(*pos, Ordering::Release);
+                    last_sync = Instant::now();
+                }
                 if !*got {
                     *got = true;
                     run.got_data.store(true, Ordering::Relaxed);
@@ -602,24 +820,36 @@ async fn fetch_segment(run: &SegRun, pos: &mut u64, got: &mut bool) -> SegResult
     }
     .await;
     // tokio::fs::File 可能还有缓冲没落盘；直接 drop 会丢尾部字节，哈希校验随之失败
-    let _ = file.flush().await;
+    if let Err(e) = file.flush().await {
+        // 已计入进度的尾部数据未必成功写入，整份文件重新下载。
+        run.job.single.store(true, Ordering::SeqCst);
+        return SegResult::Retry(format!("写入失败：{e}"));
+    }
+    if resumable {
+        if let Err(e) = file.get_mut().sync_data().await {
+            run.job.single.store(true, Ordering::SeqCst);
+            return SegResult::Retry(format!("同步下载文件失败：{e}"));
+        }
+        run.confirmed.store(*pos, Ordering::Release);
+    }
     outcome
 }
 
 async fn finalize(job: &Job) -> Result<(), FinalErr> {
-    let part = part_path(&job.task.path);
+    let part = v2_part_path(&job.task.path);
     if job.task.size > 0
         && std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0) != job.task.size
     {
         let _ = std::fs::remove_file(&part);
         return Err(FinalErr::Hash);
     }
-    if let Some(expected) = job.task.sha1.clone() {
+    if job.task.has_digest() {
         let p = part.clone();
+        let task = job.task.clone();
+        let permit = verify_slots().acquire().await.expect("校验线程池不会关闭");
         let ok = tokio::task::spawn_blocking(move || {
-            super::sha1_of(&p)
-                .map(|a| a.eq_ignore_ascii_case(&expected))
-                .unwrap_or(false)
+            let _permit = permit;
+            task.verify_file(&p)
         })
         .await
         .unwrap_or(false);
@@ -630,7 +860,9 @@ async fn finalize(job: &Job) -> Result<(), FinalErr> {
     }
     rename_with_retry(&part, &job.task.path)
         .await
-        .map_err(FinalErr::Rename)
+        .map_err(FinalErr::Rename)?;
+    let _ = std::fs::remove_file(resume_path(&job.task.path));
+    Ok(())
 }
 
 fn already_complete(t: &DlTask) -> bool {
@@ -640,18 +872,23 @@ fn already_complete(t: &DlTask) -> bool {
     if t.size > 0 && meta.len() != t.size {
         return false;
     }
-    match &t.sha1 {
-        Some(expected) => super::sha1_of(&t.path)
-            .map(|a| a.eq_ignore_ascii_case(expected))
-            .unwrap_or(false),
-        None => t.size > 0 && meta.len() == t.size,
+    if t.has_digest() {
+        t.verify_file(&t.path)
+    } else {
+        t.size > 0 && meta.len() == t.size
     }
 }
 
 struct Manager {
     jobs: Vec<Arc<Job>>,
+    pending: VecDeque<usize>,
+    live: Vec<usize>,
     prog: Progress,
     workers: usize,
+    max_workers: usize,
+    next_adjust: Instant,
+    previous_rate: u64,
+    low_gain: u8,
     stop: Arc<AtomicBool>,
     active: usize,
     tx: tokio::sync::mpsc::UnboundedSender<Ev>,
@@ -661,21 +898,32 @@ struct Manager {
     speed: Speed,
     last_bmcl: Instant,
     finished: usize,
+    expected: usize,
+    incoming_permits: HashMap<usize, tokio::sync::OwnedSemaphorePermit>,
+    streaming: bool,
 }
 
 impl Manager {
     async fn run(&mut self) -> Result<(), String> {
         loop {
+            while let Some(result) = self.joins.try_join_next() {
+                if let Err(e) = result {
+                    self.first_err.get_or_insert_with(|| format!("下载工作线程异常退出：{e}"));
+                }
+            }
             if self.prog.cancelled() {
                 self.stop.store(true, Ordering::Relaxed);
-                self.joins.abort_all();
+                self.joins.shutdown().await;
+                for &i in &self.live {
+                    self.jobs[i].checkpoint(true);
+                }
                 return Err("已取消".into());
             }
             if self.first_err.is_some() {
                 break;
             }
             self.tick();
-            if self.finished >= self.jobs.len() {
+            if self.finished >= self.expected {
                 break;
             }
             match tokio::time::timeout(TICK, self.rx.recv()).await {
@@ -688,11 +936,11 @@ impl Manager {
             }
         }
         self.stop.store(true, Ordering::Relaxed);
-        self.joins.abort_all();
+        self.joins.shutdown().await;
         if let Some(e) = self.first_err.take() {
             return Err(e);
         }
-        if self.finished < self.jobs.len() {
+        if self.finished < self.expected {
             return Err("下载调度意外结束".into());
         }
         self.prog.raise_percent(100.0);
@@ -700,14 +948,39 @@ impl Manager {
     }
 
     fn tick(&mut self) {
-        let bytes = self.prog.bytes_done.load(Ordering::Relaxed);
+        let bytes = self.prog.network_bytes.load(Ordering::Relaxed);
         let speed = self.speed.sample(bytes);
         if self.first_err.is_some() {
             return;
         }
+        let now = Instant::now();
+        if now >= self.next_adjust {
+            self.next_adjust = now + Duration::from_secs(1);
+            if self.active >= self.workers && self.workers < self.max_workers {
+                if self.previous_rate > 0 && speed < self.previous_rate.saturating_mul(105) / 100 {
+                    self.low_gain = self.low_gain.saturating_add(1);
+                } else {
+                    self.low_gain = 0;
+                }
+                if self.low_gain < 3 {
+                    self.workers = (self.workers + 4).min(self.max_workers);
+                }
+            }
+            self.previous_rate = speed;
+        }
+        if self.streaming && self.expected > 0 {
+            self.prog.raise_percent(self.finished as f64 * 100.0 / self.expected as f64);
+        }
+        self.live.retain(|&i| !self.jobs[i].done.load(Ordering::Relaxed));
+        // 限定参加调度的文件数，完成的文件不再参与每轮扫描。
+        while self.live.len() < self.workers * 2 {
+            let Some(i) = self.pending.pop_front() else { break };
+            self.live.push(i);
+        }
+        let live = self.live.clone();
 
         // 1. 只能单连接的任务：大小未知、服务端不认 Range、或哈希失败重试
-        for i in 0..self.jobs.len() {
+        for &i in &live {
             if self.active >= self.workers {
                 break;
             }
@@ -722,7 +995,7 @@ impl Manager {
         }
 
         // 2. 先保证每个文件都有一条连接
-        for i in 0..self.jobs.len() {
+        for &i in &live {
             if self.active >= self.workers {
                 break;
             }
@@ -741,7 +1014,7 @@ impl Manager {
         }
 
         // 3. 还有空槽就继续领空闲区间（重试后的剩余部分也在这里接上）
-        'fill: for i in 0..self.jobs.len() {
+        'fill: for &i in &live {
             loop {
                 if self.active >= self.workers {
                     break 'fill;
@@ -757,7 +1030,8 @@ impl Manager {
             self.split_one();
         }
 
-        for i in 0..self.jobs.len() {
+        for &i in &live {
+            self.jobs[i].checkpoint(false);
             self.check_job(i);
         }
     }
@@ -772,7 +1046,8 @@ impl Manager {
             return false;
         }
         // 单线程源同时只允许一条连接
-        if job.no_split && job.active.load(Ordering::Relaxed) > 0 {
+        job.refresh_source_order();
+        if job.no_split.load(Ordering::Relaxed) && job.active.load(Ordering::Relaxed) > 0 {
             return false;
         }
         let now = Instant::now();
@@ -804,8 +1079,17 @@ impl Manager {
             let Ok(sources) = job.sources.lock() else {
                 return false;
             };
-            let any_enabled = sources.iter().any(|s| !s.disabled);
-            let picked = if parallel_only {
+            // 没有文件哈希时仍可从同一源分段，但不能拼接不同源的内容。
+            // 主源不可用时改单流完整重试。
+            let primary_only = !job.task.has_digest();
+            let any_enabled = if primary_only {
+                sources.first().is_some_and(|s| !s.disabled)
+            } else {
+                sources.iter().any(|s| !s.disabled)
+            };
+            let picked = if primary_only {
+                (any_enabled && sources.first().is_some_and(|s| host_available(&s.url))).then_some(0)
+            } else if parallel_only {
                 pick_parallel_source(&sources, attempt)
             } else {
                 pick_source(&sources, attempt)
@@ -821,6 +1105,27 @@ impl Manager {
         };
         if bmclapi && self.last_bmcl.elapsed() < BMCL_GAP {
             return false;
+        }
+        // 只在首段真正获得连接槽时准备临时文件，避免批量预分配阻塞首包。
+        if !job.started.load(Ordering::Relaxed) {
+            let prepare = || -> std::io::Result<()> {
+                if let Some(parent) = job.task.path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let part = v2_part_path(&job.task.path);
+                let _ = std::fs::remove_file(resume_path(&job.task.path));
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(part)?;
+                file.set_len(job.task.size)
+            };
+            if let Err(e) = prepare() {
+                self.fail(job_idx, format!("准备下载文件失败：{e}"));
+                return false;
+            }
+            job.started.store(true, Ordering::Relaxed);
         }
         let run = {
             let Ok(mut segs) = job.segs.lock() else {
@@ -840,9 +1145,10 @@ impl Manager {
                 src,
                 attempt,
                 url,
-                part: part_path(&job.task.path),
+                part: v2_part_path(&job.task.path),
                 end: s.end.clone(),
                 pos: s.pos.clone(),
+                confirmed: s.confirmed.clone(),
                 got_data: s.got_data.clone(),
                 job: job.clone(),
                 prog: self.prog.clone(),
@@ -861,6 +1167,7 @@ impl Manager {
 
     fn start_single(&mut self, job_idx: usize) {
         let job = self.jobs[job_idx].clone();
+        job.refresh_source_order();
         if job.done.load(Ordering::Relaxed)
             || job.single_started.swap(true, Ordering::SeqCst)
         {
@@ -871,15 +1178,28 @@ impl Manager {
         if counted > 0 {
             self.prog.discard_bytes(counted);
         }
-        if !job.unknown {
+        if !job.unknown || !job.task.has_digest() {
+            let _ = std::fs::remove_file(v2_part_path(&job.task.path));
+            let _ = std::fs::remove_file(resume_path(&job.task.path));
             let _ = std::fs::remove_file(part_path(&job.task.path));
         }
         job.active.fetch_add(1, Ordering::SeqCst);
         self.active += 1;
-        let task = job.task.clone();
+        let mut task = job.task.clone();
+        if let Ok(sources) = job.sources.lock() {
+            if let Some(source) = sources.first() {
+                if source.url != task.url {
+                    let previous = std::mem::replace(&mut task.url, source.url.clone());
+                    task.alt_url = Some(previous);
+                }
+            }
+        }
         let prog = self.prog.clone();
         let tx = self.tx.clone();
         self.joins.spawn(async move {
+            let host = host_slots(&task.url);
+            let _host_slot = host.acquire().await.expect("主机下载连接池不会关闭");
+            let _slot = process_slots().acquire().await.expect("进程下载连接池不会关闭");
             let result = download_one_inner(&task, &prog, false).await;
             let _ = tx.send(Ev::Single {
                 job: job_idx,
@@ -890,9 +1210,10 @@ impl Manager {
 
     fn split_one(&mut self) {
         let mut best: Option<(usize, usize, u64)> = None;
-        for (i, job) in self.jobs.iter().enumerate() {
+        for &i in &self.live {
+            let job = &self.jobs[i];
             if job.unknown
-                || job.no_split
+                || job.no_split.load(Ordering::Relaxed)
                 || job.single.load(Ordering::Relaxed)
                 || job.done.load(Ordering::Relaxed)
                 || job.failed().is_some()
@@ -939,15 +1260,7 @@ impl Manager {
                 job.task.path.display()
             );
             s.end.store(new_end, Ordering::SeqCst);
-            segs.push(Seg {
-                end: Arc::new(AtomicU64::new(end)),
-                pos: Arc::new(AtomicU64::new(split)),
-                got_data: Arc::new(AtomicBool::new(false)),
-                attempts: 0,
-                free: true,
-                done: false,
-                not_before: None,
-            });
+            segs.push(Seg::new(split, end, split));
         }
         // 新段马上起连接；没有槽位就等下一次 tick
         let _ = self.start_any_seg(job_idx);
@@ -955,6 +1268,30 @@ impl Manager {
 
     fn on_event(&mut self, ev: Ev) {
         match ev {
+            Ev::Incoming { item, permit } => {
+                match item {
+                    Some((task, false)) => {
+                        let index = self.jobs.len();
+                        self.incoming_permits.insert(index, permit);
+                        self.on_event(Ev::Prepared(task));
+                    }
+                    other => {
+                        if let Some((task, true)) = other {
+                            self.prog.add_total_bytes(task.size);
+                            self.prog.add_bytes(task.size);
+                        }
+                        self.prog.add_done_file();
+                        self.finished += 1;
+                    }
+                }
+            }
+            Ev::Prepared(task) => {
+                self.prog.add_total_bytes(task.size);
+                self.pending.push_back(self.jobs.len());
+                let job = Job::from_task(task);
+                self.prog.add_bytes(job.counted.load(Ordering::Relaxed));
+                self.jobs.push(job);
+            }
             Ev::Seg {
                 job,
                 seg,
@@ -970,6 +1307,7 @@ impl Manager {
                 match result {
                     Ok(()) => {
                         j.done.store(true, Ordering::SeqCst);
+                        self.incoming_permits.remove(&job);
                         self.finished += 1;
                     }
                     Err(e) => self.fail(job, e),
@@ -982,6 +1320,7 @@ impl Manager {
                     Ok(()) => {
                         self.prog.add_done_file();
                         j.done.store(true, Ordering::SeqCst);
+                        self.incoming_permits.remove(&job);
                         self.finished += 1;
                     }
                     Err(FinalErr::Hash) => {
@@ -1032,6 +1371,14 @@ impl Manager {
         }
         match result {
             SegResult::Done | SegResult::Stopped | SegResult::Cancelled => {}
+            SegResult::Throttled(delay) => {
+                throttle_host(&sources[src].url, delay);
+                self.workers = (self.workers / 2).max(1);
+                self.next_adjust = Instant::now().checked_add(delay).unwrap_or_else(Instant::now);
+                self.low_gain = 0;
+                drop(sources);
+                self.retry_seg(&job, seg_idx, true);
+            }
             SegResult::NoRange => {
                 crate::log_warn!("[download] 下载源不支持分段，改单连接：{}", job.task.path.display());
                 job.single.store(true, Ordering::SeqCst);
@@ -1163,95 +1510,80 @@ pub(super) async fn run(
 ) -> Result<(), String> {
     prog.begin_batch();
     let workers = concurrency.clamp(1, WORKERS_MAX);
-    let mut tasks = tasks;
-    // 大小未知的任务（安装器 jar、Fabric loader 这类）先探一次大小：有了 size 才能预分配、分段，
-    // 否则会被当成「未知大小只能单连接」一路慢到底。多个未知任务并发探，别让每个 10 秒超时串起来。
-    let pending: Vec<usize> = tasks
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| t.size == 0)
-        .map(|(i, _)| i)
-        .collect();
-    if !pending.is_empty() {
-        let mut futs = FuturesUnordered::new();
-        for i in pending {
-            let mut urls = vec![tasks[i].url.clone()];
-            if let Some(alt) = &tasks[i].alt_url {
-                if *alt != tasks[i].url {
-                    urls.push(alt.clone());
-                }
+    let mut unique = Vec::<DlTask>::with_capacity(tasks.len());
+    let mut paths = HashMap::<PathBuf, usize>::new();
+    for task in tasks {
+        if let Some(&index) = paths.get(&task.path) {
+            let previous = &unique[index];
+            if previous.size != task.size || previous.digest_identity() != task.digest_identity()
+                || (!task.has_digest() && previous.url != task.url)
+            {
+                return Err(format!("下载目标冲突：{}", task.path.display()));
             }
-            futs.push(async move { (i, super::probe_size(&urls).await) });
-        }
-        while let Some((i, n)) = futs.next().await {
-            if n > 0 {
-                tasks[i].size = n;
-            }
+        } else {
+            paths.insert(task.path.clone(), unique.len());
+            unique.push(task);
         }
     }
-    // 多个下载源先实测速度，快的排前面（不能写死优先级：官方和 BMCLAPI 谁快会变）
-    rank_sources(&mut tasks).await;
-    let mut jobs: Vec<Arc<Job>> = Vec::new();
-    for t in tasks {
+    for task in &unique {
         prog.add_total_file();
-        if t.size > 0 {
-            prog.add_total_bytes(t.size);
-        }
-        let unknown = t.size == 0;
-        if !unknown && already_complete(&t) {
-            prog.add_done_file();
-            prog.add_bytes(t.size);
-            continue;
-        }
-        if !unknown {
-            if let Some(parent) = t.path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("创建目录失败：{e}"))?;
-            }
-            let part = part_path(&t.path);
-            // v2 没有跨进程的块进度记录，旧的 .part 可信度不足，直接重来
-            let _ = std::fs::remove_file(&part);
-            let f = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&part)
-                .map_err(|e| format!("创建临时文件失败：{e}"))?;
-            f.set_len(t.size)
-                .map_err(|e| format!("预分配失败：{e}"))?;
-        }
-
-        let mut urls = vec![t.url.clone()];
-        if let Some(alt) = &t.alt_url {
-            if *alt != t.url {
-                urls.push(alt.clone());
-            }
-        }
-        let sources = urls
-            .into_iter()
-            .map(|url| Source {
-                bmclapi: is_bmclapi(&url),
-                url,
-                disabled: false,
-                fails: 0,
-            })
-            .collect();
-        jobs.push(Arc::new(Job::new(t, sources, unknown)));
+        prog.add_total_bytes(task.size);
     }
-
-    if jobs.is_empty() {
-        prog.raise_percent(100.0);
-        let _ = app;
-        return Ok(());
+    // 先核对本地文件，避免热安装触发远端测速及大小查询。
+    let checks = futures_util::stream::iter(unique)
+        .map(|task| async move {
+            let permit = verify_slots().acquire().await.expect("校验线程池不会关闭");
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let complete = already_complete(&task);
+                (task, complete)
+            }).await
+        })
+        .buffered(4)
+        .filter_map(|result| async {
+            match result {
+                Ok((task, true)) => {
+                    prog.add_done_file();
+                    prog.add_bytes(task.size);
+                    None
+                }
+                other => Some(other.map(|(task, _)| task).map_err(|e| e.to_string())),
+            }
+        })
+        .collect::<Vec<_>>();
+    let result = tokio::select! {
+        result = checks => result,
+        _ = async {
+            while !prog.cancelled() {
+                tokio::time::sleep(TICK).await;
+            }
+        } => return Err("已取消".into()),
+    };
+    let tasks: Vec<DlTask> = result
+        .into_iter()
+        .collect::<Result<_, _>>()?;
+    // 已知文件和未知大小探测并行，后者完成一个就交给调度器。
+    let mut ranking: Vec<_> = tasks.iter().filter(|t| t.alt_url.is_some()).cloned().collect();
+    let (known, unknown): (Vec<_>, Vec<_>) = tasks.into_iter().partition(|t| t.size > 0);
+    let jobs: Vec<_> = known.into_iter().map(Job::from_task).collect();
+    for job in &jobs {
+        prog.add_bytes(job.counted.load(Ordering::Relaxed));
     }
+    let expected = jobs.len() + unknown.len();
 
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let stop = Arc::new(AtomicBool::new(false));
-    let baseline = prog.bytes_done.load(Ordering::Relaxed);
+    let baseline = prog.network_bytes.load(Ordering::Relaxed);
     let mut manager = Manager {
+        pending: (0..jobs.len()).collect(),
+        live: Vec::new(),
         jobs,
         prog: prog.clone(),
-        workers,
+        workers: workers.min(16),
+        max_workers: workers,
+        next_adjust: Instant::now() + Duration::from_secs(1),
+        previous_rate: 0,
+        low_gain: 0,
         stop,
         active: 0,
         tx,
@@ -1261,15 +1593,148 @@ pub(super) async fn run(
         speed: Speed::new(baseline),
         last_bmcl: Instant::now() - BMCL_GAP,
         finished: 0,
+        expected,
+        incoming_permits: HashMap::new(),
+        streaming: false,
     };
+    if !ranking.is_empty() {
+        manager.joins.spawn(async move {
+            rank_sources(&mut ranking).await;
+        });
+    }
+    if !unknown.is_empty() {
+        let tx = manager.tx.clone();
+        manager.joins.spawn(async move {
+            let mut probes = futures_util::stream::iter(unknown.into_iter().map(|mut task| async move {
+                let urls = task.urls();
+                task.size = super::probe_size(&urls).await;
+                task
+            })).buffer_unordered(8);
+            while let Some(task) = probes.next().await {
+                if tx.send(Ev::Prepared(task)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
     let result = manager.run().await;
     let _ = app; // 进度由调用方的常驻 reporter 上报
     result
 }
 
+/// 一批文件的元数据逐项到达时，边准备边下载；尚未完成的任务数有明确上限。
+pub(super) async fn run_stream<S>(
+    source: S,
+    count: usize,
+    prog: &Progress,
+    concurrency: usize,
+) -> Result<(), String>
+where
+    S: futures_util::Stream<Item = Result<Option<DlTask>, String>>,
+{
+    prog.begin_batch();
+    prog.files_total.store(count as u64, Ordering::Relaxed);
+    prog.raise_percent(0.0);
+    let workers = concurrency.clamp(1, WORKERS_MAX);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut manager = Manager {
+        jobs: Vec::new(),
+        pending: VecDeque::new(),
+        live: Vec::new(),
+        prog: prog.clone(),
+        workers: workers.min(16),
+        max_workers: workers,
+        next_adjust: Instant::now() + Duration::from_secs(1),
+        previous_rate: 0,
+        low_gain: 0,
+        stop: Arc::new(AtomicBool::new(false)),
+        active: 0,
+        tx: tx.clone(),
+        rx,
+        joins: JoinSet::new(),
+        first_err: None,
+        speed: Speed::new(0),
+        last_bmcl: Instant::now() - BMCL_GAP,
+        finished: 0,
+        expected: count,
+        incoming_permits: HashMap::new(),
+        streaming: true,
+    };
+    let slots = Arc::new(tokio::sync::Semaphore::new(workers * 2));
+    let producer = async move {
+        futures_util::pin_mut!(source);
+        let mut produced = 0;
+        while produced < count {
+            let permit = slots.clone().acquire_owned().await.map_err(|e| e.to_string())?;
+            let Some(item) = source.next().await else {
+                return Err("下载任务流提前结束".to_string());
+            };
+            let item = if let Some(task) = item? {
+                let permit = verify_slots().acquire().await.expect("校验线程池不会关闭");
+                let (mut task, cached) = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let cached = already_complete(&task);
+                    (task, cached)
+                }).await.map_err(|e| e.to_string())?;
+                if !cached && task.size == 0 {
+                    let urls = task.urls();
+                    task.size = super::probe_size(&urls).await;
+                }
+                Some((task, cached))
+            } else {
+                None
+            };
+            tx.send(Ev::Incoming { item, permit }).map_err(|_| "下载任务流已关闭".to_string())?;
+            produced += 1;
+        }
+        Ok(())
+    };
+    tokio::pin!(producer);
+    tokio::select! {
+        result = manager.run() => result,
+        result = &mut producer => {
+            result?;
+            manager.run().await
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistent_resume_requests_only_missing_bytes() {
+        use sha1::{Digest, Sha1};
+        let data = vec![42u8; 8 * 1024 * 1024];
+        let size = data.len() as u64;
+        let confirmed = size - 32 * 1024;
+        let hash = format!("{:x}", Sha1::digest(&data));
+        let dir = crate::util::temp_test_dir("v2-persistent-resume");
+        let path = dir.join("file.jar");
+        let mut partial = data.clone();
+        partial[confirmed as usize..].fill(0);
+        std::fs::write(v2_part_path(&path), partial).unwrap();
+        let state = ResumeState {
+            version: 1,
+            size,
+            digest: format!("sha1:{hash}"),
+            ranges: vec![(0, size - 1, confirmed)],
+        };
+        std::fs::write(resume_path(&path), serde_json::to_vec(&state).unwrap()).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (port, seen) = spawn_slow_range_server(data.clone()).await;
+            let task = DlTask::new(&super::super::Mirror::new("official", ""),
+                &format!("http://127.0.0.1:{port}/file.jar"), path.clone(), Some(hash), size);
+            run(None, vec![task], &Progress::default(), 4).await.unwrap();
+            assert_eq!(*seen.lock().unwrap(), vec![confirmed]);
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        assert!(!v2_part_path(&path).exists());
+        assert!(!resume_path(&path).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn split_range_takes_tail_40_percent() {
@@ -1304,10 +1769,11 @@ mod tests {
     }
 
     #[test]
-    fn content_range_start_parses() {
-        assert_eq!(content_range_start("bytes 100-199/200"), Some(100));
-        assert_eq!(content_range_start(" bytes 0-0/1 "), Some(0));
-        assert_eq!(content_range_start("items 1-2/3"), None);
+    fn content_range_parses() {
+        assert_eq!(content_range("bytes 100-199/200"), Some((100, 199, 200)));
+        assert_eq!(content_range(" bytes 0-0/1 "), Some((0, 0, 1)));
+        assert_eq!(content_range("items 1-2/3"), None);
+        assert_eq!(content_range("bytes 0-5/5"), None);
     }
 
     #[test]
@@ -1339,11 +1805,13 @@ mod tests {
     fn speed_limit_starts_at_floor_then_tracks_average() {
         let mut speed = Speed::new(0);
         for _ in 0..9 {
+            speed.last_at -= TICK;
             speed.sample(0);
         }
         assert_eq!(speed.limit(), SPEED_FLOOR);
         // 连续 10 个样本后按下限均速的 85% 算
         for _ in 0..10 {
+            speed.last_at -= TICK;
             speed.sample(speed.last_bytes + 10 * 1024 * 1024);
         }
         assert!(speed.limit() >= 8 * 1024 * 1024);
@@ -1368,6 +1836,8 @@ mod tests {
                 alt_url: None,
                 path: target.clone(),
                 sha1: None,
+                sha512: None,
+                extra_urls: Vec::new(),
                 size,
             };
             let prog = Progress::default();
@@ -1475,22 +1945,24 @@ mod tests {
             alt_url: Some(bmclapi.clone()),
             path: PathBuf::from("a.jar"),
             sha1: None,
+            sha512: None,
+            extra_urls: Vec::new(),
             size: 64 * 1024 * 1024,
         };
         // 官方 + BMCLAPI 备用：额外分段可以用官方的连接，应该允许拆
         let j = Job::new(task.clone(), vec![src(&official), src(&bmclapi)], false);
-        assert!(!j.no_split);
+        assert!(!j.no_split.load(Ordering::Relaxed));
         // 只有 BMCLAPI 一个受限源：不能拆，避免被限流
         let j = Job::new(task.clone(), vec![src(&bmclapi)], false);
-        assert!(j.no_split);
+        assert!(j.no_split.load(Ordering::Relaxed));
         // BMCLAPI 主源 + 官方备用：主源本来就该单连接跑，不要把段拆到慢的备用源上
         let j = Job::new(task.clone(), vec![src(&bmclapi), src(&official)], false);
-        assert!(j.no_split);
+        assert!(j.no_split.load(Ordering::Relaxed));
         // 大小未知仍然只走单连接
         let mut unknown = task;
         unknown.size = 0;
         let j = Job::new(unknown, vec![src(&official)], true);
-        assert!(j.no_split);
+        assert!(j.no_split.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -1516,6 +1988,8 @@ mod tests {
             alt_url: Some("https://b.example/a.jar".into()),
             path: PathBuf::from("a.jar"),
             sha1: None,
+            sha512: None,
+            extra_urls: Vec::new(),
             size: 100,
         };
         // b 比 a 快：实测结果在缓存里，rank_sources 应把主备地址对调
