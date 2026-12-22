@@ -12,6 +12,7 @@ use crate::report::Emitter;
 
 pub const BMCLAPI: &str = "https://bmclapi2.bangbang93.com";
 const DOWNLOAD_WRITE_BUFFER: usize = 128 * 1024;
+const BMCL_REQUEST_GAP: Duration = Duration::from_millis(100);
 
 /// 自定义 DNS 解析：IPv4 地址排在前面，IPv6 只作后备。
 ///
@@ -173,6 +174,12 @@ pub async fn download_client(url: &str) -> Client {
     let Some(host) = host_of(url) else {
         return client();
     };
+    if host.contains("bmclapi") {
+        static NEXT: OnceCell<tokio::sync::Mutex<Instant>> = OnceCell::new();
+        let mut next = NEXT.get_or_init(|| tokio::sync::Mutex::new(Instant::now())).lock().await;
+        tokio::time::sleep_until((*next).into()).await;
+        *next = Instant::now() + BMCL_REQUEST_GAP;
+    }
     if !needs_edge_pick(&host) {
         return client();
     }
@@ -667,7 +674,9 @@ async fn download_one_inner(task: &DlTask, prog: &Progress, allow_segments: bool
         return Err("已取消".into());
     }
     if let Some(parent) = task.path.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|e| format!("创建目录失败：{e}"))?;
+        if !parent.is_dir() {
+            tokio::fs::create_dir_all(parent).await.map_err(|e| format!("创建目录失败：{e}"))?;
+        }
     }
     // 大文件先试多连接分段：CDN 单连接常被限到几百 KB/s，开几段能明显变快。
     // 只在「知道大小、还没有半截文件」时走——有 .part 时续传逻辑已经在手，别弄两套。
@@ -1130,7 +1139,7 @@ fn seg_part_path(path: &Path, i: usize) -> PathBuf {
 /// 设了 `GLAZE_DL_BENCH=<文件路径>` 才写，一行一批：
 /// 一行 JSON，包含逻辑字节、实际下载字节及吞吐。
 /// 用来对比改动前后的真实吞吐，不参与任何业务逻辑，也不记录 URL 与账号信息。
-fn bench_write(path: &str, files: usize, prog: &Progress, ok: bool, t0: Instant) {
+fn bench_write(path: &str, engine: &str, files: usize, prog: &Progress, ok: bool, t0: Instant) {
     use std::io::Write as _;
     let secs = t0.elapsed().as_secs_f64().max(0.001);
     let bytes = prog.bytes_done.load(Ordering::Relaxed);
@@ -1143,7 +1152,9 @@ fn bench_write(path: &str, files: usize, prog: &Progress, ok: bool, t0: Instant)
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let record = serde_json::json!({
             "unix_seconds": now,
+            "engine": engine,
             "files": files,
+            "files_done": prog.files_done.load(Ordering::Relaxed),
             "logical_bytes": bytes,
             "network_bytes": network,
             "elapsed_seconds": secs,
@@ -1163,14 +1174,15 @@ pub async fn download_all(app: Option<Emitter>, tasks: Vec<DlTask>, prog: &Progr
         "下载开始：{files} 个文件，{:.1} MiB，{concurrency} 线程",
         bytes as f64 / 1048576.0
     );
-    let result = if crate::settings::Settings::load().download_engine == "v1" {
+    let engine = crate::settings::Settings::load().download_engine;
+    let result = if engine == "v1" {
         download_all_v1(app, tasks, prog, concurrency).await
     } else {
         download_all_v2(app, tasks, prog, concurrency).await
     };
     let secs = started.elapsed().as_secs_f64();
     if let Ok(path) = std::env::var("GLAZE_DL_BENCH") {
-        bench_write(&path, files, prog, result.is_ok(), started);
+        bench_write(&path, &engine, files, prog, result.is_ok(), started);
     }
     match &result {
         Ok(()) => crate::log_info!("下载完成：{files} 个文件，耗时 {secs:.1}s"),
@@ -1191,7 +1203,7 @@ where
     let started = Instant::now();
     let result = v2::run_stream(source, count, prog, concurrency).await;
     if let Ok(path) = std::env::var("GLAZE_DL_BENCH") {
-        bench_write(&path, count, prog, result.is_ok(), started);
+        bench_write(&path, "v2-stream", count, prog, result.is_ok(), started);
     }
     result
 }
@@ -1912,8 +1924,9 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let port = spawn_range_server(data.clone(), true).await;
+            let bad_port = spawn_range_server(vec![0u8; data.len()], true).await;
             let mirror = Mirror::new("official", "");
-            let mut task = DlTask::new(&mirror, "http://127.0.0.1:1/unreachable",
+            let mut task = DlTask::new(&mirror, &format!("http://127.0.0.1:{bad_port}/invalid"),
                 target.clone(), None, data.len() as u64);
             task.sha512 = Some(format!("{:x}", sha2::Sha512::digest(&data)));
             task.extra_urls.push(format!("http://127.0.0.1:{port}/file"));
@@ -2133,6 +2146,45 @@ mod tests {
             format!("{BMCLAPI}/maven"),
             "用户选 BMCLAPI 时安装器仍拿镜像参数"
         );
+    }
+
+    /// 可重复的本地冷 / 热下载基准，要求每次指定一个空的测试根目录。
+    #[test]
+    #[ignore]
+    fn local_download_benchmark() {
+        let root = PathBuf::from(std::env::var("GLAZE_BENCH_CASE_ROOT")
+            .expect("请将 GLAZE_BENCH_CASE_ROOT 指向 Temp/ 内的新目录"));
+        let data = vec![42u8; 4096];
+        let large = vec![17u8; 8 * 1024 * 1024];
+        let hash = format!("{:x}", Sha1::digest(&data));
+        let large_hash = format!("{:x}", Sha1::digest(&large));
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4).enable_all().build().unwrap();
+        rt.block_on(async {
+            let small_port = spawn_range_server(data.clone(), true).await;
+            let large_port = spawn_range_server(large.clone(), true).await;
+            let small_url = format!("http://127.0.0.1:{small_port}/asset");
+            let large_url = format!("http://127.0.0.1:{large_port}/jar");
+            let mirror = Mirror::new("official", "");
+            for round in 0..5 {
+                let dir = root.join(format!("round-{round}"));
+                assert!(!dir.exists(), "冷缓存测试目录必须不存在");
+                let mut tasks = Vec::new();
+                for i in 0..2000 {
+                    tasks.push(DlTask::new(&mirror, &small_url, dir.join(format!("assets/{i}.obj")),
+                        Some(hash.clone()), data.len() as u64));
+                }
+                tasks.push(DlTask::new(&mirror, &large_url, dir.join("client.jar"),
+                    Some(large_hash.clone()), large.len() as u64));
+                let started = Instant::now();
+                download_all_v2(None, tasks.clone(), &Progress::default(), 32).await.unwrap();
+                let cold = started.elapsed().as_secs_f64();
+                let started = Instant::now();
+                download_all_v2(None, tasks, &Progress::default(), 32).await.unwrap();
+                let warm = started.elapsed().as_secs_f64();
+                println!("BENCH,{round},{cold:.6},{warm:.6}");
+            }
+        });
     }
 }
 

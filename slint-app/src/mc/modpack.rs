@@ -648,7 +648,6 @@ async fn import_curseforge<R: Read + Seek>(
     // 逐文件问 CF 要直链
     prog.set_label(&format!("查询整合包文件（0/{}）", m.files.len()));
     prog.clear_percent();
-    let total = m.files.len();
     let mirror = Mirror::from_settings(settings);
     let mut classes = HashMap::new();
     let mut seen = HashSet::new();
@@ -657,6 +656,7 @@ async fn import_curseforge<R: Read + Seek>(
         classes.entry(f.project_id).or_insert_with(tokio::sync::OnceCell::new);
     }
     let file_count = files.len();
+    let total = file_count;
     let results = stream::iter(files)
         .map(|f| {
             let class = &classes[&f.project_id];
@@ -703,6 +703,7 @@ async fn import_curseforge<R: Read + Seek>(
                         {
                             return Err(format!("整合包下载目标冲突：{}", t.path.display()));
                         }
+                        ok += 1;
                         return Ok(None);
                     }
                     crate::util::ensure_disk_space(&paths::game_dir(), t.size, "导入整合包")?;
