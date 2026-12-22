@@ -651,6 +651,25 @@ export component Switch inherits Rectangle {
     in property <string> tip: "";
     /// 鼠标是否正压在这个开关上（行内控件靠它保持显示）
     out property <bool> hot: ta.has-hover;
+    property <string> shown-tip: "";
+    function show-tip() {
+        root.shown-tip = root.tip;
+        Tip.text = root.shown-tip;
+        Tip.tx = root.absolute-position.x + root.width / 2;
+        Tip.ty = root.absolute-position.y + root.height;
+    }
+    function hide-tip() {
+        if (Tip.text == root.shown-tip) {
+            Tip.text = "";
+        }
+        root.shown-tip = "";
+    }
+    // 数据回灌使提示立即跟随实际开关状态。
+    changed tip => {
+        if (ta.has-hover) {
+            root.show-tip();
+        }
+    }
     callback toggled(bool);
     width: 38px;
     height: 22px;
@@ -673,8 +692,8 @@ export component Switch inherits Rectangle {
     ta := TouchArea {
         mouse-cursor: pointer;
         clicked => {
-            // 点击可能改变 tip 或移除列表行，先清掉旧提示，避免离开时无法匹配旧文字。
-            Tip.text = "";
+            // 若筛选导致列表行移除，旧提示也必须消失；保留的行由 changed tip 显示新提示。
+            root.hide-tip();
             if (!root.passive) {
                 root.checked = !root.checked;
             }
@@ -683,14 +702,10 @@ export component Switch inherits Rectangle {
         changed has-hover => {
             if (self.has-hover) {
                 if (root.tip != "") {
-                    Tip.text = root.tip;
-                    Tip.tx = root.absolute-position.x + root.width / 2;
-                    Tip.ty = root.absolute-position.y + root.height;
+                    root.show-tip();
                 }
             } else {
-                if (Tip.text == root.tip) {
-                    Tip.text = "";
-                }
+                root.hide-tip();
             }
         }
     }
