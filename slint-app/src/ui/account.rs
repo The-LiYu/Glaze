@@ -183,7 +183,12 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                                     cfg.selected_account = cfg.accounts.len() as i64 - 1;
                                 }
                             }
-                            let _ = cfg.save();
+                            if let Err(e) = cfg.save() {
+                                let msg = format!("账号保存失败：{e}");
+                                u.set_ms_msg(SharedString::from(msg.as_str()));
+                                show_error_brief(&u, msg);
+                                return;
+                            }
                             refresh_accounts(&u, &cfg);
                             refresh_skin(&u, &cfg);
                             push_log(&u, &format!("[Glaze] 微软登录成功：{}", acc.name));
@@ -291,7 +296,12 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                                     cfg.selected_account = cfg.accounts.len() as i64 - 1;
                                 }
                             }
-                            let _ = cfg.save();
+                            if let Err(e) = cfg.save() {
+                                let msg = format!("账号保存失败：{e}");
+                                u.set_ygg_msg(SharedString::from(msg.as_str()));
+                                show_error_brief(&u, msg);
+                                return;
+                            }
                             refresh_accounts(&u, &cfg);
                             refresh_skin(&u, &cfg);
                             u.set_ygg_pass(SharedString::default());
