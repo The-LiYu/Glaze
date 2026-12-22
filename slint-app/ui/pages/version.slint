@@ -3,7 +3,7 @@
 import { VersionItem } from "../types.slint";
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
-import { GhostButton, Panel, VersionRow } from "../components.slint";
+import { GhostButton, Panel, VersionRow, VersionHighlight, VersionFade } from "../components.slint";
 
 // 单个字段：上面字段名、下面值，整体高度固定，不会被外层布局拉长
 component InfoCell inherits Rectangle {
@@ -86,6 +86,8 @@ export component VersionPage inherits Rectangle {
     callback open-ins();
     callback export-pack();
 
+    version-fade := VersionFade { version-name: root.sel-name; }
+
     // ---- 视图 ----
     Rectangle {
         width: 100%;
@@ -145,7 +147,11 @@ export component VersionPage inherits Rectangle {
                     if root.versions.length > 0 : ScrollView {
                         width: 100%;
                         vertical-stretch: 1;
-                        VerticalLayout {
+                        highlight := VersionHighlight {
+                            width: rows.width;
+                            selected: root.has-sel;
+                        }
+                        rows := VerticalLayout {
                             width: 100%;
                             spacing: 4px;
                             for v in root.versions : VersionRow {
@@ -155,6 +161,10 @@ export component VersionPage inherits Rectangle {
                                 badge: v.loader;
                                 badge-kind: v.kind;
                                 active: v.active;
+                                selection-geometry(y, height) => {
+                                    highlight.target-y = y;
+                                    highlight.target-height = height;
+                                }
                                 clicked => { root.select-version(v.name); }
                             }
                         }
@@ -177,6 +187,7 @@ export component VersionPage inherits Rectangle {
                         width: 100%;
                         vertical-stretch: 1;
                         VerticalLayout {
+                            opacity: version-fade.content-opacity;
                             padding: 20px;
                             spacing: 14px;
                             // 多出来的高度全部丢到最下面，别把各行拉长（拉长会让字段名和值之间空一大截）

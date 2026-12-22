@@ -754,6 +754,50 @@ export component FieldRow inherits Rectangle {
     }
 }
 
+// 版本变化时立即降低内容透明度，再缓动恢复。
+export component VersionFade inherits Rectangle {
+    in property <string> version-name;
+    out property <float> content-opacity: 1;
+    property <bool> switching: false;
+    changed version-name => { root.switching = true; }
+    Timer {
+        interval: 16ms;
+        running: root.switching;
+        triggered => { root.switching = false; }
+    }
+    states [
+        switching when root.switching: {
+            content-opacity: 0.25;
+            out {
+                animate content-opacity { duration: 220ms; easing: ease-out; }
+            }
+        }
+    ]
+}
+
+export component VersionHighlight inherits Rectangle {
+    in property <bool> selected: false;
+    in property <length> target-y: 0px;
+    in property <length> target-height: 0px;
+    visible: root.selected;
+    x: 0px;
+    y: root.target-y;
+    height: root.target-height;
+    border-radius: Theme.radius-card;
+    background: Theme.accent-soft;
+    border-width: 1px;
+    border-color: Theme.accent-border;
+    animate y, height { duration: 220ms; easing: cubic-bezier(0.22, 0.61, 0.36, 1); }
+    Rectangle {
+        x: 0px;
+        y: 13px;
+        width: 3px;
+        height: max(0px, parent.height - 26px);
+        border-radius: 2px;
+        background: Theme.accent;
+    }
+}
+
 export component VersionRow inherits Rectangle {
     accessible-role: button;
     accessible-label: root.name;
@@ -775,6 +819,14 @@ export component VersionRow inherits Rectangle {
     callback long-press(int);
     callback drag-move(length);
     callback drag-end();
+    callback selection-geometry(length, length);
+    function report-selection() {
+        if (root.active) { root.selection-geometry(root.y, root.height); }
+    }
+    init => { root.report-selection(); }
+    changed active => { root.report-selection(); }
+    changed y => { root.report-selection(); }
+    changed height => { root.report-selection(); }
     /// 指针落到本行范围内时回报一次（拖拽算落点用）
     callback target-hit(int);
     /// 指针是否落在本行范围内（拖拽时用来算落点）
@@ -795,8 +847,8 @@ export component VersionRow inherits Rectangle {
     border-radius: Theme.radius-card;
     background: root.is-dragging ? Theme.accent-soft-strong
         : (root.is-target ? Theme.surface-3
-        : (root.active ? Theme.accent-soft : (ta.has-hover ? Theme.surface-2 : transparent)));
-    border-width: (root.is-target || root.active) ? 1px : 0px;
+        : (!root.active && ta.has-hover ? Theme.surface-2 : transparent));
+    border-width: root.is-target ? 1px : 0px;
     border-color: root.is-target ? Theme.accent : Theme.accent-border;
     animate background { duration: Theme.motion-fast; }
 
@@ -824,14 +876,6 @@ export component VersionRow inherits Rectangle {
         }
     }
 
-    Rectangle {
-        x: 0px;
-        y: 13px;
-        width: 3px;
-        height: parent.height - 26px;
-        border-radius: 2px;
-        background: root.active ? Theme.accent : transparent;
-    }
     HorizontalLayout {
         width: 100%;
         padding-left: 14px;

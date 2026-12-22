@@ -3,7 +3,7 @@
 import { RootItem, VersionItem } from "../types.slint";
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
-import { Ico, IconButton, GhostButton, QuickCard, Panel, VersionRow, HeadAvatar } from "../components.slint";
+import { Ico, IconButton, GhostButton, QuickCard, Panel, VersionRow, VersionHighlight, VersionFade, HeadAvatar } from "../components.slint";
 
 export component HomePage inherits Rectangle {
     // ---- 输入 ----
@@ -56,6 +56,8 @@ export component HomePage inherits Rectangle {
     callback launch();
     callback stop-game();
     callback open-update();
+
+    version-fade := VersionFade { version-name: root.sel-name; }
 
     // ---- 视图 ----
     Rectangle {
@@ -215,7 +217,11 @@ export component HomePage inherits Rectangle {
                     if root.versions.length > 0 : ScrollView {
                         width: 100%;
                         vertical-stretch: 1;
-                        VerticalLayout {
+                        highlight := VersionHighlight {
+                            width: rows.width;
+                            selected: root.has-sel;
+                        }
+                        rows := VerticalLayout {
                             width: 100%;
                             // 行与行之间留一点缝，别贴在一起
                             spacing: 4px;
@@ -226,6 +232,10 @@ export component HomePage inherits Rectangle {
                                 badge: v.loader;
                                 badge-kind: v.kind;
                                 active: v.active;
+                                selection-geometry(y, height) => {
+                                    highlight.target-y = y;
+                                    highlight.target-height = height;
+                                }
                                 idx: index;
                                 drag-from: root.drag-from;
                                 drag-y: root.drag-y;
@@ -335,6 +345,7 @@ export component HomePage inherits Rectangle {
                             Text {
                                 x: 0px;
                                 width: parent.width * 0.56;
+                                opacity: version-fade.content-opacity;
                                 text: root.has-sel ? root.sel-name : (root.ver-count == 0 ? "安装第一个版本" : "选择游戏版本");
                                 color: Theme.scene-text;
                                 font-size: root.width < 960px ? 24px : 30px;
@@ -344,6 +355,7 @@ export component HomePage inherits Rectangle {
                         }
                         if root.has-sel : HorizontalLayout {
                             height: 24px;
+                            opacity: version-fade.content-opacity;
                             spacing: 6px;
                             for b in root.sel-badges : Rectangle {
                                 border-radius: Theme.radius-sm;
