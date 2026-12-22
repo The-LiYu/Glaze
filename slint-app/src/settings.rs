@@ -177,6 +177,8 @@ pub struct Settings {
     pub version_order: Vec<String>,
     #[serde(skip)]
     pub config_path: PathBuf,
+    #[serde(skip)]
+    pub(crate) load_error: Option<String>,
 }
 
 impl Default for Settings {
@@ -217,16 +219,24 @@ impl Default for Settings {
             version_orders: std::collections::BTreeMap::new(),
             version_order: Vec::new(),
             config_path: PathBuf::new(),
+            load_error: None,
         }
     }
 }
 
 impl Settings {
     pub fn load() -> Self {
-        let path = paths::config_path();
+        Self::load_from(paths::config_path())
+    }
+
+    fn load_from(path: PathBuf) -> Self {
         let mut s = match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str::<Settings>(&text).unwrap_or_default(),
-            Err(_) => Settings::default(),
+            Ok(text) => match serde_json::from_str::<Settings>(&text) {
+                Ok(settings) => settings,
+                Err(e) => Self { load_error: Some(format!("配置解析失败：{e}")), ..Self::default() },
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => Self { load_error: Some(format!("配置读取失败：{e}")), ..Self::default() },
         };
         s.config_path = path;
         if s.download_threads == 0 {
@@ -304,8 +314,23 @@ impl Settings {
         } else {
             self.config_path.clone()
         };
+        if let Some(error) = &self.load_error {
+            return Err(format!("{error}，已保护原配置"));
+        }
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&path, text).map_err(|e| format!("写入配置失败：{e}"))
+        let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+        let result = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, &path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result.map_err(|e| format!("写入配置失败：{e}"))
     }
 
     pub fn current_account(&self) -> Option<&Account> {
@@ -319,6 +344,16 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::{normalize_theme, parse_download_threads, DownloadThreadsInput, Settings};
+
+    #[test]
+    fn damaged_config_is_not_overwritten() {
+        let path = std::env::temp_dir().join(format!("glaze-config-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&path, "broken json").unwrap();
+        let settings = Settings::load_from(path.clone());
+        assert!(settings.save().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "broken json");
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn legacy_config_defaults_to_obsidian_theme() {
