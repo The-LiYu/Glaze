@@ -90,11 +90,17 @@ pub fn set_cache_dir(dir: &str) {
         None
     } else {
         let p = PathBuf::from(dir.trim());
-        Some(if p.is_absolute() { p } else { root().join(p) })
+        Some(custom_cache_dir(&p))
     };
     if let Ok(mut guard) = cache_override().write() {
         *guard = value;
     }
+}
+
+/// 自定义缓存始终放在用户所选目录的独立子目录，避免清空用户文件。
+fn custom_cache_dir(parent: &std::path::Path) -> PathBuf {
+    let parent = if parent.is_absolute() { parent.to_path_buf() } else { root().join(parent) };
+    parent.join("Glaze-cache")
 }
 
 pub fn default_cache_dir() -> PathBuf {
@@ -142,3 +148,12 @@ pub fn instance_dir(version: &str, isolated: bool) -> PathBuf {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn custom_cache_uses_dedicated_subdirectory() {
+        let parent = std::path::Path::new(".minecraft");
+        assert_eq!(super::custom_cache_dir(parent), super::root().join(parent).join("Glaze-cache"));
+    }
+}

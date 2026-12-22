@@ -152,7 +152,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let u = ui.as_weak();
         ui.on_pick_cache(move || {
             let Some(u) = u.upgrade() else { return };
-            let picked = rfd::FileDialog::new().set_title("选择缓存目录").pick_folder();
+            let picked = rfd::FileDialog::new().set_title("选择缓存目录（将在其中创建 Glaze-cache）").pick_folder();
             let Some(dir) = picked else { return };
             let raw = dir.to_string_lossy().to_string();
             let mut cfg = settings::Settings::load();

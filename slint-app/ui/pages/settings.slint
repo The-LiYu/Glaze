@@ -324,7 +324,7 @@ export component SettingsPage inherits Rectangle {
                             title: "存储";
                             FieldRow {
                                 label: "缓存目录";
-                                desc: root.cfg-cache == "" ? "默认：启动器目录下 cache" : root.cfg-cache;
+                                desc: root.cfg-cache == "" ? "默认：启动器目录下 cache" : root.cfg-cache + "/Glaze-cache";
                                 HorizontalLayout {
                                     width: 100%;
                                     spacing: 6px;
