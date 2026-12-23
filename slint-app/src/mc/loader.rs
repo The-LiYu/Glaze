@@ -216,13 +216,26 @@ pub async fn install(
     let before_manifests = manifest_snapshot(&versions_dir);
     crate::log_info!("安装 {}：Minecraft {mc} / {}，实例 {name}", kind.label(), ver);
     let installed = async {
-        let fresh_base = ensure_vanilla(app, settings, mc, prog).await?;
-        match kind {
+        let fresh_base = match kind {
             Kind::Forge | Kind::NeoForge => {
-                install_forgelike(app, settings, kind, mc, &ver, &name, prog).await?
+                let mut preparation = Progress::new("准备加载器安装器");
+                preparation.cancel = prog.cancel.clone();
+                let (fresh, installer) = tokio::try_join!(
+                    ensure_vanilla(app, settings, mc, prog),
+                    prepare_forgelike(settings, kind, mc, &ver, &preparation)
+                )?;
+                install_forgelike(app, settings, kind, mc, (&ver, &name), prog, installer).await?;
+                fresh
             }
-            _ => install_profile(app, settings, kind, mc, &ver, &name, prog).await?,
-        }
+            _ => {
+                let (fresh, profile) = tokio::try_join!(
+                    ensure_vanilla(app, settings, mc, prog),
+                    prepare_profile(settings, kind, mc, &ver)
+                )?;
+                install_profile(app, settings, kind, mc, (&ver, &name), prog, profile).await?;
+                fresh
+            }
+        };
         finalize_instance(mc, &name, fresh_base)
     };
     if let Err(e) = installed.await {

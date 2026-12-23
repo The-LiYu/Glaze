@@ -358,12 +358,29 @@ pub(crate) struct ResFileJob {
     pub filename: String,
     pub url: String,
     pub sha1: String,
+    pub sha512: Option<String>,
     pub size: u64,
     pub ver_idx: Option<usize>,
+    pub project_id: Option<String>,
 }
 
 pub(crate) fn spawn_res_file_download(ui: &AppWindow, job: ResFileJob) {
-    let ResFileJob { cat, version_name, isolation, filename, url, sha1, size, ver_idx } = job;
+    let ResFileJob { cat, version_name, isolation, filename, url, sha1, sha512, size, ver_idx, project_id } = job;
+    if ui.get_res_dl_busy() {
+        if let Some(id) = &project_id {
+            set_res_state_of(id, "");
+            ui.set_res_items(ModelRc::new(VecModel::from(res_items())));
+        }
+        if let Some(i) = ver_idx {
+            if let Some(v) = res_vers().lock().unwrap_or_else(|e| e.into_inner()).get_mut(i) {
+                v.state.clear();
+            }
+            ui.set_res_d_vers(ModelRc::new(VecModel::from(res_ver_items())));
+        }
+        ui.set_toast_text(SharedString::from("已有资源下载正在进行"));
+        ui.set_show_toast(true);
+        return;
+    }
     let dir = modrinth::dest_dir(cat, &version_name, isolation);
     let dir_name = modrinth::dir_label(cat);
     let weak = ui.as_weak();
@@ -376,11 +393,10 @@ pub(crate) fn spawn_res_file_download(ui: &AppWindow, job: ResFileJob) {
     *res_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(prog.clone());
     let prog2 = prog.clone();
     std::thread::spawn(move || {
-        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
-            return;
-        };
         let emitter = make_res_dl_emitter(weak.clone());
-        let res = rt.block_on(async {
+        let res = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Err(e) => Err(format!("创建运行时失败：{e}")),
+            Ok(rt) => rt.block_on(async {
             if let Some(parent) = dir.parent() {
                 let _ = tokio::fs::create_dir_all(parent).await;
             }
@@ -388,11 +404,13 @@ pub(crate) fn spawn_res_file_download(ui: &AppWindow, job: ResFileJob) {
             let dest = dir.join(&filename);
             let mirror = net::Mirror::new("official", "");
             let sha = if sha1.trim().is_empty() { None } else { Some(sha1.clone()) };
-            let task = net::DlTask::new(&mirror, &url, dest, sha, size);
+            let mut task = net::DlTask::new(&mirror, &url, dest, sha, size);
+            task.sha512 = sha512;
             let _report = prog2.keep_reporting(Some(emitter.clone()), "install-progress");
             let threads = settings::Settings::load().download_threads as usize;
             net::download_all(Some(emitter.clone()), vec![task], &prog2, threads).await
-        });
+            }),
+        };
         let _ = slint::invoke_from_event_loop(move || {
             let Some(u) = weak.upgrade() else { return };
             // 收尾清槽位，否则下次点取消会命中上一轮的残影
@@ -402,6 +420,10 @@ pub(crate) fn spawn_res_file_download(ui: &AppWindow, job: ResFileJob) {
             u.set_res_dl_busy(false);
             let ok = res.is_ok();
             let cancelled = matches!(&res, Err(e) if e.contains("取消"));
+            if let Some(id) = project_id {
+                set_res_state_of(&id, if ok { "已下载" } else if cancelled { "" } else { "失败" });
+                u.set_res_items(ModelRc::new(VecModel::from(res_items())));
+            }
             if let Some(i) = ver_idx {
                 {
                     let mut store = res_vers().lock().unwrap_or_else(|e| e.into_inner());

@@ -239,6 +239,8 @@ pub struct Dep {
 pub struct CfFile {
     #[serde(default)]
     pub id: u64,
+    #[serde(default)]
+    pub mod_id: u64,
     #[serde(default, deserialize_with = "null_str")]
     pub display_name: String,
     #[serde(default, deserialize_with = "null_str")]
@@ -303,24 +305,78 @@ pub struct Query {
 }
 
 async fn fetch<T: DeserializeOwned>(path: &str, params: Vec<(String, String)>) -> Result<T, String> {
+    fetch_request(path, params, None).await
+}
+
+async fn fetch_request<T: DeserializeOwned>(
+    path: &str,
+    params: Vec<(String, String)>,
+    body: Option<serde_json::Value>,
+) -> Result<T, String> {
     // 个人 Key 模式下没填就不发请求：官方接口必然 401，直接给能看懂的提示
     let builtin = use_builtin();
+    struct ApiGate {
+        next: [Option<tokio::time::Instant>; 2],
+        builtin_gap_ms: u64,
+    }
+    static GATE: std::sync::OnceLock<tokio::sync::Mutex<ApiGate>> = std::sync::OnceLock::new();
+    let gate = GATE.get_or_init(|| tokio::sync::Mutex::new(ApiGate {
+        next: [None, None],
+        builtin_gap_ms: 1000,
+    }));
+    let mode_index = usize::from(!builtin);
     let key = if builtin { String::new() } else { api_key() };
     if !builtin && key.is_empty() {
         return Err(NO_KEY.to_string());
     }
     let base = if builtin { BUILTIN_ENDPOINT } else { ENDPOINT };
-    let mut req = client().get(format!("{base}{path}")).header("accept", "application/json");
+    let mut req = match body {
+        Some(body) => client().post(format!("{base}{path}")).json(&body),
+        None => client().get(format!("{base}{path}")),
+    }.header("accept", "application/json");
     if !builtin {
         req = req.header("x-api-key", key);
     }
     if !params.is_empty() {
         req = req.query(&params);
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| if builtin { format!("连不上内置 CurseForge 服务：{e}") } else { format!("连不上 CurseForge：{e}") })?;
+    let mut attempts = 0;
+    let resp = loop {
+        loop {
+            let mut state = gate.lock().await;
+            let now = tokio::time::Instant::now();
+            if let Some(until) = state.next[mode_index].filter(|until| *until > now) {
+                drop(state);
+                tokio::time::sleep_until(until).await;
+                continue;
+            }
+            // 代理按分钟限流。均匀发送请求，避免 60 个请求瞬间挤入。
+            if builtin {
+                state.next[mode_index] = Some(now + std::time::Duration::from_millis(state.builtin_gap_ms));
+            }
+            break;
+        }
+        attempts += 1;
+        let response = req.try_clone().ok_or_else(|| "无法重试 CurseForge 请求".to_string())?
+            .send().await
+            .map_err(|e| if builtin { format!("连不上内置 CurseForge 服务：{e}") } else { format!("连不上 CurseForge：{e}") })?;
+        if response.status().as_u16() != 429 {
+            break response;
+        }
+        let fallback = std::time::Duration::from_secs(if builtin { 60 } else { 15 });
+        let delay = crate::net::retry_after(response.headers(), fallback).max(std::time::Duration::from_secs(1));
+        let until = tokio::time::Instant::now() + delay;
+        {
+            let mut state = gate.lock().await;
+            state.next[mode_index] = Some(state.next[mode_index].map_or(until, |old| old.max(until)));
+            if builtin {
+                state.builtin_gap_ms = (state.builtin_gap_ms * 2).min(4000);
+            }
+        }
+        if attempts >= 5 {
+            break response;
+        }
+    };
     let code = resp.status().as_u16();
     if !resp.status().is_success() {
         let body = resp.text().await.unwrap_or_default();
@@ -355,6 +411,38 @@ async fn fetch<T: DeserializeOwned>(path: &str, params: Vec<(String, String)>) -
             crate::short_text(&text, 160)
         )
     })
+}
+
+/// 官方批量接口。托管代理若没有转发 POST，调用方保留逐文件兼容路径。
+pub(crate) async fn batch_file_meta(ids: &[(u64, u64)]) -> Result<Vec<((u64, u64), FileMeta)>, String> {
+    use std::collections::{HashMap, HashSet};
+    let projects: HashSet<_> = ids.iter().map(|(project, _)| *project).collect();
+    let files: Vec<_> = ids.iter().map(|(_, file)| *file).collect();
+    let (projects, files): (One<Vec<Mod>>, One<Vec<CfFile>>) = tokio::try_join!(
+        fetch_request("/mods", Vec::new(), Some(serde_json::json!({"modIds": projects}))),
+        fetch_request("/mods/files", Vec::new(), Some(serde_json::json!({"fileIds": files}))),
+    )?;
+    let classes: HashMap<_, _> = projects.data.into_iter().map(|m| (m.id, m.class_id.unwrap_or(6))).collect();
+    let mut result = Vec::new();
+    for file in files.data {
+        let key = (file.mod_id, file.id);
+        if !ids.contains(&key) {
+            continue;
+        }
+        let Some(&class_id) = classes.get(&file.mod_id) else { continue };
+        let Some(url) = file.download_url.as_ref().filter(|url| !url.trim().is_empty()) else {
+            // 缺直链时由原路径查询，保留作者分发限制的现有处理。
+            continue;
+        };
+        result.push((key, FileMeta {
+            sha1: file.sha1(),
+            file_name: file.file_name,
+            url: Some(url.clone()),
+            size: file.file_length,
+            class_id,
+        }));
+    }
+    Ok(result)
 }
 
 fn to_hit(m: Mod) -> crate::modrinth::Hit {

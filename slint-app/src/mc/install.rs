@@ -131,15 +131,35 @@ pub fn missing_files(id: &str) -> usize {
         }
     }
 
-    let jar = paths::versions_dir().join(id).join(format!("{id}.jar"));
-    if !jar.exists() {
+    let mut current = id.to_string();
+    let mut client_ok = false;
+    // load_merged 已检查继承循环和层数。按启动器实际使用顺序找到第一个 jar。
+    for _ in 0..128 {
+        let Ok(version) = read_local_version(&current) else { break };
+        let jar = paths::versions_dir().join(&current).join(format!("{current}.jar"));
+        let parent = version.inherits_from.filter(|parent| !parent.is_empty());
+        let client = version.downloads.and_then(|d| d.client);
+        if let Ok(meta) = std::fs::metadata(&jar) {
+            let size = client.and_then(|c| c.size).filter(|&n| n > 0);
+            client_ok = meta.is_file() && size.is_none_or(|n| meta.len() == n);
+            break;
+        }
+        if client.is_some_and(|c| !c.url.is_empty()) {
+            break;
+        }
+        let Some(parent) = parent else { break };
+        current = parent;
+    }
+    if !client_ok {
         missing += 1;
     }
 
     if !merged.assets.is_empty() {
         let index = paths::assets_dir().join("indexes").join(format!("{}.json", merged.assets));
         match std::fs::read_to_string(&index) {
-            Ok(text) => match serde_json::from_str::<AssetIndexFile>(&text) {
+            Ok(text) if merged.asset_index.as_ref().filter(|reference| reference.id == merged.assets)
+                .and_then(|reference| reference.size).filter(|&n| n > 0)
+                .is_none_or(|n| text.len() as u64 == n) => match serde_json::from_str::<AssetIndexFile>(&text) {
                 Ok(data) => {
                     for obj in data.objects.values() {
                         if obj.hash.len() < 2 {
@@ -156,7 +176,7 @@ pub fn missing_files(id: &str) -> usize {
                 }
                 Err(_) => missing += 1,
             },
-            Err(_) => missing += 1,
+            _ => missing += 1,
         }
     }
 
@@ -247,15 +267,30 @@ fn extract_natives(jar: &Path, dest: &Path, excludes: &[String]) -> Result<(), S
 async fn ensure_asset_index(mirror: &Mirror, index: &AssetIndexRef) -> Result<AssetIndexFile, String> {
     let path = paths::assets_dir().join("indexes").join(format!("{}.json", index.id));
     if let Ok(text) = std::fs::read_to_string(&path) {
-        if let Ok(f) = serde_json::from_str::<AssetIndexFile>(&text) {
-            return Ok(f);
+        let size_ok = index.size.filter(|&n| n > 0).is_none_or(|n| text.len() as u64 == n);
+        let hash_ok = index.sha1.as_ref().filter(|h| !h.is_empty()).is_none_or(|expected| {
+            net::sha1_of(&path).is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+        });
+        if size_ok && hash_ok {
+            if let Ok(f) = serde_json::from_str::<AssetIndexFile>(&text) {
+                return Ok(f);
+            }
         }
     }
-    let data: AssetIndexFile = net::get_json(mirror, &index.url).await?;
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(&path, serde_json::to_string(&data).unwrap_or_default());
+    // 索引必须保留服务端原始字节。下载到独立目标，避免无哈希的旧损坏 JSON
+    // 恰好大小相同而被下载器跳过。
+    let incoming = path.with_extension("json.incoming");
+    let task = DlTask::new(mirror, &index.url, incoming.clone(), index.sha1.clone().filter(|h| !h.is_empty()), index.size.unwrap_or(0));
+    net::download_all(None, vec![task], &Progress::default(), 1).await?;
+    let text = std::fs::read_to_string(&incoming).map_err(|e| format!("读取资源索引失败：{e}"))?;
+    let data = match serde_json::from_str(&text) {
+        Ok(data) => data,
+        Err(e) => {
+            let _ = std::fs::remove_file(&incoming);
+            return Err(format!("解析资源索引失败：{e}"));
+        }
+    };
+    std::fs::rename(&incoming, &path).map_err(|e| format!("提交资源索引失败：{e}"))?;
     Ok(data)
 }
 
@@ -267,6 +302,7 @@ pub async fn install(
     target: &str,
     prog: &Progress,
 ) -> Result<(), String> {
+    prog.enable_verify_cache();
     install_inner(app, settings, id, target, prog, false).await
 }
 
@@ -276,6 +312,7 @@ pub async fn repair(
     id: &str,
     prog: &Progress,
 ) -> Result<(), String> {
+    prog.disable_verify_cache();
     install_inner(app, settings, id, id, prog, true).await
 }
 
@@ -330,8 +367,13 @@ async fn install_inner(
 
     // 2. 客户端 jar（继承版本复用父版本 jar，不重复下载）
     prog.set_label("准备游戏本体");
-    if vjson.inherits_from.as_deref().unwrap_or("").is_empty() {
-        if let Some(dl) = &merged.downloads {
+    {
+        let downloads = if vjson.inherits_from.as_deref().unwrap_or("").is_empty() {
+            &merged.downloads
+        } else {
+            &vjson.downloads
+        };
+        if let Some(dl) = downloads {
             if let Some(client) = &dl.client {
                 if !client.url.is_empty() {
                     let jar_abs = vdir.join(format!("{target}.jar"));

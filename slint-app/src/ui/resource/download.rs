@@ -67,6 +67,8 @@ fn start_ver_download(u: &AppWindow, st: &Rc<RefCell<AppState>>, idx: usize) {
                                 sha1: sha,
                                 size: sz,
                                 ver_idx: Some(idx),
+                                project_id: None,
+                                sha512: None,
                             },
                         );
                     }
@@ -101,6 +103,8 @@ fn start_ver_download(u: &AppWindow, st: &Rc<RefCell<AppState>>, idx: usize) {
             sha1,
             size,
             ver_idx: Some(idx),
+                                project_id: None,
+                                sha512: None,
         },
     );
 }
@@ -133,44 +137,37 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             u.set_show_toast(true);
 
             let ua = modrinth_ua(&cfg);
-            let dir = modrinth::dest_dir(cat, &version, cfg.version_isolation);
-            let dir_name = modrinth::dir_label(cat);
+            let isolation = cfg.version_isolation;
             let weak = u.as_weak();
             std::thread::spawn(move || {
                 let pid = id.clone();
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
-                    return;
+                let res = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    Ok(rt) => rt.block_on(modrinth::pick_file(&ua, &pid, &mc, &loader, cat)),
+                    Err(e) => Err(format!("创建运行时失败：{e}")),
                 };
-                let res = rt.block_on(async move {
-                    let file = modrinth::pick_file(&ua, &pid, &mc, &loader, cat).await?;
-                    // 远端文件名只取最后一段，防止带路径
-                    let name = file
-                        .filename
-                        .rsplit(['/', '\\'])
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    if name.is_empty() {
-                        return Err("远端没给文件名".to_string());
-                    }
-                    let dest = dir.join(&name);
-                    let mirror = net::Mirror::new("official", "");
-                    let prog = net::Progress::new(&name);
-                    let sha1 = file.hashes.get("sha1").cloned().filter(|s| !s.is_empty());
-                    let task = net::DlTask::new(&mirror, &file.url, dest.clone(), sha1, file.size);
-                    let threads = settings::Settings::load().download_threads as usize;
-                    net::download_all(None, vec![task], &prog, threads).await?;
-                    Ok::<String, String>(name)
-                });
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(u) = weak.upgrade() else { return };
                     match res {
-                        Ok(name) => {
-                            set_res_state_of(&id, "已下载");
-                            u.set_res_items(ModelRc::new(VecModel::from(res_items())));
-                            u.set_toast_text(SharedString::from(format!("已下载到 {dir_name}\\{name}")));
-                            u.set_show_toast(true);
+                        Ok(file) => {
+                            let filename = file.filename.rsplit(['/', '\\']).next().unwrap_or("").trim().to_string();
+                            if filename.is_empty() || filename == "." || filename == ".." {
+                                set_res_state_of(&id, "失败");
+                                u.set_res_items(ModelRc::new(VecModel::from(res_items())));
+                                show_error_brief(&u, "远端文件名无效".to_string());
+                                return;
+                            }
+                            spawn_res_file_download(&u, ResFileJob {
+                                cat,
+                                version_name: version,
+                                isolation,
+                                filename,
+                                url: file.url,
+                                sha1: file.hashes.get("sha1").cloned().unwrap_or_default(),
+                                sha512: file.hashes.get("sha512").cloned().filter(|h| !h.is_empty()),
+                                size: file.size,
+                                ver_idx: None,
+                                project_id: Some(id),
+                            });
                         }
                         Err(e) => {
                             set_res_state_of(&id, "失败");

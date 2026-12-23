@@ -98,28 +98,29 @@ pub(crate) fn copy_client_jar(name: &str, mc: &str) -> Result<manifest::Manifest
 }
 
 // ---------------------------------------------------------------- Fabric / Quilt
+pub(crate) async fn prepare_profile(settings: &Settings, kind: Kind, mc: &str, ver: &str) -> Result<VersionJson, String> {
+    let mirror = Mirror::from_settings(settings);
+    let base = match kind {
+        Kind::Fabric => FABRIC_META,
+        Kind::Quilt => QUILT_META,
+        _ => return Err(format!("{} 不走 profile 接口", kind.label())),
+    };
+    let url = format!("{base}/{mc}/{ver}/profile/json");
+    net::get_json(&mirror, &url).await
+}
+
 pub(crate) async fn install_profile(
     app: Option<&Emitter>,
     settings: &Settings,
     kind: Kind,
     mc: &str,
-    ver: &str,
-    name: &str,
+    version_and_name: (&str, &str),
     prog: &Progress,
+    mut json: VersionJson,
 ) -> Result<(), String> {
+    let (ver, name) = version_and_name;
     let mirror = Mirror::from_settings(settings);
-    let base = match kind {
-        Kind::Fabric => FABRIC_META,
-        Kind::Quilt => QUILT_META,
-        Kind::Forge | Kind::NeoForge => {
-            return Err(format!("{} 不走 profile 接口", kind.label()))
-        }
-    };
-
     prog.ensure_not_cancelled()?;
-    prog.set_label(&format!("获取 {} 安装信息", kind.label()));
-    let url = format!("{base}/{mc}/{ver}/profile/json");
-    let mut json: VersionJson = net::get_json(&mirror, &url).await?;
     json.id = name.to_string();
     json.inherits_from = Some(mc.to_string());
 
@@ -166,18 +167,15 @@ pub(crate) async fn install_profile(
 /// 两者的产物目录名不一样（Forge 是 `<mc>-forge-<ver>`，NeoForge 是 `neoforge-<ver>`，
 /// 1.20.1 的 NeoForge 又退回 `<mc>-forge-<ver>`），所以不硬猜：跑之前给 `versions/`
 /// 拍个快照，跑完取「新出现的、名字里带 forge 的目录」。
-pub(crate) async fn install_forgelike(
-    app: Option<&Emitter>,
+pub(crate) async fn prepare_forgelike(
     settings: &Settings,
     kind: Kind,
     mc: &str,
     ver: &str,
-    name: &str,
     prog: &Progress,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     // 安装器的库下载按用户设置走（选官方就官方，选镜像就镜像），另一个源自动作备用
     let mirror = Mirror::loader_mirror(settings);
-    let game = paths::game_dir();
     let label = kind.label();
     prog.ensure_not_cancelled()?;
 
@@ -222,7 +220,7 @@ pub(crate) async fn install_forgelike(
         }
         // 之前这里固定传 1 线程，v2 的全局连接上限就变成了 1，慢的时候也没法拆段
         let threads = settings.download_threads.max(1) as usize;
-        net::download_all(app.cloned(), vec![task], prog, threads).await?;
+        net::download_all(None, vec![task], prog, threads).await?;
         if !installer_usable(&target) {
             return Err(format!("{label} 安装器文件损坏，无法读取安装描述"));
         }
@@ -231,6 +229,24 @@ pub(crate) async fn install_forgelike(
                 .map_err(|e| format!("替换安装器失败：{e}"))?;
         }
     }
+
+    Ok(installer)
+}
+
+pub(crate) async fn install_forgelike(
+    app: Option<&Emitter>,
+    settings: &Settings,
+    kind: Kind,
+    mc: &str,
+    version_and_name: (&str, &str),
+    prog: &Progress,
+    installer: PathBuf,
+) -> Result<(), String> {
+    let (ver, name) = version_and_name;
+    let mirror = Mirror::loader_mirror(settings);
+    let game = paths::game_dir();
+    let label = kind.label();
+    prog.ensure_not_cancelled()?;
 
     // 2. Java（installer 与里面跑的 processor 用同一份）
     let merged = install::load_merged(mc)?;

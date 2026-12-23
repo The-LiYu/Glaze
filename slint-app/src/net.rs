@@ -77,8 +77,25 @@ const EDGE_MIN_BYTES: u64 = 32 * 1024;
 
 #[derive(Clone, Copy)]
 struct EdgePick {
-    ip: IpAddr,
+    ip: Option<IpAddr>,
     at: Instant,
+}
+
+impl EdgePick {
+    fn fresh(self) -> bool {
+        let ttl = if self.ip.is_some() { EDGE_TTL } else { Duration::from_secs(30) };
+        self.at.elapsed() < ttl
+    }
+}
+
+async fn remember_edge(host: &str, ip: Option<IpAddr>) {
+    let mut cache = edge_cache().lock().await;
+    if cache.len() >= 64 && !cache.contains_key(host) {
+        if let Some(key) = cache.iter().min_by_key(|(_, pick)| pick.at).map(|(key, _)| key.clone()) {
+            cache.remove(&key);
+        }
+    }
+    cache.insert(host.to_owned(), EdgePick { ip, at: Instant::now() });
 }
 
 fn edge_cache() -> &'static tokio::sync::Mutex<std::collections::HashMap<String, EdgePick>> {
@@ -90,6 +107,11 @@ fn pinned_client(host: &str, ip: IpAddr) -> Client {
     static M: OnceCell<Mutex<std::collections::HashMap<(String, IpAddr), Client>>> = OnceCell::new();
     let m = M.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     let mut guard = m.lock().unwrap();
+    if guard.len() >= 64 && !guard.contains_key(&(host.to_string(), ip)) {
+        if let Some(key) = guard.keys().next().cloned() {
+            guard.remove(&key);
+        }
+    }
     guard
         .entry((host.to_string(), ip))
         .or_insert_with(|| build_client(Some((host, ip))))
@@ -105,6 +127,43 @@ fn host_of(url: &str) -> Option<String> {
     } else {
         Some(host.to_string())
     }
+}
+
+pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap, fallback: Duration) -> Duration {
+    let Some(value) = headers.get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()) else {
+        return fallback;
+    };
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Duration::from_secs(seconds.min(86400));
+    }
+    // HTTP-date (IMF-fixdate), seconds since Unix epoch.
+    let parsed = (|| {
+        let mut parts = value.split_whitespace();
+        parts.next()?;
+        let day: i64 = parts.next()?.parse().ok()?;
+        let month_name = parts.next()?;
+        let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+            .iter().position(|m| *m == month_name)? as i64 + 1;
+        let year: i64 = parts.next()?.parse().ok()?;
+        let mut clock = parts.next()?.split(':');
+        let hour: i64 = clock.next()?.parse().ok()?;
+        let minute: i64 = clock.next()?.parse().ok()?;
+        let second: i64 = clock.next()?.parse().ok()?;
+        if parts.next()? != "GMT" || !(1970..=9999).contains(&year)
+            || !(1..=31).contains(&day) || !(0..=23).contains(&hour)
+            || !(0..=59).contains(&minute) || !(0..=59).contains(&second) {
+            return None;
+        }
+        let y = year - i64::from(month <= 2);
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let mp = month + if month > 2 { -3 } else { 9 };
+        let doy = (153 * mp + 2) / 5 + day - 1;
+        let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+        Some(days * 86400 + hour * 3600 + minute * 60 + second)
+    })();
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
+    parsed.map(|seconds| Duration::from_secs((seconds as u64).saturating_sub(now).min(86400))).unwrap_or(fallback)
 }
 
 /// 只有实测存在劣质节点的 CDN 才值得多花几百毫秒去挑；Mojang / BMCLAPI 这些都直连。
@@ -184,8 +243,8 @@ pub async fn download_client(url: &str) -> Client {
         return client();
     }
     if let Some(p) = edge_cache().lock().await.get(&host).copied() {
-        if p.at.elapsed() < EDGE_TTL {
-            return pinned_client(&host, p.ip);
+        if p.fresh() {
+            return p.ip.map_or_else(client, |ip| pinned_client(&host, ip));
         }
     }
     // 只让同一域名的一次选点持有网络探测锁，不阻塞其他域名。
@@ -204,8 +263,8 @@ pub async fn download_client(url: &str) -> Client {
     };
     let _guard = host_lock.lock().await;
     if let Some(p) = edge_cache().lock().await.get(&host).copied() {
-        if p.at.elapsed() < EDGE_TTL {
-            return pinned_client(&host, p.ip);
+        if p.fresh() {
+            return p.ip.map_or_else(client, |ip| pinned_client(&host, ip));
         }
     }
 
@@ -226,6 +285,7 @@ pub async fn download_client(url: &str) -> Client {
         }
     }
     if cands.is_empty() {
+        remember_edge(&host, None).await;
         return client();
     }
 
@@ -250,11 +310,12 @@ pub async fn download_client(url: &str) -> Client {
     match best {
         Some((got, ip)) if got >= EDGE_MIN_BYTES => {
             crate::log_info!("[edge] {host} 选定 {ip}（探测 {got} B）");
-            edge_cache().lock().await.insert(host.clone(), EdgePick { ip, at: Instant::now() });
+            remember_edge(&host, Some(ip)).await;
             pinned_client(&host, ip)
         }
         _ => {
             crate::log_warn!("[edge] {host} 无可用候选，退回默认解析");
+            remember_edge(&host, None).await;
             client()
         }
     }
@@ -368,6 +429,8 @@ pub struct ProgressPayload {
     pub percent: Option<f64>,
 }
 
+type VerifiedFiles = std::collections::HashMap<PathBuf, (u64, SystemTime, String)>;
+
 #[derive(Clone, Default)]
 pub struct Progress {
     label: Arc<Mutex<String>>,
@@ -380,10 +443,62 @@ pub struct Progress {
     pub bytes_total: Arc<AtomicU64>,
     pub bytes_done: Arc<AtomicU64>,
     pub network_bytes: Arc<AtomicU64>,
+    pub probe_bytes: Arc<AtomicU64>,
+    pub retry_bytes: Arc<AtomicU64>,
+    batch_started: Arc<Mutex<Option<Instant>>>,
+    first_payload_ms: Arc<AtomicU64>,
     pub cancel: Arc<AtomicBool>,
+    verified: Arc<Mutex<VerifiedFiles>>,
+    verify_cache_enabled: Arc<AtomicBool>,
 }
 
 impl Progress {
+    pub(crate) fn enable_verify_cache(&self) {
+        self.verify_cache_enabled.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn disable_verify_cache(&self) {
+        self.verify_cache_enabled.store(false, Ordering::Relaxed);
+        self.verified.lock().unwrap().clear();
+    }
+
+    fn remember_verified(&self, task: &DlTask) {
+        if !self.verify_cache_enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(digest) = task.digest_identity() else { return };
+        let Ok(meta) = std::fs::metadata(&task.path) else { return };
+        let Ok(modified) = meta.modified() else { return };
+        let mut cache = self.verified.lock().unwrap();
+        if cache.len() >= 16384 {
+            cache.clear();
+        }
+        cache.insert(task.path.clone(), (meta.len(), modified, digest));
+    }
+
+    fn verify_cached(&self, task: &DlTask) -> bool {
+        if !self.verify_cache_enabled.load(Ordering::Relaxed) {
+            return task.verify_file(&task.path);
+        }
+        let Some(digest) = task.digest_identity() else { return false };
+        let Ok(before) = std::fs::metadata(&task.path) else { return false };
+        let Ok(modified) = before.modified() else { return task.verify_file(&task.path) };
+        let fingerprint = (before.len(), modified, digest);
+        if self.verified.lock().unwrap().get(&task.path) == Some(&fingerprint) {
+            return true;
+        }
+        if !task.verify_file(&task.path) {
+            return false;
+        }
+        if std::fs::metadata(&task.path).is_ok_and(|after| after.len() == before.len() && after.modified().ok() == Some(modified)) {
+            let mut cache = self.verified.lock().unwrap();
+            if cache.len() >= 16384 {
+                cache.clear();
+            }
+            cache.insert(task.path.clone(), fingerprint);
+        }
+        true
+    }
     pub fn new(label: &str) -> Self {
         let p = Self::default();
         p.set_label(label);
@@ -427,6 +542,12 @@ impl Progress {
     }
 
     pub fn add_network_bytes(&self, n: u64) {
+        if n > 0 && self.first_payload_ms.load(Ordering::Relaxed) == 0 {
+            if let Some(started) = *self.batch_started.lock().unwrap() {
+                let ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let _ = self.first_payload_ms.compare_exchange(0, ms.max(1), Ordering::Relaxed, Ordering::Relaxed);
+            }
+        }
         self.network_bytes.fetch_add(n, Ordering::Relaxed);
     }
 
@@ -450,12 +571,16 @@ impl Progress {
     /// 安装器那种「没有下载计数」的阶段会把 percent 一路推到 100，
     /// 不清理的话后面真正的下载阶段会一直顶着 100%，看着像卡死。
     pub fn begin_batch(&self) {
+        *self.batch_started.lock().unwrap() = Some(Instant::now());
+        self.first_payload_ms.store(0, Ordering::Relaxed);
         self.clear_percent();
         self.files_total.store(0, Ordering::Relaxed);
         self.files_done.store(0, Ordering::Relaxed);
         self.bytes_total.store(0, Ordering::Relaxed);
         self.bytes_done.store(0, Ordering::Relaxed);
         self.network_bytes.store(0, Ordering::Relaxed);
+        self.probe_bytes.store(0, Ordering::Relaxed);
+        self.retry_bytes.store(0, Ordering::Relaxed);
     }
 
     pub fn cancelled(&self) -> bool {
@@ -724,6 +849,7 @@ async fn download_one_inner(task: &DlTask, prog: &Progress, allow_segments: bool
     let mut counted = 0u64;
     let tmp = part_path(&task.path);
     let urls = task.urls();
+    let mut missing_sources = std::collections::HashSet::new();
     for attempt in 0..4u64.max(urls.len() as u64) {
         if prog.cancelled() {
             return Err("已取消".into());
@@ -750,6 +876,9 @@ async fn download_one_inner(task: &DlTask, prog: &Progress, allow_segments: bool
         }
         // 偶数次走主地址（镜像），奇数次切备用地址（官方），避免单向失效
         let target = urls[attempt as usize % urls.len()].clone();
+        if missing_sources.contains(&target) {
+            continue;
+        }
         // 有半截文件就带 Range 接着下；比目标还大说明这份 .part 不可信，从头来
         let have = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
         let resume_at = if have > 0 && (task.size == 0 || have < task.size) {
@@ -780,12 +909,15 @@ async fn download_one_inner(task: &DlTask, prog: &Progress, allow_segments: bool
             Ok(r) => {
                 let status = r.status();
                 last_err = format!("HTTP {status}");
+                if matches!(status.as_u16(), 404 | 410) {
+                    missing_sources.insert(target.clone());
+                    if missing_sources.len() == urls.len() {
+                        return Err(format!("下载源均不存在：{}（{last_err}）", task.path.display()));
+                    }
+                    continue;
+                }
                 let wait = if status.as_u16() == 429 {
-                    r.headers().get(reqwest::header::RETRY_AFTER)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .map(Duration::from_secs)
-                        .unwrap_or_else(|| Duration::from_millis(1200 * (attempt + 1)))
+                    retry_after(r.headers(), Duration::from_millis(1200 * (attempt + 1)))
                 } else {
                     Duration::from_millis(500 * (attempt + 1))
                 };
@@ -855,6 +987,9 @@ async fn download_one_inner(task: &DlTask, prog: &Progress, allow_segments: bool
             match chunk {
                 Ok(bytes) => {
                     prog.add_network_bytes(bytes.len() as u64);
+                    if attempt > 0 {
+                        prog.retry_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    }
                     if file.write_all(&bytes).await.is_err() {
                         ok = false;
                         break;
@@ -1027,6 +1162,9 @@ async fn download_segment(
                 }
                 written += bytes.len() as u64;
                 prog.add_network_bytes(bytes.len() as u64);
+                if attempt > 0 {
+                    prog.retry_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                }
                 prog.add_bytes(bytes.len() as u64);
             }
             Err(_) => {
@@ -1139,7 +1277,55 @@ fn seg_part_path(path: &Path, i: usize) -> PathBuf {
 /// 设了 `GLAZE_DL_BENCH=<文件路径>` 才写，一行一批：
 /// 一行 JSON，包含逻辑字节、实际下载字节及吞吐。
 /// 用来对比改动前后的真实吞吐，不参与任何业务逻辑，也不记录 URL 与账号信息。
-fn bench_write(path: &str, engine: &str, files: usize, prog: &Progress, ok: bool, t0: Instant) {
+#[derive(Default)]
+struct ProcessUsage {
+    cpu_100ns: u64,
+    read_bytes: u64,
+    write_bytes: u64,
+    peak_working_set: u64,
+    memory_load: Option<u32>,
+}
+
+#[cfg(windows)]
+fn process_usage() -> Option<ProcessUsage> {
+    use windows_sys::Win32::System::{ProcessStatus::*, Threading::*};
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows_sys::Win32::Foundation::FILETIME;
+    unsafe {
+        let process = GetCurrentProcess();
+        let mut created: FILETIME = std::mem::zeroed();
+        let mut exited = created;
+        let mut kernel = created;
+        let mut user = created;
+        let mut io: IO_COUNTERS = std::mem::zeroed();
+        let mut memory: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        let memory_size = std::mem::size_of_val(&memory) as u32;
+        memory.cb = memory_size;
+        if GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) == 0
+            || GetProcessIoCounters(process, &mut io) == 0
+            || GetProcessMemoryInfo(process, &mut memory, memory_size) == 0 {
+            return None;
+        }
+        let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+        let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+        status.dwLength = std::mem::size_of_val(&status) as u32;
+        let memory_load = (GlobalMemoryStatusEx(&mut status) != 0).then_some(status.dwMemoryLoad);
+        Some(ProcessUsage {
+            cpu_100ns: ticks(kernel) + ticks(user),
+            read_bytes: io.ReadTransferCount,
+            write_bytes: io.WriteTransferCount,
+            peak_working_set: memory.PeakWorkingSetSize as u64,
+            memory_load,
+        })
+    }
+}
+
+#[cfg(not(windows))]
+fn process_usage() -> Option<ProcessUsage> {
+    None
+}
+
+fn bench_write(path: &str, engine: &str, files: usize, prog: &Progress, ok: bool, t0: Instant, before: Option<ProcessUsage>) {
     use std::io::Write as _;
     let secs = t0.elapsed().as_secs_f64().max(0.001);
     let bytes = prog.bytes_done.load(Ordering::Relaxed);
@@ -1150,6 +1336,13 @@ fn bench_write(path: &str, engine: &str, files: usize, prog: &Progress, ok: bool
         .map(|d| d.as_secs())
         .unwrap_or(0);
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let usage = before.zip(process_usage()).map(|(before, after)| serde_json::json!({
+            "cpu_seconds": after.cpu_100ns.saturating_sub(before.cpu_100ns) as f64 / 10_000_000.0,
+            "process_read_bytes": after.read_bytes.saturating_sub(before.read_bytes),
+            "process_write_bytes": after.write_bytes.saturating_sub(before.write_bytes),
+            "process_peak_working_set_bytes": after.peak_working_set,
+            "system_memory_load_percent": after.memory_load,
+        }));
         let record = serde_json::json!({
             "unix_seconds": now,
             "engine": engine,
@@ -1157,9 +1350,13 @@ fn bench_write(path: &str, engine: &str, files: usize, prog: &Progress, ok: bool
             "files_done": prog.files_done.load(Ordering::Relaxed),
             "logical_bytes": bytes,
             "network_bytes": network,
+            "speed_probe_bytes": prog.probe_bytes.load(Ordering::Relaxed),
+            "retry_payload_bytes": prog.retry_bytes.load(Ordering::Relaxed),
+            "first_payload_ms": prog.first_payload_ms.load(Ordering::Relaxed),
             "elapsed_seconds": secs,
             "network_mib_per_second": mbs,
             "ok": ok,
+            "process_usage": usage,
         });
         let _ = writeln!(f, "{record}");
     }
@@ -1170,6 +1367,7 @@ pub async fn download_all(app: Option<Emitter>, tasks: Vec<DlTask>, prog: &Progr
     let files = tasks.len();
     let bytes: u64 = tasks.iter().map(|t| t.size).sum();
     let started = Instant::now();
+    let usage = std::env::var_os("GLAZE_DL_BENCH").and_then(|_| process_usage());
     crate::log_info!(
         "下载开始：{files} 个文件，{:.1} MiB，{concurrency} 线程",
         bytes as f64 / 1048576.0
@@ -1182,7 +1380,7 @@ pub async fn download_all(app: Option<Emitter>, tasks: Vec<DlTask>, prog: &Progr
     };
     let secs = started.elapsed().as_secs_f64();
     if let Ok(path) = std::env::var("GLAZE_DL_BENCH") {
-        bench_write(&path, &engine, files, prog, result.is_ok(), started);
+        bench_write(&path, &engine, files, prog, result.is_ok(), started, usage);
     }
     match &result {
         Ok(()) => crate::log_info!("下载完成：{files} 个文件，耗时 {secs:.1}s"),
@@ -1196,14 +1394,15 @@ pub(crate) async fn download_stream<S>(
     count: usize,
     prog: &Progress,
     concurrency: usize,
-) -> Result<(), String>
+) -> Result<Vec<(PathBuf, String)>, String>
 where
     S: futures_util::Stream<Item = Result<Option<DlTask>, String>>,
 {
     let started = Instant::now();
+    let usage = std::env::var_os("GLAZE_DL_BENCH").and_then(|_| process_usage());
     let result = v2::run_stream(source, count, prog, concurrency).await;
     if let Ok(path) = std::env::var("GLAZE_DL_BENCH") {
-        bench_write(&path, "v2-stream", count, prog, result.is_ok(), started);
+        bench_write(&path, "v2-stream", count, prog, result.as_ref().is_ok_and(|failures| failures.is_empty()), started, usage);
     }
     result
 }
@@ -2177,14 +2376,217 @@ mod tests {
                 tasks.push(DlTask::new(&mirror, &large_url, dir.join("client.jar"),
                     Some(large_hash.clone()), large.len() as u64));
                 let started = Instant::now();
-                download_all_v2(None, tasks.clone(), &Progress::default(), 32).await.unwrap();
+                let cold_progress = Progress::default();
+                let usage = process_usage();
+                download_all_v2(None, tasks.clone(), &cold_progress, 32).await.unwrap();
                 let cold = started.elapsed().as_secs_f64();
+                if let Ok(path) = std::env::var("GLAZE_DL_BENCH") {
+                    bench_write(&path, "v2-local-cold", tasks.len(), &cold_progress, true, started, usage);
+                }
                 let started = Instant::now();
-                download_all_v2(None, tasks, &Progress::default(), 32).await.unwrap();
+                let warm_progress = Progress::default();
+                let usage = process_usage();
+                let count = tasks.len();
+                download_all_v2(None, tasks, &warm_progress, 32).await.unwrap();
                 let warm = started.elapsed().as_secs_f64();
+                if let Ok(path) = std::env::var("GLAZE_DL_BENCH") {
+                    bench_write(&path, "v2-local-warm", count, &warm_progress, true, started, usage);
+                }
                 println!("BENCH,{round},{cold:.6},{warm:.6}");
             }
         });
+    }
+
+    #[test]
+    fn retry_after_accepts_seconds_and_http_date() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        let fallback = Duration::from_secs(9);
+        headers.insert(reqwest::header::RETRY_AFTER, "15".parse().unwrap());
+        assert_eq!(retry_after(&headers, fallback), Duration::from_secs(15));
+        headers.insert(reqwest::header::RETRY_AFTER, "Thu, 01 Jan 1970 00:00:01 GMT".parse().unwrap());
+        assert_eq!(retry_after(&headers, fallback), Duration::ZERO);
+        headers.insert(reqwest::header::RETRY_AFTER, "invalid".parse().unwrap());
+        assert_eq!(retry_after(&headers, fallback), fallback);
+    }
+
+    #[test]
+    fn scoped_verification_cache_invalidates_replaced_file() {
+        let dir = crate::util::temp_test_dir("verified-cache");
+        let path = dir.join("asset");
+        std::fs::write(&path, b"valid").unwrap();
+        let task = DlTask::new(&Mirror::new("official", ""), "https://example.invalid/asset",
+            path.clone(), Some(format!("{:x}", Sha1::digest(b"valid"))), 5);
+        let progress = Progress::default();
+        progress.enable_verify_cache();
+        assert!(progress.verify_cached(&task));
+        std::fs::write(&path, b"changed").unwrap();
+        assert!(!progress.verify_cached(&task));
+    }
+
+    #[tokio::test]
+    async fn missing_source_is_not_retried() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = crate::util::temp_test_dir("download-not-found");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/missing", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicU64::new(0));
+        let count = requests.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::Relaxed);
+                let mut buf = [0; 4096];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            }
+        });
+        for (name, size) in [("small", 1024), ("large", 1024 * 1024)] {
+            let task = DlTask::new(&Mirror::new("official", ""), &url, dir.join(name), None, size);
+            assert!(download_all_v2(None, vec![task], &Progress::default(), 1).await.is_err());
+        }
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
+        let data = vec![7u8; 1024];
+        let valid_port = spawn_range_server(data.clone(), true).await;
+        let valid = dir.join("valid");
+        let source = futures_util::stream::iter([
+            Ok(Some(DlTask::new(&Mirror::new("official", ""), &url, dir.join("stream-missing"), None, 1024))),
+            Ok(Some(DlTask::new(&Mirror::new("official", ""), &format!("http://127.0.0.1:{valid_port}/file"),
+                valid.clone(), Some(format!("{:x}", Sha1::digest(&data))), data.len() as u64))),
+        ]);
+        let failures = download_stream(source, 2, &Progress::default(), 2).await.unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].0, dir.join("stream-missing"));
+        assert_eq!(std::fs::read(valid).unwrap(), data);
+        server.abort();
+    }
+
+    /// 实际网络业务回归。每个引擎使用独立的 Temp 根目录，绝不加载用户实例配置。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore]
+    async fn real_download_workload() {
+        use crate::{curseforge, mc, modrinth, paths, settings::Settings};
+        let root = PathBuf::from(std::env::var("GLAZE_ROOT").expect("请指定独立的 Temp 测试根目录"));
+        let temp = Path::new(env!("CARGO_MANIFEST_DIR")).join("../Temp").canonicalize().unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(root.canonicalize().unwrap().starts_with(temp));
+        let resume = std::env::var("GLAZE_REAL_RESUME").as_deref() == Ok("1");
+        assert!(resume || !root.join("config.json").exists(), "必须使用新的测试根目录");
+        paths::init();
+        let cfg = Settings {
+            mirror: "official".into(),
+            download_engine: std::env::var("GLAZE_REAL_ENGINE").unwrap_or_else(|_| "v2".into()),
+            download_threads: 32,
+            java_path: std::env::var("GLAZE_REAL_JAVA").unwrap_or_default(),
+            ..Settings::default()
+        };
+        assert!(matches!(cfg.download_engine.as_str(), "v1" | "v2"));
+        if resume {
+            assert_eq!(Settings::load().download_engine, cfg.download_engine, "续测引擎必须与原测试一致");
+        } else {
+            cfg.save().unwrap();
+        }
+        let mc = "1.21.1";
+        let mirror = Mirror::new("official", "");
+        let app = Emitter::new(|_, _| {});
+        let scenario = std::env::var("GLAZE_REAL_CASE").unwrap_or_else(|_| "all".into());
+        let mut errors = Vec::new();
+        let mut report = |name: &str, started: Instant, result: Result<(), String>| {
+            println!("REAL,{},{name},{:.3},{}", cfg.download_engine, started.elapsed().as_secs_f64(),
+                result.as_ref().map(|_| "ok").unwrap_or("failed"));
+            if let Err(error) = result {
+                println!("{name}: {error}");
+                errors.push(name.to_owned());
+            }
+        };
+        if matches!(scenario.as_str(), "all" | "vanilla" | "loaders" | "packs" | "curseforge") {
+            let base_ok = if resume {
+                mc::install::missing_files(mc) == 0
+            } else {
+                let start = Instant::now();
+                let result = mc::install::install(None, &cfg, mc, mc, &Progress::default()).await;
+                let ok = result.is_ok();
+                report("vanilla-cold", start, result);
+                ok
+            };
+            if base_ok {
+                if !resume {
+                    let start = Instant::now();
+                    report("vanilla-warm", start, mc::install::install(None, &cfg, mc, mc, &Progress::default()).await);
+                }
+                if matches!(scenario.as_str(), "all" | "loaders") {
+                    let skipped = std::env::var("GLAZE_REAL_SKIP_LOADERS").unwrap_or_default();
+                    for kind in [mc::loader::Kind::Fabric, mc::loader::Kind::Quilt, mc::loader::Kind::Forge, mc::loader::Kind::NeoForge] {
+                        if resume && skipped.split(',').any(|name| name.trim() == kind.name()) {
+                            continue;
+                        }
+                        let start = Instant::now();
+                        let name = format!("test-{}", kind.name());
+                        if resume && paths::versions_dir().join(&name).exists()
+                            && mc::install::missing_files(&name) == 0 {
+                            continue;
+                        }
+                        let result = mc::loader::install(None, &cfg, kind, mc, "latest", &name, &Progress::default()).await.map(|_| ());
+                        report(kind.name(), start, result);
+                    }
+                }
+            }
+        }
+        for (slug, cat) in [("sodium", 0), ("fabulously-optimized", 1)] {
+            if !(scenario == "all" || scenario == "curseforge" || (cat == 0 && scenario == "resources") || (cat == 1 && scenario == "packs")) {
+                continue;
+            }
+            if scenario != "curseforge" {
+            let start = Instant::now();
+            let result = async {
+                let file = modrinth::pick_file("Glaze/1.2.0", slug, mc, "fabric", cat).await?;
+                let target = root.join(format!("mr-{slug}")).with_extension(if cat == 1 { "mrpack" } else { "jar" });
+                let mut task = DlTask::new(&mirror, &file.url, target.clone(),
+                    file.hashes.get("sha1").cloned(), file.size);
+                task.sha512 = file.hashes.get("sha512").cloned();
+                println!("Modrinth {slug}: {} bytes, digest {:?}", task.size, task.digest_identity());
+                download_all(None, vec![task], &Progress::default(), 32).await?;
+                if cat == 1 {
+                    let pack = mc::modpack::import(&app, &cfg, &target, "mr-pack", &Progress::default()).await?;
+                    println!("Modrinth pack: {}/{}", pack.files_ok, pack.files_total);
+                    if !pack.files_missing.is_empty() {
+                        return Err(format!("整合包有 {} 项未完成", pack.files_missing.len()));
+                    }
+                }
+                Ok(())
+            }.await;
+            report(&format!("modrinth-{slug}"), start, result);
+            }
+            let start = Instant::now();
+            let result = async {
+                let query = curseforge::Query { cat, text: slug.replace('-', " "), mc: mc.into(),
+                    loader: "fabric".into(), ..Default::default() };
+                let projects = curseforge::search(&query, 20).await?;
+                let project = projects.iter().find(|item| item.slug == slug).ok_or_else(|| format!("未找到 CurseForge 项目 {slug}"))?;
+                let file = curseforge::files(&project.project_id, mc, "fabric", cat).await?
+                    .into_iter().find(|file| file.download_url.as_ref().is_some_and(|url| !url.is_empty()))
+                    .ok_or_else(|| "没有允许第三方下载的文件".to_string())?;
+                let project_id: u64 = project.project_id.parse().map_err(|_| "项目 ID 无效".to_string())?;
+                match curseforge::batch_file_meta(&[(project_id, file.id)]).await {
+                    Ok(items) => println!("CurseForge 批量接口返回 {} 项", items.len()),
+                    Err(e) => println!("CurseForge 批量接口测试失败：{e}"),
+                }
+                let target = root.join(format!("cf-{slug}")).with_extension(if cat == 1 { "zip" } else { "jar" });
+                let digest = file.sha1();
+                let task = DlTask::new(&mirror, file.download_url.as_deref().unwrap(), target.clone(),
+                    (!digest.is_empty()).then_some(digest), file.file_length);
+                println!("CurseForge {slug}: {} bytes, digest {:?}", task.size, task.digest_identity());
+                download_all(None, vec![task], &Progress::default(), 32).await?;
+                if cat == 1 {
+                    let pack = mc::modpack::import(&app, &cfg, &target, "cf-pack", &Progress::default()).await?;
+                    println!("CurseForge pack: {}/{}", pack.files_ok, pack.files_total);
+                    if !pack.files_missing.is_empty() {
+                        return Err(format!("整合包有 {} 项未完成", pack.files_missing.len()));
+                    }
+                }
+                Ok(())
+            }.await;
+            report(&format!("curseforge-{slug}"), start, result);
+        }
+        assert!(errors.is_empty(), "真实业务失败：{errors:?}");
     }
 }
 

@@ -657,11 +657,38 @@ async fn import_curseforge<R: Read + Seek>(
     }
     let file_count = files.len();
     let total = file_count;
+    // 内置代理当前只开放 GET；个人 Key 对应官方支持的批量 POST。
+    let batch_supported = std::sync::atomic::AtomicBool::new(!curseforge::use_builtin());
     let results = stream::iter(files)
-        .map(|f| {
+        .chunks(20)
+        .then(|chunk| {
+            let supported = &batch_supported;
+            async move {
+                let ids: Vec<_> = chunk.iter().map(|f| (f.project_id, f.file_id)).collect();
+                let mut metadata = HashMap::new();
+                if supported.load(std::sync::atomic::Ordering::Relaxed) {
+                    match curseforge::batch_file_meta(&ids).await {
+                        Ok(items) => metadata.extend(items),
+                        Err(e) => {
+                            crate::log_warn!("CurseForge 批量查询不可用，回退单文件查询：{e}");
+                            supported.store(false, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+                chunk.into_iter().map(|f| {
+                    let meta = metadata.remove(&(f.project_id, f.file_id));
+                    (f, meta)
+                }).collect::<Vec<_>>()
+            }
+        })
+        .flat_map(stream::iter)
+        .map(|(f, meta)| {
             let class = &classes[&f.project_id];
             async move {
-                let meta = curseforge::file_meta(f.project_id, f.file_id, class).await;
+                let meta = match meta {
+                    Some(meta) => Ok(meta),
+                    None => curseforge::file_meta(f.project_id, f.file_id, class).await,
+                };
                 (meta, f)
             }
         })
@@ -691,7 +718,7 @@ async fn import_curseforge<R: Read + Seek>(
         });
 
     let mut missing = Vec::new();
-    let mut ok = 0;
+    let mut ok: usize = 0;
     if settings.download_engine == "v2" {
         let mut destinations = HashMap::<PathBuf, (u64, Option<String>, String)>::new();
         let source = results.map(|(_i, res)| {
@@ -722,7 +749,11 @@ async fn import_curseforge<R: Read + Seek>(
             }
         });
         prog.set_label("查询并下载整合包文件");
-        net::download_stream(source, file_count, prog, settings.download_threads as usize).await?;
+        let failures = net::download_stream(source, file_count, prog, settings.download_threads as usize).await?;
+        for (path, error) in failures {
+            ok = ok.saturating_sub(1);
+            missing.push(format!("{}：{error}", path.display()));
+        }
     } else {
         let mut tasks = Vec::new();
         futures_util::pin_mut!(results);
