@@ -3241,6 +3241,28 @@ mod tests {
     }
 
     async fn spawn_rate_range_server(data: Vec<u8>, chunk_size: usize, delay: Duration) -> (u16, Arc<Mutex<Vec<u64>>>) {
+        let (port, tracked) = spawn_rate_range_server_tracked(data, chunk_size, delay).await;
+        let offsets = Arc::new(Mutex::new(Vec::new()));
+        let out = offsets.clone();
+        tokio::spawn(async move {
+            let mut last = 0usize;
+            loop {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let current = tracked.lock().unwrap().clone();
+                if current.len() > last {
+                    out.lock().unwrap().extend(current[last..].iter().map(|(_, off)| *off));
+                    last = current.len();
+                }
+            }
+        });
+        (port, offsets)
+    }
+
+    async fn spawn_rate_range_server_tracked(
+        data: Vec<u8>,
+        chunk_size: usize,
+        delay: Duration,
+    ) -> (u16, Arc<Mutex<Vec<(String, u64)>>>) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3264,6 +3286,10 @@ mod tests {
                         req.extend_from_slice(&buf[..n]);
                     }
                     let text = String::from_utf8_lossy(&req).to_lowercase();
+                    let path = text.lines().next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_string();
                     let (from, end) = text
                         .lines()
                         .find_map(|l| l.trim().strip_prefix("range: bytes="))
@@ -3281,7 +3307,7 @@ mod tests {
                     if from > end {
                         return;
                     }
-                    seen.lock().unwrap().push(from as u64);
+                    seen.lock().unwrap().push((path, from as u64));
                     let head = format!(
                         "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
                         end + 1 - from,
@@ -3497,6 +3523,324 @@ mod tests {
         let mut rates = transfer_rates().lock().unwrap();
         rates.remove("demote-slow.example");
         rates.remove("demote-fast.example");
+    }
+
+    #[test]
+    fn redirect_final_host_is_recorded_without_adding_source() {
+        let origin = "http://redirect-origin.invalid/a.jar";
+        let final_url = "https://redirect-edge.invalid/a.jar";
+        let origin_host = "redirect-origin.invalid";
+        let edge_host = "redirect-edge.invalid";
+        transfer_rates().lock().unwrap().remove(origin_host);
+        note_response_meta(origin, final_url, Duration::from_millis(120));
+        record_transfer_sample(
+            origin,
+            128 * 1024,
+            Duration::from_millis(200),
+            Some(final_url),
+            Some(Duration::from_millis(120)),
+        );
+        let summary = stats_summary();
+        assert!(summary.contains(&format!("源 host={origin_host}")), "{summary}");
+        assert!(summary.contains(&format!("最终主机={edge_host}")), "{summary}");
+        assert!(
+            !summary.contains(&format!("源 host={edge_host}")),
+            "重定向落点不能变成可选下载源：{summary}"
+        );
+        {
+            let rates = transfer_rates().lock().unwrap();
+            assert!(rates.contains_key(origin_host));
+            assert!(!rates.contains_key(edge_host));
+        }
+        transfer_rates().lock().unwrap().remove(origin_host);
+    }
+
+    #[tokio::test]
+    async fn v2_302_redirect_records_final_host() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let data: Vec<u8> = (0..(1024 * 1024u32)).map(|i| (i % 241) as u8).collect();
+        let hash = format!("{:x}", Sha1::digest(&data));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let served = data.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let data = served.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let mut req = Vec::new();
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let Ok(n) = sock.read(&mut buf).await else { return };
+                        if n == 0 { break; }
+                        req.extend_from_slice(&buf[..n]);
+                    }
+                    let text = String::from_utf8_lossy(&req).to_string();
+                    let path = text.lines().next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_string();
+                    if path == "/origin" {
+                        let head = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/file\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(head.as_bytes()).await;
+                    } else {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(&data).await;
+                    }
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+        let dir = crate::util::temp_test_dir("v2-redirect-302");
+        let target = dir.join("redirect.jar");
+        let task = DlTask::new(
+            &super::super::Mirror::new("official", ""),
+            &format!("http://localhost:{port}/origin"),
+            target.clone(),
+            Some(hash),
+            data.len() as u64,
+        );
+        transfer_rates().lock().unwrap().remove("localhost");
+        run(None, vec![task], &Progress::default(), 2).await.unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), data);
+        let summary = stats_summary();
+        assert!(summary.contains("源 host=localhost"), "{summary}");
+        assert!(summary.contains("最终主机=127.0.0.1"), "{summary}");
+        {
+            let rates = transfer_rates().lock().unwrap();
+            let origin = rates.get("localhost").expect("请求 host 应有记录");
+            assert_eq!(origin.final_host.as_deref(), Some("127.0.0.1"));
+            assert!(
+                rates.get("127.0.0.1").is_none_or(|stat| stat.final_host.is_none()),
+                "最终主机不能作为重定向落点再记一层"
+            );
+        }
+        transfer_rates().lock().unwrap().remove("localhost");
+        transfer_rates().lock().unwrap().remove("127.0.0.1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v2_checksum_mismatch_fails_without_target() {
+        let data = vec![55u8; 2 * 1024 * 1024];
+        let expected = format!("{:x}", Sha1::digest(&data));
+        let dir = crate::util::temp_test_dir("v2-bad-hash");
+        let target = dir.join("bad.jar");
+        let (port, _) = spawn_rate_range_server(vec![0u8; data.len()], 1024 * 1024, Duration::from_millis(0)).await;
+        let task = DlTask::new(
+            &super::super::Mirror::new("official", ""),
+            &format!("http://127.0.0.1:{port}/bad.jar"),
+            target.clone(),
+            Some(expected),
+            data.len() as u64,
+        );
+        let result = run(None, vec![task], &Progress::default(), 2).await;
+        let err = result.expect_err("哈希不符不能标记成功");
+        assert!(err.contains("哈希校验失败"), "{err}");
+        assert!(!target.exists(), "校验失败不能留下目标文件");
+        assert!(!v2_part_path(&target).exists(), "校验失败应清掉 .v2.part");
+        assert!(!part_path(&target).exists(), "校验失败应清掉单连接临时文件");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unavailable_primary_uses_backup_source() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let data = vec![73u8; 2 * 1024 * 1024];
+        let hash = format!("{:x}", Sha1::digest(&data));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                ).await;
+            }
+        });
+        let (backup_port, _) = spawn_rate_range_server(data.clone(), 1024 * 1024, Duration::from_millis(0)).await;
+        let dir = crate::util::temp_test_dir("v2-backup-404");
+        let target = dir.join("lib.jar");
+        let mut task = DlTask::new(
+            &super::super::Mirror::new("official", ""),
+            &format!("http://127.0.0.1:{bad_port}/lib.jar"),
+            target.clone(),
+            Some(hash),
+            data.len() as u64,
+        );
+        task.extra_urls.push(format!("http://127.0.0.1:{backup_port}/lib.jar"));
+        run(None, vec![task], &Progress::default(), 2).await.unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), data);
+        assert!(!v2_part_path(&target).exists());
+        assert!(!resume_path(&target).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v2_cancel_mid_download_releases_and_resumes() {
+        let data: Vec<u8> = (0..(9 * 1024 * 1024u32)).map(|i| (i % 251) as u8).collect();
+        let size = data.len() as u64;
+        let hash = format!("{:x}", Sha1::digest(&data));
+        let dir = crate::util::temp_test_dir("v2-cancel-resume");
+        let target = dir.join("big.jar");
+        let (slow_port, _) = spawn_rate_range_server(data.clone(), 32 * 1024, Duration::from_millis(5)).await;
+        let task = DlTask::new(
+            &super::super::Mirror::new("official", ""),
+            &format!("http://127.0.0.1:{slow_port}/big.jar"),
+            target.clone(),
+            Some(hash.clone()),
+            size,
+        );
+        let prog = Progress::default();
+        let cancel = prog.cancel.clone();
+        let meta = resume_path(&target);
+        let stopper = tokio::spawn(async move {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !meta.exists() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(meta.exists(), "等待首份 .meta 超时");
+            cancel.store(true, Ordering::SeqCst);
+        });
+        let result = tokio::time::timeout(Duration::from_secs(20), run(None, vec![task], &prog, 4))
+            .await
+            .expect("取消后调度器未能及时返回");
+        assert_eq!(result.unwrap_err(), "已取消");
+        stopper.await.unwrap();
+        assert!(!target.exists(), "取消后不能生成目标文件");
+        assert_eq!(prog.files_done.load(Ordering::Relaxed), 0, "取消后不能计为完成");
+        assert_eq!(
+            std::fs::metadata(v2_part_path(&target)).expect("取消后应保留 .v2.part").len(),
+            size,
+            "取消后 .v2.part 应保留预分配长度"
+        );
+        let saved: ResumeState = serde_json::from_slice(
+            &std::fs::read(resume_path(&target)).expect("取消后应保留 .meta"),
+        ).unwrap();
+        assert_eq!(saved.version, 1);
+        assert_eq!(saved.size, size);
+        assert!(
+            saved.ranges.iter().any(|(start, _, confirmed)| confirmed > start),
+            "断点应包含已确认进度：{:?}",
+            saved.ranges
+        );
+        // 断点可用于续传：换快源从头以外已确认偏移继续，最终内容一致
+        let (fast_port, seen) = spawn_rate_range_server(data.clone(), 1024 * 1024, Duration::from_millis(0)).await;
+        let resume_task = DlTask::new(
+            &super::super::Mirror::new("official", ""),
+            &format!("http://127.0.0.1:{fast_port}/big.jar"),
+            target.clone(),
+            Some(hash),
+            size,
+        );
+        run(None, vec![resume_task], &Progress::default(), 4).await.unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), data);
+        assert!(!v2_part_path(&target).exists());
+        assert!(!resume_path(&target).exists());
+        let seen = seen.lock().unwrap().clone();
+        assert!(!seen.is_empty() && seen.iter().all(|offset| *offset > 0), "续传应只请求缺失字节：{seen:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tail_two_slow_files_fill_spare_workers() {
+        let data: Vec<u8> = (0..1_300_000u32).map(|i| (i % 239) as u8).collect();
+        let dir = crate::util::temp_test_dir("v2-tail-two");
+        let targets = [dir.join("a.jar"), dir.join("b.jar")];
+        let (port, starts) = spawn_rate_range_server_tracked(
+            data.clone(),
+            64 * 1024,
+            Duration::from_millis(5),
+        ).await;
+        let mirror = super::super::Mirror::new("official", "");
+        let tasks = vec![
+            DlTask::new(&mirror, &format!("http://127.0.0.1:{port}/a.jar"), targets[0].clone(), None, data.len() as u64),
+            DlTask::new(&mirror, &format!("http://127.0.0.1:{port}/b.jar"), targets[1].clone(), None, data.len() as u64),
+        ];
+        let prog = Progress::default();
+        let result = tokio::time::timeout(Duration::from_secs(30), run(None, tasks, &prog, 4))
+            .await
+            .expect("尾部双文件下载超时");
+        result.unwrap();
+        assert_eq!(std::fs::read(&targets[0]).unwrap(), data);
+        assert_eq!(std::fs::read(&targets[1]).unwrap(), data);
+        assert_eq!(prog.files_done.load(Ordering::Relaxed), 2, "两个尾部文件都应完成");
+        let starts = starts.lock().unwrap().clone();
+        // 无摘要文件禁止跨源拆段，空槽不能叠到同一源上。本测试只证明两文件都完成、
+        // 没有因空槽空转失败。拆段阈值本身由 health::tail_split_threshold 单测锁住。
+        assert!(
+            starts.iter().any(|(_, off)| *off == 0),
+            "两个文件都应真正发起下载：{starts:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_same_target_is_rejected_while_active() {
+        let data = vec![31u8; 2 * 1024 * 1024];
+        let hash = format!("{:x}", Sha1::digest(&data));
+        let dir = crate::util::temp_test_dir("v2-same-target");
+        let target = dir.join("same.jar");
+        let (port, seen) = spawn_rate_range_server(data.clone(), 16 * 1024, Duration::from_millis(30)).await;
+        let url = format!("http://127.0.0.1:{port}/same.jar");
+        let mirror = super::super::Mirror::new("official", "");
+        let prog = Progress::default();
+        let first_task = DlTask::new(&mirror, &url, target.clone(), Some(hash.clone()), data.len() as u64);
+        let first = tokio::spawn(async move { run(None, vec![first_task], &prog, 2).await });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while seen.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("首个批次未开始下载");
+        let second = DlTask::new(&mirror, &url, target.clone(), Some(hash), data.len() as u64);
+        let err = run(None, vec![second], &Progress::default(), 2)
+            .await
+            .expect_err("同一目标不能并发写入");
+        assert!(err.contains("另一个下载批次正在写入"), "{err}");
+        first.await.unwrap().expect("首个批次应正常完成");
+        assert_eq!(std::fs::read(&target).unwrap(), data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore]
+    async fn sustained_slow_switch_against_throttled_server() {
+        let data: Vec<u8> = (0..(2 * 1024 * 1024u32)).map(|i| (i % 233) as u8).collect();
+        let hash = format!("{:x}", Sha1::digest(&data));
+        let dir = crate::util::temp_test_dir("v2-sustained-slow");
+        let target = dir.join("slow.jar");
+        // 慢源走 localhost，快备用源走 127.0.0.1：换源要求不同 host
+        let (slow_port, _) = spawn_rate_range_server(data.clone(), 8192, Duration::from_millis(110)).await;
+        let (fast_port, fast_seen) = spawn_rate_range_server(data.clone(), 1024 * 1024, Duration::from_millis(0)).await;
+        let backup_url = format!("http://127.0.0.1:{fast_port}/slow.jar");
+        // 备用源已有近期实测速度，满足「明显更快」条件；测试结束清理
+        record_transfer(&backup_url, 4 * 1024 * 1024, Duration::from_millis(100));
+        let mut task = DlTask::new(
+            &super::super::Mirror::new("official", ""),
+            &format!("http://localhost:{slow_port}/slow.jar"),
+            target.clone(),
+            Some(hash),
+            data.len() as u64,
+        );
+        task.extra_urls.push(backup_url);
+        let prog = Progress::default();
+        let started = Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(45), run(None, vec![task], &prog, 2)).await;
+        let elapsed = started.elapsed();
+        transfer_rates().lock().unwrap().remove("127.0.0.1");
+        transfer_rates().lock().unwrap().remove("localhost");
+        let result = result.expect("持续低速换源超时");
+        result.unwrap();
+        assert!(elapsed >= Duration::from_secs(11), "应经过持续低速观察期才换源：{elapsed:?}");
+        assert_eq!(std::fs::read(&target).unwrap(), data);
+        assert!(!fast_seen.lock().unwrap().is_empty(), "备用源应接手下载");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

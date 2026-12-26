@@ -336,8 +336,175 @@ impl Drop for ProfileGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
-    /// 联网复查曾经卡住的两个版本，只下载并校验安装器，不运行 Java。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore]
+    async fn real_forge_1_21_7_stability() {
+        let root = PathBuf::from(std::env::var("GLAZE_ROOT").expect("GLAZE_ROOT 必须指向 Temp 下的新目录"));
+        let java = std::env::var("GLAZE_REAL_JAVA").expect("GLAZE_REAL_JAVA 必须指向 Java 21");
+        let temp = Path::new(env!("CARGO_MANIFEST_DIR")).join("../Temp").canonicalize().unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let canonical = root.canonicalize().unwrap();
+        assert!(
+            canonical.starts_with(&temp),
+            "真实安装根目录必须在仓库 Temp 下：{} 不在 {}",
+            canonical.display(),
+            temp.display()
+        );
+        assert!(
+            !root.join("config.json").exists(),
+            "必须使用全新根目录，不能复用已有 config.json"
+        );
+        paths::init();
+        let cfg = Settings {
+            mirror: "official".into(),
+            download_engine: "v2".into(),
+            download_threads: 32,
+            java_path: java,
+            ..Settings::default()
+        };
+        cfg.save().unwrap();
+        let name = default_name("1.21.7", Kind::Forge, "57.0.3");
+        let started = std::time::Instant::now();
+        let result = install(
+            None,
+            &cfg,
+            Kind::Forge,
+            "1.21.7",
+            "57.0.3",
+            &name,
+            &Progress::default(),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        let log_path = crate::install_log::current_path();
+        println!(
+            "ACCEPTANCE result={} elapsed={:.1}s log={} version_dir={}",
+            result.as_ref().map(|r| r.name.clone()).unwrap_or_else(|e| format!("ERR {e}")),
+            elapsed.as_secs_f64(),
+            log_path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "无".into()),
+            paths::versions_dir().join(&name).display()
+        );
+        print_acceptance_metrics(log_path.as_deref(), &name, elapsed);
+        let version_dir = paths::versions_dir().join(&name);
+        println!(
+            "ACCEPTANCE_PATHS install_json={} libraries={}",
+            version_dir.join("glaze").join("install.json").exists(),
+            paths::libraries_dir().exists()
+        );
+        match result {
+            Ok(report) => {
+                assert!(version_dir.join("glaze").join("install.json").is_file(), "成功后应有 install.json");
+                println!("ACCEPTANCE_OK name={} loader={} ver={}", report.name, report.loader, report.version);
+            }
+            Err(error) => panic!("真实 Forge 安装失败：{error}"),
+        }
+    }
+
+    fn print_acceptance_metrics(log: Option<&Path>, name: &str, elapsed: Duration) {
+        let Some(path) = log else {
+            println!("ACCEPTANCE_METRIC task_log=缺失");
+            return;
+        };
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let mut files = 0u64;
+        let mut bytes = 0u64;
+        let mut retries = 0u64;
+        let mut min_file_bps: Option<f64> = None;
+        let mut stages: Vec<(String, String)> = Vec::new();
+        let mut installer_states = 0u64;
+        let mut max_progress_gap = 0u64;
+        let mut result_line = String::new();
+        for line in text.lines() {
+            if let Some(rest) = line.split("下载文件：").nth(1) {
+                files += 1;
+                if let Some(value) = field_u64(rest, "字节=") {
+                    bytes += value;
+                }
+                if let Some(value) = field_u64(rest, "重试=") {
+                    retries += value;
+                }
+                if let Some(byte_count) = field_u64(rest, "字节=") {
+                    if let Some(seconds) = field_f64(rest, "耗时=") {
+                        if seconds > 0.0 && byte_count > 0 {
+                            let bps = byte_count as f64 / seconds;
+                            min_file_bps = Some(min_file_bps.map_or(bps, |cur| cur.min(bps)));
+                        }
+                    }
+                }
+            }
+            if let Some(rest) = line.split("阶段结束：").nth(1) {
+                let mut parts = rest.split(" 耗时=");
+                let stage = parts.next().unwrap_or("").trim().to_string();
+                let spent = parts.next().unwrap_or("").trim().to_string();
+                stages.push((stage, spent));
+            }
+            if line.contains("安装器状态：") {
+                installer_states += 1;
+                if let Some(rest) = line.split("最后进展=").nth(1) {
+                    let token = rest.split_whitespace().next().unwrap_or("00:00");
+                    let gap = mmss_secs(token);
+                    max_progress_gap = max_progress_gap.max(gap);
+                }
+            }
+            if line.contains("安装任务结束：") {
+                result_line = line.split("安装任务结束：").nth(1).unwrap_or("").trim().to_string();
+            }
+        }
+        let version_dir = paths::versions_dir().join(name);
+        let install_json = version_dir.join("glaze").join("install.json");
+        let dep_files = crate::mc::manifest::load(name).map(|m| m.files.len()).unwrap_or(0);
+        let installer_log = paths::cache_dir()
+            .join("loaders")
+            .join("forge-1.21.7-57.0.3-installer.jar.log");
+        let game_installer_log = paths::game_dir().join("forge-1.21.7-57.0.3-installer.jar.log");
+        println!("ACCEPTANCE_METRIC files={files}");
+        println!("ACCEPTANCE_METRIC bytes={bytes}");
+        println!("ACCEPTANCE_METRIC retries={retries}");
+        println!("ACCEPTANCE_METRIC elapsed_s={:.1}", elapsed.as_secs_f64());
+        let avg = if elapsed.as_secs_f64() > 0.0 { bytes as f64 / elapsed.as_secs_f64() } else { 0.0 };
+        println!("ACCEPTANCE_METRIC avg_Bps={avg:.0}");
+        match min_file_bps {
+            Some(bps) => println!("ACCEPTANCE_METRIC min_file_Bps={bps:.0}"),
+            None => println!("ACCEPTANCE_METRIC min_file_Bps=无"),
+        }
+        println!("ACCEPTANCE_METRIC installer_state_lines={installer_states}");
+        println!("ACCEPTANCE_METRIC max_progress_gap_s={max_progress_gap}");
+        println!("ACCEPTANCE_METRIC result={result_line}");
+        println!("ACCEPTANCE_METRIC dep_files={dep_files}");
+        println!(
+            "ACCEPTANCE_METRIC install_json={} installer_log_cache={} installer_log_game={}",
+            install_json.exists(),
+            installer_log.exists(),
+            game_installer_log.exists()
+        );
+        for (stage, spent) in stages {
+            println!("ACCEPTANCE_METRIC stage={stage} spent={spent}");
+        }
+        let _ = std::io::stdout().flush();
+    }
+
+    fn field_u64(text: &str, key: &str) -> Option<u64> {
+        let rest = text.split(key).nth(1)?;
+        let token = rest.split_whitespace().next()?.trim_end_matches('s');
+        token.parse().ok()
+    }
+
+    fn field_f64(text: &str, key: &str) -> Option<f64> {
+        let rest = text.split(key).nth(1)?;
+        let token = rest.split_whitespace().next()?.trim_end_matches('s');
+        token.parse().ok()
+    }
+
+    fn mmss_secs(token: &str) -> u64 {
+        let mut parts = token.split(':');
+        let mins = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let secs = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        mins * 60 + secs
+    }
     #[tokio::test]
     #[ignore]
     async fn real_forge_installer_downloads() {

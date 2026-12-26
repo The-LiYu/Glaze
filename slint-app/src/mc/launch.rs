@@ -894,6 +894,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn stop_pid_tree_kills_root_and_descendant() {
+        use std::os::windows::process::CommandExt;
+        struct KillOnDrop(Option<std::process::Child>);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                if let Some(child) = self.0.as_mut() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        fn alive(pid: u32) -> bool {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+            unsafe {
+                let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if handle.is_null() {
+                    return false;
+                }
+                CloseHandle(handle);
+                true
+            }
+        }
+        let mut root = KillOnDrop(Some(
+            std::process::Command::new("cmd")
+                .args(["/C", "start /b ping -n 30 127.0.0.1 > nul & ping -n 30 127.0.0.1 > nul"])
+                .creation_flags(0x08000000)
+                .spawn()
+                .expect("启动带子孙的根进程"),
+        ));
+        let root_pid = root.0.as_ref().unwrap().id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut descendants = Vec::new();
+        while std::time::Instant::now() < deadline {
+            descendants = descendant_pids(root_pid);
+            if !descendants.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        assert!(alive(root_pid), "根进程应仍在运行");
+        assert!(
+            !descendants.is_empty(),
+            "cmd 拉起的 ping 应出现在进程树里，实际子孙：{descendants:?}"
+        );
+        stop_pid_tree(root_pid).expect("结束进程树");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline && descendants.iter().any(|pid| alive(*pid)) {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        for pid in &descendants {
+            assert!(!alive(*pid), "子孙进程 {pid} 应已结束");
+        }
+        let root_status = root.0.as_mut().unwrap().wait();
+        assert!(root_status.is_ok(), "根进程应已可回收");
+        root.0.take();
+    }
+
     #[test]
     fn stop_game_kills_tracked_process() {
         let mut child = Command::new("cmd")

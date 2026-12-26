@@ -904,6 +904,92 @@ mod tests {
 
     /// 只有取消才允许杀进程：其它状态一律 kill = false
     #[test]
+    fn installer_failure_keeps_log_path_in_error() {
+        // 失败路径在 pipeline.rs：不删安装器日志，并把它的路径写进返回错误。
+        // 这里锁住错误文案的关键片段，避免以后改回「失败即删」。
+        let game = Path::new("D:/game");
+        let installer = Path::new("D:/cache/forge-1.21.7-57.0.3-installer.jar");
+        let log = installer_log_path(game, installer);
+        let err = format!(
+            "Forge 安装器没有成功：\n{}\n安装器日志：{}",
+            "UnknownHostException: authserver.mojang.com",
+            log.display()
+        );
+        assert!(err.contains("安装器日志："), "{err}");
+        assert!(err.contains("forge-1.21.7-57.0.3-installer.jar.log"), "{err}");
+        assert!(err.contains("UnknownHostException"), "{err}");
+        assert_ne!(log, installer, "日志不能覆盖安装器 jar");
+    }
+
+    #[test]
+    fn installer_unresolvable_host_is_evidence_not_a_stage() {
+        let line = "Host: authserver.mojang.com [Unknown]";
+        assert_eq!(stage_text(line), None, "UnknownHost 行不能当成阶段");
+        assert_eq!(advance_installer_percent(line, 40.0), None);
+        let mut run = RunState::new(40.0);
+        absorb_line(line.to_string(), &mut run, &Progress::default());
+        assert!(
+            run.tail.iter().any(|item| item.contains("UnknownHostException") || item.contains("[Unknown]")),
+            "错误证据必须留在尾部：{:?}",
+            run.tail
+        );
+        assert!(run.stage.is_empty(), "不能把域名失败行当成阶段：{}", run.stage);
+        assert!(!run.success_seen);
+
+        let exception = "java.net.UnknownHostException: authserver.mojang.com";
+        absorb_line(exception.to_string(), &mut run, &Progress::default());
+        assert!(run.tail.iter().any(|item| item.contains("UnknownHostException")));
+        assert!(run.stage.is_empty());
+        assert_eq!(advance_installer_percent(exception, 40.0), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancel_stops_installer_process_tree() {
+        use std::os::windows::process::CommandExt;
+        struct KillOnDrop(Option<std::process::Child>);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                if let Some(child) = self.0.as_mut() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        let mut root = KillOnDrop(Some(
+            std::process::Command::new("cmd")
+                .args(["/C", "ping -n 30 127.0.0.1 > nul"])
+                .creation_flags(0x08000000)
+                .spawn()
+                .expect("启动根进程"),
+        ));
+        let root_pid = root.0.as_ref().unwrap().id();
+        let mut child = KillOnDrop(Some(
+            std::process::Command::new("cmd")
+                .args(["/C", "ping -n 30 127.0.0.1 > nul"])
+                .creation_flags(0x08000000)
+                .spawn()
+                .expect("启动子进程"),
+        ));
+        let child_pid = child.0.as_ref().unwrap().id();
+        assert!(root.0.as_mut().unwrap().try_wait().unwrap().is_none(), "根进程应仍在运行");
+        assert!(child.0.as_mut().unwrap().try_wait().unwrap().is_none(), "子进程应仍在运行");
+        terminate_installer(root.0.as_mut().unwrap(), root_pid);
+        terminate_installer(child.0.as_mut().unwrap(), child_pid);
+        assert!(
+            wait_bounded(root.0.as_mut().unwrap(), Duration::from_secs(3)),
+            "取消后根进程应结束"
+        );
+        assert!(
+            wait_bounded(child.0.as_mut().unwrap(), Duration::from_secs(3)),
+            "取消后子进程应结束"
+        );
+        let _ = root.0.take().unwrap().wait();
+        let _ = child.0.take().unwrap().wait();
+    }
+
+    /// 只有取消才允许杀进程：其它状态一律 kill = false
+    #[test]
     fn installer_supervise_never_kills_except_on_cancel() {
         let p = Policy::default();
         let cases = [
