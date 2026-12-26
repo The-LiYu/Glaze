@@ -7,11 +7,13 @@
 //! - 多源任务先实测各源速度，快的当主源（官方和 BMCLAPI 谁快谁上），不写死优先级；
 //! - 服务端不认 Range 时，先停掉该文件所有分段并等它们退出，再独占走单连接，
 //!   避免多个写入者同时改同一个 `.part`；
-//! - BMCLAPI / GitHub 等源按 PCL 的经验不给多连接，避免 403 / 429。
+//! - BMCLAPI / GitHub 等源按 PCL 的经验不给多连接，避免 403 / 429；
+//! - 持续低速不是 1 KB/s 停滞。确认另一源或会话高水位明显更快后才换源；
+//!   拼接前核对已同步尾部，对不上或核不成就整份重下，不把未验证字节接上去。
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -26,6 +28,7 @@ use super::{
     download_client, download_one_inner, host_of, part_path, read_timeout, rename_with_retry,
     DlTask, Progress,
 };
+use super::health;
 
 /// 整批下载共用的连接上限，不随文件数放大。
 const WORKERS_MAX: usize = 64;
@@ -209,28 +212,176 @@ fn speed_cache() -> &'static SpeedCache {
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-type TransferRates = Mutex<HashMap<String, (f64, Instant)>>;
+struct HostStat {
+    /// 有真实传输后才有值。探测速度另存在 `probe_rates`，不写进这里冒充实测。
+    rate: Option<f64>,
+    at: Instant,
+    /// 302 落点 host。只记归属和日志，不加入下载源。
+    final_host: Option<String>,
+    /// 请求发出到响应头返回。reqwest 不拆 DNS / TCP / TLS。
+    ttfb: Option<Duration>,
+    timeouts: u32,
+    retries: u32,
+    successes: u32,
+}
+
+impl HostStat {
+    fn new() -> Self {
+        Self {
+            rate: None,
+            at: Instant::now(),
+            final_host: None,
+            ttfb: None,
+            timeouts: 0,
+            retries: 0,
+            successes: 0,
+        }
+    }
+}
+
+type TransferRates = Mutex<HashMap<String, HostStat>>;
 
 fn transfer_rates() -> &'static TransferRates {
     static RATES: OnceLock<TransferRates> = OnceLock::new();
     RATES.get_or_init(Default::default)
 }
 
+type ProbeRates = Mutex<HashMap<String, (f64, Instant)>>;
+
+fn probe_rates() -> &'static ProbeRates {
+    static RATES: OnceLock<ProbeRates> = OnceLock::new();
+    RATES.get_or_init(Default::default)
+}
+
+fn remember_probe(host: &str, bps: f64) {
+    if bps <= 0.0 {
+        return;
+    }
+    let Ok(mut rates) = probe_rates().lock() else { return };
+    rates.retain(|_, (_, at)| at.elapsed() < SPEED_TTL);
+    rates.insert(host.to_string(), (bps, Instant::now()));
+}
+
+fn effective_rate(stat: &HostStat) -> f64 {
+    let rate = stat.rate.unwrap_or(0.0);
+    let penalty = 1.0 + f64::from(stat.timeouts.saturating_add(stat.retries));
+    rate / penalty
+}
+
+/// 近期真实传输优先于 512 KiB / 1.2 秒探测。都没有则 `None`。
+fn host_speed_bps(host: &str) -> Option<u64> {
+    if let Ok(rates) = transfer_rates().lock() {
+        if let Some(stat) = rates.get(host) {
+            if stat.at.elapsed() < SPEED_TTL {
+                if let Some(rate) = stat.rate {
+                    if rate > 0.0 {
+                        return Some(effective_rate(stat) as u64);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(probes) = probe_rates().lock() {
+        if let Some((bps, at)) = probes.get(host) {
+            if at.elapsed() < SPEED_TTL && *bps > 0.0 {
+                return Some(*bps as u64);
+            }
+        }
+    }
+    None
+}
+
 fn record_transfer(url: &str, bytes: u64, elapsed: Duration) {
+    record_transfer_sample(url, bytes, elapsed, None, None);
+}
+
+fn record_transfer_sample(
+    url: &str,
+    bytes: u64,
+    elapsed: Duration,
+    final_url: Option<&str>,
+    ttfb: Option<Duration>,
+) {
     if bytes < 64 * 1024 || elapsed < Duration::from_millis(20) {
         return;
     }
     let Ok(mut rates) = transfer_rates().lock() else { return };
-    rates.retain(|_, (_, at)| at.elapsed() < SPEED_TTL);
+    rates.retain(|_, stat| stat.at.elapsed() < SPEED_TTL);
     let host = url_host(url);
     if rates.len() >= 128 && !rates.contains_key(&host) {
-        if let Some(key) = rates.iter().min_by_key(|(_, (_, at))| *at).map(|(key, _)| key.clone()) {
+        if let Some(key) = rates.iter().min_by_key(|(_, stat)| stat.at).map(|(key, _)| key.clone()) {
             rates.remove(&key);
         }
     }
     let measured = bytes as f64 / elapsed.as_secs_f64();
-    let rate = rates.get(&host).map_or(measured, |(old, _)| old * 0.75 + measured * 0.25);
-    rates.insert(host, (rate, Instant::now()));
+    let final_host = final_url.and_then(host_of).filter(|h| h != &host);
+    let stat = rates.entry(host.clone()).or_insert_with(HostStat::new);
+    let rate = stat.rate.map_or(measured, |old| old * 0.75 + measured * 0.25);
+    let log_redirect = final_host.is_some() && stat.final_host != final_host;
+    stat.rate = Some(rate);
+    stat.at = Instant::now();
+    if stat.ttfb.is_none() {
+        stat.ttfb = ttfb;
+    }
+    if log_redirect {
+        if let Some(final_host) = final_host.as_deref() {
+            crate::log_info!(
+                "[download] 重定向落点 {host} → {final_host}（只记归属，不加入下载源）"
+            );
+        }
+        stat.final_host = final_host;
+    }
+}
+
+enum SourceOutcome {
+    Success,
+    Timeout,
+    Retry,
+}
+
+fn note_source_outcome(url: &str, kind: SourceOutcome) {
+    let Ok(mut rates) = transfer_rates().lock() else { return };
+    let stat = rates.entry(url_host(url)).or_insert_with(HostStat::new);
+    match kind {
+        SourceOutcome::Success => stat.successes = stat.successes.saturating_add(1),
+        SourceOutcome::Timeout => stat.timeouts = stat.timeouts.saturating_add(1),
+        SourceOutcome::Retry => stat.retries = stat.retries.saturating_add(1),
+    }
+}
+
+fn note_response_meta(url: &str, final_url: &str, ttfb: Duration) {
+    let Ok(mut rates) = transfer_rates().lock() else { return };
+    let host = url_host(url);
+    let final_host = host_of(final_url).filter(|item| item != &host);
+    let stat = rates.entry(host.clone()).or_insert_with(HostStat::new);
+    if stat.ttfb.is_none() {
+        stat.ttfb = Some(ttfb);
+    }
+    if final_host.is_some() && stat.final_host != final_host {
+        if let Some(final_host) = final_host.as_deref() {
+            crate::log_info!(
+                "[download] 重定向落点 {host} → {final_host}（只记归属，不加入下载源）"
+            );
+        }
+        stat.final_host = final_host;
+    }
+}
+
+/// 已有近期真实样本时，用它覆盖探测顺序。没有真实样本就返回 `None`，探测缓存照旧。
+fn order_from_real_rates(urls: &[String], probe_order: Option<&[String]>) -> Option<Vec<String>> {
+    let rates = transfer_rates().lock().ok()?;
+    let any_real = urls.iter().any(|url| {
+        rates.get(&url_host(url)).is_some_and(|stat| {
+            stat.at.elapsed() < SPEED_TTL && stat.rate.unwrap_or(0.0) > 0.0
+        })
+    });
+    if !any_real {
+        return None;
+    }
+    drop(rates);
+    let mut ranked: Vec<(usize, String)> = urls.iter().enumerate().map(|(i, url)| (i, url_host(url))).collect();
+    ranked.sort_by(|a, b| prefer_host(&a.1, &b.1, probe_order).then(a.0.cmp(&b.0)));
+    Some(ranked.into_iter().map(|(_, host)| host).collect())
 }
 
 /// 两个地址的 host 组合键，顺序无关。
@@ -281,15 +432,17 @@ async fn probe_speed(url: &str, prog: Option<&Progress>) -> f64 {
     got as f64 / started.elapsed().as_secs_f64().max(0.001)
 }
 
-/// 同一组源的 host 优先顺序：有没过期的缓存就用缓存，否则并发测速后按快的在前排。
+/// 同一组源的 host 优先顺序：有近期真实传输就覆盖探测缓存，否则用没过期的缓存，再否则并发测速。
 /// 速度一样（包括都失败）时保持原来的先后，即用户设置的主源在前。
 async fn host_order(key: &str, urls: &[String], prog: Option<&Progress>) -> Vec<String> {
-    if let Ok(cache) = speed_cache().lock() {
-        if let Some((order, at)) = cache.get(key) {
-            if at.elapsed() < SPEED_TTL {
-                return order.clone();
-            }
-        }
+    let cached = speed_cache().lock().ok().and_then(|cache| {
+        cache.get(key).filter(|(_, at)| at.elapsed() < SPEED_TTL).map(|(order, _)| order.clone())
+    });
+    if let Some(order) = order_from_real_rates(urls, cached.as_deref()) {
+        return order;
+    }
+    if let Some(order) = cached {
+        return order;
     }
     let mut futs = FuturesUnordered::new();
     for url in urls {
@@ -304,6 +457,9 @@ async fn host_order(key: &str, urls: &[String], prog: Option<&Progress>) -> Vec<
         measured.push(item);
     }
     measured.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    for (host, speed) in &measured {
+        remember_probe(host, *speed);
+    }
     let any_ok = measured.iter().any(|(_, s)| *s > 0.0);
     let order: Vec<String> = measured.into_iter().map(|(h, _)| h).collect();
     if any_ok {
@@ -473,6 +629,15 @@ struct Job {
     unknown: bool,
     last_checkpoint: Mutex<(Instant, u64)>,
     reservation: Mutex<Option<Arc<TargetReservation>>>,
+    /// 本文件已经因持续低速换源的次数。到上限后不再换。
+    slow_switches: AtomicU32,
+    suppress_slow_switch: AtomicBool,
+    switching: AtomicBool,
+    switch_decided: AtomicBool,
+    switch_src: AtomicUsize,
+    /// 在飞时不重排 `sources`，没开始的段按这份下标顺序选源。
+    source_pref: Mutex<Option<Vec<usize>>>,
+    slow_logged: AtomicBool,
 }
 
 impl Job {
@@ -530,6 +695,13 @@ impl Job {
             unknown,
             last_checkpoint: Mutex::new((Instant::now(), counted)),
             reservation: Mutex::new(None),
+            slow_switches: AtomicU32::new(0),
+            suppress_slow_switch: AtomicBool::new(false),
+            switching: AtomicBool::new(false),
+            switch_decided: AtomicBool::new(false),
+            switch_src: AtomicUsize::new(0),
+            source_pref: Mutex::new(None),
+            slow_logged: AtomicBool::new(false),
         }
     }
 
@@ -538,28 +710,41 @@ impl Job {
     }
 
     fn refresh_source_order(&self) {
-        if self.started.load(Ordering::Relaxed) || self.single_started.load(Ordering::Relaxed) {
-            return;
-        }
         let Some(alt) = &self.task.alt_url else { return };
         let key = host_key(&self.task.url, alt);
-        let order = speed_cache().lock().ok().and_then(|cache| {
+        let probe_order = speed_cache().lock().ok().and_then(|cache| {
             cache.get(&key).filter(|(_, at)| at.elapsed() < SPEED_TTL).map(|(order, _)| order.clone())
         });
-        if let Some(order) = order {
-            let Ok(mut sources) = self.sources.lock() else { return };
-            sources.sort_by_key(|source| {
-                order.iter().position(|host| *host == url_host(&source.url)).unwrap_or(usize::MAX)
+        let Ok(sources) = self.sources.lock() else { return };
+        if sources.len() < 2 {
+            return;
+        }
+        let any_measured = sources.iter().any(|source| host_speed_bps(&url_host(&source.url)).is_some());
+        if !any_measured && probe_order.is_none() {
+            return;
+        }
+        drop(sources);
+        let in_flight = self.active.load(Ordering::Relaxed) > 0;
+        if in_flight {
+            // 在飞的段已经记下 src 下标，不能重排 sources。没开始的段用这份顺序。
+            let Ok(sources) = self.sources.lock() else { return };
+            let mut idx: Vec<usize> = (0..sources.len()).collect();
+            idx.sort_by(|&a, &b| {
+                prefer_url(&sources[a].url, &sources[b].url, probe_order.as_deref())
             });
-            if let Ok(rates) = transfer_rates().lock() {
-                if sources.iter().all(|s| rates.get(&url_host(&s.url)).is_some_and(|(_, at)| at.elapsed() < SPEED_TTL)) {
-                    sources.sort_by(|a, b| {
-                        rates[&url_host(&b.url)].0.total_cmp(&rates[&url_host(&a.url)].0)
-                    });
-                }
+            drop(sources);
+            if let Ok(mut pref) = self.source_pref.lock() {
+                *pref = Some(idx);
             }
-            let restricted = sources.first().is_none_or(|s| is_restricted(&s.url));
-            self.no_split.store(self.unknown || self.task.size < SPLIT_MIN || restricted, Ordering::Relaxed);
+            return;
+        }
+        let Ok(mut sources) = self.sources.lock() else { return };
+        sources.sort_by(|a, b| prefer_url(&a.url, &b.url, probe_order.as_deref()));
+        let restricted = sources.first().is_none_or(|s| is_restricted(&s.url));
+        self.no_split.store(self.unknown || self.task.size < SPLIT_MIN || restricted, Ordering::Relaxed);
+        drop(sources);
+        if let Ok(mut pref) = self.source_pref.lock() {
+            *pref = None;
         }
     }
 
@@ -575,7 +760,7 @@ impl Job {
         let Some(digest) = self.task.digest_identity() else { return };
         if self.task.size < 8 * 1024 * 1024 || self.single.load(Ordering::Relaxed)
             || !self.started.load(Ordering::Relaxed) || self.finalizing.load(Ordering::Relaxed)
-            || self.done.load(Ordering::Relaxed)
+            || self.done.load(Ordering::Relaxed) || self.switching.load(Ordering::Relaxed)
         {
             return;
         }
@@ -635,6 +820,50 @@ fn pick_source(sources: &[Source], attempt: u32) -> Option<usize> {
 /// 额外分段优先用不限流的源：BMCLAPI / GitHub 这类同时开多条连接容易被限流或拒绝。
 fn pick_parallel_source(sources: &[Source], attempt: u32) -> Option<usize> {
     pick_source_where(sources, attempt, |s| !is_restricted(&s.url))
+}
+
+fn prefer_url(a: &str, b: &str, probe_order: Option<&[String]>) -> std::cmp::Ordering {
+    prefer_host(&url_host(a), &url_host(b), probe_order)
+}
+
+/// 两边都有数字时，真实传输覆盖探测。只有一边有数字时：快于 `SPEED_FLOOR` 可以压过未测主机；
+/// 慢于下限的实测不能插到探测顺序更靠前、但还没有数字的主机前面。
+fn prefer_host(a: &str, b: &str, probe_order: Option<&[String]>) -> std::cmp::Ordering {
+    match (host_speed_bps(a), host_speed_bps(b)) {
+        (Some(a_bps), Some(b_bps)) => b_bps.cmp(&a_bps),
+        (None, None) => probe_pos(a, probe_order).cmp(&probe_pos(b, probe_order)),
+        (Some(speed), None) => prefer_measured(speed, a, b, probe_order),
+        (None, Some(speed)) => prefer_measured(speed, b, a, probe_order).reverse(),
+    }
+}
+
+fn prefer_measured(speed: u64, measured: &str, other: &str, probe_order: Option<&[String]>) -> std::cmp::Ordering {
+    if speed >= SPEED_FLOOR {
+        return std::cmp::Ordering::Less;
+    }
+    if probe_pos(other, probe_order) < probe_pos(measured, probe_order) {
+        std::cmp::Ordering::Greater
+    } else {
+        std::cmp::Ordering::Less
+    }
+}
+
+fn probe_pos(host: &str, probe_order: Option<&[String]>) -> usize {
+    probe_order.and_then(|order| order.iter().position(|item| item == host)).unwrap_or(usize::MAX)
+}
+
+fn pick_pref(sources: &[Source], pref: &[usize], attempt: u32, allow: impl Fn(&Source) -> bool) -> Option<usize> {
+    let n = pref.len();
+    if n == 0 {
+        return None;
+    }
+    for k in 0..n {
+        let i = pref[(attempt as usize + k) % n];
+        if sources.get(i).is_some_and(|s| !s.disabled && host_available(&s.url) && allow(s)) {
+            return Some(i);
+        }
+    }
+    None
 }
 
 /// 全局速度采样：加权平均，和 PCL 的显示速度一致。
@@ -700,6 +929,8 @@ enum SegResult {
     Missing(String),
     Throttled(Duration),
     Retry(String),
+    /// 持续低速，且分类器允许换源。不是硬失败，不把段重试次数耗进单连接回退。
+    SustainedSlow,
 }
 
 enum FinalErr {
@@ -729,6 +960,11 @@ enum Ev {
         job: usize,
         result: Result<(), FinalErr>,
     },
+    Overlap {
+        job: usize,
+        slow_src: usize,
+        verdict: health::OverlapVerdict,
+    },
 }
 
 struct SegRun {
@@ -746,6 +982,278 @@ struct SegRun {
     prog: Progress,
     stop: Arc<AtomicBool>,
     tx: tokio::sync::mpsc::UnboundedSender<Ev>,
+    high_water: Arc<AtomicU64>,
+}
+
+fn try_consume_switch(job: &Job) -> bool {
+    let cap = health::HealthConfig::default().slow_switch_cap;
+    let mut cur = job.slow_switches.load(Ordering::SeqCst);
+    loop {
+        if cur >= cap {
+            return false;
+        }
+        match job.slow_switches.compare_exchange(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn refund_attempt(job: &Job, seg_idx: usize) {
+    let Ok(mut segs) = job.segs.lock() else { return };
+    if let Some(seg) = segs.get_mut(seg_idx) {
+        if seg.attempts > 0 {
+            seg.attempts -= 1;
+        }
+    }
+}
+
+fn rewind_seg_to_confirmed(job: &Job, seg_idx: usize) {
+    let Ok(mut segs) = job.segs.lock() else { return };
+    if let Some(seg) = segs.get_mut(seg_idx) {
+        let confirmed = seg.confirmed.load(Ordering::Acquire);
+        seg.pos.store(confirmed, Ordering::SeqCst);
+        let end = seg.end.load(Ordering::SeqCst);
+        seg.done = confirmed > end;
+    }
+}
+
+fn unflushed_bytes(job: &Job) -> u64 {
+    let Ok(segs) = job.segs.lock() else { return 0 };
+    segs.iter().map(|seg| {
+        seg.pos.load(Ordering::SeqCst).saturating_sub(seg.confirmed.load(Ordering::Acquire))
+    }).sum()
+}
+
+fn unflushed_seg_bytes(job: &Job, seg_idx: usize) -> u64 {
+    let Ok(segs) = job.segs.lock() else { return 0 };
+    segs.get(seg_idx).map(|seg| {
+        seg.pos.load(Ordering::SeqCst).saturating_sub(seg.confirmed.load(Ordering::Acquire))
+    }).unwrap_or(0)
+}
+
+/// 回退到已确认偏移前，先把未刷盘字节从进度里减掉。
+/// 否则下一次从确认点重下会把同一段再计一次，`discard_bytes` 再减就可能下溢。
+fn discard_counted(job: &Job, prog: &Progress, extra: u64) {
+    if extra == 0 {
+        return;
+    }
+    let counted = job.counted.load(Ordering::SeqCst);
+    let take = extra.min(counted);
+    if take == 0 {
+        return;
+    }
+    job.counted.fetch_sub(take, Ordering::SeqCst);
+    let done = prog.bytes_done.load(Ordering::Relaxed);
+    prog.discard_bytes(take.min(done));
+}
+
+fn discard_unflushed(job: &Job, prog: &Progress) {
+    discard_counted(job, prog, unflushed_bytes(job));
+}
+
+fn rewind_all_to_confirmed(job: &Job) {
+    let Ok(mut segs) = job.segs.lock() else { return };
+    for seg in segs.iter_mut() {
+        let confirmed = seg.confirmed.load(Ordering::Acquire);
+        seg.pos.store(confirmed, Ordering::SeqCst);
+        seg.free = true;
+        let end = seg.end.load(Ordering::SeqCst);
+        seg.done = confirmed > end;
+    }
+}
+
+fn confirmed_prefix(job: &Job) -> u64 {
+    let Ok(segs) = job.segs.lock() else { return 0 };
+    let mut ranges: Vec<(u64, u64)> = segs.iter().map(|seg| {
+        let end = seg.end.load(Ordering::Relaxed);
+        let confirmed = seg.confirmed.load(Ordering::Acquire).min(end.saturating_add(1));
+        (seg.start, confirmed)
+    }).collect();
+    ranges.sort_unstable_by_key(|range| range.0);
+    let mut prefix = 0u64;
+    for (start, confirmed) in ranges {
+        if start != prefix || confirmed < start {
+            break;
+        }
+        prefix = confirmed;
+        if confirmed == start {
+            break;
+        }
+    }
+    prefix
+}
+
+fn pick_alternate(sources: &[Source], slow_src: usize) -> Option<usize> {
+    let slow_host = sources.get(slow_src).map(|s| url_host(&s.url)).unwrap_or_default();
+    let mut best: Option<(usize, u64)> = None;
+    for (i, source) in sources.iter().enumerate() {
+        if i == slow_src || source.disabled || !host_available(&source.url) {
+            continue;
+        }
+        if url_host(&source.url) == slow_host {
+            continue;
+        }
+        let bps = host_speed_bps(&url_host(&source.url)).unwrap_or(0);
+        if best.map(|(_, prev)| bps > prev).unwrap_or(true) {
+            best = Some((i, bps));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+fn faster_alternate_bps(job: &Job, current_url: &str) -> Option<u64> {
+    let Ok(sources) = job.sources.lock() else { return None };
+    let current = url_host(current_url);
+    let mut best = 0u64;
+    for source in sources.iter() {
+        if source.disabled {
+            continue;
+        }
+        let host = url_host(&source.url);
+        if host == current {
+            continue;
+        }
+        if let Some(bps) = host_speed_bps(&host) {
+            best = best.max(bps);
+        }
+    }
+    (best > 0).then_some(best)
+}
+
+fn slow_switch_ready(run: &SegRun, samples: &[health::Obs]) -> bool {
+    if run.job.suppress_slow_switch.load(Ordering::Relaxed)
+        || run.job.switching.load(Ordering::Relaxed)
+        || run.job.task.size < SMALL_FILE_MAX
+    {
+        return false;
+    }
+    let cfg = health::HealthConfig {
+        small_file_max: SMALL_FILE_MAX,
+        ..health::HealthConfig::default()
+    };
+    let verdict = health::classify(&health::HealthInput {
+        cfg: &cfg,
+        file_size: run.job.task.size,
+        samples,
+        signal: health::Signal::None,
+        alternate_bps: faster_alternate_bps(&run.job, &run.url),
+        high_water: run.high_water.load(Ordering::Relaxed),
+        slow_switches: run.job.slow_switches.load(Ordering::Relaxed),
+    });
+    if verdict.health == health::Health::SustainedSlow
+        && run.job.slow_logged.compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        crate::log_warn!("[download] 持续低速：{}", run.job.task.path.display());
+    }
+    verdict.switch_allowed
+}
+
+fn prune_health_samples(samples: &mut Vec<health::Obs>) {
+    let cfg = health::HealthConfig::default();
+    let Some(end) = samples.last().map(|sample| sample.at) else { return };
+    let cutoff = end.saturating_sub(cfg.sustain.saturating_add(cfg.window));
+    let mut drop_n = 0;
+    while drop_n + 1 < samples.len() && samples[drop_n + 1].at < cutoff {
+        drop_n += 1;
+    }
+    if drop_n > 0 {
+        samples.drain(0..drop_n);
+    }
+}
+
+async fn compare_overlap(
+    part: PathBuf,
+    alt_url: String,
+    file_size: u64,
+    prefix: u64,
+    prog: Progress,
+    stop: Arc<AtomicBool>,
+    not_before: Instant,
+) -> health::OverlapVerdict {
+    if prog.cancelled() || stop.load(Ordering::Relaxed) {
+        return health::OverlapVerdict::Unverified;
+    }
+    let Some(tail) = health::overlap_tail_len(prefix) else {
+        return health::OverlapVerdict::Unverified;
+    };
+    let from = prefix - tail;
+    if not_before > Instant::now() {
+        tokio::time::sleep_until(not_before.into()).await;
+    }
+    wait_for_host(&alt_url).await;
+    if prog.cancelled() || stop.load(Ordering::Relaxed) {
+        return health::OverlapVerdict::Unverified;
+    }
+    let host = host_slots(&alt_url);
+    let _host_slot = host.acquire().await.expect("主机下载连接池不会关闭");
+    let _slot = process_slots().acquire().await.expect("进程下载连接池不会关闭");
+    if prog.cancelled() || stop.load(Ordering::Relaxed) {
+        return health::OverlapVerdict::Unverified;
+    }
+    let local = match read_exact_range(&part, from, tail).await {
+        Ok(bytes) => bytes,
+        Err(()) => return health::OverlapVerdict::Unverified,
+    };
+    // 重叠请求复用现有客户端。读到的字节只用来比较，不写入临时文件。
+    let client = download_client(&alt_url).await;
+    let request = client.get(&alt_url)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+        .header("Range", format!("bytes={from}-{}", prefix - 1));
+    let resp = match tokio::time::timeout(read_timeout(0), request.send()).await {
+        Ok(Ok(resp)) => resp,
+        _ => return health::OverlapVerdict::Unverified,
+    };
+    let status = resp.status();
+    if status == reqwest::StatusCode::OK || status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+        || status != reqwest::StatusCode::PARTIAL_CONTENT
+    {
+        return health::OverlapVerdict::Unverified;
+    }
+    let actual = resp.headers().get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(content_range);
+    if actual != Some((from, prefix - 1, file_size)) || resp.content_length().is_some_and(|len| len != tail) {
+        return health::OverlapVerdict::Unverified;
+    }
+    let remote = match read_overlap_body(resp, tail, &prog, &stop).await {
+        Ok(bytes) => bytes,
+        Err(()) => return health::OverlapVerdict::Unverified,
+    };
+    health::overlap_verdict(prefix, &local, Ok(&remote))
+}
+
+async fn read_exact_range(path: &std::path::Path, from: u64, len: u64) -> Result<Vec<u8>, ()> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut file = tokio::fs::File::open(path).await.map_err(|_| ())?;
+    file.seek(std::io::SeekFrom::Start(from)).await.map_err(|_| ())?;
+    let mut buf = vec![0u8; len as usize];
+    file.read_exact(&mut buf).await.map_err(|_| ())?;
+    Ok(buf)
+}
+
+async fn read_overlap_body(
+    resp: reqwest::Response,
+    len: u64,
+    prog: &Progress,
+    stop: &AtomicBool,
+) -> Result<Vec<u8>, ()> {
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::with_capacity(len as usize);
+    let deadline = Instant::now() + read_timeout(0);
+    while (buf.len() as u64) < len {
+        if prog.cancelled() || stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            return Err(());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        let next = tokio::time::timeout(left, stream.next()).await.map_err(|_| ())?;
+        let Some(chunk) = next else { return Err(()); };
+        let chunk = chunk.map_err(|_| ())?;
+        let need = (len as usize) - buf.len();
+        let take = chunk.len().min(need);
+        buf.extend_from_slice(&chunk[..take]);
+    }
+    Ok(buf)
 }
 
 async fn seg_worker(run: SegRun) {
@@ -759,6 +1267,16 @@ async fn seg_worker(run: SegRun) {
     let result = fetch_segment(&run, &mut pos, &mut got).await;
     if matches!(result, SegResult::Done) {
         record_transfer(&run.url, pos.saturating_sub(initial), started.elapsed());
+        note_source_outcome(&run.url, SourceOutcome::Success);
+    } else if let SegResult::Retry(ref msg) = result {
+        let kind = if health::signal_from_failure(msg) == health::Signal::Timeout {
+            SourceOutcome::Timeout
+        } else {
+            SourceOutcome::Retry
+        };
+        note_source_outcome(&run.url, kind);
+    } else if matches!(result, SegResult::SustainedSlow) {
+        note_source_outcome(&run.url, SourceOutcome::Retry);
     }
     let _ = run.tx.send(Ev::Seg {
         job: run.job_idx,
@@ -922,6 +1440,7 @@ async fn fetch_segment(run: &SegRun, pos: &mut u64, got: &mut bool) -> SegResult
     let mut hash = (verify_inline && run.job.task.sha1.is_some()).then(Sha1::new);
     let mut hash512 = (verify_inline && run.job.task.sha1.is_none() && run.job.task.sha512.is_some())
         .then(sha2::Sha512::new);
+    let req_started = Instant::now();
     let mut req = download_client(&run.url)
         .await
         .get(&run.url)
@@ -982,6 +1501,15 @@ async fn fetch_segment(run: &SegRun, pos: &mut u64, got: &mut bool) -> SegResult
         }
     }
 
+    // TTFB 取到响应头为止。reqwest 不把 DNS / TCP / TLS 分开，也不另给首字节时刻。
+    let ttfb = req_started.elapsed();
+    let final_url = resp.url().to_string();
+    note_response_meta(&run.url, &final_url, ttfb);
+    let origin = *pos;
+    let mut samples = vec![health::Obs { at: Duration::ZERO, bytes: 0 }];
+    let mut since_record = 0u64;
+    let mut record_at = Instant::now();
+
     let outcome: SegResult = async {
         let mut stream = resp.bytes_stream();
         let mut first_chunk = true;
@@ -989,7 +1517,7 @@ async fn fetch_segment(run: &SegRun, pos: &mut u64, got: &mut bool) -> SegResult
             if run.stop.load(Ordering::Relaxed) {
                 return SegResult::Stopped;
             }
-            if run.job.single.load(Ordering::Relaxed) {
+            if run.job.single.load(Ordering::Relaxed) || run.job.switching.load(Ordering::Relaxed) {
                 return SegResult::Stopped;
             }
             if run.prog.cancelled() {
@@ -1051,14 +1579,30 @@ async fn fetch_segment(run: &SegRun, pos: &mut u64, got: &mut bool) -> SegResult
                 }
                 run.prog.add_bytes(take as u64);
                 run.job.counted.fetch_add(take as u64, Ordering::Relaxed);
+                let received = pos.saturating_sub(origin);
+                samples.push(health::Obs { at: req_started.elapsed(), bytes: received });
+                prune_health_samples(&mut samples);
+                since_record += take as u64;
+                if since_record >= 64 * 1024 && record_at.elapsed() >= Duration::from_millis(20) {
+                    record_transfer_sample(
+                        &run.url,
+                        since_record,
+                        record_at.elapsed(),
+                        Some(final_url.as_str()),
+                        Some(ttfb),
+                    );
+                    since_record = 0;
+                    record_at = Instant::now();
+                }
                 // PCL 的慢速判定：数据包间隔超过 5 秒，且速度低于 1 KB/s。
                 // 首个数据包不计：建连 / TLS 慢不算传输过慢，否则会把慢热连接反复掐死。
+                // 持续低速是另一条路径，72 KiB/s 不会走这里。
                 let waited = wait_start.elapsed();
-                if !first_chunk
-                    && waited > Duration::from_secs(5)
-                    && (take as u64) < waited.as_millis() as u64
-                {
+                if health::is_stalled(first_chunk, waited, take as u64) {
                     return SegResult::Retry("连接过慢".into());
+                }
+                if slow_switch_ready(run, &samples) {
+                    return SegResult::SustainedSlow;
                 }
                 first_chunk = false;
             }
@@ -1164,6 +1708,8 @@ struct Manager {
     joins: JoinSet<()>,
     first_err: Option<String>,
     speed: Speed,
+    /// 本次调度见过的良好吞吐。只升不降，尾部拆段用它，不跟慢尾掉到 85%。
+    high_water: Arc<AtomicU64>,
     last_bmcl: Instant,
     finished: usize,
     expected: usize,
@@ -1222,6 +1768,11 @@ impl Manager {
     fn tick(&mut self) {
         let bytes = self.prog.network_bytes.load(Ordering::Relaxed);
         let speed = self.speed.sample(bytes);
+        let hw = self.high_water.load(Ordering::Relaxed);
+        let raised = health::raise_high_water(hw, speed);
+        if raised != hw {
+            self.high_water.store(raised, Ordering::Relaxed);
+        }
         if self.first_err.is_some() {
             return;
         }
@@ -1326,8 +1877,15 @@ impl Manager {
             }
         }
 
-        // 4. 实测速度不足时才拆段，避免高速线路无谓增加连接
+        // 4. 实测速度不足时才拆段，避免高速线路无谓增加连接。
+        // 近窗 85% 仍驱动整批拆段。样本稳住后它会掉到慢速自身附近，这是既有行为。
         if self.active < self.workers && speed < self.speed.limit() {
+            self.split_one();
+        }
+        // 只剩 1 到 2 个文件时，空槽用不会随慢尾塌缩的阈值再拆。
+        // no_split 的慢文件不加连接；持续低速换源在分段里做，并且先核对重叠字节。
+        let tail_limit = health::tail_split_threshold(self.high_water.load(Ordering::Relaxed), SPEED_FLOOR);
+        if self.remaining_files() <= 2 && self.active < self.workers && speed < tail_limit {
             self.split_one();
         }
 
@@ -1341,6 +1899,7 @@ impl Manager {
         let job = self.jobs[job_idx].clone();
         if job.unknown
             || job.single.load(Ordering::Relaxed)
+            || job.switching.load(Ordering::Relaxed)
             || job.done.load(Ordering::Relaxed)
             || job.failed().is_some()
         {
@@ -1384,8 +1943,12 @@ impl Manager {
             } else {
                 sources.iter().any(|s| !s.disabled)
             };
+            let pref = job.source_pref.lock().ok().and_then(|slot| slot.clone());
             let picked = if primary_only {
                 (any_enabled && sources.first().is_some_and(|s| host_available(&s.url))).then_some(0)
+            } else if let Some(pref) = pref.as_deref() {
+                let allow = |s: &Source| !parallel_only || !is_restricted(&s.url);
+                pick_pref(&sources, pref, attempt, allow)
             } else if parallel_only {
                 pick_parallel_source(&sources, attempt)
             } else {
@@ -1458,6 +2021,7 @@ impl Manager {
                 prog: self.prog.clone(),
                 stop: self.stop.clone(),
                 tx: self.tx.clone(),
+                high_water: self.high_water.clone(),
             }
         };
         if bmclapi {
@@ -1471,6 +2035,9 @@ impl Manager {
 
     fn start_single(&mut self, job_idx: usize) {
         let job = self.jobs[job_idx].clone();
+        if job.switching.load(Ordering::Relaxed) {
+            return;
+        }
         job.refresh_source_order();
         let mut task = job.task.clone();
         if let Ok(sources) = job.sources.lock() {
@@ -1640,6 +2207,7 @@ impl Manager {
                 got_data,
                 result,
             } => self.on_seg(job, seg, src, pos, got_data, result),
+            Ev::Overlap { job, slow_src, verdict } => self.on_overlap(job, slow_src, verdict),
             Ev::Single { job, result } => {
                 self.active = self.active.saturating_sub(1);
                 let j = self.jobs[job].clone();
@@ -1718,7 +2286,25 @@ impl Manager {
             sources[src].fails = 0;
         }
         match result {
-            SegResult::Done | SegResult::Stopped | SegResult::Cancelled => {}
+            SegResult::Done | SegResult::Stopped | SegResult::Cancelled => {
+                let cancelled = matches!(result, SegResult::Cancelled);
+                drop(sources);
+                if !cancelled {
+                    self.maybe_decide_switch(job_idx);
+                }
+            }
+            SegResult::SustainedSlow => {
+                drop(sources);
+                refund_attempt(&job, seg_idx);
+                let began = self.begin_slow_switch(job_idx, src);
+                if !began && !job.switching.load(Ordering::SeqCst) {
+                    discard_counted(&job, &self.prog, unflushed_seg_bytes(&job, seg_idx));
+                    rewind_seg_to_confirmed(&job, seg_idx);
+                    self.retry_seg(job_idx, &job, seg_idx, false);
+                } else {
+                    self.maybe_decide_switch(job_idx);
+                }
+            }
             SegResult::Throttled(delay) => {
                 throttle_host(&sources[src].url, delay);
                 self.workers = (self.workers / 2).max(1);
@@ -1825,10 +2411,198 @@ impl Manager {
         self.delayed.push(std::cmp::Reverse((at, job_idx, seg_idx)));
     }
 
+    fn remaining_files(&self) -> usize {
+        let not_done = |i: usize| {
+            self.jobs.get(i).is_some_and(|job| {
+                !job.done.load(Ordering::Relaxed) && job.failed().is_none()
+            })
+        };
+        self.live.iter().copied().filter(|&i| not_done(i)).count()
+            + self.pending.iter().copied().filter(|&i| not_done(i)).count()
+    }
+
+    fn begin_slow_switch(&mut self, job_idx: usize, slow_src: usize) -> bool {
+        let job = &self.jobs[job_idx];
+        if job.suppress_slow_switch.load(Ordering::Relaxed) || job.single.load(Ordering::Relaxed) {
+            return false;
+        }
+        if job.switching.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        if !try_consume_switch(job) {
+            job.switching.store(false, Ordering::SeqCst);
+            return false;
+        }
+        job.switch_src.store(slow_src, Ordering::SeqCst);
+        job.switch_decided.store(false, Ordering::SeqCst);
+        true
+    }
+
+    fn maybe_decide_switch(&mut self, job_idx: usize) {
+        let Some(job) = self.jobs.get(job_idx).cloned() else { return };
+        if !job.switching.load(Ordering::SeqCst) || job.active.load(Ordering::SeqCst) != 0 {
+            return;
+        }
+        if job.switch_decided.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.decide_switch(job_idx);
+    }
+
+    fn decide_switch(&mut self, job_idx: usize) {
+        let job = self.jobs[job_idx].clone();
+        let slow_src = job.switch_src.load(Ordering::SeqCst);
+        if !job.task.has_digest() {
+            self.commit_full_redownload(job_idx, slow_src);
+            return;
+        }
+        let prefix = confirmed_prefix(&job);
+        if prefix >= job.task.size && job.task.size > 0 {
+            if let Ok(mut segs) = job.segs.lock() {
+                for seg in segs.iter_mut() {
+                    seg.done = true;
+                    seg.free = true;
+                }
+            }
+            job.switching.store(false, Ordering::SeqCst);
+            job.switch_decided.store(false, Ordering::SeqCst);
+            return;
+        }
+        if prefix < health::OVERLAP_MIN_CONFIRMED {
+            self.commit_full_redownload(job_idx, slow_src);
+            return;
+        }
+        let alt_url = {
+            let Ok(sources) = job.sources.lock() else {
+                self.abort_switch_unverified(job_idx);
+                return;
+            };
+            match pick_alternate(&sources, slow_src) {
+                Some(i) => sources[i].url.clone(),
+                None => {
+                    drop(sources);
+                    self.abort_switch_unverified(job_idx);
+                    return;
+                }
+            }
+        };
+        let bmcl_wait = if is_bmclapi(&alt_url) {
+            BMCL_GAP.saturating_sub(self.last_bmcl.elapsed())
+        } else {
+            Duration::ZERO
+        };
+        if is_bmclapi(&alt_url) {
+            self.last_bmcl = Instant::now();
+        }
+        let not_before = Instant::now() + bmcl_wait;
+        let part = v2_part_path(&job.task.path);
+        let file_size = job.task.size;
+        let prog = self.prog.clone();
+        let stop = self.stop.clone();
+        let tx = self.tx.clone();
+        self.joins.spawn(async move {
+            let verdict = compare_overlap(part, alt_url, file_size, prefix, prog, stop, not_before).await;
+            let _ = tx.send(Ev::Overlap { job: job_idx, slow_src, verdict });
+        });
+    }
+
+    fn on_overlap(&mut self, job_idx: usize, slow_src: usize, verdict: health::OverlapVerdict) {
+        let Some(job) = self.jobs.get(job_idx).cloned() else { return };
+        if job.done.load(Ordering::Relaxed) || job.failed().is_some() || self.prog.cancelled() {
+            return;
+        }
+        match verdict {
+            health::OverlapVerdict::Match { resume_at } => {
+                let prefix = confirmed_prefix(&job);
+                let at = resume_at.min(prefix);
+                if at < health::OVERLAP_MIN_CONFIRMED || at != resume_at {
+                    crate::log_warn!(
+                        "[download] 重叠核对点与已确认偏移不一致，不拼接：{}",
+                        job.task.path.display()
+                    );
+                    self.commit_full_redownload(job_idx, slow_src);
+                    return;
+                }
+                if let Ok(mut sources) = job.sources.lock() {
+                    if let Some(source) = sources.get_mut(slow_src) {
+                        source.disabled = true;
+                    }
+                }
+                self.rebuild_resume(&job, at);
+                let _ = std::fs::remove_file(resume_path(&job.task.path));
+                job.switching.store(false, Ordering::SeqCst);
+                job.switch_decided.store(false, Ordering::SeqCst);
+                crate::log_warn!(
+                    "[download] 持续低速，重叠字节一致，从 {at} 续传：{}",
+                    job.task.path.display()
+                );
+            }
+            health::OverlapVerdict::Mismatch => {
+                crate::log_warn!(
+                    "[download] 重叠字节不一致，不拼接，整份换源：{}",
+                    job.task.path.display()
+                );
+                self.commit_full_redownload(job_idx, slow_src);
+            }
+            health::OverlapVerdict::Unverified => {
+                crate::log_warn!(
+                    "[download] 备用源重叠校验未完成，保持当前源，不拼接：{}",
+                    job.task.path.display()
+                );
+                self.abort_switch_unverified(job_idx);
+            }
+        }
+    }
+
+    fn commit_full_redownload(&mut self, job_idx: usize, slow_src: usize) {
+        let job = self.jobs[job_idx].clone();
+        if let Ok(mut sources) = job.sources.lock() {
+            if let Some(source) = sources.get_mut(slow_src) {
+                source.disabled = true;
+            }
+        }
+        let _ = std::fs::remove_file(resume_path(&job.task.path));
+        let _ = std::fs::remove_file(v2_part_path(&job.task.path));
+        let _ = std::fs::remove_file(part_path(&job.task.path));
+        job.switching.store(false, Ordering::SeqCst);
+        job.single.store(true, Ordering::SeqCst);
+        job.single_started.store(false, Ordering::SeqCst);
+        crate::log_warn!("[download] 持续低速，不拼接，整份换源重下：{}", job.task.path.display());
+    }
+
+    fn abort_switch_unverified(&mut self, job_idx: usize) {
+        let job = self.jobs[job_idx].clone();
+        let used = job.slow_switches.load(Ordering::SeqCst);
+        if used > 0 {
+            job.slow_switches.fetch_sub(1, Ordering::SeqCst);
+        }
+        job.suppress_slow_switch.store(true, Ordering::SeqCst);
+        discard_unflushed(&job, &self.prog);
+        rewind_all_to_confirmed(&job);
+        job.switching.store(false, Ordering::SeqCst);
+        job.switch_decided.store(false, Ordering::SeqCst);
+    }
+
+    fn rebuild_resume(&mut self, job: &Job, at: u64) {
+        let end = job.task.size.saturating_sub(1);
+        if let Ok(mut segs) = job.segs.lock() {
+            *segs = vec![Seg::new(0, end, at)];
+            segs[0].confirmed.store(at, Ordering::Release);
+            segs[0].got_data.store(at > 0, Ordering::Relaxed);
+        }
+        let counted = job.counted.load(Ordering::SeqCst);
+        if counted > at {
+            let extra = counted - at;
+            job.counted.fetch_sub(extra, Ordering::SeqCst);
+            self.prog.discard_bytes(extra);
+        }
+    }
+
     fn check_job(&mut self, job_idx: usize) {
         let job = self.jobs[job_idx].clone();
         if job.unknown
             || job.single.load(Ordering::Relaxed)
+            || job.switching.load(Ordering::Relaxed)
             || job.done.load(Ordering::Relaxed)
             || job.finalizing.load(Ordering::Relaxed)
             || job.failed().is_some()
@@ -1983,6 +2757,7 @@ pub(super) async fn run(
         joins: JoinSet::new(),
         first_err: None,
         speed: Speed::new(baseline),
+        high_water: Arc::new(AtomicU64::new(0)),
         last_bmcl: Instant::now() - BMCL_GAP,
         finished: 0,
         expected,
@@ -2051,6 +2826,7 @@ where
         joins: JoinSet::new(),
         first_err: None,
         speed: Speed::new(0),
+        high_water: Arc::new(AtomicU64::new(0)),
         last_bmcl: Instant::now() - BMCL_GAP,
         finished: 0,
         expected: count,
@@ -2507,5 +3283,118 @@ mod tests {
             host_key("https://maven.minecraftforge.net/a.jar", "https://bmclapi2.bangbang93.com/maven/a.jar"),
             host_key("https://bmclapi2.bangbang93.com/maven/a.jar", "https://maven.minecraftforge.net/a.jar")
         );
+    }
+
+    #[test]
+    fn real_transfer_overrides_probe_order() {
+        let slow = "https://real-slow.example/a.jar";
+        let fast = "https://real-fast.example/a.jar";
+        let key = host_key(slow, fast);
+        speed_cache().lock().unwrap().insert(
+            key.clone(),
+            (vec!["real-slow.example".into(), "real-fast.example".into()], Instant::now()),
+        );
+        record_transfer(fast, 256 * 1024, Duration::from_millis(100));
+        let task = || DlTask {
+            url: slow.into(),
+            alt_url: Some(fast.into()),
+            path: PathBuf::from("a.jar"),
+            sha1: None,
+            sha512: None,
+            extra_urls: Vec::new(),
+            size: 8 * 1024 * 1024,
+        };
+        let mut tasks = vec![task()];
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(rank_sources(&mut tasks, None));
+        assert_eq!(tasks[0].url, fast);
+        assert_eq!(tasks[0].alt_url.as_deref(), Some(slow));
+        speed_cache().lock().unwrap().remove(&key);
+        let mut rates = transfer_rates().lock().unwrap();
+        rates.remove("real-fast.example");
+        rates.remove("real-slow.example");
+    }
+
+    #[test]
+    fn started_job_keeps_inflight_source_index() {
+        let slow = "https://inflight-slow.example/a.jar";
+        let fast = "https://inflight-fast.example/a.jar";
+        let task = DlTask {
+            url: slow.into(),
+            alt_url: Some(fast.into()),
+            path: PathBuf::from("a.jar"),
+            sha1: Some("abc".into()),
+            sha512: None,
+            extra_urls: Vec::new(),
+            size: 64 * 1024 * 1024,
+        };
+        let job = Job::new(task, vec![src(slow), src(fast)], false);
+        job.started.store(true, Ordering::Relaxed);
+        job.active.store(1, Ordering::Relaxed);
+        job.segs.lock().unwrap()[0].free = false;
+        record_transfer(fast, 1024 * 1024, Duration::from_millis(100));
+        record_transfer(slow, 64 * 1024, Duration::from_secs(1));
+        job.refresh_source_order();
+        let sources = job.sources.lock().unwrap();
+        assert_eq!(sources[0].url, slow, "在飞段的源下标不能被重排");
+        assert_eq!(sources[1].url, fast);
+        drop(sources);
+        let pref = job.source_pref.lock().unwrap().clone().expect("没开始的段应有刷新后的顺序");
+        assert_eq!(pref.first().copied(), Some(1));
+        let mut rates = transfer_rates().lock().unwrap();
+        rates.remove("inflight-fast.example");
+        rates.remove("inflight-slow.example");
+    }
+
+    #[test]
+    fn slow_real_sample_does_not_outrank_unmeasured_probe_leader() {
+        let slow = "https://demote-slow.example/a.jar";
+        let fast = "https://demote-fast.example/a.jar";
+        let key = host_key(slow, fast);
+        speed_cache().lock().unwrap().insert(
+            key.clone(),
+            (vec!["demote-fast.example".into(), "demote-slow.example".into()], Instant::now()),
+        );
+        record_transfer(slow, 64 * 1024, Duration::from_secs(1));
+        let task = DlTask {
+            url: slow.into(),
+            alt_url: Some(fast.into()),
+            path: PathBuf::from("a.jar"),
+            sha1: Some("abc".into()),
+            sha512: None,
+            extra_urls: Vec::new(),
+            size: 64 * 1024 * 1024,
+        };
+        let job = Job::new(task, vec![src(slow), src(fast)], false);
+        job.started.store(true, Ordering::Relaxed);
+        job.active.store(1, Ordering::Relaxed);
+        job.refresh_source_order();
+        let pref = job.source_pref.lock().unwrap().clone().expect("应刷新未开始段的顺序");
+        assert_eq!(pref.first().copied(), Some(1), "慢实测不能压过还没有数字的探测领先源");
+        assert_eq!(job.sources.lock().unwrap()[0].url, slow);
+        speed_cache().lock().unwrap().remove(&key);
+        let mut rates = transfer_rates().lock().unwrap();
+        rates.remove("demote-slow.example");
+        rates.remove("demote-fast.example");
+    }
+
+    #[test]
+    fn confirmed_prefix_ignores_unflushed_pos() {
+        let task = DlTask {
+            url: "https://prefix.example/a.jar".into(),
+            alt_url: None,
+            path: PathBuf::from("a.jar"),
+            sha1: Some("abc".into()),
+            sha512: None,
+            extra_urls: Vec::new(),
+            size: 16 * 1024 * 1024,
+        };
+        let job = Job::new(task, vec![src("https://prefix.example/a.jar")], false);
+        {
+            let segs = job.segs.lock().unwrap();
+            segs[0].pos.store(9000, Ordering::SeqCst);
+            segs[0].confirmed.store(8192, Ordering::SeqCst);
+        }
+        assert_eq!(confirmed_prefix(&job), 8192);
     }
 }

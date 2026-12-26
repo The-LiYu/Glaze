@@ -1481,6 +1481,7 @@ pub(crate) async fn download_all_v1(app: Option<Emitter>, tasks: Vec<DlTask>, pr
     Ok(())
 }
 
+mod health;
 mod v2;
 
 /// v2：PCL 风格的全局调度器（持久分段连接 + 动态拆分 + 下载源禁用）。
