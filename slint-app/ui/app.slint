@@ -3,7 +3,7 @@
 
 import { ListView, ScrollView } from "std-widgets.slint";
 
-import { ChangelogBlock, VersionItem, DlItem, DownloadTask, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ResDepItem, ModItem, ExportItem } from "types.slint";
+import { ChangelogBlock, VersionItem, DlItem, DownloadTask, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ResDepItem, ModItem, ExportItem, ResDeliveryRow } from "types.slint";
 
 import { SkinPage } from "pages/skin.slint";
 import { ModsPage } from "pages/mods.slint";
@@ -413,6 +413,23 @@ export component AppWindow inherits Window {
     callback res-link(int);
     callback res-copy();
     callback res-retry();
+    // 仅记录实际点击的详情列表行。它随已受理的资源任务进入动画。
+    in-out property <ResDeliveryRow> resource-delivery-candidate;
+    private property <ResDeliveryRow> resource-delivery-row;
+    private property <int> resource-delivery-tick: 64;
+    private property <float> resource-delivery-time: min(1, root.resource-delivery-tick / 42.0);
+    callback deliver-resource-row(ResDeliveryRow);
+    deliver-resource-row(row) => {
+        if (root.page == 2 && root.res-detail != "" && row.project == root.res-detail && row.source-width > 0px && row.source-height > 0px) {
+            root.resource-delivery-row = row;
+            root.resource-delivery-tick = 0;
+        }
+    }
+    Timer {
+        interval: 16ms;
+        running: root.resource-delivery-tick < 64;
+        triggered => { root.resource-delivery-tick += 1; }
+    }
     callback res-dl-ver(int);
     callback res-dl-cancel();
     callback res-dep-open(string, int);
@@ -881,7 +898,11 @@ export component AppWindow inherits Window {
                     res-link(a) => { root.res-link(a); }
                     res-copy() => { root.res-copy(); }
                     res-retry() => { root.res-retry(); }
-                    res-dl-ver(a) => { root.res-dl-ver(a); }
+                    delivering-index: root.resource-delivery-tick < 42 && root.resource-delivery-row.project == root.res-detail ? root.resource-delivery-row.index : -1;
+                    res-dl-ver(row) => {
+                        root.resource-delivery-candidate = row;
+                        root.res-dl-ver(row.index);
+                    }
                     res-dep-open(a, b) => { root.res-dep-open(a, b); }
                 }
 
@@ -2044,6 +2065,69 @@ export component AppWindow inherits Window {
     // 安装卡片投递结束后，下载管理导航项反馈一次主题色脉冲。
     if root.install-delivery-tick >= 42 && root.install-delivery-tick < 64 : Rectangle {
         property <float> pulse: (root.install-delivery-tick - 42) / 22.0;
+        x: download-nav.absolute-position.x - 5px * self.pulse;
+        y: download-nav.absolute-position.y - 4px * self.pulse;
+        width: download-nav.width + 10px * self.pulse;
+        height: download-nav.height + 8px * self.pulse;
+        border-radius: Theme.radius-card + 4px * self.pulse;
+        border-width: 2px * (1 - self.pulse) + 0.5px;
+        border-color: Theme.accent;
+        background: transparent;
+        opacity: 1 - self.pulse;
+    }
+
+    // 精灵式吸入：左端立即向徽标收缩，右端随位置延迟逐渐跟进。
+    // 邻接切片共享边界，每片沿局部切线伸缩，形成连续弯曲、收窄的长行。
+    if root.resource-delivery-tick < 42 : Rectangle {
+        width: 100%; height: 100%;
+        property <length> strip-width: root.resource-delivery-row.source-width / 20;
+        property <length> source-x: root.resource-delivery-row.source-x;
+        property <length> source-y: root.resource-delivery-row.source-y + root.resource-delivery-row.source-height / 2;
+        property <length> target-x: download-nav.absolute-position.x + download-nav.width - 22px;
+        property <length> target-y: download-nav.absolute-position.y + download-nav.height / 2;
+        for piece in 20 : Rectangle {
+            property <float> u-left: piece / 20.0;
+            property <float> u-right: (piece + 1) / 20.0;
+            property <float> q-left: min(1, max(0, (root.resource-delivery-time - 0.36 * self.u-left) / 0.64));
+            property <float> q-right: min(1, max(0, (root.resource-delivery-time - 0.36 * self.u-right) / 0.64));
+            property <float> ease-left: self.q-left * (0.48 + 0.52 * self.q-left);
+            property <float> ease-right: self.q-right * (0.48 + 0.52 * self.q-right);
+            property <length> original-left: parent.source-x + root.resource-delivery-row.source-width * self.u-left;
+            property <length> original-right: parent.source-x + root.resource-delivery-row.source-width * self.u-right;
+            property <length> edge-left: self.original-left + (parent.target-x - self.original-left) * self.ease-left;
+            property <length> edge-right: self.original-right + (parent.target-x - self.original-right) * self.ease-right;
+            property <length> y-left: parent.source-y + (parent.target-y - parent.source-y) * self.ease-left - 90px * self.ease-left * (1 - self.ease-left);
+            property <length> y-right: parent.source-y + (parent.target-y - parent.source-y) * self.ease-right - 90px * self.ease-right * (1 - self.ease-right);
+            property <float> dx: max(0, (self.edge-right - self.edge-left) / 1px);
+            property <float> dy: (self.y-right - self.y-left) / 1px;
+            property <float> local-width: sqrt(self.dx * self.dx + self.dy * self.dy);
+            width: parent.strip-width;
+            height: root.resource-delivery-row.source-height;
+            x: (self.edge-left + self.edge-right) / 2 - self.width / 2;
+            y: (self.y-left + self.y-right) / 2 - self.height / 2;
+            transform-origin: { x: self.width / 2, y: self.height / 2 };
+            transform-scale-x: max(0.001, self.local-width / max(1, self.width / 1px)) * (1 + 0.035 * min(1, root.resource-delivery-time * 4));
+            transform-scale-y: max(0.025, 1 - 0.975 * (self.q-left + self.q-right) / 2);
+            transform-rotation: atan2(self.dy, max(0.01, self.dx));
+            opacity: min(1, max(0, (1 - self.q-right) * 12));
+            clip: true;
+            ResVerRow {
+                x: -piece * parent.width;
+                y: 0px;
+                width: root.resource-delivery-row.source-width;
+                height: root.resource-delivery-row.source-height;
+                num: root.resource-delivery-row.item.num;
+                kind: root.resource-delivery-row.item.kind;
+                meta: root.resource-delivery-row.item.meta;
+                file: root.resource-delivery-row.item.file;
+                state: root.resource-delivery-row.item.state;
+                installed: root.resource-delivery-row.item.installed;
+                decorative: true;
+            }
+        }
+    }
+    if root.resource-delivery-tick >= 42 && root.resource-delivery-tick < 64 : Rectangle {
+        property <float> pulse: (root.resource-delivery-tick - 42) / 22.0;
         x: download-nav.absolute-position.x - 5px * self.pulse;
         y: download-nav.absolute-position.y - 4px * self.pulse;
         width: download-nav.width + 10px * self.pulse;

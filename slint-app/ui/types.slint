@@ -82,6 +82,17 @@ export struct ResVerItem {
     installed: bool,
 }
 
+// 点击资源下载行时保存的视觉快照，随实际任务注册传递。
+export struct ResDeliveryRow {
+    index: int,
+    project: string,
+    item: ResVerItem,
+    source-x: length,
+    source-y: length,
+    source-width: length,
+    source-height: length,
+}
+
 // 详情页的前置模组卡片（展示方式与资源列表页的 ResCard 一致）
 export struct ResDepItem {
     id: string,

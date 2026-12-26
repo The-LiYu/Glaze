@@ -1,6 +1,6 @@
 //! 资源详情页：图标、标签、描述与版本列表
 
-import { ResVerItem, ResDepItem } from "../types.slint";
+import { ResVerItem, ResDepItem, ResDeliveryRow } from "../types.slint";
 import { ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { GhostButton, Panel, ResVerRow, ResCard } from "../components.slint";
@@ -36,7 +36,8 @@ export component DetailPage inherits Rectangle {
     callback res-link(int);
     callback res-copy();
     callback res-retry();
-    callback res-dl-ver(int);
+    callback res-dl-ver(ResDeliveryRow);
+    in property <int> delivering-index: -1;
     callback res-dep-open(string, int);
 
     // ---- 视图 ----
@@ -216,7 +217,19 @@ export component DetailPage inherits Rectangle {
                                 file: v.file;
                                 state: v.state;
                                 installed: v.installed;
-                                download-clicked => { root.res-dl-ver(index); }
+                                opacity: root.delivering-index == index ? 0 : 1;
+                                decorative: root.delivering-index == index;
+                                download-clicked => {
+                                    root.res-dl-ver({
+                                        index: index,
+                                        project: root.res-detail,
+                                        item: v,
+                                        source-x: self.absolute-position.x,
+                                        source-y: self.absolute-position.y,
+                                        source-width: self.width,
+                                        source-height: self.height,
+                                    });
+                                }
                             }
                         }
                     }

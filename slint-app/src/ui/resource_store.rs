@@ -362,10 +362,11 @@ pub(crate) struct ResFileJob {
     pub size: u64,
     pub ver_idx: Option<usize>,
     pub project_id: Option<String>,
+    pub delivery: Option<crate::ResDeliveryRow>,
 }
 
 pub(crate) fn spawn_res_file_download(ui: &AppWindow, job: ResFileJob) {
-    let ResFileJob { cat, version_name, isolation, filename, url, sha1, sha512, size, ver_idx, project_id } = job;
+    let ResFileJob { cat, version_name, isolation, filename, url, sha1, sha512, size, ver_idx, project_id, delivery } = job;
     if ui.get_res_dl_busy() {
         if let Some(id) = &project_id {
             set_res_state_of(id, "");
@@ -385,6 +386,9 @@ pub(crate) fn spawn_res_file_download(ui: &AppWindow, job: ResFileJob) {
     let dir_name = modrinth::dir_label(cat);
     let weak = ui.as_weak();
     let (prog, emitter) = DownloadSlot::Resource.start(ui, &filename, "资源下载", "下载资源文件");
+    if let Some(row) = delivery {
+        ui.invoke_deliver_resource_row(row);
+    }
     std::thread::spawn(move || {
         let res = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Err(e) => Err(format!("创建运行时失败：{e}")),

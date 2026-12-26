@@ -4,6 +4,13 @@ use crate::prelude::*;
 
 /// 真正开始下载详情页的某一版本（确认过「先卸载再安装」之后也走这里）
 fn start_ver_download(u: &AppWindow, st: &Rc<RefCell<AppState>>, idx: usize) {
+    // 消费点击时的行快照，异步取得直链之后仍对应同一次点击。
+    let candidate = u.get_resource_delivery_candidate();
+    u.set_resource_delivery_candidate(Default::default());
+    let delivery = (candidate.index == idx as i32
+        && !candidate.project.is_empty()
+        && candidate.project == u.get_res_detail())
+        .then_some(candidate);
     let cfg = settings::Settings::load();
     let (cat, version) = {
         let s = st.borrow();
@@ -67,6 +74,7 @@ fn start_ver_download(u: &AppWindow, st: &Rc<RefCell<AppState>>, idx: usize) {
                                 sha1: sha,
                                 size: sz,
                                 ver_idx: Some(idx),
+                                delivery,
                                 project_id: None,
                                 sha512: None,
                             },
@@ -103,6 +111,7 @@ fn start_ver_download(u: &AppWindow, st: &Rc<RefCell<AppState>>, idx: usize) {
             sha1,
             size,
             ver_idx: Some(idx),
+            delivery,
                                 project_id: None,
                                 sha512: None,
         },
@@ -166,6 +175,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                                 sha512: file.hashes.get("sha512").cloned().filter(|h| !h.is_empty()),
                                 size: file.size,
                                 ver_idx: None,
+                                delivery: None,
                                 project_id: Some(id),
                             });
                         }
