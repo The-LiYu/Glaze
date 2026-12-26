@@ -157,6 +157,8 @@ pub(crate) fn installer_command(java: &Path, installer: &Path, game: &Path, mirr
     // 强制只用 IPv4：这台机器（以及不少国内网络）IPv6 是黑洞，Java 会先在 IPv6 上
     // 等到 Connect timed out（安装器自己的超时只有十几秒），随后整次安装判失败。
     // 加上这个开关后 Forge / NeoForge 的下载阶段不再出现 SSL 层的 connect/read timeout。
+    // 输出按 UTF-8 读：中文 Windows 上 JVM 默认用 GBK 写 stdout/stderr，
+    // 路径里的中文会变成乱码（`原版` → `ԭ��`）。与启动游戏时的 JVM 参数一致。
     cmd.arg("-Djava.net.preferIPv4Stack=true")
         // 官方安装器启动时会 HEAD https://files.minecraftforge.net/ 做连通性检查，
         // 且这个请求没有超时。直连被墙时 TCP 能连上、TLS 握手永远不回，安装器就挂死。
@@ -164,6 +166,9 @@ pub(crate) fn installer_command(java: &Path, installer: &Path, game: &Path, mirr
         .arg("-Djava.net.useSystemProxies=true")
         .arg("-Dsun.net.client.defaultConnectTimeout=15000")
         .arg("-Dsun.net.client.defaultReadTimeout=30000")
+        .arg("-Dfile.encoding=UTF-8")
+        .arg("-Dstdout.encoding=UTF-8")
+        .arg("-Dstderr.encoding=UTF-8")
         .arg("-jar")
         .arg(installer)
         .arg("--installClient")
@@ -778,6 +783,12 @@ mod tests {
             "安装器必须强制 IPv4，否则国内网络会在 IPv6 上白等到超时：{dbg}"
         );
         assert!(dbg.contains("--installClient"), "{dbg}");
+        assert!(
+            dbg.contains("-Dfile.encoding=UTF-8")
+                && dbg.contains("-Dstdout.encoding=UTF-8")
+                && dbg.contains("-Dstderr.encoding=UTF-8"),
+            "安装器输出必须按 UTF-8 写，否则中文路径会乱码：{dbg}"
+        );
     }
 
     #[test]

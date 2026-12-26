@@ -1902,18 +1902,28 @@ export component AppWindow inherits Window {
                                 close-ta := TouchArea { mouse-cursor: pointer; clicked => { root.show-error = false; } }
                             }
                         }
-                        Text {
-                            text: root.error-brief;
-                            color: Theme.danger-text;
-                            font-size: Theme.font-body;
-                            font-weight: 500;
-                            wrap: word-wrap;
-                        }
-                        if root.error-detail != "" : Text {
-                            text: root.error-detail;
-                            color: Theme.text-secondary;
-                            font-size: 12.5px;
-                            wrap: word-wrap;
+                        // 报错内容可能很长：放在可滚动区域里，别把诊断框和按钮挤出弹窗
+                        ScrollView {
+                            width: 100%;
+                            vertical-stretch: 1;
+                            min-height: 90px;
+                            VerticalLayout {
+                                width: 100%;
+                                spacing: 8px;
+                                Text {
+                                    text: root.error-brief;
+                                    color: Theme.danger-text;
+                                    font-size: Theme.font-body;
+                                    font-weight: 500;
+                                    wrap: word-wrap;
+                                }
+                                if root.error-detail != "" : Text {
+                                    text: root.error-detail;
+                                    color: Theme.text-secondary;
+                                    font-size: 12.5px;
+                                    wrap: word-wrap;
+                                }
+                            }
                         }
                         Text {
                             text: "诊断信息";
@@ -1921,7 +1931,7 @@ export component AppWindow inherits Window {
                             font-size: Theme.font-caption;
                         }
                         Rectangle {
-                            vertical-stretch: 1;
+                            height: 140px;
                             border-radius: Theme.radius-control;
                             background: Theme.inset;
                             border-width: 1px;
