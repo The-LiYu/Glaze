@@ -632,57 +632,6 @@ pub(crate) fn set_skin_full(ui: &AppWindow, local: &Path, model: &str) {
     }
 }
 
-/// 安装/导入进度 → UI（只发 install-progress）
-pub(crate) fn make_progress_emitter(weak: slint::Weak<AppWindow>) -> report::Emitter {
-    report::Emitter::new(move |event, v| {
-        if event != "install-progress" {
-            return;
-        }
-        let (label, explicit, pct) = progress_of(&v);
-        let indeterminate = pct.is_none();
-        // 百分比由右侧单独显示，这里只在后端给了显式百分比时才拼进文案
-        let text = match explicit {
-            Some(p) => format!("{label} {p:.0}%"),
-            None => label,
-        };
-        let prog = pct.map(|p| (p / 100.0) as f32).unwrap_or(0.0);
-        let speed = speed_text(v.get("speed").and_then(|x| x.as_u64()).unwrap_or(0));
-        let w = weak.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(u) = w.upgrade() {
-                u.set_install_stage(SharedString::from(text.as_str()));
-                u.set_install_prog(prog);
-                u.set_install_indeterminate(indeterminate);
-                u.set_install_speed(SharedString::from(speed.as_str()));
-            }
-        });
-    })
-}
-
-/// 资源下载进度 → 资源页那一条进度（和安装进度分开，两页各自显示）
-pub(crate) fn make_res_dl_emitter(weak: slint::Weak<AppWindow>) -> report::Emitter {
-    report::Emitter::new(move |event, v| {
-        if event != "install-progress" {
-            return;
-        }
-        let (label, explicit, pct) = progress_of(&v);
-        let text = match explicit {
-            Some(p) => format!("{label} {p:.0}%"),
-            None => label,
-        };
-        let prog = pct.map(|p| (p / 100.0) as f32).unwrap_or(0.0);
-        let speed = speed_text(v.get("speed").and_then(|x| x.as_u64()).unwrap_or(0));
-        let w = weak.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(u) = w.upgrade() {
-                u.set_res_dl_stage(SharedString::from(text.as_str()));
-                u.set_res_dl_prog(prog);
-                u.set_res_dl_speed(SharedString::from(speed.as_str()));
-            }
-        });
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::{dl_items_of, selection_or_first};

@@ -4,12 +4,13 @@ pub(crate) use crate::boot::*;
 pub(crate) use crate::model::*;
 pub(crate) use crate::runtime::*;
 pub(crate) use crate::ui::common::*;
+pub(crate) use crate::ui::downloads::DownloadSlot;
 pub(crate) use crate::ui::resource_store::*;
 pub(crate) use crate::util::*;
 
 // Slint 生成的界面类型与数据结构都在 crate 根
 pub(crate) use crate::{
-    AccountItem, AppWindow, DlItem, ExportItem, JavaItem, ModItem, ResDepItem, ResItem, ResVerItem,
+    AccountItem, AppWindow, DlItem, DownloadTask, ExportItem, JavaItem, ModItem, ResDepItem, ResItem, ResVerItem,
     RootItem, VersionItem,
 };
 

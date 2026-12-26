@@ -233,6 +233,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui::version::bind(&ui, state.clone());
     ui::mods::bind(&ui);
     ui::install::bind(&ui, state.clone());
+    ui::downloads::bind(&ui);
     ui::error::bind(&ui);
     ui::update::bind(&ui);
     ui::shell::bind(&ui, state.clone());
@@ -374,18 +375,31 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_launch_stage(SharedString::from("检测 Java 环境"));
                 ui.set_launching(true);
             }
-            "prog" => {                // 调试用：只看下载页那条安装进度卡片（GLAZE_PROG 指定百分比）
-                ui.set_page(1);
-                let p: f32 = std::env::var("GLAZE_PROG")
+            "prog" => {
+                // 下载管理预览：GLAZE_PROG / GLAZE_SPEED 控制当前阶段进度与速度。
+                ui.set_page(7);
+                let progress = std::env::var("GLAZE_PROG")
                     .ok()
-                    .and_then(|s| s.parse().ok())
+                    .and_then(|s| s.parse::<f32>().ok())
                     .unwrap_or(0.42);
-                ui.set_install_stage(SharedString::from("下载 Forge 安装器"));
-                ui.set_install_prog(p);
-                // GLAZE_SPEED 指定速度文案（调试用：确认速度一出现进度条也不会被挤短）
-                let speed = std::env::var("GLAZE_SPEED").unwrap_or_default();
-                ui.set_install_speed(SharedString::from(speed.as_str()));
-                ui.set_install_busy(true);
+                ui.set_install_task(DownloadTask {
+                    name: "1.20.2-Forge_48.1.0".into(),
+                    kind: "游戏安装".into(),
+                    stage: "下载游戏文件".into(),
+                    recent: "获取版本信息   ·   准备依赖库   ·   准备资源文件".into(),
+                    progress: progress.clamp(0.0, 1.0),
+                    speed: std::env::var("GLAZE_SPEED").unwrap_or_else(|_| "8.4 MB/s".into()).into(),
+                    volume: format!("{:.1} MB / 500 MB", progress * 500.0).into(),
+                    remaining: "136 / 384 个".into(),
+                    ..Default::default()
+                });
+                ui.set_resource_task(DownloadTask {
+                    name: "sodium-fabric-0.6.13+mc1.21.4.jar".into(),
+                    kind: "资源下载".into(),
+                    stage: "下载资源文件".into(),
+                    indeterminate: true,
+                    ..Default::default()
+                });
             }
             "april" => {                // 调试用：直接看愚人节筛选下的标识
                 ui.set_page(1);

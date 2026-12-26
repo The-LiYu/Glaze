@@ -3,7 +3,7 @@
 
 import { ListView, ScrollView } from "std-widgets.slint";
 
-import { VersionItem, DlItem, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ResDepItem, ModItem, ExportItem } from "types.slint";
+import { VersionItem, DlItem, DownloadTask, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ResDepItem, ModItem, ExportItem } from "types.slint";
 
 import { SkinPage } from "pages/skin.slint";
 import { ModsPage } from "pages/mods.slint";
@@ -13,6 +13,7 @@ import { ExportPage } from "pages/export.slint";
 import { DetailPage } from "pages/detail.slint";
 import { ResListPage } from "pages/reslist.slint";
 import { DownloadPage } from "pages/download.slint";
+import { DownloadsPage } from "pages/downloads.slint";
 import { HomePage } from "pages/home.slint";
 
 // 图标：全部用 Path 在 16×16 的 viewbox 里画，绕开字体缺字形的问题
@@ -109,10 +110,8 @@ export component AppWindow inherits Window {
     in-out property <int> res-page: 1;
     in-out property <int> res-pages: 0;
     in-out property <bool> res-has-next: false;
-    in-out property <bool> res-dl-busy: false;
-    in-out property <string> res-dl-stage: "";
-    in-out property <float> res-dl-prog: 0.0;
-    in-out property <string> res-dl-speed: "";
+    in-out property <DownloadTask> resource-task;
+    out property <bool> res-dl-busy: root.resource-task.name != "";
     in-out property <[VersionItem]> versions;
     in-out property <int> ver-count: 0;
     in-out property <string> root-name: ".minecraft";
@@ -131,12 +130,10 @@ export component AppWindow inherits Window {
     in-out property <[string]> sel-badges;
     in-out property <[DlItem]> dl-items;
     in-out property <[RootItem]> roots;
-    in-out property <bool> install-busy: false;
-    in-out property <string> install-id: "";
-    in-out property <string> install-stage: "";
-    in-out property <float> install-prog: 0.0;
-    in-out property <bool> install-indeterminate: false;
-    in-out property <string> install-speed: "";
+    in-out property <DownloadTask> install-task;
+    out property <bool> install-busy: root.install-task.name != "";
+    private property <int> task-count: (root.install-busy ? 1 : 0) + (root.res-dl-busy ? 1 : 0);
+    private property <int> downloads-origin: 0;
     in-out property <bool> show-roots: false;
     in-out property <image> skin-image;
     in-out property <bool> skin-has: false;
@@ -615,6 +612,18 @@ export component AppWindow inherits Window {
                     NavItem { icon: 0; label: "主页"; active: root.page == 0; clicked => { root.nav(0); } }
                     NavItem { icon: 1; label: "游戏下载"; active: root.page == 1; clicked => { root.nav(1); } }
                     NavItem { icon: 2; label: "资源下载"; active: root.page == 2; clicked => { root.nav(2); } }
+                    NavItem {
+                        icon: 19;
+                        label: "下载管理";
+                        count: root.task-count;
+                        active: root.page == 7;
+                        clicked => {
+                            if (root.page != 7) {
+                                root.downloads-origin = root.page;
+                                root.page = 7;
+                            }
+                        }
+                    }
                     Rectangle { height: 8px; }
                     Rectangle { height: 1px; background: Theme.border-default; }
                     HorizontalLayout {
@@ -725,21 +734,29 @@ export component AppWindow inherits Window {
                     width: parent.width;
                     height: parent.height;
                     install-busy: root.install-busy;
-                    install-stage: root.install-stage;
-                    install-prog: root.install-prog;
-                    install-indeterminate: root.install-indeterminate;
-                    install-speed: root.install-speed;
+                    install-stage: root.install-task.stage;
                     dl-count: root.dl-count;
                     mirror-tip: root.mirror-tip;
                     dl-items: root.dl-items;
-                    install-id: root.install-id;
+                    install-id: root.install-task.name;
                     page <=> root.page;
                     dl-filter <=> root.dl-filter;
                     dl-search-set(a) => { root.dl-search-set(a); }
                     dl-filter-set(a) => { root.dl-filter-set(a); }
                     rescan() => { root.rescan(); }
-                    cancel-install() => { root.cancel-install(); }
                     open-install(a) => { root.open-install(a); }
+                }
+
+                if root.page == 7 : DownloadsPage {
+                    width: parent.width;
+                    height: parent.height;
+                    install: root.install-task;
+                    resource: root.resource-task;
+                    count: root.task-count;
+                    cancel-install => { root.cancel-install(); }
+                    cancel-resource => { root.res-dl-cancel(); }
+                    back => { root.page = root.downloads-origin; }
+                    nav(p) => { root.nav(p); }
                 }
 
                 // ===== 资源下载（列表） =====
@@ -791,10 +808,6 @@ export component AppWindow inherits Window {
                     res-d-desc: root.res-d-desc;
                     res-d-meta: root.res-d-meta;
                     res-d-state: root.res-d-state;
-                    res-dl-busy: root.res-dl-busy;
-                    res-dl-stage: root.res-dl-stage;
-                    res-dl-prog: root.res-dl-prog;
-                    res-dl-speed: root.res-dl-speed;
                     res-d-vers: root.res-d-vers;
                     res-d-deps: root.res-d-deps;
                     back-label: root.res-back-label;
@@ -805,7 +818,6 @@ export component AppWindow inherits Window {
                     res-copy() => { root.res-copy(); }
                     res-retry() => { root.res-retry(); }
                     res-dl-ver(a) => { root.res-dl-ver(a); }
-                    res-dl-cancel() => { root.res-dl-cancel(); }
                     res-dep-open(a, b) => { root.res-dep-open(a, b); }
                 }
 

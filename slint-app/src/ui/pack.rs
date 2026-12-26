@@ -24,40 +24,31 @@ pub(crate) fn start(u: &AppWindow, path: PathBuf) {
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "整合包".into());
 
-    u.set_install_busy(true);
-    u.set_install_stage(SharedString::from("读取整合包"));
-    u.set_install_id(SharedString::from(file_name.as_str()));
+    let (prog, emitter) = DownloadSlot::Install.start(u, &file_name, "整合包导入", "读取整合包");
     u.set_toast_text(SharedString::from(format!("开始导入 {file_name}")));
     u.set_show_toast(true);
 
     let weak = u.as_weak();
-    // 进度卡在游戏下载页，切过去让用户看得见（拖进来时可能正停在别的页）
-    u.invoke_nav(1);
 
     std::thread::spawn(move || {
         let cfg = settings::Settings::load();
-        let emitter = make_progress_emitter(weak.clone());
+
         let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
             Ok(rt) => rt,
             Err(e) => {
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(u) = weak.upgrade() {
-                        u.set_install_busy(false);
+                        DownloadSlot::Install.finish(&u);
                         show_error_brief(&u, format!("导入失败：{e}"));
                     }
                 });
                 return;
             }
         };
-        let prog = net::Progress::new("读取整合包");
-        *install_slot().lock().unwrap() = Some(prog.clone());
         let res = rt.block_on(mc::modpack::import(&emitter, &cfg, &path, "", &prog));
         let _ = slint::invoke_from_event_loop(move || {
             let Some(u) = weak.upgrade() else { return };
-            if let Ok(mut s) = install_slot().lock() {
-                *s = None;
-            }
-            u.set_install_busy(false);
+            DownloadSlot::Install.finish(&u);
             match res {
                 Ok(r) => {
                     push_log(&u, &format!("[Glaze] 整合包导入完成：{}", r.name));

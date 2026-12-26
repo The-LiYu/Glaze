@@ -16,6 +16,20 @@ export struct DlItem {
     state: string,
 }
 
+// 下载计数仅对应当前批次，任务结束后清空。
+export struct DownloadTask {
+    name: string,
+    kind: string,
+    stage: string,
+    recent: string,
+    progress: float,
+    indeterminate: bool,
+    speed: string,
+    volume: string,
+    remaining: string,
+    cancelling: bool,
+}
+
 export struct RootItem {
     id: string,
     name: string,

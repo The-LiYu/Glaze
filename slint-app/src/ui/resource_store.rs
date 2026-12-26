@@ -384,16 +384,8 @@ pub(crate) fn spawn_res_file_download(ui: &AppWindow, job: ResFileJob) {
     let dir = modrinth::dest_dir(cat, &version_name, isolation);
     let dir_name = modrinth::dir_label(cat);
     let weak = ui.as_weak();
-    ui.set_res_dl_stage(SharedString::from(format!("下载 {filename}")));
-    ui.set_res_dl_prog(0.0);
-    ui.set_res_dl_speed(SharedString::from(""));
-    ui.set_res_dl_busy(true);
-    // 进度对象先在这里建好放进槽位，详情页那条「取消」才拿得到它
-    let prog = net::Progress::new(&filename);
-    *res_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(prog.clone());
-    let prog2 = prog.clone();
+    let (prog, emitter) = DownloadSlot::Resource.start(ui, &filename, "资源下载", "下载资源文件");
     std::thread::spawn(move || {
-        let emitter = make_res_dl_emitter(weak.clone());
         let res = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Err(e) => Err(format!("创建运行时失败：{e}")),
             Ok(rt) => rt.block_on(async {
@@ -406,18 +398,14 @@ pub(crate) fn spawn_res_file_download(ui: &AppWindow, job: ResFileJob) {
             let sha = if sha1.trim().is_empty() { None } else { Some(sha1.clone()) };
             let mut task = net::DlTask::new(&mirror, &url, dest, sha, size);
             task.sha512 = sha512;
-            let _report = prog2.keep_reporting(Some(emitter.clone()), "install-progress");
+            let _report = prog.keep_reporting(Some(emitter.clone()), "install-progress");
             let threads = settings::Settings::load().download_threads as usize;
-            net::download_all(Some(emitter.clone()), vec![task], &prog2, threads).await
+            net::download_all(Some(emitter.clone()), vec![task], &prog, threads).await
             }),
         };
         let _ = slint::invoke_from_event_loop(move || {
             let Some(u) = weak.upgrade() else { return };
-            // 收尾清槽位，否则下次点取消会命中上一轮的残影
-            if let Ok(mut s) = res_slot().lock() {
-                *s = None;
-            }
-            u.set_res_dl_busy(false);
+            DownloadSlot::Resource.finish(&u);
             let ok = res.is_ok();
             let cancelled = matches!(&res, Err(e) if e.contains("取消"));
             if let Some(id) = project_id {

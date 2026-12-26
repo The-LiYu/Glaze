@@ -28,35 +28,29 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 u.set_show_toast(true);
                 return;
             }
-            u.set_install_busy(true);
-            u.set_install_id(SharedString::from(name.as_str()));
-            u.set_install_stage(SharedString::from("准备补全"));
-            u.set_install_prog(0.0);
-            u.set_install_speed(SharedString::from(""));
+            let (prog, emitter) = DownloadSlot::Install.start(&u, &name, "版本修复", "准备补全");
             push_log(&u, &format!("[Glaze] 开始修复 {name}"));
 
             let cfg = settings::Settings::load();
             let weak = u.as_weak();
-            let emitter = make_progress_emitter(weak.clone());
+
             std::thread::spawn(move || {
                 let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
                     Ok(rt) => rt,
                     Err(e) => {
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(u) = weak.upgrade() {
-                                u.set_install_busy(false);
+                                DownloadSlot::Install.finish(&u);
                                 show_error_brief(&u, format!("无法创建运行时：{e}"));
                             }
                         });
                         return;
                     }
                 };
-                let prog = net::Progress::new("准备补全");
-                *install_slot().lock().unwrap() = Some(prog.clone());
                 let res = rt.block_on(mc::install::repair(Some(&emitter), &cfg, &name, &prog));
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(u) = weak.upgrade() else { return };
-                    u.set_install_busy(false);
+                    DownloadSlot::Install.finish(&u);
                     match res {
                         Ok(_) => {
                             push_log(&u, &format!("[Glaze] {name} 修复完成"));
@@ -199,11 +193,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             }
             let name = mc::loader::default_name(&mc_ver, kind, &ver);
             u.set_show_loader(false);
-            u.set_install_busy(true);
-            u.set_install_id(SharedString::from(name.as_str()));
-            u.set_install_stage(SharedString::from("准备安装加载器"));
-            u.set_install_prog(0.0);
-            u.set_install_speed(SharedString::from(""));
+            let (prog, emitter) = DownloadSlot::Install.start(&u, &name, "加载器安装", "准备安装加载器");
             push_log(
                 &u,
                 &format!("[Glaze] 开始安装 {} {}（Minecraft {}）", kind.label(), ver, mc_ver),
@@ -211,7 +201,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
 
             let cfg = settings::Settings::load();
             let weak = u.as_weak();
-            let emitter = make_progress_emitter(weak.clone());
+
             let name2 = name.clone();
             let fresh = !paths::versions_dir().join(&name).exists();
             std::thread::spawn(move || {
@@ -220,15 +210,13 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     Err(e) => {
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(u) = weak.upgrade() {
-                                u.set_install_busy(false);
+                                DownloadSlot::Install.finish(&u);
                                 show_error_brief(&u, format!("无法创建运行时：{e}"));
                             }
                         });
                         return;
                     }
                 };
-                let prog = net::Progress::new("准备安装加载器");
-                *install_slot().lock().unwrap() = Some(prog.clone());
                 let res = rt.block_on(mc::loader::install(
                     Some(&emitter),
                     &cfg,
@@ -240,7 +228,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 ));
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(u) = weak.upgrade() else { return };
-                    u.set_install_busy(false);
+                    DownloadSlot::Install.finish(&u);
                     match res {
                         Ok(_) => {
                             push_log(&u, &format!("[Glaze] {name2} 安装完成"));

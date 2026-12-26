@@ -189,15 +189,12 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             }
             let kind = kind_of(kind_i);
             u.set_show_install(false);
-            u.set_install_busy(true);
-            u.set_install_id(SharedString::from(name.as_str()));
-            u.set_install_stage(SharedString::from(if kind_i == 0 {
-                format!("准备安装 {name}")
+            let stage = if kind_i == 0 {
+                "准备安装原版".to_string()
             } else {
                 format!("准备安装 {} {}", kind.label(), ver)
-            }));
-            u.set_install_prog(0.0);
-            u.set_install_speed(SharedString::from(""));
+            };
+            let (prog, emitter) = DownloadSlot::Install.start(&u, &name, "游戏安装", &stage);
             push_log(
                 &u,
                 &format!("[Glaze] 开始安装 {name}（Minecraft {mc_id}）"),
@@ -205,7 +202,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
 
             let cfg = settings::Settings::load();
             let weak = u.as_weak();
-            let emitter = make_progress_emitter(weak.clone());
+
             let fresh = true; // 上面已确认目录不存在
             let name2 = name.clone();
             let mc2 = mc_id.clone();
@@ -215,15 +212,13 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     Err(e) => {
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(u) = weak.upgrade() {
-                                u.set_install_busy(false);
+                                DownloadSlot::Install.finish(&u);
                                 show_error_brief(&u, format!("无法创建运行时：{e}"));
                             }
                         });
                         return;
                     }
                 };
-                let prog = net::Progress::new("准备中");
-                *install_slot().lock().unwrap() = Some(prog.clone());
                 let res = if kind_i == 0 {
                     rt.block_on(mc::install::install(
                         Some(&emitter),
@@ -248,10 +243,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(u) = weak.upgrade() else { return };
                     // 收尾时把槽位清空，否则下一次点取消会命中上一次的残影，假装"正在取消"
-                    if let Ok(mut s) = install_slot().lock() {
-                        *s = None;
-                    }
-                    u.set_install_busy(false);
+                    DownloadSlot::Install.finish(&u);
                     match res {
                         Ok(_) => {
                             push_log(&u, &format!("[Glaze] {name2} 安装完成"));
@@ -282,41 +274,6 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     }
                 });
             });
-        });
-    }
-    // 取消当前安装
-    {
-        let u = ui.as_weak();
-        ui.on_cancel_install(move || {
-            let Some(u) = u.upgrade() else { return };
-            if !u.get_install_busy() {
-                u.set_toast_text(SharedString::from("当前没有正在跑的安装"));
-                u.set_show_toast(true);
-                return;
-            }
-            let hit = {
-                let slot = install_slot().lock().ok();
-                let p = slot.as_ref().and_then(|s| s.as_ref().cloned());
-                match p {
-                    Some(p) => {
-                        p.cancel
-                            .store(true, std::sync::atomic::Ordering::Relaxed);
-                        // 进度上报每 220ms 把 prog 里的阶段名刷到界面，只改 UI 属性会被立刻盖掉，
-                        // 所以这里连 prog 的标签一起改，用户才看得见「正在取消…」。
-                        p.set_label("正在取消…");
-                        true
-                    }
-                    None => false,
-                }
-            };
-            if hit {
-                u.set_install_stage(SharedString::from("正在取消…"));
-                push_log(&u, "[Glaze] 已请求取消安装");
-                u.set_toast_text(SharedString::from("正在取消安装…"));
-            } else {
-                u.set_toast_text(SharedString::from("当前没有正在跑的安装"));
-            }
-            u.set_show_toast(true);
         });
     }
 }

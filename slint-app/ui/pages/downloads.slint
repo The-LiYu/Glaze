@@ -1,0 +1,209 @@
+//! 下载管理：安装和资源下载各占一个任务位，两者可以同时进行。
+import { DownloadTask } from "../types.slint";
+import { Theme } from "../theme.slint";
+import { Panel, GhostButton, Ico } from "../components.slint";
+
+component Metric inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+    spacing: 4px;
+    Text { text: root.label; color: Theme.text-muted; font-size: Theme.font-caption; }
+    Text {
+        text: root.value == "" ? "—" : root.value;
+        color: Theme.text-primary;
+        font-size: Theme.font-section;
+        font-weight: 600;
+        overflow: elide;
+    }
+}
+
+component TaskPanel inherits Panel {
+    in property <DownloadTask> task;
+    in property <int> icon;
+    callback cancel();
+    height: root.task.recent == "" ? 196px : 234px;
+    private property <bool> phase: false;
+    Timer {
+        interval: 800ms;
+        running: root.task.indeterminate && !root.task.cancelling;
+        triggered => { root.phase = !root.phase; }
+    }
+
+    VerticalLayout {
+        padding: 20px;
+        spacing: 12px;
+        HorizontalLayout {
+            height: 36px;
+            spacing: 12px;
+            Rectangle {
+                width: 36px;
+                border-radius: Theme.radius-card;
+                background: Theme.accent-soft;
+                Ico {
+                    kind: root.icon;
+                    size: 20px;
+                    tint: Theme.accent-text;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+            Text {
+                text: root.task.name;
+                color: Theme.text-primary;
+                font-size: Theme.font-section;
+                font-weight: 600;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+            Text {
+                text: root.task.kind;
+                color: Theme.text-muted;
+                font-size: Theme.font-caption;
+                vertical-alignment: center;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            GhostButton {
+                text: root.task.cancelling ? "取消中…" : "取消任务";
+                clickable: !root.task.cancelling;
+                width: 90px;
+                height: 34px;
+                clicked => { root.cancel(); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 12px;
+            Text {
+                text: root.task.stage;
+                color: Theme.text-secondary;
+                font-size: Theme.font-body;
+                overflow: elide;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+            }
+            Text {
+                text: root.task.cancelling ? "" : root.task.indeterminate ? "处理中" :
+                    "阶段进度   " + Math.round(root.task.progress * 1000) / 10 + "%";
+                color: Theme.accent-text;
+                font-size: Theme.font-body;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+        }
+        Rectangle {
+            height: 6px;
+            border-radius: 3px;
+            background: Theme.control-bg-hover;
+            Rectangle {
+                height: 100%;
+                border-radius: 3px;
+                background: @linear-gradient(90deg, Theme.accent-hover 0%, Theme.accent-press 100%);
+                x: root.task.indeterminate && root.phase ? parent.width - self.width : 0px;
+                width: parent.width * (root.task.indeterminate ? 0.24 : root.task.progress);
+                animate x { duration: root.task.indeterminate ? 700ms : 0ms; easing: ease-in-out; }
+                animate width { duration: Theme.motion-base; easing: ease-out; }
+            }
+        }
+        HorizontalLayout {
+            height: 46px;
+            spacing: 20px;
+            Metric { width: 26%; label: "下载速度"; value: root.task.speed; }
+            Rectangle { width: 1px; background: Theme.border-subtle; }
+            Metric { width: 36%; label: "已下载 / 总大小"; value: root.task.volume; }
+            Rectangle { width: 1px; background: Theme.border-subtle; }
+            Metric { horizontal-stretch: 1; label: "剩余文件"; value: root.task.remaining; }
+        }
+        if root.task.recent != "" : HorizontalLayout {
+            height: 26px;
+            spacing: 14px;
+            Text {
+                text: "此前阶段";
+                color: Theme.text-muted;
+                font-size: Theme.font-caption;
+                vertical-alignment: center;
+            }
+            Text {
+                text: root.task.recent;
+                color: Theme.text-secondary;
+                font-size: Theme.font-caption;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+export component DownloadsPage inherits Rectangle {
+    in property <DownloadTask> install;
+    in property <DownloadTask> resource;
+    in property <int> count;
+    callback cancel-install();
+    callback cancel-resource();
+    callback back();
+    callback nav(int);
+
+    VerticalLayout {
+        padding: Theme.page-pad;
+        spacing: Theme.gap-md;
+        HorizontalLayout {
+            height: 34px;
+            spacing: 12px;
+            Text {
+                text: "下载管理";
+                color: Theme.text-primary;
+                font-size: Theme.font-title;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+            if root.count > 0 : Text {
+                text: root.count + " 个任务进行中";
+                color: Theme.text-muted;
+                font-size: Theme.font-caption;
+                vertical-alignment: center;
+            }
+            Rectangle { }
+            GhostButton { text: "返回上一页"; width: 102px; clicked => { root.back(); } }
+        }
+        if root.install.name != "" : TaskPanel {
+            task: root.install;
+            icon: 1;
+            cancel => { root.cancel-install(); }
+        }
+        if root.resource.name != "" : TaskPanel {
+            task: root.resource;
+            icon: 2;
+            cancel => { root.cancel-resource(); }
+        }
+        if root.count > 0 : Rectangle { vertical-stretch: 1; }
+        if root.count == 0 : Panel {
+            vertical-stretch: 1;
+            VerticalLayout {
+                alignment: center;
+                spacing: 14px;
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 60px;
+                        height: 60px;
+                        border-radius: 30px;
+                        background: Theme.accent-soft;
+                        Ico { kind: 1; size: 28px; x: 16px; y: 16px; tint: Theme.accent-text; }
+                    }
+                }
+                Text {
+                    text: "当前没有下载任务";
+                    font-size: Theme.font-section;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                    horizontal-alignment: center;
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 10px;
+                    GhostButton { text: "游戏下载"; width: 100px; accent: true; clicked => { root.nav(1); } }
+                    GhostButton { text: "资源下载"; width: 100px; clicked => { root.nav(2); } }
+                }
+            }
+        }
+    }
+}

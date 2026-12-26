@@ -9,9 +9,6 @@ export component DownloadPage inherits Rectangle {
     // ---- 输入 ----
     in property <bool> install-busy;
     in property <string> install-stage;
-    in property <float> install-prog;
-    in property <bool> install-indeterminate;
-    in property <string> install-speed;
     in property <int> dl-count;
     in property <string> mirror-tip;
     in property <[DlItem]> dl-items;
@@ -23,15 +20,7 @@ export component DownloadPage inherits Rectangle {
     callback dl-search-set(string);
     callback dl-filter-set(string);
     callback rescan();
-    callback cancel-install();
     callback open-install(string);
-
-    property <bool> progress-phase: false;
-    Timer {
-        interval: 800ms;
-        running: root.install-busy && root.install-indeterminate;
-        triggered => { root.progress-phase = !root.progress-phase; }
-    }
 
     // ---- 视图 ----
     Rectangle {
@@ -82,71 +71,6 @@ export component DownloadPage inherits Rectangle {
                 Chip { height: 34px; text: "愚人节版"; active: root.dl-filter == "april_fools"; clicked => { root.dl-filter-set("april_fools"); } }
                 Chip { height: 34px; text: "全部"; active: root.dl-filter == "all"; clicked => { root.dl-filter-set("all"); } }
                 Rectangle { }
-            }
-
-            // 安装进度条（独立一行，避免挤在工具栏里把文字压扁）
-            if root.install-busy : Rectangle {
-                width: 100%;
-                height: 44px;
-                border-radius: Theme.radius-card;
-                background: Theme.surface-2;
-                border-width: 1px;
-                border-color: Theme.border-default;
-                HorizontalLayout {
-                    padding-left: 14px;
-                    padding-right: 8px;
-                    spacing: 12px;
-                    Text {
-                        text: root.install-stage;
-                        color: Theme.accent-text;
-                        font-size: Theme.font-small;
-                        width: 190px;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                    // 4px 的条在 44px 行里同样不会自动居中，套一层
-                    VerticalLayout {
-                        alignment: center;
-                        Rectangle {
-                            height: 4px;
-                            horizontal-stretch: 1;
-                            border-radius: 2px;
-                            background: Theme.control-bg-hover;
-                            Rectangle {
-                                height: 4px;
-                                border-radius: 2px;
-                                x: root.install-indeterminate && root.progress-phase ? parent.width - self.width : 0px;
-                                width: root.install-indeterminate ? parent.width * 0.24 : parent.width * root.install-prog;
-                                background: @linear-gradient(90deg, Theme.accent-hover 0%, Theme.accent-press 100%);
-                                animate x { duration: 700ms; easing: ease-in-out; }
-                                animate width { duration: 160ms; easing: ease-out; }
-                            }
-                        }
-                    }
-                    Text {
-                        text: root.install-indeterminate ? "…" : Math.round(root.install-prog * 100) + "%";
-                        color: Theme.text-secondary;
-                        font-size: Theme.font-caption;
-                        width: 38px;
-                        horizontal-alignment: right;
-                        vertical-alignment: center;
-                    }
-                    // 速度位固定占宽：没有速度时留空也不收起，
-                    // 否则它一出现进度条就被挤短，看着像在蹦
-                    Text {
-                        text: root.install-speed;
-                        color: Theme.text-muted;
-                        font-size: Theme.font-caption;
-                        width: 76px;
-                        horizontal-alignment: right;
-                        vertical-alignment: center;
-                    }
-                    // 取消按钮也一样，包一层保证和进度条同一条中线
-                    VerticalLayout {
-                        alignment: center;
-                        GhostButton { text: "取消"; width: 62px; height: 28px; clicked => { root.cancel-install(); } }
-                    }
-                }
             }
 
             Panel {

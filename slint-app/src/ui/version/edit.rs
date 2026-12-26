@@ -170,16 +170,12 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 let items = dl_items(&s, &filter, &q);
                 u.set_dl_items(ModelRc::new(VecModel::from(items)));
             }
-            u.set_install_busy(true);
-            u.set_install_id(SharedString::from(id.as_str()));
-            u.set_install_stage(SharedString::from("准备中"));
-            u.set_install_prog(0.0);
-            u.set_install_speed(SharedString::from(""));
+            let (prog, emitter) = DownloadSlot::Install.start(&u, &id, "游戏安装", "准备中");
             push_log(&u, &format!("[Glaze] 开始安装 {id}"));
 
             let cfg = settings::Settings::load();
             let weak = u.as_weak();
-            let emitter = make_progress_emitter(weak.clone());
+
             let fresh = !paths::versions_dir().join(&id).exists();
             let id2 = id.clone();
             std::thread::spawn(move || {
@@ -188,22 +184,17 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     Err(e) => {
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(u) = weak.upgrade() {
-                                u.set_install_busy(false);
+                                DownloadSlot::Install.finish(&u);
                                 show_error_brief(&u, format!("无法创建运行时：{e}"));
                             }
                         });
                         return;
                     }
                 };
-                let prog = net::Progress::new("准备中");
-                *install_slot().lock().unwrap() = Some(prog.clone());
                 let res = rt.block_on(mc::install::install(Some(&emitter), &cfg, &id, &id, &prog));
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(u) = weak.upgrade() else { return };
-                    if let Ok(mut s) = install_slot().lock() {
-                        *s = None;
-                    }
-                    u.set_install_busy(false);
+                    DownloadSlot::Install.finish(&u);
                     match res {
                         Ok(_) => {
                             push_log(&u, &format!("[Glaze] {id} 安装完成"));
