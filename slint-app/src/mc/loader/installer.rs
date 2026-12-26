@@ -1,5 +1,6 @@
 //! loader 的子模块：installer
 
+use super::supervise::{classify, InstallState, Policy, Signals};
 use super::*;
 
 /// 去掉 installer 输出里的 ANSI 颜色码
@@ -186,12 +187,13 @@ pub(crate) fn run_installer(
         cmd.creation_flags(0x08000000);
     }
     let mut child = cmd.spawn().map_err(|e| format!("启动 {label} 安装器失败：{e}"))?;
+    let pid = child.id();
 
     let stderr = child.stderr.take();
     let err_thread = stderr.map(|st| {
         std::thread::spawn(move || {
             let mut lines: Vec<String> = Vec::new();
-            for line in BufReader::new(st).lines().map_while(Result::ok) {
+            for line in read_lines_lossy(st) {
                 lines.push(strip_ansi(&line));
             }
             lines
@@ -204,7 +206,7 @@ pub(crate) fn run_installer(
     let out_thread = child.stdout.take().map(|out| {
         let tx = tx.clone();
         std::thread::spawn(move || {
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
+            for line in read_lines_lossy(out) {
                 if tx.send(strip_ansi(&line)).is_err() {
                     break;
                 }
@@ -213,100 +215,376 @@ pub(crate) fn run_installer(
     });
     drop(tx);
 
-    let mut tail: VecDeque<String> = VecDeque::new();
-    let mut pct = prog.percent().unwrap_or(0.0);
+    // 安装器自己的日志：只用来判断「还有没有在动」，不整份读进内存
+    let log_path = installer_log_path(game, installer);
+
     // 安装器某些阶段（MOJMAPS、MERGE_MAPPING、patch）几十秒不出新行。
     // 阶段名只认真正的阶段行；没有新阶段时，把「当前阶段 + 已用时」写进 label，
     // 让用户知道还在干活，而不是卡在一句参数回显上。
     let started = std::time::Instant::now();
-    let mut stage = String::new();
+    let mut run = RunState::new(prog.percent().unwrap_or(0.0));
     let mut label_at = std::time::Instant::now();
+    let mut last_log_check = std::time::Instant::now();
+    let mut log_fp: Option<(u64, Option<SystemTime>)> = None;
+    let mut last_log_growth: Option<std::time::Instant> = None;
+    let mut last_state: Option<InstallState> = None;
+    let policy = Policy::default();
 
-    let refresh = |stage: &str, prog: &Progress| {
-        let elapsed = crate::util::fmt_elapsed(started.elapsed().as_secs());
-        let shown = if stage.is_empty() { "处理中" } else { stage };
-        prog.set_label(&format!("{label} 安装器：{shown}（已用 {elapsed}）"));
-    };
+    let mut cancelled = false;
+    let mut exit_ok: Option<bool> = None;
+    // stdout 管道是不是还开着。关掉了不代表进程结束，循环还要继续走。
+    let mut stdout_open = true;
 
     loop {
-        match rx.recv_timeout(std::time::Duration::from_millis(150)) {
-            Ok(text) => {
-                if text.trim().is_empty() {
-                    continue;
-                }
-                // 取消后别再刷新阶段名，否则「正在取消…」会被安装器输出盖掉
-                if prog.cancelled() {
-                    break;
-                }
-                if let Some(s) = stage_text(&text) {
-                    stage = short(s, 40);
-                }
-                refresh(&stage, prog);
-                label_at = std::time::Instant::now();
-                if has_unmeasured_progress(&text) {
-                    prog.clear_percent();
-                } else if let Some(next) = advance_installer_percent(&text, pct) {
-                    if next > pct {
-                        pct = next;
-                        prog.raise_percent(pct);
+        // 1. 取消优先：这一拍就别再刷阶段名，否则「正在取消…」会被安装器输出盖掉
+        if prog.cancelled() {
+            cancelled = true;
+            break;
+        }
+
+        // 2. 收一行输出（最多等 150 ms）
+        if stdout_open {
+            match rx.recv_timeout(std::time::Duration::from_millis(150)) {
+                Ok(text) => {
+                    absorb_line(text, &mut run, prog);
+                    if prog.cancelled() {
+                        cancelled = true;
+                        break;
                     }
                 }
-                tail.push_back(text);
-                if tail.len() > 20 {
-                    tail.pop_front();
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    // stdout 关了不代表安装器结束了（它可能还占着 stderr、或者子进程还活着）。
+                    // 这里不能就此退出循环：后面还要继续看取消标志、继续刷已用时。
+                    stdout_open = false;
                 }
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if prog.cancelled() {
-                    break;
-                }
-                // 安装器长时间没输出：每 5 秒刷新一次已用时
-                if label_at.elapsed() >= std::time::Duration::from_secs(5) {
-                    refresh(&stage, prog);
-                    label_at = std::time::Instant::now();
-                }
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+
+        // 3. 进程还在不在
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exit_ok = Some(status.success());
+                break;
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(None) => {}
+            Err(_) => {
+                exit_ok = Some(false);
+                break;
+            }
+        }
+
+        // 4. 安装器日志有没有在长（只看大小和修改时间）
+        if last_log_check.elapsed() >= Duration::from_secs(1) {
+            last_log_check = std::time::Instant::now();
+            let fp = log_fingerprint(&log_path);
+            if fp != log_fp {
+                log_fp = fp;
+                run.last_progress = std::time::Instant::now();
+                last_log_growth = Some(std::time::Instant::now());
+            }
+        }
+
+        // 5. 判状态。策略都在 supervise 里，循环里不再写第二份阈值
+        let mut signals = Signals::alive(run.last_progress.elapsed());
+        signals.exit_ok = exit_ok;
+        signals.success_seen = run.success_seen;
+        signals.since_any_output = run.first_output.map(|t| t.elapsed());
+        let verdict = classify(&signals, &policy);
+        if verdict.state == InstallState::SuspectedHang
+            && last_state != Some(InstallState::SuspectedHang)
+        {
+            // 只在「进入」时记一次，别每个 tick 刷一条
+            log_suspected_hang(
+                label,
+                pid,
+                verdict.state,
+                started.elapsed(),
+                run.last_progress.elapsed(),
+                last_log_growth.map(|t| t.elapsed()),
+                &run.stage,
+            );
+        }
+        let changed = last_state != Some(verdict.state);
+        last_state = Some(verdict.state);
+
+        // 6. 刷 label：状态变了、阶段变了、或者每 5 秒一次
+        if changed || run.stage_changed || label_at.elapsed() >= Duration::from_secs(5) {
+            prog.set_label(&installer_label(
+                label,
+                &run.stage,
+                started.elapsed().as_secs(),
+                verdict.state,
+            ));
+            run.stage_changed = false;
+            label_at = std::time::Instant::now();
         }
     }
 
-    if prog.cancelled() {
-        // installer 内部的下载线程挂在它的进程里，杀进程等于一并停掉
-        let _ = child.kill();
+    if cancelled {
         prog.set_label("正在取消安装…");
-        let _ = child.wait();
+        // 连安装器拉起的 JVM 一起结束，不只杀直接子进程
+        terminate_installer(&mut child, pid);
         if let Some(h) = out_thread {
-            let _ = h.join();
+            let _ = join_with_timeout(h, Duration::from_secs(5));
         }
         if let Some(h) = err_thread {
-            let _ = h.join();
+            let _ = join_with_timeout(h, Duration::from_secs(5));
         }
         return Err("已取消".into());
     }
 
-    let status = child.wait().map_err(|e| format!("等待安装器结束失败：{e}"))?;
+    // 进程已经退出：管道里可能还压着几行（成功标记常常就在最后），
+    // 读线程收完后再把 channel 里剩下的取干净，再判成功。
     if let Some(h) = out_thread {
-        let _ = h.join();
+        let _ = join_with_timeout(h, Duration::from_secs(5));
+    }
+    while let Ok(text) = rx.try_recv() {
+        absorb_line(text, &mut run, prog);
     }
     let mut errs = err_thread
-        .and_then(|h| h.join().ok())
+        .and_then(|h| join_with_timeout(h, Duration::from_secs(5)))
         .unwrap_or_default();
     for line in errs.drain(..) {
         if !line.trim().is_empty() {
-            tail.push_back(line);
-            if tail.len() > 20 {
-                tail.pop_front();
+            if line.contains("Successfully installed") {
+                run.success_seen = true;
             }
+            push_tail(&mut run.tail, line);
         }
     }
 
-    let success_line = tail
-        .iter()
-        .any(|l| l.contains("Successfully installed"));
     Ok(RunOut {
-        ok: status.success() && success_line,
-        tail: tail.into_iter().collect(),
+        ok: exit_ok.unwrap_or(false) && run.success_seen,
+        tail: run.tail.into_iter().collect(),
     })
+}
+
+/// 运行期攒下来的东西
+struct RunState {
+    /// 当前阶段（界面上显示的短文案）
+    stage: String,
+    /// 上一条阶段行的原文，用来判断阶段是不是变了
+    stage_raw: String,
+    /// 末尾若干行输出，失败时给用户看
+    tail: VecDeque<String>,
+    /// 关键字表算出来的百分比
+    pct: f64,
+    /// 最后一次「可观察进展」（阶段推进 / 安装器日志增长）的时刻
+    last_progress: std::time::Instant,
+    /// 第一行输出的时刻；一行都没出过是 None
+    first_output: Option<std::time::Instant>,
+    /// 见到过 `Successfully installed`
+    success_seen: bool,
+    /// 最近一行有没有推进阶段
+    stage_changed: bool,
+}
+
+impl RunState {
+    fn new(pct: f64) -> Self {
+        Self {
+            stage: String::new(),
+            stage_raw: String::new(),
+            tail: VecDeque::new(),
+            pct,
+            last_progress: std::time::Instant::now(),
+            first_output: None,
+            success_seen: false,
+            stage_changed: false,
+        }
+    }
+}
+
+/// 吃进一行安装器输出：更新阶段、百分比、尾部输出、成功标记。
+fn absorb_line(text: String, run: &mut RunState, prog: &Progress) {
+    if text.trim().is_empty() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    if run.first_output.is_none() {
+        run.first_output = Some(now);
+    }
+    if text.contains("Successfully installed") {
+        // 成功标记单独记一个标志：它一旦出现就不能被后面的输出挤出尾部
+        run.success_seen = true;
+    }
+    if let Some(s) = stage_text(&text) {
+        if s != run.stage_raw {
+            run.stage_raw = s.to_string();
+            run.stage = short(s, 40);
+            run.last_progress = now;
+            run.stage_changed = true;
+        }
+    }
+    if has_unmeasured_progress(&text) {
+        prog.clear_percent();
+    } else if let Some(next) = advance_installer_percent(&text, run.pct) {
+        if next > run.pct {
+            run.pct = next;
+            prog.raise_percent(run.pct);
+        }
+    }
+    push_tail(&mut run.tail, text);
+}
+
+/// 尾部只留最后 20 行，失败时给用户看的就是它
+fn push_tail(tail: &mut VecDeque<String>, line: String) {
+    tail.push_back(line);
+    if tail.len() > 20 {
+        tail.pop_front();
+    }
+}
+
+/// 读 stdout / stderr 的行。
+///
+/// 安装器偶尔吐非 UTF-8 字节：以前用 `lines()` 会在第一个坏字节处直接结束读，
+/// 后面的输出全收不到。这里按字节读行，坏字节替换成 U+FFFD，一直读到文件尾。
+fn read_lines_lossy<R: std::io::Read>(r: R) -> impl Iterator<Item = String> {
+    let mut reader = BufReader::new(r);
+    std::iter::from_fn(move || {
+        let mut buf = Vec::new();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => None,
+            Ok(_) => {
+                while matches!(buf.last(), Some(b'\n') | Some(b'\r')) {
+                    buf.pop();
+                }
+                Some(String::from_utf8_lossy(&buf).into_owned())
+            }
+            Err(_) => None,
+        }
+    })
+}
+
+/// 界面上的那行字：`{Forge|NeoForge} 安装器：{阶段}（已用 MM:SS）`
+fn installer_label(label: &str, stage: &str, elapsed_secs: u64, state: InstallState) -> String {
+    let elapsed = crate::util::fmt_elapsed(elapsed_secs);
+    let shown = if stage.is_empty() { "处理中" } else { stage };
+    format!("{label} 安装器：{shown}（已用 {elapsed}）{}", state.note())
+}
+
+/// 安装器日志的「指纹」：只看大小和修改时间，不读内容
+fn log_fingerprint(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+/// 结束安装器：连它拉起的 JVM 一起结束。
+///
+/// 复用启动器那套进程树结束逻辑（`launch::stop_pid_tree`），
+/// 不在这里另写一份。杀完有上限地等：还活着就再杀一次、再等一次，
+/// 不能在取消路径上无限期 `wait()`。
+fn terminate_installer(child: &mut std::process::Child, pid: u32) {
+    let _ = crate::mc::launch::stop_pid_tree(pid);
+    if wait_bounded(child, Duration::from_secs(5)) {
+        return;
+    }
+    // 还活着：直接子进程再杀一次，进程树也再扫一次
+    let _ = child.kill();
+    let _ = crate::mc::launch::stop_pid_tree(pid);
+    wait_bounded(child, Duration::from_secs(5));
+}
+
+/// 有上限地等进程退出。返回 true 表示确认已经退出。
+fn wait_bounded(child: &mut std::process::Child, limit: Duration) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            // 已经结束（Child 会缓存退出状态）
+            Ok(Some(_)) => return true,
+            Ok(None) => {}
+            // 问不到状态：不再阻塞，当作已经结束处理
+            Err(_) => return true,
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// 有上限地收一个线程的结果。超时返回 None。
+fn join_with_timeout<T: Send + 'static>(
+    handle: std::thread::JoinHandle<T>,
+    limit: Duration,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(handle.join().ok());
+    });
+    rx.recv_timeout(limit).ok().flatten()
+}
+
+/// 进入「疑似无响应」时记一次 WARN。
+///
+/// 这只是状态和提示：不杀进程、不算失败。CPU 时间拿不到就写「不可用」，
+/// 不编数字。
+fn log_suspected_hang(
+    label: &str,
+    pid: u32,
+    state: InstallState,
+    elapsed: Duration,
+    since_progress: Duration,
+    since_log_growth: Option<Duration>,
+    stage: &str,
+) {
+    let cpu = match cpu_seconds(pid) {
+        Some(v) => format!("{v:.1}s"),
+        None => "不可用".to_string(),
+    };
+    let log_age = match since_log_growth {
+        Some(d) => crate::util::fmt_elapsed(d.as_secs()),
+        None => "无".to_string(),
+    };
+    crate::log_warn!(
+        "[loader] {label} 安装器疑似无响应：state={} pid={pid} 已用={} 最后进展距今={} 最后日志增长距今={} 当前阶段={} cpu={}",
+        state.word(),
+        crate::util::fmt_elapsed(elapsed.as_secs()),
+        crate::util::fmt_elapsed(since_progress.as_secs()),
+        log_age,
+        if stage.is_empty() { "无" } else { stage },
+        cpu,
+    );
+}
+
+/// 进程已经用掉的 CPU 时间（用户态 + 内核态）。拿不到就 None。
+///
+/// 只用于「疑似无响应」那一次日志，不参与状态判定。
+#[cfg(windows)]
+fn cpu_seconds(pid: u32) -> Option<f64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut creation: FILETIME = std::mem::zeroed();
+        let mut exit: FILETIME = std::mem::zeroed();
+        let mut kernel: FILETIME = std::mem::zeroed();
+        let mut user: FILETIME = std::mem::zeroed();
+        let ok = GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user);
+        CloseHandle(h);
+        if ok == 0 {
+            return None;
+        }
+        Some(filetime_secs(kernel) + filetime_secs(user))
+    }
+}
+
+#[cfg(windows)]
+fn filetime_secs(ft: windows_sys::Win32::Foundation::FILETIME) -> f64 {
+    let ticks = ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
+    ticks as f64 / 10_000_000.0
+}
+
+#[cfg(not(windows))]
+fn cpu_seconds(_pid: u32) -> Option<f64> {
+    None
 }
 
 pub(crate) fn installer_log_path(game: &Path, installer: &Path) -> PathBuf {
@@ -368,6 +646,7 @@ pub(crate) struct RunOut {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mc::loader::supervise::{classify, InstallState, Policy, Signals};
 
     #[test]
     fn stage_text_filters_noise() {
@@ -426,6 +705,149 @@ mod tests {
         );
         // 不要拼出双斜杠（`.../maven//`）
         assert!(!dbg.contains("/maven//"), "{dbg}");
+    }
+
+    // ---- 安装器监督：状态判定（纯逻辑，不启动 Java、不联网）----
+
+    /// 还没出第一行、也没到空闲阈值：算 Starting，不是 Idle、不是 Failed
+    #[test]
+    fn installer_supervise_silence_under_idle_is_not_idle() {
+        let mut s = Signals::alive(Duration::from_secs(30));
+        s.since_any_output = None;
+        let v = classify(&s, &Policy::default());
+        assert_eq!(v.state, InstallState::Starting);
+        assert_ne!(v.state, InstallState::Idle);
+        assert_ne!(v.state, InstallState::Failed);
+        assert!(!v.kill);
+    }
+
+    /// 安静了 60 秒、进程还活着：Idle，但不是失败
+    #[test]
+    fn installer_supervise_idle_after_one_minute() {
+        let v = classify(
+            &Signals::alive(Duration::from_secs(60)),
+            &Policy::default(),
+        );
+        assert_eq!(v.state, InstallState::Idle);
+        assert_ne!(v.state, InstallState::Failed);
+        assert!(!v.kill);
+    }
+
+    /// 安静了 5 分钟、进程还活着：SuspectedHang，而且不许杀
+    #[test]
+    fn installer_supervise_suspected_hang_after_five_minutes() {
+        let v = classify(
+            &Signals::alive(Duration::from_secs(5 * 60)),
+            &Policy::default(),
+        );
+        assert_eq!(v.state, InstallState::SuspectedHang);
+        assert!(!v.kill, "疑似无响应不能变成杀进程");
+    }
+
+    /// 跑了 16 分钟，但一分钟内还有进展：不能算疑似无响应
+    #[test]
+    fn installer_supervise_long_run_with_recent_progress_is_not_hang() {
+        // 安装器 16 分钟前开始出字，最近一次进展在 50 秒前。
+        // 墙钟根本不参与判定，只有「多久没进展」算数。
+        let mut s = Signals::alive(Duration::from_secs(50));
+        s.since_any_output = Some(Duration::from_secs(16 * 60));
+        let v = classify(&s, &Policy::default());
+        assert_eq!(v.state, InstallState::Running);
+        assert_ne!(v.state, InstallState::SuspectedHang);
+        assert_ne!(v.state, InstallState::Failed);
+        assert_ne!(v.state, InstallState::Idle);
+    }
+
+    /// 阈值是结构体里的默认值，测试可以自己覆盖
+    #[test]
+    fn installer_supervise_policy_is_overridable() {
+        let p = Policy {
+            idle_after: Duration::from_secs(5),
+            hang_after: Duration::from_secs(10),
+            active_window: Duration::from_secs(2),
+        };
+        assert_eq!(
+            classify(&Signals::alive(Duration::from_secs(6)), &p).state,
+            InstallState::Idle
+        );
+        assert_eq!(
+            classify(&Signals::alive(Duration::from_secs(11)), &p).state,
+            InstallState::SuspectedHang
+        );
+    }
+
+    /// 退出码不是 0：Failed
+    #[test]
+    fn installer_supervise_exit_failure_is_failed() {
+        let mut s = Signals::alive(Duration::from_secs(1));
+        s.exit_ok = Some(false);
+        let v = classify(&s, &Policy::default());
+        assert_eq!(v.state, InstallState::Failed);
+        assert!(!v.kill);
+    }
+
+    /// 退出码 0 但没看到成功标记：Failed
+    #[test]
+    fn installer_supervise_exit_zero_without_marker_is_failed() {
+        let mut s = Signals::alive(Duration::from_secs(1));
+        s.exit_ok = Some(true);
+        s.success_seen = false;
+        let v = classify(&s, &Policy::default());
+        assert_eq!(v.state, InstallState::Failed);
+    }
+
+    /// 退出码 0 且看到成功标记：Completed
+    #[test]
+    fn installer_supervise_exit_zero_with_marker_is_completed() {
+        let mut s = Signals::alive(Duration::from_secs(1));
+        s.exit_ok = Some(true);
+        s.success_seen = true;
+        let v = classify(&s, &Policy::default());
+        assert_eq!(v.state, InstallState::Completed);
+        assert!(!v.kill);
+    }
+
+    /// 用户取消：Cancelled，而且要结束安装器
+    #[test]
+    fn installer_supervise_cancel_kills() {
+        let mut s = Signals::alive(Duration::from_secs(1));
+        s.cancelled = true;
+        let v = classify(&s, &Policy::default());
+        assert_eq!(v.state, InstallState::Cancelled);
+        assert!(v.kill, "用户取消要结束安装器");
+    }
+
+    /// 只有取消才允许杀进程：其它状态一律 kill = false
+    #[test]
+    fn installer_supervise_never_kills_except_on_cancel() {
+        let p = Policy::default();
+        let cases = [
+            Signals {
+                spawning: true,
+                ..Signals::alive(Duration::from_secs(1))
+            },
+            Signals::alive(Duration::from_secs(1)),
+            Signals::alive(Duration::from_secs(30)),
+            Signals::alive(Duration::from_secs(60)),
+            Signals::alive(Duration::from_secs(5 * 60)),
+            Signals {
+                exit_ok: Some(false),
+                ..Signals::alive(Duration::from_secs(1))
+            },
+            Signals {
+                exit_ok: Some(true),
+                success_seen: true,
+                ..Signals::alive(Duration::from_secs(1))
+            },
+        ];
+        for s in cases {
+            let v = classify(&s, &p);
+            assert!(
+                !v.kill,
+                "{} 不该触发杀进程",
+                v.state.word()
+            );
+        }
     }
 }
 

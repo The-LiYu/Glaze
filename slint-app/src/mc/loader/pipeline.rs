@@ -280,8 +280,8 @@ pub(crate) async fn install_forgelike(
     let first = run_installer_async(&java, &installer, &game, &mirror_arg, prog, label).await;
     drop(guard);
     if prog.cancelled() {
-        // 安装器是被我们杀掉的，它已经往 versions/ 里塞了半成品，先清掉再退出
-        let _ = std::fs::remove_file(installer_log_path(&game, &installer));
+        // 安装器是被我们杀掉的，它已经往 versions/ 里塞了半成品，先清掉再退出。
+        // 安装器日志留着当现场证据（进程树已经结束，这时候删是安全的，但没有删的理由）。
         cleanup_new_dirs(&versions_dir, &before);
         return Err("已取消".into());
     }
@@ -304,7 +304,6 @@ pub(crate) async fn install_forgelike(
         drop(guard);
         run = retry?;
     }
-    let _ = std::fs::remove_file(installer_log_path(&game, &installer));
     if prog.cancelled() {
         cleanup_new_dirs(&versions_dir, &before);
         return Err("已取消".into());
@@ -313,8 +312,14 @@ pub(crate) async fn install_forgelike(
         // 本次留下的半成品会挡住下次安装
         cleanup_new_dirs(&versions_dir, &before);
         let tail = run.tail.join("\n");
-        return Err(format!("{label} 安装器没有成功：\n{tail}"));
+        // 失败时保留安装器日志，错误串里给出路径，方便找现场
+        return Err(format!(
+            "{label} 安装器没有成功：\n{tail}\n安装器日志：{}",
+            installer_log_path(&game, &installer).display()
+        ));
     }
+    // 装成功了，安装器日志没有诊断价值，删掉
+    let _ = std::fs::remove_file(installer_log_path(&game, &installer));
 
     // 5. 找产物目录
     let expected = match kind {

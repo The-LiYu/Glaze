@@ -83,7 +83,7 @@ pub fn stop_game() -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn stop_pid_tree(root: u32) -> Result<(), String> {
+pub(crate) fn stop_pid_tree(root: u32) -> Result<(), String> {
     let mut targets = descendant_pids(root);
     targets.reverse();
     // 先终止主进程，避免它因子进程先退出而被误判为主动结束失败。
@@ -114,7 +114,7 @@ fn terminate_pid(pid: u32) -> Result<(), String> {
 
 /// 取某个进程的所有子孙进程（Minecraft 一般没有子进程，这里只是保证等价于 taskkill /T）
 #[cfg(windows)]
-fn descendant_pids(root: u32) -> Vec<u32> {
+pub(crate) fn descendant_pids(root: u32) -> Vec<u32> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -151,7 +151,7 @@ fn descendant_pids(root: u32) -> Vec<u32> {
 }
 
 #[cfg(not(windows))]
-fn stop_pid_tree(pid: u32) -> Result<(), String> {
+pub(crate) fn stop_pid_tree(pid: u32) -> Result<(), String> {
     let status = Command::new("kill")
         .arg("-TERM")
         .arg(pid.to_string())
