@@ -179,7 +179,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let notes = changelog::current()
                 .unwrap_or_else(|| "本次更新暂无更新日志。".into());
             ui.set_changelog_version(SharedString::from(format!("v{current_version}")));
-            ui.set_changelog_text(SharedString::from(notes));
+            ui.set_changelog_blocks(ModelRc::new(VecModel::from(changelog::render(&notes))));
             ui.set_show_changelog(true);
             settings.seen_version = current_version.to_string();
             // 重新读取后再写，避免把调试钩子对 settings 的临时修改一起落盘
@@ -437,7 +437,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 let notes = changelog::current()
                     .unwrap_or_else(|| "本次更新暂无更新日志。".into());
                 ui.set_changelog_version(SharedString::from(concat!("v", env!("CARGO_PKG_VERSION"))));
-                ui.set_changelog_text(SharedString::from(notes));
+                ui.set_changelog_blocks(ModelRc::new(VecModel::from(changelog::render(&notes))));
                 ui.set_show_changelog(true);
             }
             "rootedit" => {

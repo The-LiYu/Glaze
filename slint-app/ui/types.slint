@@ -1,5 +1,11 @@
 //! 页面数据结构：Slint 的 struct 必须在使用处 import，集中放这里，避免 app.slint 与页面互相 import。
 
+// 更新日志富文本分段。
+export struct ChangelogBlock {
+    heading: bool,
+    content: styled-text,
+}
+
 export struct VersionItem {
     name: string,
     sub: string,

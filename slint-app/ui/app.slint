@@ -3,7 +3,7 @@
 
 import { ListView, ScrollView } from "std-widgets.slint";
 
-import { VersionItem, DlItem, DownloadTask, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ResDepItem, ModItem, ExportItem } from "types.slint";
+import { ChangelogBlock, VersionItem, DlItem, DownloadTask, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ResDepItem, ModItem, ExportItem } from "types.slint";
 
 import { SkinPage } from "pages/skin.slint";
 import { ModsPage } from "pages/mods.slint";
@@ -254,7 +254,7 @@ export component AppWindow inherits Window {
     // ---- 更新日志弹窗（首次打开新版本） ----
     in-out property <bool> show-changelog: false;
     in-out property <string> changelog-version: "";
-    in-out property <string> changelog-text: "";
+    in-out property <[ChangelogBlock]> changelog-blocks;
     // 启动时的游戏窗口：window（自定义大小）/ maximized / fullscreen
     in-out property <string> cfg-window-mode: "window";
     in-out property <string> cfg-win-w: "1280";
@@ -1126,21 +1126,27 @@ export component AppWindow inherits Window {
     Dialog {
         open: root.show-changelog;
         dismissed => { root.show-changelog = false; }
-        card-width: 480px;
+        card-width: 560px;
         Text {
             text: "更新日志 " + root.changelog-version;
+            height: 24px;
+            vertical-stretch: 0;
             color: Theme.text-primary;
             font-size: 17px;
             font-weight: 600;
         }
         Text {
             text: "已更新到新版本，以下是本次更新内容。";
+            height: 20px;
+            vertical-stretch: 0;
+            vertical-alignment: top;
             color: Theme.text-secondary;
             font-size: 12.5px;
             wrap: word-wrap;
         }
         Rectangle {
-            height: 180px;
+            // 日志区占据卡片主体，短提示不参与纵向拉伸。
+            height: 400px;
             border-radius: Theme.radius-control;
             background: Theme.inset;
             border-width: 1px;
@@ -1149,17 +1155,20 @@ export component AppWindow inherits Window {
                 width: 100%;
                 height: 100%;
                 VerticalLayout {
-                    padding: 10px;
-                    Text {
-                        text: root.changelog-text;
-                        color: Theme.text-secondary;
-                        font-size: Theme.font-small;
-                        wrap: word-wrap;
+                    padding: 12px;
+                    spacing: 8px;
+                    for block in root.changelog-blocks : StyledText {
+                        text: block.content;
+                        vertical-alignment: top;
+                        default-color: block.heading ? Theme.text-primary : Theme.text-secondary;
+                        default-font-size: block.heading ? 16px : 14px;
+                        link-color: Theme.accent;
                     }
                 }
             }
         }
         HorizontalLayout {
+            height: 32px;
             width: 100%;
             spacing: 8px;
             Rectangle { horizontal-stretch: 1; }
