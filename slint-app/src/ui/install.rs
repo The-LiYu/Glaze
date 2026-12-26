@@ -188,13 +188,15 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 return;
             }
             let kind = kind_of(kind_i);
-            u.set_show_install(false);
             let stage = if kind_i == 0 {
                 "准备安装原版".to_string()
             } else {
                 format!("准备安装 {} {}", kind.label(), ver)
             };
             let (prog, emitter) = DownloadSlot::Install.start(&u, &name, "游戏安装", &stage);
+            // 原确认卡片在任务注册成功之后才开始离场。
+            u.invoke_deliver_install_card();
+            u.set_show_install(false);
             push_log(
                 &u,
                 &format!("[Glaze] 开始安装 {name}（Minecraft {mc_id}）"),

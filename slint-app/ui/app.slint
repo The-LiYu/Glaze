@@ -58,6 +58,56 @@ component Dialog inherits Rectangle {
     }
 }
 
+// 游戏安装确认卡片本身参与离场动画，保留实际表单内容，不另造一张任务卡。
+component InstallDeliveryDialog inherits Rectangle {
+    in property <bool> open: false;
+    in property <bool> delivering: false;
+    in property <float> progress: 0;
+    in property <length> target-x;
+    in property <length> target-y;
+    in property <length> card-width: 520px;
+    callback dismissed();
+    visible: root.open || root.delivering;
+    opacity: root.open || root.delivering ? 1 : 0;
+    animate opacity { duration: Theme.motion-base; easing: ease-out; }
+    width: 100%;
+    height: 100%;
+    background: transparent;
+    Rectangle {
+        width: 100%; height: 100%;
+        background: Theme.overlay;
+        opacity: root.delivering ? max(0, 1 - root.progress * 4) : 1;
+    }
+    TouchArea { enabled: root.open && !root.delivering; clicked => { root.dismissed(); } }
+    card := Rectangle {
+        width: root.card-width;
+        height: form.preferred-height;
+        x: (root.width - self.width) / 2 + (root.delivering ? (root.target-x - root.width / 2) * root.progress : 0px);
+        y: (root.height - self.height) / 2 + (root.delivering ? (root.target-y - root.height / 2) * root.progress - 240px * root.progress * (1 - root.progress) : 0px);
+        transform-origin: { x: self.width / 2, y: self.height / 2 };
+        transform-scale: root.delivering ? 1 - 0.95 * root.progress : 1;
+        transform-rotation: root.delivering ? -44deg * root.progress * (1 - root.progress) : 0deg;
+        opacity: root.delivering ? min(1, 8 * (1 - root.progress)) : 1;
+        border-radius: Theme.radius-modal;
+        background: Theme.modal;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        drop-shadow-blur: 24px;
+        drop-shadow-offset-y: 8px;
+        drop-shadow-color: Theme.shadow;
+        TouchArea { enabled: root.open && !root.delivering; }
+        form := VerticalLayout {
+            x: 0px; y: 0px;
+            width: 100%; height: 100%;
+            padding: 20px;
+            spacing: 14px;
+            @children
+        }
+        // 离场时只拦住正在投递的表单，避免再次点击安装或取消。
+        if root.delivering : TouchArea { }
+    }
+}
+
 export component AppWindow inherits Window {
     preferred-width: 1280px;
     preferred-height: 720px;
@@ -438,6 +488,18 @@ export component AppWindow inherits Window {
     callback save-ins();
     callback clear-ins();
     callback pick-ins-java();
+    // 点击开始安装且通过校验后才投递；打开新表单立即结束旧动画。
+    private property <int> install-delivery-tick: 64;
+    private property <float> install-delivery-time: min(1, root.install-delivery-tick / 42.0);
+    private property <float> install-delivery-progress: root.install-delivery-time * root.install-delivery-time * (3 - 2 * root.install-delivery-time);
+    callback deliver-install-card();
+    deliver-install-card => { root.install-delivery-tick = 0; }
+    changed show-install => { if (root.show-install) { root.install-delivery-tick = 64; } }
+    Timer {
+        interval: 16ms;
+        running: root.install-delivery-tick < 64;
+        triggered => { root.install-delivery-tick += 1; }
+    }
     callback cancel-install();
     callback open-install-log();
     callback open-install(string);
@@ -613,7 +675,7 @@ export component AppWindow inherits Window {
                     NavItem { icon: 0; label: "主页"; active: root.page == 0; clicked => { root.nav(0); } }
                     NavItem { icon: 1; label: "游戏下载"; active: root.page == 1; clicked => { root.nav(1); } }
                     NavItem { icon: 2; label: "资源下载"; active: root.page == 2; clicked => { root.nav(2); } }
-                    NavItem {
+                    download-nav := NavItem {
                         icon: 19;
                         label: "下载管理";
                         count: root.task-count;
@@ -1521,8 +1583,12 @@ export component AppWindow inherits Window {
     }
 
     // ---------- 下载页安装（原版 + 可选加载器） ----------
-    Dialog {
+    InstallDeliveryDialog {
         open: root.show-install;
+        delivering: root.install-delivery-tick < 42;
+        progress: root.install-delivery-progress;
+        target-x: download-nav.absolute-position.x + download-nav.width - 22px;
+        target-y: download-nav.absolute-position.y + download-nav.height / 2;
         dismissed => { root.show-install = false; }
         card-width: 520px;
         Text { text: "安装 Minecraft " + root.ip-mc; color: Theme.text-primary; font-size: 17px; font-weight: 600; }
@@ -1973,6 +2039,20 @@ export component AppWindow inherits Window {
             }
             Rectangle { vertical-stretch: 1; }
         }
+    }
+
+    // 安装卡片投递结束后，下载管理导航项反馈一次主题色脉冲。
+    if root.install-delivery-tick >= 42 && root.install-delivery-tick < 64 : Rectangle {
+        property <float> pulse: (root.install-delivery-tick - 42) / 22.0;
+        x: download-nav.absolute-position.x - 5px * self.pulse;
+        y: download-nav.absolute-position.y - 4px * self.pulse;
+        width: download-nav.width + 10px * self.pulse;
+        height: download-nav.height + 8px * self.pulse;
+        border-radius: Theme.radius-card + 4px * self.pulse;
+        border-width: 2px * (1 - self.pulse) + 0.5px;
+        border-color: Theme.accent;
+        background: transparent;
+        opacity: 1 - self.pulse;
     }
 
     // ---------- toast ----------
