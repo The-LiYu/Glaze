@@ -158,6 +158,12 @@ pub(crate) fn installer_command(java: &Path, installer: &Path, game: &Path, mirr
     // 等到 Connect timed out（安装器自己的超时只有十几秒），随后整次安装判失败。
     // 加上这个开关后 Forge / NeoForge 的下载阶段不再出现 SSL 层的 connect/read timeout。
     cmd.arg("-Djava.net.preferIPv4Stack=true")
+        // 官方安装器启动时会 HEAD https://files.minecraftforge.net/ 做连通性检查，
+        // 且这个请求没有超时。直连被墙时 TCP 能连上、TLS 握手永远不回，安装器就挂死。
+        // Java 默认不读系统代理，这里让它跟随系统代理；超时参数兜底，避免代理不可用时无限等。
+        .arg("-Djava.net.useSystemProxies=true")
+        .arg("-Dsun.net.client.defaultConnectTimeout=15000")
+        .arg("-Dsun.net.client.defaultReadTimeout=30000")
         .arg("-jar")
         .arg(installer)
         .arg("--installClient")
@@ -766,6 +772,7 @@ mod tests {
             "https://bmclapi2.bangbang93.com/maven",
         );
         let dbg = format!("{cmd:?}");
+        assert!(dbg.contains("-Djava.net.useSystemProxies=true"), "{dbg}");
         assert!(
             dbg.contains("-Djava.net.preferIPv4Stack=true"),
             "安装器必须强制 IPv4，否则国内网络会在 IPv6 上白等到超时：{dbg}"
