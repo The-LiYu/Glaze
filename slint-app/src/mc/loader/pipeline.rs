@@ -214,7 +214,13 @@ pub(crate) async fn prepare_forgelike(
             tokio::fs::remove_file(&target).await
                 .map_err(|e| format!("清理损坏安装器临时文件失败：{e}"))?;
         }
-        let mut task = DlTask::loader(&mirror, &url, target.clone(), None, 0);
+        // 拿 maven 的 .sha1 边车当摘要。安装器 jar 没有内置哈希，没有摘要时换源只能整份重下，
+        // 慢源上已经下好的部分全作废。拿不到边车（NeoForge 的 maven 不提供）就照旧走无哈希路径。
+        let sha1 = net::maven_sha1(&url, &mirror).await;
+        if sha1.is_some() {
+            crate::log_info!("[loader] 取到安装器 sha1：{url}");
+        }
+        let mut task = DlTask::loader(&mirror, &url, target.clone(), sha1, 0);
         if settings.download_engine == "v1" {
             let mut probe_urls = vec![task.url.clone()];
             if let Some(alt) = &task.alt_url {

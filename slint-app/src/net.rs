@@ -1546,6 +1546,34 @@ pub async fn get_json<T: serde::de::DeserializeOwned>(mirror: &Mirror, official_
     Err(format!("请求失败 {official_url}：{last}"))
 }
 
+/// 取 maven 的 `.sha1` 边车文件，返回 40 位十六进制摘要。
+///
+/// Forge 的 maven 会给每个构件配 `<artifact>.jar.sha1`。安装器 jar 本身没有内置哈希，
+/// 拿不到摘要就没法跨源续传：换源时只能整份重下，慢源上已经下好的部分全作废。
+/// 有了边车摘要就能按内容续传，失败时还能校验。
+/// NeoForge 的 maven 不提供边车，取不到就返回 `None`，调用方照旧走无哈希路径。
+pub async fn maven_sha1(official_url: &str, mirror: &Mirror) -> Option<String> {
+    let sidecar = format!("{official_url}.sha1");
+    for url in mirror.candidates(&sidecar) {
+        let Ok(resp) = client().get(&url).send().await else { continue };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(text) = resp.text().await else { continue };
+        if let Some(digest) = parse_sha1_sidecar(&text) {
+            return Some(digest);
+        }
+    }
+    None
+}
+
+/// `.sha1` 边车文件的内容是 40 位十六进制摘要，可能带文件名后缀。不合法就返回 None。
+fn parse_sha1_sidecar(text: &str) -> Option<String> {
+    let digest = text.split_whitespace().next().unwrap_or_default();
+    let digest = digest.trim().to_ascii_lowercase();
+    (digest.len() == 40 && digest.chars().all(|c| c.is_ascii_hexdigit())).then_some(digest)
+}
+
 /// 解析 `Content-Range: bytes 0-0/7928442` 里的文件总大小。
 fn content_range_total(value: &str) -> Option<u64> {
     let rest = value.trim().strip_prefix("bytes")?.trim_start();
@@ -2323,6 +2351,20 @@ mod tests {
             }
         });
         port
+    }
+
+    #[test]
+    fn sha1_sidecar_parses_only_valid_digests() {
+        let valid = "89919ac6914a29f39cce7b8ee3c9dbae50aa929b";
+        assert_eq!(parse_sha1_sidecar(valid), Some(valid.to_string()));
+        assert_eq!(
+            parse_sha1_sidecar(&format!("{valid}  forge-26.2-65.1.9-installer.jar\n")),
+            Some(valid.to_string())
+        );
+        assert_eq!(parse_sha1_sidecar("89919ac6914a29f39cce7b8ee3c9dbae50aa929"), None);
+        assert_eq!(parse_sha1_sidecar(&format!("{valid}0")), None);
+        assert_eq!(parse_sha1_sidecar("zzzz"), None);
+        assert_eq!(parse_sha1_sidecar("<html>404</html>"), None);
     }
 
     #[test]

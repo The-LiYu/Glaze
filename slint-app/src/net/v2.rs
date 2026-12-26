@@ -919,10 +919,14 @@ fn prefer_measured(speed: u64, measured: &str, other: &str, probe_order: Option<
         return std::cmp::Ordering::Less;
     }
     if probe_pos(other, probe_order) < probe_pos(measured, probe_order) {
-        std::cmp::Ordering::Greater
-    } else {
-        std::cmp::Ordering::Less
+        return std::cmp::Ordering::Greater;
     }
+    // 已经慢到 64 KiB/s 以下的主机不能继续当首选，哪怕探测顺序把它排在前面。
+    // 否则官方 Forge Maven 一次突发测速之后，后续库还会钉在已经卡死的源上。
+    if speed < health::DEFAULT_LARGE_FLOOR {
+        return std::cmp::Ordering::Greater;
+    }
+    std::cmp::Ordering::Less
 }
 
 fn probe_pos(host: &str, probe_order: Option<&[String]>) -> usize {
@@ -1492,6 +1496,13 @@ async fn download_small(task: &DlTask, prog: &Progress, reservation: Option<Arc<
     Err(format!("下载 {} 失败：{last_err}", task.path.display()))
 }
 
+
+fn job_has_other_source(job: &Job, current: &str) -> bool {
+    let Ok(sources) = job.sources.lock() else { return false };
+    let host = url_host(current);
+    sources.iter().any(|source| !source.disabled && url_host(&source.url) != host)
+}
+
 async fn fetch_segment(run: &SegRun, pos: &mut u64, got: &mut bool) -> SegResult {
     use std::io::SeekFrom;
     use tokio::io::{AsyncSeekExt, AsyncWriteExt};
@@ -1609,13 +1620,19 @@ async fn fetch_segment(run: &SegRun, pos: &mut u64, got: &mut bool) -> SegResult
                 return SegResult::Done;
             }
             let wait_start = Instant::now();
-            let next = match tokio::time::timeout(read_timeout(run.attempt as u64), stream.next()).await
+            // 已经收到过数据、且还有备用源时，4 秒无字节就换。默认 15 秒会让界面一直停在「—」。
+            let silence = if !first_chunk && job_has_other_source(&run.job, &run.url) {
+                Duration::from_secs(4).min(read_timeout(run.attempt as u64))
+            } else {
+                read_timeout(run.attempt as u64)
+            };
+            let next = match tokio::time::timeout(silence, stream.next()).await
             {
                 Ok(v) => v,
                 Err(_) => {
                     return SegResult::Retry(format!(
                         "连接 {} 秒无数据",
-                        read_timeout(run.attempt as u64).as_secs()
+                        silence.as_secs()
                     ))
                 }
             };
@@ -1644,10 +1661,21 @@ async fn fetch_segment(run: &SegRun, pos: &mut u64, got: &mut bool) -> SegResult
                 }
                 *pos += take as u64;
                 run.pos.store(*pos, Ordering::Relaxed);
-                if resumable && (last_sync.elapsed() >= Duration::from_secs(2)
-                    || pos.saturating_sub(run.confirmed.load(Ordering::Relaxed)) >= 8 * 1024 * 1024)
-                {
-                    if file.flush().await.is_err() || file.get_mut().sync_data().await.is_err() {
+                // confirmed 记的是「已经写进文件、能被换源时的重叠核对读到」的字节。
+                // 它不等同于断点续传（那个还要 >= 8 MiB 且写 .meta）：换源续传只要能读到
+                // 同一段字节做比对，所以有摘要的文件都要推进，7.9 MB 的安装器 jar 也算。
+                let need_confirm = run.job.task.has_digest()
+                    && (last_sync.elapsed() >= Duration::from_secs(2)
+                        || pos.saturating_sub(run.confirmed.load(Ordering::Relaxed)) >= 8 * 1024 * 1024);
+                if need_confirm {
+                    // flush 把 BufWriter 的缓冲写进文件；重叠核对要用另一个句柄读同一段字节，
+                    // 只在 BufWriter 里还读不到，所以这里必须真的落到文件。
+                    if file.flush().await.is_err() {
+                        run.job.single.store(true, Ordering::SeqCst);
+                        return SegResult::Retry("保存断点失败".into());
+                    }
+                    // 落盘只对可续传的大文件做；小文件 flush 到 OS 就够重叠核对读。
+                    if resumable && file.get_mut().sync_data().await.is_err() {
                         run.job.single.store(true, Ordering::SeqCst);
                         return SegResult::Retry("保存断点失败".into());
                     }
@@ -1711,6 +1739,8 @@ async fn fetch_segment(run: &SegRun, pos: &mut u64, got: &mut bool) -> SegResult
             run.job.single.store(true, Ordering::SeqCst);
             return SegResult::Retry(format!("同步下载文件失败：{e}"));
         }
+    }
+    if run.job.task.has_digest() {
         run.confirmed.store(*pos, Ordering::Release);
     }
     if matches!(outcome, SegResult::Done) && *pos == run.job.task.size {
@@ -2167,11 +2197,21 @@ impl Manager {
             let host = host_slots(&task.url);
             let _host_slot = host.acquire().await.expect("主机下载连接池不会关闭");
             let _slot = process_slots().acquire().await.expect("进程下载连接池不会关闭");
+            let started = Instant::now();
+            let url = task.url.clone();
             let result = if task.size > 0 && task.size < SMALL_FILE_MAX {
                 download_small(&task, &prog, reservation).await
             } else {
                 download_one_inner(&task, &prog, false).await
             };
+            if result.is_ok() {
+                let bytes = if task.size > 0 {
+                    task.size
+                } else {
+                    std::fs::metadata(&task.path).map(|m| m.len()).unwrap_or(0)
+                };
+                record_transfer(&url, bytes, started.elapsed());
+            }
             let _ = tx.send(Ev::Single {
                 job: job_idx,
                 result,
@@ -2539,6 +2579,7 @@ impl Manager {
     fn decide_switch(&mut self, job_idx: usize) {
         let job = self.jobs[job_idx].clone();
         let slow_src = job.switch_src.load(Ordering::SeqCst);
+        // 没有摘要就没法证明两个源的内容一致，不跨源拼接，整份重下。
         if !job.task.has_digest() {
             self.commit_full_redownload(job_idx, slow_src);
             return;
@@ -3526,6 +3567,39 @@ mod tests {
     }
 
     #[test]
+    fn below_floor_probe_leader_yields_to_unmeasured_alternate() {
+        let slow = "https://yield-slow.example/a.jar";
+        let alt = "https://yield-alt.example/a.jar";
+        let key = host_key(slow, alt);
+        speed_cache().lock().unwrap().insert(
+            key.clone(),
+            (vec!["yield-slow.example".into(), "yield-alt.example".into()], Instant::now()),
+        );
+        // 128 KiB / 3s ≈ 43 KiB/s，低于 64 KiB/s 的让位门槛
+        record_transfer(slow, 128 * 1024, Duration::from_secs(3));
+        let task = DlTask {
+            url: slow.into(),
+            alt_url: Some(alt.into()),
+            path: PathBuf::from("yield.jar"),
+            sha1: Some("abc".into()),
+            sha512: None,
+            extra_urls: Vec::new(),
+            size: 8 * 1024 * 1024,
+        };
+        let job = Job::new(task, vec![src(slow), src(alt)], false);
+        job.refresh_source_order();
+        let first = job.sources.lock().unwrap()[0].url.clone();
+        assert!(
+            first.contains("yield-alt.example"),
+            "32 KiB/s 的探测领先源应让给未测备用源，实际首选 {first}"
+        );
+        speed_cache().lock().unwrap().remove(&key);
+        let mut rates = transfer_rates().lock().unwrap();
+        rates.remove("yield-slow.example");
+        rates.remove("yield-alt.example");
+    }
+
+    #[test]
     fn redirect_final_host_is_recorded_without_adding_source() {
         let origin = "http://redirect-origin.invalid/a.jar";
         let final_url = "https://redirect-edge.invalid/a.jar";
@@ -3839,7 +3913,12 @@ mod tests {
         result.unwrap();
         assert!(elapsed >= Duration::from_secs(11), "应经过持续低速观察期才换源：{elapsed:?}");
         assert_eq!(std::fs::read(&target).unwrap(), data);
-        assert!(!fast_seen.lock().unwrap().is_empty(), "备用源应接手下载");
+        let seen = fast_seen.lock().unwrap().clone();
+        assert!(!seen.is_empty(), "备用源应接手下载");
+        assert!(
+            seen.iter().all(|offset| *offset > 0),
+            "有摘要的文件换源后应从已确认偏移续传，不能整份重下：{seen:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
