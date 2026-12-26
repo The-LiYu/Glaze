@@ -118,6 +118,10 @@ pub(crate) fn bind(ui: &AppWindow) {
             DownloadSlot::Install.cancel(&ui);
         }
     });
+    ui.on_open_install_log(move || match crate::install_log::current_path().filter(|p| p.is_file()) {
+        Some(path) => open_path(&path, true),
+        None => open_path(&paths::logs_dir(), false),
+    });
     // 打断当前这一份文件的下载（.part 留着，下次能续传）
     let weak = ui.as_weak();
     ui.on_res_dl_cancel(move || {
@@ -167,6 +171,7 @@ fn apply_snapshot(task: &mut DownloadTask, v: &Value) {
     if !label.is_empty() {
         task.stage = label.into();
     }
+    task.warning = task.stage.contains("疑似无响应");
     task.indeterminate = pct.is_none();
     task.progress = (pct.unwrap_or_default() / 100.0).clamp(0.0, 1.0) as f32;
     let count = |key: &str| v[key].as_u64().unwrap_or_default();
@@ -229,6 +234,30 @@ mod tests {
         assert_eq!(task.progress, 0.35);
         assert!(!task.indeterminate);
         assert_eq!(task.remaining, "0 / 1 个");
+    }
+
+    #[test]
+    fn snapshot_marks_suspected_hang_warning() {
+        let mut task = DownloadTask::default();
+        apply_snapshot(
+            &mut task,
+            &json!({
+                "label":"Forge 安装器：Downloading libraries（疑似无响应 · 已用 05:00 · 最后进展 05:00 前）"
+            }),
+        );
+        assert!(task.warning);
+        assert!(task.indeterminate);
+        assert!(task.stage.contains("疑似无响应"));
+        apply_snapshot(
+            &mut task,
+            &json!({
+                "label":"Forge 安装器：Downloading libraries（正在处理 · 已用 01:00 · 最后进展 00:05 前）"
+            }),
+        );
+        assert!(!task.warning);
+        apply_snapshot(&mut task, &json!({"percent": 25, "label":"下载游戏文件"}));
+        assert!(!task.warning);
+        assert_eq!(task.progress, 0.25);
     }
 
     #[test]

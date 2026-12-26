@@ -291,6 +291,58 @@ fn host_speed_bps(host: &str) -> Option<u64> {
     None
 }
 
+/// 下载源与连接统计摘要，最多 16 行；只读缓存，不改调度状态。
+pub(crate) fn stats_summary() -> String {
+    let mut transfers: Vec<(String, String)> = Vec::new();
+    if let Ok(rates) = transfer_rates().lock() {
+        for (host, stat) in rates.iter() {
+            let rate = stat
+                .rate
+                .map(|r| format!("{r:.0}B/s"))
+                .unwrap_or_else(|| "未知".to_string());
+            let final_host = stat.final_host.clone().unwrap_or_else(|| "未知".to_string());
+            let ttfb = stat
+                .ttfb
+                .map(|d| format!("{:.2}s", d.as_secs_f64()))
+                .unwrap_or_else(|| "未知".to_string());
+            let age = stat.at.elapsed().as_secs_f64();
+            transfers.push((
+                host.clone(),
+                format!(
+                    "源 host={host} 平滑速度={rate} 成功={} 超时={} 重试={} 最终主机={final_host} ttfb={ttfb} 距今={age:.0}s",
+                    stat.successes, stat.timeouts, stat.retries
+                ),
+            ));
+        }
+    }
+    transfers.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut probes: Vec<(String, String)> = Vec::new();
+    if let Ok(rates) = probe_rates().lock() {
+        for (host, (bps, at)) in rates.iter() {
+            let age = at.elapsed().as_secs_f64();
+            probes.push((
+                host.clone(),
+                format!("探测 host={host} 速度={bps:.0}B/s 距今={age:.0}s"),
+            ));
+        }
+    }
+    probes.sort_by(|a, b| a.0.cmp(&b.0));
+    let total = transfers.len() + probes.len();
+    if total == 0 {
+        return String::new();
+    }
+    const MAX_LINES: usize = 16;
+    let limit = if total > MAX_LINES { MAX_LINES - 1 } else { MAX_LINES };
+    let mut lines: Vec<String> = Vec::new();
+    for (_, line) in transfers.into_iter().chain(probes).take(limit) {
+        lines.push(line);
+    }
+    if total > lines.len() {
+        lines.push(format!("另有 {} 条未显示", total - lines.len()));
+    }
+    lines.join("\n")
+}
+
 fn record_transfer(url: &str, bytes: u64, elapsed: Duration) {
     record_transfer_sample(url, bytes, elapsed, None, None);
 }
@@ -638,6 +690,10 @@ struct Job {
     /// 在飞时不重排 `sources`，没开始的段按这份下标顺序选源。
     source_pref: Mutex<Option<Vec<usize>>>,
     slow_logged: AtomicBool,
+    /// 本任务开始时间与最近一次使用的源、重试/换源计数，供安装任务日志使用。
+    started_at: Instant,
+    used_source: Mutex<String>,
+    retries: AtomicU32,
 }
 
 impl Job {
@@ -702,7 +758,28 @@ impl Job {
             switch_src: AtomicUsize::new(0),
             source_pref: Mutex::new(None),
             slow_logged: AtomicBool::new(false),
+            started_at: Instant::now(),
+            used_source: Mutex::new(String::new()),
+            retries: AtomicU32::new(0),
         }
+    }
+
+    fn note_source(&self, url: &str) {
+        if let Ok(mut used) = self.used_source.lock() {
+            *used = url.to_string();
+        }
+    }
+
+    fn source_for_log(&self) -> String {
+        let used = self.used_source.lock().ok().map(|s| s.clone()).unwrap_or_default();
+        if !used.trim().is_empty() {
+            return used;
+        }
+        self.task.urls().into_iter().next().unwrap_or_default()
+    }
+
+    fn note_retry(&self) {
+        self.retries.fetch_add(1, Ordering::Relaxed);
     }
 
     fn failed(&self) -> Option<String> {
@@ -993,7 +1070,10 @@ fn try_consume_switch(job: &Job) -> bool {
             return false;
         }
         match job.slow_switches.compare_exchange(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => return true,
+            Ok(_) => {
+                job.note_retry();
+                return true;
+            }
             Err(actual) => cur = actual,
         }
     }
@@ -1145,6 +1225,7 @@ fn slow_switch_ready(run: &SegRun, samples: &[health::Obs]) -> bool {
         && run.job.slow_logged.compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     {
         crate::log_warn!("[download] 持续低速：{}", run.job.task.path.display());
+        crate::install_log::diagnostic("持续低速");
     }
     verdict.switch_allowed
 }
@@ -1963,6 +2044,7 @@ impl Manager {
             }
             return false;
         };
+        job.note_source(&url);
         if bmclapi && self.last_bmcl.elapsed() < BMCL_GAP {
             return false;
         }
@@ -2055,6 +2137,7 @@ impl Manager {
         if bmclapi && self.last_bmcl.elapsed() < BMCL_GAP {
             return;
         }
+        job.note_source(&task.url);
         if job.done.load(Ordering::Relaxed)
             || job.single_started.swap(true, Ordering::SeqCst)
         {
@@ -2215,6 +2298,7 @@ impl Manager {
                 match result {
                     Ok(()) => {
                         self.prog.remember_verified(&j.task);
+                        self.log_file_success(&j);
                         j.done.store(true, Ordering::SeqCst);
                         j.reservation.lock().unwrap().take();
                         self.incoming_permits.remove(&job);
@@ -2229,6 +2313,7 @@ impl Manager {
                 match result {
                     Ok(()) => {
                         self.prog.remember_verified(&j.task);
+                        self.log_file_success(&j);
                         self.prog.add_done_file();
                         j.done.store(true, Ordering::SeqCst);
                         j.reservation.lock().unwrap().take();
@@ -2294,6 +2379,7 @@ impl Manager {
                 }
             }
             SegResult::SustainedSlow => {
+                job.note_retry();
                 drop(sources);
                 refund_attempt(&job, seg_idx);
                 let began = self.begin_slow_switch(job_idx, src);
@@ -2345,6 +2431,7 @@ impl Manager {
                 }
             }
             SegResult::Retry(msg) => {
+                job.note_retry();
                 crate::log_trace!(
                     "[download] 分段重试 {}：{msg}",
                     job.task.path.display()
@@ -2632,13 +2719,47 @@ impl Manager {
         });
     }
 
+    fn log_file_success(&self, job: &Job) {
+        let bytes = if job.task.size > 0 {
+            job.task.size
+        } else {
+            std::fs::metadata(&job.task.path).map(|m| m.len()).unwrap_or(0)
+        };
+        crate::install_log::download_file(
+            &job.task.path.display().to_string(),
+            &job.source_for_log(),
+            bytes,
+            job.started_at.elapsed(),
+            job.retries.load(Ordering::Relaxed),
+        );
+    }
+
     fn fail(&mut self, job_idx: usize, msg: String) {
         crate::log_error!(
             "[download] 任务失败 {}：{msg}",
             self.jobs[job_idx].task.path.display()
         );
-        let job = &self.jobs[job_idx];
+        let job = self.jobs[job_idx].clone();
+        let first_failure = job.failed().is_none();
         job.fail(msg.clone());
+        if first_failure {
+            let bytes = if job.task.size > 0 {
+                job.task.size
+            } else {
+                job.counted.load(Ordering::Relaxed)
+            };
+            crate::install_log::download_file(
+                &job.task.path.display().to_string(),
+                &job.source_for_log(),
+                bytes,
+                job.started_at.elapsed(),
+                job.retries.load(Ordering::Relaxed),
+            );
+            crate::install_log::error(&format!(
+                "下载文件失败：{}：{msg}",
+                job.task.path.display()
+            ));
+        }
         // 确认资源不存在时继续处理整合包其他文件；磁盘、校验提交等故障仍终止批次。
         if self.streaming && (msg.contains("HTTP 404") || msg.contains("HTTP 410")) {
             job.single.store(true, Ordering::Relaxed);

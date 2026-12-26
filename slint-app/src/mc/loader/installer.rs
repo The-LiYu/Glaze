@@ -232,6 +232,7 @@ pub(crate) fn run_installer(
 
     let mut cancelled = false;
     let mut exit_ok: Option<bool> = None;
+    let mut exit_code: Option<i32> = None;
     // stdout 管道是不是还开着。关掉了不代表进程结束，循环还要继续走。
     let mut stdout_open = true;
 
@@ -267,6 +268,7 @@ pub(crate) fn run_installer(
         match child.try_wait() {
             Ok(Some(status)) => {
                 exit_ok = Some(status.success());
+                exit_code = exit_code_of(&status);
                 break;
             }
             Ok(None) => {}
@@ -306,9 +308,19 @@ pub(crate) fn run_installer(
                 last_log_growth.map(|t| t.elapsed()),
                 &run.stage,
             );
+            crate::install_log::diagnostic("安装器疑似无响应");
         }
         let changed = last_state != Some(verdict.state);
         last_state = Some(verdict.state);
+        if changed {
+            crate::install_log::installer_state(
+                verdict.state.word(),
+                pid,
+                started.elapsed(),
+                run.last_progress.elapsed(),
+                if run.stage.is_empty() { "" } else { &run.stage },
+            );
+        }
 
         // 6. 刷 label：状态变了、阶段变了、或者每 5 秒一次
         if changed || run.stage_changed || label_at.elapsed() >= Duration::from_secs(5) {
@@ -316,6 +328,7 @@ pub(crate) fn run_installer(
                 label,
                 &run.stage,
                 started.elapsed().as_secs(),
+                run.last_progress.elapsed().as_secs(),
                 verdict.state,
             ));
             run.stage_changed = false;
@@ -359,7 +372,13 @@ pub(crate) fn run_installer(
     Ok(RunOut {
         ok: exit_ok.unwrap_or(false) && run.success_seen,
         tail: run.tail.into_iter().collect(),
+        exit_code,
     })
+}
+
+/// 进程退出码；被信号结束等拿不到时返回 `None`。
+fn exit_code_of(status: &std::process::ExitStatus) -> Option<i32> {
+    status.code()
 }
 
 /// 运行期攒下来的东西
@@ -458,11 +477,22 @@ fn read_lines_lossy<R: std::io::Read>(r: R) -> impl Iterator<Item = String> {
     })
 }
 
-/// 界面上的那行字：`{Forge|NeoForge} 安装器：{阶段}（已用 MM:SS）`
-fn installer_label(label: &str, stage: &str, elapsed_secs: u64, state: InstallState) -> String {
+/// 界面上的那行字：
+/// `{Forge|NeoForge} 安装器：{阶段}（{状态中文} · 已用 MM:SS · 最后进展 MM:SS 前）`
+fn installer_label(
+    label: &str,
+    stage: &str,
+    elapsed_secs: u64,
+    since_progress_secs: u64,
+    state: InstallState,
+) -> String {
     let elapsed = crate::util::fmt_elapsed(elapsed_secs);
+    let since = crate::util::fmt_elapsed(since_progress_secs);
     let shown = if stage.is_empty() { "处理中" } else { stage };
-    format!("{label} 安装器：{shown}（已用 {elapsed}）{}", state.note())
+    format!(
+        "{label} 安装器：{shown}（{} · 已用 {elapsed} · 最后进展 {since} 前）",
+        state.label()
+    )
 }
 
 /// 安装器日志的「指纹」：只看大小和修改时间，不读内容
@@ -641,6 +671,8 @@ pub(crate) struct ProfileGuard {
 pub(crate) struct RunOut {
     pub(crate) ok: bool,
     pub(crate) tail: Vec<String>,
+    /// 安装器退出码；被信号结束或未知时是 `None`。
+    pub(crate) exit_code: Option<i32>,
 }
 
 #[cfg(test)]
@@ -670,6 +702,59 @@ mod tests {
         assert!(has_unmeasured_progress("Patching net/minecraft/Util 1/1"));
         assert!(!has_unmeasured_progress("Splitting: client"));
         assert_eq!(advance_installer_percent("Task: MERGE_MAPPING", 48.0), None);
+    }
+
+    #[test]
+    fn installer_label_shows_state_elapsed_and_progress_age() {
+        let hang = installer_label(
+            "Forge",
+            "Downloading libraries",
+            125,
+            63,
+            InstallState::SuspectedHang,
+        );
+        assert!(hang.contains("Forge 安装器：Downloading libraries"), "{hang}");
+        assert!(hang.contains("疑似无响应"), "{hang}");
+        assert!(hang.contains("已用 02:05"), "{hang}");
+        assert!(hang.contains("最后进展 01:03 前"), "{hang}");
+        let started = installer_label("NeoForge", "", 0, 3, InstallState::Active);
+        assert!(started.contains("NeoForge 安装器：处理中"), "{started}");
+        assert!(started.contains("正在处理"), "{started}");
+        assert!(started.contains("已用 00:00"), "{started}");
+        assert!(started.contains("最后进展 00:03 前"), "{started}");
+        for (state, word) in [
+            (InstallState::Starting, "启动中"),
+            (InstallState::Running, "运行中"),
+            (InstallState::Active, "正在处理"),
+            (InstallState::Idle, "空闲"),
+            (InstallState::SuspectedHang, "疑似无响应"),
+            (InstallState::Failed, "失败"),
+            (InstallState::Cancelled, "已取消"),
+            (InstallState::Completed, "已完成"),
+        ] {
+            let text = installer_label("Forge", "阶段", 0, 0, state);
+            assert!(text.contains(word), "{word} 不在 {text}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installer_exit_code_is_extracted_from_status() {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "exit", "7"])
+            .status()
+            .unwrap();
+        assert_eq!(exit_code_of(&status), Some(7));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn installer_exit_code_is_extracted_from_status() {
+        let status = std::process::Command::new("sh")
+            .args(["-c", "exit 7"])
+            .status()
+            .unwrap();
+        assert_eq!(exit_code_of(&status), Some(7));
     }
 
     #[test]

@@ -45,12 +45,17 @@ impl InstallState {
         }
     }
 
-    /// 界面标签上追加的中文提示；没有就空串。
-    pub(crate) fn note(self) -> &'static str {
+    /// 界面上显示的状态中文词
+    pub(crate) fn label(self) -> &'static str {
         match self {
-            InstallState::Idle => "，空闲",
-            InstallState::SuspectedHang => "，疑似无响应",
-            _ => "",
+            InstallState::Starting => "启动中",
+            InstallState::Running => "运行中",
+            InstallState::Active => "正在处理",
+            InstallState::Idle => "空闲",
+            InstallState::SuspectedHang => "疑似无响应",
+            InstallState::Failed => "失败",
+            InstallState::Cancelled => "已取消",
+            InstallState::Completed => "已完成",
         }
     }
 }

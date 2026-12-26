@@ -209,6 +209,8 @@ pub async fn install(
     if paths::versions_dir().join(&name).exists() {
         return Err(format!("已经有一个叫 {name} 的版本了"));
     }
+    let _task_id = crate::install_log::begin(mc, kind.label(), &ver, &name);
+    crate::install_log::stage("准备安装");
 
     // 取消时要把这次顺带装出的底座（versions/<mc>）一起清掉，否则列表里会留下一个
     // 看起来完整的「底层版本」。快照必须在动任何文件之前拍，用户原有的版本不会被动到。
@@ -248,13 +250,21 @@ pub async fn install(
         finalize_instance(mc, &name, fresh_base)
     };
     if let Err(e) = installed.await {
-        crate::log_error!("安装 {} 失败：{e}", kind.label());
         if e.contains("取消") {
+            crate::log_warn!("安装 {} 已取消：{e}", kind.label());
+            crate::install_log::mark_cancelled();
+            crate::install_log::warn(&format!("安装已取消：{e}"));
+            crate::install_log::finish(false);
             rollback_install(&versions_dir, &before_dirs, &before_manifests);
+        } else {
+            crate::log_error!("安装 {} 失败：{e}", kind.label());
+            crate::install_log::error(&format!("安装失败：{e}"));
+            crate::install_log::finish(false);
         }
         return Err(e);
     }
     crate::log_info!("{} 安装完成：{name}", kind.label());
+    crate::install_log::finish(true);
 
     Ok(LoaderReport {
         name,

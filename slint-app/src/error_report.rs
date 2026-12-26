@@ -198,7 +198,7 @@ fn add_file(
 
 /// 物理内存：可用 / 总量。
 #[cfg(windows)]
-fn memory_text() -> String {
+pub(crate) fn memory_text() -> String {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
@@ -215,7 +215,7 @@ fn memory_text() -> String {
 }
 
 #[cfg(not(windows))]
-fn memory_text() -> String {
+pub(crate) fn memory_text() -> String {
     "未知".into()
 }
 

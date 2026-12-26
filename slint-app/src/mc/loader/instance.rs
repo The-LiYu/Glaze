@@ -56,6 +56,7 @@ pub(crate) fn rollback_install(
 /// “本次顺带装的”且“没有别的实例还靠它继承”时才会删；原版 json/jar 已经留在缓存里，
 /// 以后给同一个原版装另一个加载器不用重下。
 pub(crate) fn finalize_instance(mc: &str, name: &str, fresh_base: bool) -> Result<(), String> {
+    crate::install_log::stage("收尾/写清单");
     let _ = inline_base_json(mc, name)?;
     if !fresh_base || base_referenced(mc) {
         return Ok(());

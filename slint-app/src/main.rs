@@ -13,6 +13,7 @@ mod changelog;
 mod crash;
 mod curseforge;
 mod error_report;
+mod install_log;
 mod instance;
 mod java;
 mod localize;

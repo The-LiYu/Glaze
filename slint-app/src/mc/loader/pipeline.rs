@@ -11,6 +11,7 @@ pub(crate) async fn ensure_vanilla(
     mc: &str,
     prog: &Progress,
 ) -> Result<bool, String> {
+    crate::install_log::stage("原版底座");
     let json = install::version_json_path(mc);
     let jar = paths::versions_dir().join(mc).join(format!("{mc}.jar"));
     let mut restored = false;
@@ -155,10 +156,12 @@ pub(crate) async fn install_profile(
             art.size.unwrap_or(0),
         ));
     }
+    crate::install_log::stage("下载加载器库");
     prog.set_label(&format!("下载 {} 依赖库", kind.label()));
     let threads = settings.download_threads.max(1) as usize;
     net::download_all(app.cloned(), tasks, prog, threads).await?;
 
+    crate::install_log::stage("收尾/写清单");
     write_manifest(name, kind, ver, mc, files)
 }
 
@@ -198,6 +201,7 @@ pub(crate) async fn prepare_forgelike(
     let installer = paths::cache_dir().join("loaders").join(&installer_name);
     let usable = installer_usable(&installer);
     if !usable {
+        crate::install_log::stage("下载安装器");
         prog.set_label(&format!("下载 {label} 安装器"));
         // installer jar 的 profile 里没有 size，先探一下总大小（知道大小才能预分配、分段）；
         // 镜像和官方两个地址并发探，谁先报出来用谁
@@ -256,15 +260,20 @@ pub(crate) async fn install_forgelike(
         .as_ref()
         .map(|j| j.component.clone())
         .unwrap_or_default();
+    crate::install_log::stage("准备 Java");
     prog.set_label(&format!("准备 Java {required}"));
     let java = crate::java::ensure(app, settings, required, &component, prog).await?;
+    let java_version = crate::java::version_of(&java).unwrap_or_else(|| "不可获取".to_string());
+    crate::install_log::java(&java.to_string_lossy(), &java_version);
 
     // 3. 先把安装器自己要下的库并发拉下来（它会一个个串行下，冷装时这一段最慢）。
     //    失败不致命：安装器跑起来后会自己补，只是慢一点。
+    crate::install_log::stage("预取安装器库");
     let _ = prefetch_installer_libs(app, settings, &installer, &mirror, prog, label).await;
     prog.ensure_not_cancelled()?;
     // 安装器还会自己直连 Mojang 下一个原版 client jar（20 多 MB，国内几百 KB/s）。
     // 用镜像链路先备好同一个文件，安装器随后直接命中校验跳过。
+    crate::install_log::stage("预取原版 jar");
     if let Err(e) = seed_client_jar(app, settings, &merged, mc, &installer, &mirror, prog).await {
         crate::log_warn!("[loader] 原版 jar 预置跳过：{e}");
     }
@@ -275,6 +284,7 @@ pub(crate) async fn install_forgelike(
     // 安装器没有可靠的细分进度；未知耗时的处理阶段用不确定动画，不伪造百分比。
     prog.begin_batch();
     let guard = ProfileGuard::new(&game)?;
+    crate::install_log::stage("运行安装器");
     prog.set_label(&format!("运行 {label} 安装器"));
     let mirror_arg = Mirror::loader_mirror_arg(settings);
     let first = run_installer_async(&java, &installer, &game, &mirror_arg, prog, label).await;
@@ -282,10 +292,29 @@ pub(crate) async fn install_forgelike(
     if prog.cancelled() {
         // 安装器是被我们杀掉的，它已经往 versions/ 里塞了半成品，先清掉再退出。
         // 安装器日志留着当现场证据（进程树已经结束，这时候删是安全的，但没有删的理由）。
+        crate::install_log::mark_cancelled();
+        crate::install_log::warn("安装器已取消");
         cleanup_new_dirs(&versions_dir, &before);
         return Err("已取消".into());
     }
-    let mut run = first?;
+    let mut run = match first {
+        Ok(r) => {
+            crate::install_log::installer_exit(r.exit_code, r.ok);
+            if !r.ok {
+                crate::install_log::warn(&format!(
+                    "{label} 安装器第 1 次运行未成功（退出码={}）",
+                    r.exit_code
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "未知".to_string())
+                ));
+            }
+            r
+        }
+        Err(e) => {
+            crate::install_log::error(&format!("安装器失败：{e}"));
+            return Err(e);
+        }
+    };
     // 网络抖动时安装器会因个别库超时直接判失败；清掉半截文件后再来，最多两次
     let mut attempt = 0;
     while !run.ok && attempt < 2 {
@@ -294,17 +323,44 @@ pub(crate) async fn install_forgelike(
         }
         attempt += 1;
         prog.set_label(&format!("{label} 安装器失败，清理中间文件后重试（第 {attempt} 次）"));
+        crate::install_log::info(&format!("安装器失败，准备第 {attempt} 次重试"));
         let removed = drop_broken_inputs(&game, &installer);
         if removed == 0 {
             break;
         }
+        crate::install_log::info(&format!("失败重试前清理损坏输入 {removed} 个"));
         tokio::time::sleep(Duration::from_secs(2)).await;
         let guard = ProfileGuard::new(&game)?;
         let retry = run_installer_async(&java, &installer, &game, &mirror_arg, prog, label).await;
         drop(guard);
-        run = retry?;
+        if prog.cancelled() {
+            crate::install_log::mark_cancelled();
+            crate::install_log::warn("安装器已取消");
+            cleanup_new_dirs(&versions_dir, &before);
+            return Err("已取消".into());
+        }
+        match retry {
+            Ok(r) => {
+                crate::install_log::installer_exit(r.exit_code, r.ok);
+                if !r.ok {
+                    crate::install_log::warn(&format!(
+                        "{label} 安装器第 {attempt} 次重试未成功（退出码={}）",
+                        r.exit_code
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "未知".to_string())
+                    ));
+                }
+                run = r;
+            }
+            Err(e) => {
+                crate::install_log::error(&format!("安装器失败：{e}"));
+                return Err(e);
+            }
+        }
     }
     if prog.cancelled() {
+        crate::install_log::mark_cancelled();
+        crate::install_log::warn("安装器已取消");
         cleanup_new_dirs(&versions_dir, &before);
         return Err("已取消".into());
     }
@@ -312,6 +368,12 @@ pub(crate) async fn install_forgelike(
         // 本次留下的半成品会挡住下次安装
         cleanup_new_dirs(&versions_dir, &before);
         let tail = run.tail.join("\n");
+        crate::install_log::error(&format!(
+            "安装器失败：退出码={} 输出={tail}",
+            run.exit_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "未知".to_string())
+        ));
         // 失败时保留安装器日志，错误串里给出路径，方便找现场
         return Err(format!(
             "{label} 安装器没有成功：\n{tail}\n安装器日志：{}",
@@ -320,6 +382,7 @@ pub(crate) async fn install_forgelike(
     }
     // 装成功了，安装器日志没有诊断价值，删掉
     let _ = std::fs::remove_file(installer_log_path(&game, &installer));
+    crate::install_log::stage("收尾/写清单");
 
     // 5. 找产物目录
     let expected = match kind {

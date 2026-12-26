@@ -87,6 +87,18 @@ fn info_from_home(home: &Path, source: &str) -> Option<JavaInfo> {
     })
 }
 
+/// 从 java 可执行文件推断 JAVA_HOME 并读取自带 `release` 文件，不启动新进程。
+/// 拿不到（没有 release 文件等）返回 `None`，调用方写「不可获取」。
+pub(crate) fn version_of(exe: &Path) -> Option<String> {
+    let home = exe.parent()?.parent()?;
+    let (major, vendor) = read_release(home)?;
+    Some(if vendor.trim().is_empty() {
+        format!("{major}")
+    } else {
+        format!("{major} ({vendor})")
+    })
+}
+
 fn push_unique(list: &mut Vec<JavaInfo>, info: JavaInfo) {
     if !list.iter().any(|j| j.path.eq_ignore_ascii_case(&info.path)) {
         list.push(info);

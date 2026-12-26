@@ -20,7 +20,9 @@ component Metric inherits VerticalLayout {
 component TaskPanel inherits Panel {
     in property <DownloadTask> task;
     in property <int> icon;
+    in property <bool> show-log: false;
     callback cancel();
+    callback view-log();
     height: root.task.recent == "" ? 196px : 234px;
     private property <bool> phase: false;
     Timer {
@@ -62,6 +64,12 @@ component TaskPanel inherits Panel {
                 vertical-alignment: center;
             }
             Rectangle { horizontal-stretch: 1; }
+            if root.show-log : GhostButton {
+                text: "查看日志";
+                width: 90px;
+                height: 34px;
+                clicked => { root.view-log(); }
+            }
             GhostButton {
                 text: root.task.cancelling ? "取消中…" : "取消任务";
                 clickable: !root.task.cancelling;
@@ -74,16 +82,18 @@ component TaskPanel inherits Panel {
             spacing: 12px;
             Text {
                 text: root.task.stage;
-                color: Theme.text-secondary;
+                color: root.task.warning ? Theme.warning-text : Theme.text-secondary;
                 font-size: Theme.font-body;
                 overflow: elide;
                 horizontal-stretch: 1;
+                min-width: 0px;
                 vertical-alignment: center;
             }
             Text {
-                text: root.task.cancelling ? "" : root.task.indeterminate ? "处理中" :
+                text: root.task.cancelling ? "" : root.task.indeterminate ?
+                    (root.task.warning ? "疑似无响应" : "处理中") :
                     "阶段进度   " + Math.round(root.task.progress * 1000) / 10 + "%";
-                color: Theme.accent-text;
+                color: root.task.warning ? Theme.warning-text : Theme.accent-text;
                 font-size: Theme.font-body;
                 font-weight: 600;
                 vertical-alignment: center;
@@ -139,6 +149,7 @@ export component DownloadsPage inherits Rectangle {
     in property <int> count;
     callback cancel-install();
     callback cancel-resource();
+    callback view-log();
     callback back();
     callback nav(int);
 
@@ -167,7 +178,9 @@ export component DownloadsPage inherits Rectangle {
         if root.install.name != "" : TaskPanel {
             task: root.install;
             icon: 1;
+            show-log: true;
             cancel => { root.cancel-install(); }
+            view-log => { root.view-log(); }
         }
         if root.resource.name != "" : TaskPanel {
             task: root.resource;

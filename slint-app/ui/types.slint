@@ -28,6 +28,8 @@ export struct DownloadTask {
     volume: string,
     remaining: string,
     cancelling: bool,
+    // 安装器疑似无响应：阶段行用警示色，徽章改成明确提示
+    warning: bool,
 }
 
 export struct RootItem {

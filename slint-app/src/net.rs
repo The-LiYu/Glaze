@@ -1401,9 +1401,41 @@ pub async fn download_all(app: Option<Emitter>, tasks: Vec<DlTask>, prog: &Progr
     }
     match &result {
         Ok(()) => crate::log_info!("下载完成：{files} 个文件，耗时 {secs:.1}s"),
-        Err(e) => crate::log_error!("下载失败：{e}（{files} 个文件，耗时 {secs:.1}s）"),
+        Err(e) if e.contains("取消") => {
+            crate::log_warn!("下载已取消：{e}（{files} 个文件，耗时 {secs:.1}s）");
+            crate::install_log::warn(&format!("下载已取消：{e}"));
+        }
+        Err(e) => {
+            crate::log_error!("下载失败：{e}（{files} 个文件，耗时 {secs:.1}s）");
+            crate::install_log::error(&format!("下载失败：{e}"));
+            let detail = download_progress_line(prog);
+            crate::install_log::diagnostic_with_detail("下载失败", Some(&detail));
+        }
     }
     result
+}
+
+/// 当前批次的进度摘要，用于安装任务诊断块（拿不到的字段不编造）。
+fn download_progress_line(prog: &Progress) -> String {
+    let snap = prog.snapshot(0);
+    let label = if snap.label.trim().is_empty() {
+        "未知"
+    } else {
+        snap.label.trim()
+    };
+    let percent = snap
+        .percent
+        .map(|p| format!("{p:.1}%"))
+        .unwrap_or_else(|| "未知".to_string());
+    format!(
+        "当前进度：阶段={label} 字节={}/{} 文件={}/{} 百分比={percent} 速度=未知",
+        snap.bytes_done, snap.bytes_total, snap.files_done, snap.files_total
+    )
+}
+
+/// 下载源与连接统计摘要（供安装任务诊断块使用）。
+pub(crate) fn download_stats_summary() -> String {
+    v2::stats_summary()
 }
 
 pub(crate) async fn download_stream<S>(

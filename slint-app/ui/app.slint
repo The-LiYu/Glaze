@@ -439,6 +439,7 @@ export component AppWindow inherits Window {
     callback clear-ins();
     callback pick-ins-java();
     callback cancel-install();
+    callback open-install-log();
     callback open-install(string);
     callback install-kind-set(int);
     callback install-ver-set(string);
@@ -755,6 +756,7 @@ export component AppWindow inherits Window {
                     count: root.task-count;
                     cancel-install => { root.cancel-install(); }
                     cancel-resource => { root.res-dl-cancel(); }
+                    view-log => { root.open-install-log(); }
                     back => { root.page = root.downloads-origin; }
                     nav(p) => { root.nav(p); }
                 }
