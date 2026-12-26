@@ -434,6 +434,8 @@ type VerifiedFiles = std::collections::HashMap<PathBuf, (u64, SystemTime, String
 #[derive(Clone, Default)]
 pub struct Progress {
     label: Arc<Mutex<String>>,
+    // 并行安装共用一个界面，所有常驻上报任务都跟随当前可见的下载。
+    report_source: Arc<Mutex<Option<Progress>>>,
     percent: Arc<Mutex<Option<f64>>>,
     /// 派生百分比（按 bytes / files 算出来的）的历史峰值；换阶段时归零。
     /// 单独存一份，否则一旦写进 `percent` 就再也不重算，百分比会永远停在第一个值。
@@ -617,6 +619,8 @@ impl Progress {
                     None
                 };
                 derived.map(|d| {
+                    // 字节数可能先到顶（分段重叠、最后一个文件仍在校验或换源重试）。
+                    let d = if files_done < files_total { d.min(99.0) } else { d };
                     self.peak
                         .lock()
                         .map(|mut peak| {
@@ -640,6 +644,10 @@ impl Progress {
         }
     }
 
+    pub(crate) fn set_report_source(&self, source: Option<&Progress>) {
+        *self.report_source.lock().unwrap() = source.cloned();
+    }
+
     /// 起一个定时上报任务，返回停止句柄
     pub fn spawn_reporter(&self, app: Option<Emitter>, event: &'static str) -> Arc<AtomicBool> {
         let stop = Arc::new(AtomicBool::new(false));
@@ -648,19 +656,28 @@ impl Progress {
         let me = self.clone();
         let ev = event.to_string();
         tokio::spawn(async move {
+            let mut last_counter = me.network_bytes.clone();
             let mut last_bytes = 0u64;
             let mut last_t = Instant::now();
             loop {
                 tokio::time::sleep(Duration::from_millis(220)).await;
                 let now = Instant::now();
-                let bytes = me.network_bytes.load(Ordering::Relaxed);
+                let source = me.report_source.lock().unwrap();
+                let current = source.as_ref().unwrap_or(&me);
+                let bytes = current.network_bytes.load(Ordering::Relaxed);
                 let dt = now.duration_since(last_t).as_secs_f64().max(0.001);
-                let speed = ((bytes.saturating_sub(last_bytes)) as f64 / dt) as u64;
+                let speed = if Arc::ptr_eq(&last_counter, &current.network_bytes) {
+                    (bytes.saturating_sub(last_bytes) as f64 / dt) as u64
+                } else {
+                    last_counter = current.network_bytes.clone();
+                    0
+                };
+                let snapshot = current.snapshot(speed);
+                drop(source);
                 last_bytes = bytes;
                 last_t = now;
-                app.emit(&ev, me.snapshot(speed));
+                app.emit(&ev, snapshot);
                 if stop2.load(Ordering::Relaxed) {
-                    app.emit(&ev, me.snapshot(speed));
                     break;
                 }
             }
@@ -1590,6 +1607,36 @@ mod tests {
         assert_eq!(p.percent(), Some(4.0));
     }
 
+    #[tokio::test]
+    async fn reporter_follows_pending_installer_after_vanilla_completes() {
+        let main = Progress::new("下载游戏文件");
+        let installer = Progress::new("下载 Forge 安装器");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let emitter = Emitter::new(move |_, value| { let _ = tx.send(value); });
+        let _report = main.keep_reporting(Some(emitter), "install-progress");
+        main.raise_percent(100.0);
+        installer.add_total_file();
+        installer.add_total_bytes(1000);
+        installer.add_bytes(400);
+        installer.add_network_bytes(400);
+        main.set_report_source(Some(&installer));
+        let waiting = rx.recv().await.unwrap();
+        assert_eq!(waiting["label"], "下载 Forge 安装器");
+        assert_eq!(waiting["percent"], 40.0);
+        assert_eq!(waiting["bytes_done"], 400);
+        assert_eq!(waiting["speed"], 0);
+        installer.add_bytes(600);
+        assert_eq!(installer.snapshot(0).percent, Some(99.0));
+        installer.add_done_file();
+        assert_eq!(installer.snapshot(0).percent, Some(100.0));
+        main.begin_batch();
+        main.set_report_source(None);
+        main.set_label("准备 Java");
+        let next = rx.recv().await.unwrap();
+        assert_eq!(next["label"], "准备 Java");
+        assert!(next["percent"].is_null());
+    }
+
     #[test]
     fn read_timeout_grows_then_caps() {
         assert_eq!(read_timeout(0).as_secs(), 15);
@@ -2171,6 +2218,29 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), data, "断流后续传必须拼出完整文件");
         assert!(!part_path(&target).exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v2_restarts_unhashed_download_on_backup_after_interruption() {
+        let data = vec![73u8; 512 * 1024];
+        let dir = crate::util::temp_test_dir("installer-fallback");
+        let target = dir.join("installer.jar");
+        let primary = spawn_flaky_server(vec![11u8; data.len()]).await;
+        let backup = spawn_range_server(data.clone(), true).await;
+        let mut task = DlTask::new(
+            &Mirror::new("official", ""),
+            &format!("http://127.0.0.1:{primary}/installer.jar"),
+            target.clone(), None, data.len() as u64,
+        );
+        // 避开测速请求，保证主源的第一次断流发生在实际传输中。
+        task.extra_urls.push(format!("http://127.0.0.1:{backup}/installer.jar"));
+        let prog = Progress::default();
+        download_all_v2(None, vec![task], &prog, 2).await.unwrap();
+        assert!(std::fs::read(&target).unwrap() == data, "换源不能保留主源的半截内容");
+        let snapshot = prog.snapshot(0);
+        assert_eq!(snapshot.bytes_done, data.len() as u64);
+        assert_eq!(snapshot.files_done, 1);
+        assert_eq!(snapshot.percent, Some(100.0));
     }
 
     /// 第一次带 Range 的请求只回一半就断开，之后恢复正常

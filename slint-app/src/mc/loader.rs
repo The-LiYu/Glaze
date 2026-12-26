@@ -220,10 +220,18 @@ pub async fn install(
             Kind::Forge | Kind::NeoForge => {
                 let mut preparation = Progress::new("准备加载器安装器");
                 preparation.cancel = prog.cancel.clone();
-                let (fresh, installer) = tokio::try_join!(
-                    ensure_vanilla(app, settings, mc, prog),
+                let prepared = tokio::try_join!(
+                    async {
+                        let fresh = ensure_vanilla(app, settings, mc, prog).await?;
+                        // 原版先完成时，继续显示仍在下载的安装器，不能停在原版的 100%。
+                        prog.set_report_source(Some(&preparation));
+                        Ok(fresh)
+                    },
                     prepare_forgelike(settings, kind, mc, &ver, &preparation)
-                )?;
+                );
+                prog.begin_batch();
+                prog.set_report_source(None);
+                let (fresh, installer) = prepared?;
                 install_forgelike(app, settings, kind, mc, (&ver, &name), prog, installer).await?;
                 fresh
             }
@@ -317,6 +325,25 @@ impl Drop for ProfileGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 联网复查曾经卡住的两个版本，只下载并校验安装器，不运行 Java。
+    #[tokio::test]
+    #[ignore]
+    async fn real_forge_installer_downloads() {
+        let root = paths::init();
+        let temp = Path::new(env!("CARGO_MANIFEST_DIR")).join("../Temp").canonicalize().unwrap();
+        assert!(root.canonicalize().unwrap().starts_with(temp));
+        assert!(!root.join("config.json").exists() && !paths::cache_dir().join("loaders").exists());
+        for (mc, ver) in [("1.20", "46.0.14"), ("1.21.6", "56.0.9")] {
+            let started = std::time::Instant::now();
+            let prog = Progress::default();
+            let path = prepare_forgelike(&Settings::default(), Kind::Forge, mc, ver, &prog)
+                .await.unwrap();
+            let size = std::fs::metadata(path).unwrap().len();
+            assert_eq!(prog.snapshot(0).bytes_done, size);
+            println!("Forge {mc}-{ver}: {size} bytes, {:?}", started.elapsed());
+        }
+    }
 
     #[test]
     fn merge_inlines_base_json() {

@@ -1472,9 +1472,19 @@ impl Manager {
     fn start_single(&mut self, job_idx: usize) {
         let job = self.jobs[job_idx].clone();
         job.refresh_source_order();
-        let bmclapi = job.sources.lock().ok()
-            .and_then(|sources| sources.first().map(|source| source.bmclapi))
-            .unwrap_or(false);
+        let mut task = job.task.clone();
+        if let Ok(sources) = job.sources.lock() {
+            if let Some(source) = sources.iter().find(|s| !s.disabled) {
+                if source.url != task.url {
+                    let mut urls = task.urls();
+                    urls.retain(|url| url != &source.url);
+                    task.url = source.url.clone();
+                    task.alt_url = urls.first().cloned();
+                    task.extra_urls = urls.into_iter().skip(1).collect();
+                }
+            }
+        }
+        let bmclapi = is_bmclapi(&task.url);
         if bmclapi && self.last_bmcl.elapsed() < BMCL_GAP {
             return;
         }
@@ -1499,15 +1509,6 @@ impl Manager {
         self.active += 1;
         if bmclapi {
             self.last_bmcl = Instant::now();
-        }
-        let mut task = job.task.clone();
-        if let Ok(sources) = job.sources.lock() {
-            if let Some(source) = sources.first() {
-                if source.url != task.url {
-                    let previous = std::mem::replace(&mut task.url, source.url.clone());
-                    task.alt_url = Some(previous);
-                }
-            }
         }
         let prog = self.prog.clone();
         let tx = self.tx.clone();
@@ -1762,6 +1763,16 @@ impl Manager {
                     "[download] 分段重试 {}：{msg}",
                     job.task.path.display()
                 );
+                // 安装器等没有哈希的文件不能跨源拼段。主源断流时直接换源整份重下，
+                // 否则每个分段都要在同一个坏源上耗尽重试次数。
+                if !job.task.has_digest()
+                    && sources.iter().enumerate().any(|(i, s)| i != src && !s.disabled)
+                    && !job.single.swap(true, Ordering::SeqCst)
+                {
+                    sources[src].disabled = true;
+                    crate::log_warn!("[download] 分段失败，切换备用源整份下载：{}", job.task.path.display());
+                    return;
+                }
                 if !got_data {
                     sources[src].fails += 1;
                 }
