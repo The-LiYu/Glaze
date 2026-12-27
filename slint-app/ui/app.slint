@@ -93,6 +93,7 @@ component ReleaseNotes inherits VerticalLayout {
             VerticalLayout {
                 padding: 12px;
                 spacing: 8px;
+                alignment: start;
                 for block in root.blocks : StyledText {
                     text: block.content;
                     vertical-alignment: top;
