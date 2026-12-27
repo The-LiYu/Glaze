@@ -211,7 +211,6 @@ fn expired(dir: &Path, name: &str) -> u64 {
                         .and_then(|t| t.elapsed().map_err(std::io::Error::other))
                         .is_ok_and(|a| a >= AGE) =>
             {
-                ()
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             _ => return 0,
