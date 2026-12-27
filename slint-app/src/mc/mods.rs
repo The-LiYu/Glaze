@@ -8,6 +8,8 @@
 //! 禁用 = 把 `xxx.jar` 改名成 `xxx.jar.disabled`（PCL 同款，游戏不会加载），
 //! 文件始终留在原目录，随时能启用回来。
 
+pub(crate) mod updates;
+
 use serde_json::Value;
 use std::fs::File;
 use std::io::Read;

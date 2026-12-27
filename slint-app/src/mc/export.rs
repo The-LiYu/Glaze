@@ -8,7 +8,7 @@
 //!
 //! 进度与取消复用 `net::Progress`；取消时删掉半成品，不留垃圾文件。
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io::Write;
 use zip::write::SimpleFileOptions;
@@ -104,7 +104,7 @@ pub fn instance_dir(id: &str) -> PathBuf {
 
 /// 游戏版本 + 加载器：清单优先，没清单就照版本 json 猜
 /// （PCL 之类装的实例没有 `glaze/install.json`，但 json 的 libraries 里写着加载器）
-fn game_meta(dir: &Path, mf: &manifest::InstallManifest) -> (String, String, String) {
+pub(crate) fn game_meta(dir: &Path, mf: &manifest::InstallManifest) -> (String, String, String) {
     let mut mc = mf.mc_version.trim().to_string();
     let mut kind = mf.loader.as_ref().map(|l| l.kind.clone()).unwrap_or_default();
     let mut ver = mf.loader.as_ref().map(|l| l.version.clone()).unwrap_or_default();
@@ -303,20 +303,36 @@ struct Index {
     dependencies: BTreeMap<String, String>,
 }
 
-#[derive(Deserialize, Debug, Default)]
-#[serde(default)]
-struct MrFile {
-    url: String,
-    filename: String,
-    size: u64,
-    primary: bool,
-    hashes: BTreeMap<String, String>,
-}
-
-#[derive(Deserialize, Debug, Default)]
-#[serde(default)]
-struct MrVersion {
-    files: Vec<MrFile>,
+/// 单批（最多 200 个 sha1）向 Modrinth 反查版本信息。
+///
+/// 返回错误原因供调用方区分网络失败与未命中；导出沿用原行为：单批失败跳过该批。
+pub(crate) async fn lookup_batch(
+    hashes: &[String],
+    ua: &str,
+) -> Result<std::collections::HashMap<String, crate::modrinth::Version>, String> {
+    if hashes.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let body = serde_json::json!({ "algorithm": "sha1", "hashes": hashes });
+    let resp = net::client()
+        .post("https://api.modrinth.com/v2/version_files")
+        .header("user-agent", ua)
+        .json(&body)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| format!("连不上 Modrinth：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Modrinth 返回 HTTP {}", resp.status().as_u16()));
+    }
+    let map = resp
+        .json::<std::collections::HashMap<String, crate::modrinth::Version>>()
+        .await
+        .map_err(|e| format!("解析 Modrinth 版本文件查询失败：{e}"))?;
+    Ok(map
+        .into_iter()
+        .map(|(hash, version)| (hash.to_ascii_lowercase(), version))
+        .collect())
 }
 
 /// 用 sha1 批量去 Modrinth 反查出处。
@@ -327,21 +343,7 @@ struct MrVersion {
 async fn lookup_bulk(hashes: &[String], ua: &str) -> std::collections::HashMap<String, OutFile> {
     let mut out = std::collections::HashMap::new();
     for chunk in hashes.chunks(200) {
-        let body = serde_json::json!({ "algorithm": "sha1", "hashes": chunk });
-        let Ok(resp) = net::client()
-            .post("https://api.modrinth.com/v2/version_files")
-            .header("user-agent", ua)
-            .json(&body)
-            .timeout(Duration::from_secs(20))
-            .send()
-            .await
-        else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
-        }
-        let Ok(map) = resp.json::<std::collections::HashMap<String, MrVersion>>().await else {
+        let Ok(map) = lookup_batch(chunk, ua).await else {
             continue;
         };
         for (hash, v) in map {
@@ -376,22 +378,26 @@ async fn lookup_bulk(hashes: &[String], ua: &str) -> std::collections::HashMap<S
     out
 }
 
-/// 并发算 sha1（读盘是瓶颈，串行算 800MB 要好几十秒）
-async fn sha1_parallel(items: Vec<(String, PathBuf, u64)>) -> Vec<(String, PathBuf, u64, String)> {
+/// 并发算 sha1（读盘是瓶颈，串行算 800MB 要好几十秒）。
+/// 按输入索引回填，输出与输入等长同序；读取失败的位置保留空哈希。
+pub(crate) async fn sha1_parallel(items: Vec<(String, PathBuf, u64)>) -> Vec<(String, PathBuf, u64, String)> {
     use futures_util::stream::StreamExt;
-    let mut futs = futures_util::stream::iter(items.into_iter().map(|(name, path, size)| async move {
+    let len = items.len();
+    let mut slots: Vec<Option<(String, PathBuf, u64, String)>> = vec![None; len];
+    let mut futs = futures_util::stream::iter(items.into_iter().enumerate().map(|(i, (name, path, size))| async move {
         let p = path.clone();
         let sha1 = tokio::task::spawn_blocking(move || net::sha1_of(&p).unwrap_or_default())
             .await
             .unwrap_or_default();
-        (name, path, size, sha1)
+        (i, (name, path, size, sha1))
     }))
     .buffer_unordered(8);
-    let mut out = Vec::new();
-    while let Some(v) = futs.next().await {
-        out.push(v);
+    while let Some((i, v)) = futs.next().await {
+        if let Some(slot) = slots.get_mut(i) {
+            *slot = Some(v);
+        }
     }
-    out
+    slots.into_iter().map(|v| v.unwrap_or_default()).collect()
 }
 
 /// 导出。`dir` 是实例目录（隔离时 versions/<id>），`mf` 是 install.json。

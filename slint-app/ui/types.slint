@@ -122,6 +122,11 @@ export struct ModItem {
     selected: bool,
     has-icon: bool,
     icon: image,
+    locked: bool,
+    source-label: string,
+    update-kind: int,
+    update-text: string,
+    candidate-ver: string,
 }
 
 // 导出面板里可单独勾选的资源包 / 光影包条目

@@ -468,6 +468,10 @@ export component AppWindow inherits Window {
     in-out property <int> mod-filter: 0;
     in-out property <int> mod-sel-count: 0;
     in-out property <string> mod-state: "";
+    in-out property <bool> mod-checking: false;
+    in-out property <int> mod-update-count: 0;
+    in-out property <int> mod-locked-count: 0;
+    in-out property <string> mod-update-summary: "";
     // 详情弹窗
     in-out property <bool> show-mod-detail: false;
     in-out property <image> mod-d-icon;
@@ -490,6 +494,7 @@ export component AppWindow inherits Window {
     callback mod-search(string);
     callback mod-open-dir();
     callback mod-pick-file();
+    callback mod-check-updates();
     callback mod-select(int);
     callback mod-select-all();
     callback mod-clear-sel();
@@ -497,6 +502,7 @@ export component AppWindow inherits Window {
     callback mod-detail(int);
     callback mod-detail-folder();
     callback mod-toggle(int);
+    callback mod-toggle-lock(int);
     callback mod-uninstall(int);
     callback mod-batch(int);
     callback mod-del-confirm();
@@ -1137,18 +1143,24 @@ export component AppWindow inherits Window {
                     filter <=> root.mod-filter;
                     sel-count: root.mod-sel-count;
                     state: root.mod-state;
+                    checking: root.mod-checking;
+                    update-count: root.mod-update-count;
+                    locked-count: root.mod-locked-count;
+                    update-summary: root.mod-update-summary;
                     page <=> root.page;
                     q <=> root.mod-q;
                     back() => { root.nav(0); }
                     search(a) => { root.mod-search(a); }
                     open-dir() => { root.mod-open-dir(); }
                     pick-file() => { root.mod-pick-file(); }
+                    check-updates() => { root.mod-check-updates(); }
                     select-all() => { root.mod-select-all(); }
                     clear-sel() => { root.mod-clear-sel(); }
                     select(a) => { root.mod-select(a); }
                     filter-set(a) => { root.mod-filter-set(a); }
                     detail(a) => { root.mod-detail(a); }
                     toggle(a) => { root.mod-toggle(a); }
+                    toggle-lock(a) => { root.mod-toggle-lock(a); }
                     remove(a) => { root.mod-uninstall(a); }
                     batch(a) => { root.mod-batch(a); }
                 }
