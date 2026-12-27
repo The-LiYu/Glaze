@@ -22,6 +22,15 @@ import { HomePage } from "pages/home.slint";
 import { Ico, IconButton, GhostButton, PrimaryButton, DangerButton, QuickCard, Panel, NavItem, SearchBox, Chip, InsInput, Switch, FieldRow, VersionRow, DlRow, HeadAvatar, ResVerRow, ResCard, Tip } from "components.slint";
 import { Theme } from "theme.slint";
 
+// 模组安装确认框中的可选前置条目（稳定项目 ID 驱动切换）
+export struct ModPlanOption {
+    id: string,
+    label: string,
+    status: string,
+    checked: bool,
+    locked: bool,
+}
+
 // 统一弹窗外壳：半透明遮罩 + 居中卡片（表面色、细描边、柔和投影）
 component Dialog inherits Rectangle {
     in property <bool> open: false;
@@ -209,9 +218,14 @@ export component AppWindow inherits Window {
     in-out property <bool> show-mod-plan: false;
     in-out property <string> mod-plan-title;
     in-out property <string> mod-plan-text;
+    in-out property <string> mod-plan-hint;
+    in-out property <string> mod-plan-primary: "一起安装";
     in-out property <bool> mod-plan-blocked;
     in-out property <bool> mod-plan-includes-deps;
+    in-out property <bool> mod-plan-busy: false;
+    in-out property <[ModPlanOption]> mod-plan-options;
     callback mod-plan-choice(int);
+    callback mod-plan-toggle(string);
     // 资源下载进度（详情页那一条，和安装进度互不干扰）
     in-out property <int> res-page: 1;
     in-out property <int> res-pages: 0;
@@ -2135,10 +2149,10 @@ export component AppWindow inherits Window {
     Dialog {
         open: root.show-mod-plan;
         dismissed => { root.mod-plan-choice(0); }
-        card-width: 510px;
+        card-width: 540px;
         Text { text: root.mod-plan-title; height: 24px; color: Theme.text-primary; font-size: 17px; font-weight: 600; }
         Rectangle {
-            height: 218px;
+            height: root.mod-plan-options.length > 0 ? 176px : 218px;
             background: Theme.inset;
             border-radius: Theme.radius-control;
             border-width: 1px;
@@ -2158,11 +2172,97 @@ export component AppWindow inherits Window {
                 }
             }
         }
+        if root.mod-plan-options.length > 0 : VerticalLayout {
+            spacing: 6px;
+            HorizontalLayout {
+                height: 20px;
+                Text {
+                    text: "可选前置（默认不安装）";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-small;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                if root.mod-plan-busy : Text {
+                    text: "正在重新解析…";
+                    color: Theme.accent-text;
+                    font-size: Theme.font-caption;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle {
+                height: min(152px, root.mod-plan-options.length * 46px + 12px);
+                background: Theme.inset;
+                border-radius: Theme.radius-control;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                clip: true;
+                if root.show-mod-plan : ScrollView {
+                    width: 100%;
+                    height: 100%;
+                    VerticalLayout {
+                        padding: 6px;
+                        spacing: 6px;
+                        alignment: start;
+                        for opt in root.mod-plan-options : Rectangle {
+                            height: 40px;
+                            border-radius: Theme.radius-sm;
+                            background: opt.locked ? Theme.accent-soft : Theme.surface-2;
+                            border-width: 1px;
+                            border-color: (opt.locked || opt.checked) ? Theme.accent-border : Theme.border-subtle;
+                            opacity: root.mod-plan-busy ? 0.65 : 1.0;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 10px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text {
+                                        text: opt.label;
+                                        color: Theme.text-primary;
+                                        font-size: 12.5px;
+                                        font-weight: 500;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: opt.status;
+                                        color: opt.locked ? Theme.accent-text : Theme.text-muted;
+                                        font-size: Theme.font-micro;
+                                        overflow: elide;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Switch {
+                                        checked: opt.checked;
+                                        passive: true;
+                                        opacity: opt.locked ? 0.55 : 1.0;
+                                        tip: opt.locked ? "已包含在必需前置中，不可取消" : (opt.checked ? "取消勾选此可选前置" : "勾选此可选前置");
+                                        toggled(v) => {
+                                            if (!root.mod-plan-busy && !opt.locked) {
+                                                root.mod-plan-toggle(opt.id);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Text {
-            text: root.mod-plan-blocked ? "前置未补齐，游戏可能无法启动。" : "已安装的兼容前置将保留，不会重复下载。";
-            height: 18px;
-            color: root.mod-plan-blocked ? Theme.danger-text : Theme.text-secondary;
+            text: root.mod-plan-busy
+                ? "正在重新解析前置，请稍候…"
+                : (root.mod-plan-hint != ""
+                    ? root.mod-plan-hint
+                    : (root.mod-plan-blocked ? "前置未补齐，游戏可能无法启动。" : "已安装的兼容前置将保留，不会重复下载。"));
+            color: root.mod-plan-blocked && !root.mod-plan-busy ? Theme.danger-text : Theme.text-secondary;
             font-size: 12px;
+            wrap: word-wrap;
         }
         HorizontalLayout {
             height: 32px;
@@ -2172,12 +2272,23 @@ export component AppWindow inherits Window {
             if root.mod-plan-blocked || root.mod-plan-includes-deps : GhostButton {
                 text: "仅安装主模组";
                 width: 120px;
-                clicked => { root.mod-plan-choice(1); }
+                clickable: !root.mod-plan-busy;
+                clicked => {
+                    if (!root.mod-plan-busy) {
+                        root.mod-plan-choice(1);
+                    }
+                }
             }
-            if !root.mod-plan-blocked : PrimaryButton {
-                text: root.mod-plan-includes-deps ? "一起安装" : "确认替换";
+            if !root.mod-plan-blocked && !root.mod-plan-busy : PrimaryButton {
+                text: root.mod-plan-primary != "" ? root.mod-plan-primary : (root.mod-plan-includes-deps ? "一起安装" : "确认替换");
                 width: 106px;
                 clicked => { root.mod-plan-choice(2); }
+            }
+            if !root.mod-plan-blocked && root.mod-plan-busy : GhostButton {
+                text: "解析中…";
+                accent: true;
+                clickable: false;
+                width: 106px;
             }
         }
     }

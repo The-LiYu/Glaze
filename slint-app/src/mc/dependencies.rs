@@ -1,6 +1,6 @@
 //! 资源页所选文件的必需依赖。浏览用的推荐版本不参与安装决策。
 use crate::{curseforge, modrinth, net};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 struct Requirement {
     project: String,
     pin: Option<String>,
+    optional: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -70,10 +71,11 @@ impl ModFile {
             requires: v
                 .dependencies
                 .iter()
-                .filter(|d| d.dependency_type == "required")
+                .filter(|d| matches!(d.dependency_type.as_str(), "required" | "optional"))
                 .map(|d| Requirement {
                     project: d.project_id.clone().unwrap_or_default(),
                     pin: d.version_id.clone().filter(|s| !s.is_empty()),
+                    optional: d.dependency_type == "optional",
                 })
                 .collect(),
         }
@@ -94,10 +96,11 @@ impl ModFile {
             requires: f
                 .dependencies
                 .iter()
-                .filter(|d| d.relation_type == 3)
+                .filter(|d| matches!(d.relation_type, 2 | 3))
                 .map(|d| Requirement {
                     project: d.mod_id.to_string(),
                     pin: None,
+                    optional: d.relation_type == 2,
                 })
                 .collect(),
         }
@@ -137,6 +140,7 @@ pub(crate) struct Plan {
     before: Snapshot,
     pub missing: Vec<ModFile>,
     pub reused: Vec<String>,
+    pub optional: Vec<String>,
     pub old: Option<String>,
 }
 
@@ -148,8 +152,38 @@ impl Plan {
             before,
             missing: Vec::new(),
             reused: Vec::new(),
+            optional: Vec::new(),
             old: None,
         })
+    }
+
+    fn add_optional(
+        &mut self,
+        req: &Requirement,
+        chosen: &HashMap<String, String>,
+        pins: &mut HashMap<String, Vec<Option<String>>>,
+    ) {
+        let id = &req.project;
+        if id.is_empty() || id == "0" || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return;
+        }
+        if let Some(list) = pins.get_mut(id) {
+            if !list.contains(&req.pin) {
+                list.push(req.pin.clone());
+            }
+        } else if !chosen.contains_key(id) {
+            pins.insert(id.clone(), vec![req.pin.clone()]);
+            self.optional.push(id.clone());
+        }
+    }
+
+    fn remove_optional(
+        &mut self,
+        id: &str,
+        pins: &mut HashMap<String, Vec<Option<String>>>,
+    ) {
+        pins.remove(id);
+        self.optional.retain(|x| x != id);
     }
 
     // 先按长度缩小范围，只对候选文件读盘。改名和中文前缀均不影响哈希匹配。
@@ -204,8 +238,32 @@ impl Plan {
         loader: &str,
         prog: &net::Progress,
         mut fetch: impl AsyncFnMut(&str) -> Result<Vec<ModFile>, String>,
+        selected: &HashSet<String>,
     ) -> Result<(), String> {
-        if root.requires.is_empty() {
+        self.missing.clear();
+        self.reused.clear();
+        self.optional.clear();
+        let mut chosen = HashMap::from([(root.project.clone(), root.version.clone())]);
+        let mut optional_pins: HashMap<String, Vec<Option<String>>> = HashMap::new();
+        let mut required: VecDeque<(Requirement, Option<String>)> = VecDeque::new();
+        let mut optional: VecDeque<String> = VecDeque::new();
+        let mut queued: HashSet<String> = HashSet::new();
+        for req in &root.requires {
+            if req.optional {
+                self.add_optional(req, &chosen, &mut optional_pins);
+                queue_if_selected(
+                    &req.project,
+                    selected,
+                    &chosen,
+                    &optional_pins,
+                    &mut queued,
+                    &mut optional,
+                );
+            } else {
+                required.push_back((req.clone(), None));
+            }
+        }
+        if required.is_empty() && optional.is_empty() {
             return Ok(());
         }
         if mc.is_empty() || !matches!(loader, "fabric" | "quilt" | "forge" | "neoforge") {
@@ -216,40 +274,98 @@ impl Plan {
                 "所选文件未声明支持 Minecraft {mc} / {loader}，无法匹配前置。"
             ));
         }
-        let mut chosen = HashMap::from([(root.project.clone(), root.version.clone())]);
-        let mut pending = VecDeque::from(root.requires.clone());
-        while let Some(req) = pending.pop_front() {
+        loop {
             prog.ensure_not_cancelled()?;
+            let (req, is_optional, origin) = if let Some((req, origin)) = required.pop_front() {
+                (req, false, origin)
+            } else if let Some(id) = optional.pop_front() {
+                (
+                    Requirement {
+                        project: id.clone(),
+                        pin: None,
+                        optional: true,
+                    },
+                    true,
+                    Some(id),
+                )
+            } else {
+                break;
+            };
             let id = req.project;
+            if is_optional && (!optional_pins.contains_key(&id) || chosen.contains_key(&id)) {
+                continue;
+            }
             if id.is_empty() || id == "0" || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
                 return Err(format!(
                     "缺少有效的前置项目编号，请手动核对版本 {}",
                     req.pin.unwrap_or_default()
                 ));
             }
+            let pin = if is_optional || (req.pin.is_none() && selected.contains(&id)) {
+                let mut pin = None;
+                for v in optional_pins.get(&id).into_iter().flatten().flatten() {
+                    if let Some(other) = &pin {
+                        if other != v {
+                            return Err(format!(
+                                "可选前置 {id} 声明了不同版本，请手动选择。"
+                            ));
+                        }
+                    } else {
+                        pin = Some(v.clone());
+                    }
+                }
+                pin
+            } else {
+                req.pin
+            };
+            let selected_pin_conflict = !is_optional
+                && selected.contains(&id)
+                && optional_pins.get(&id).is_some_and(|pins| {
+                    pin.as_ref()
+                        .is_some_and(|req_pin| pins.iter().flatten().any(|v| v != req_pin))
+                });
+            if selected_pin_conflict {
+                return Err(format!("前置 {id} 需要不同版本，请手动选择。"));
+            }
             if let Some(ver) = chosen.get(&id) {
-                if req.pin.is_some_and(|pin| pin != *ver) {
+                if pin.as_ref().is_some_and(|pin| pin != ver) {
                     return Err(format!("前置 {id} 需要不同版本，请手动选择。"));
+                }
+                if !is_optional && origin.as_deref() != Some(id.as_str()) {
+                    self.remove_optional(&id, &mut optional_pins);
                 }
                 continue;
             }
             if chosen.len() > 64 {
                 return Err("前置项目超过 64 个，请手动核对。".into());
             }
-            prog.set_label(&format!("检查必需前置（{id}）"));
-            let files = fetch(&id)
-                .await
-                .map_err(|e| format!("前置 {id} 查询失败：{e}"))?;
+            let kind = if is_optional {
+                "可选前置"
+            } else {
+                "必需前置"
+            };
+            prog.set_label(&format!("检查{kind}（{id}）"));
+            let files = fetch(&id).await.map_err(|e| {
+                if is_optional {
+                    format!("可选前置 {id} 查询失败：{e}")
+                } else {
+                    format!("前置 {id} 查询失败：{e}")
+                }
+            })?;
             prog.ensure_not_cancelled()?;
             let allowed = |f: &ModFile| {
                 f.project == id
                     && f.supports(mc, loader)
-                    && req.pin.as_ref().is_none_or(|v| v == &f.version)
+                    && pin.as_ref().is_none_or(|v| v == &f.version)
             };
             let file = if let Some((index, name)) = self.installed(&files)? {
                 let f = &files[index];
                 if !allowed(f) {
-                    return Err(format!("已安装的 {name} 不满足前置要求，请先核对版本。"));
+                    return Err(if is_optional {
+                        format!("已安装的 {name} 不满足可选前置要求，请先核对版本。")
+                    } else {
+                        format!("已安装的 {name} 不满足前置要求，请先核对版本。")
+                    });
                 }
                 self.reused.push(name);
                 f
@@ -258,7 +374,13 @@ impl Plan {
                     .iter()
                     .filter(|f| allowed(f))
                     .min_by_key(|f| f.rank)
-                    .ok_or_else(|| format!("前置 {id} 没有符合要求的 {mc} / {loader} 文件。"))?;
+                    .ok_or_else(|| {
+                        if is_optional {
+                            format!("可选前置 {id} 没有符合要求的 {mc} / {loader} 文件。")
+                        } else {
+                            format!("前置 {id} 没有符合要求的 {mc} / {loader} 文件。")
+                        }
+                    })?;
                 validate(f)?;
                 if root.fname.eq_ignore_ascii_case(&f.fname)
                     || self
@@ -271,8 +393,35 @@ impl Plan {
                 self.missing.push(f.clone());
                 f
             };
-            chosen.insert(id, file.version.clone());
-            pending.extend(file.requires.iter().cloned());
+            chosen.insert(id.clone(), file.version.clone());
+            if !is_optional {
+                self.remove_optional(&id, &mut optional_pins);
+            }
+            for child in &file.requires {
+                if child.optional {
+                    self.add_optional(child, &chosen, &mut optional_pins);
+                    queue_if_selected(
+                        &child.project,
+                        selected,
+                        &chosen,
+                        &optional_pins,
+                        &mut queued,
+                        &mut optional,
+                    );
+                } else {
+                    required.push_back((child.clone(), origin.clone()));
+                }
+            }
+        }
+        for id in &self.optional {
+            let Some(ver) = chosen.get(id) else {
+                continue;
+            };
+            for pin in optional_pins.get(id).into_iter().flatten().flatten() {
+                if pin != ver {
+                    return Err(format!("可选前置 {id} 需要不同版本，请手动选择。"));
+                }
+            }
         }
         Ok(())
     }
@@ -282,6 +431,23 @@ impl Plan {
             return Err("检查后 mods 目录有变化，请重新选择文件。".into());
         }
         Ok(())
+    }
+}
+
+fn queue_if_selected(
+    id: &str,
+    selected: &HashSet<String>,
+    chosen: &HashMap<String, String>,
+    pins: &HashMap<String, Vec<Option<String>>>,
+    queued: &mut HashSet<String>,
+    queue: &mut VecDeque<String>,
+) {
+    if selected.contains(id)
+        && !chosen.contains_key(id)
+        && pins.contains_key(id)
+        && queued.insert(id.to_string())
+    {
+        queue.push_back(id.to_string());
     }
 }
 
@@ -435,6 +601,24 @@ mod tests {
         dir
     }
 
+    fn req(id: &str, pin: Option<&str>, optional: bool) -> Requirement {
+        Requirement {
+            project: id.into(),
+            pin: pin.map(str::to_owned),
+            optional,
+        }
+    }
+
+    fn selected(ids: &[&str]) -> HashSet<String> {
+        ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    fn file_with(id: &str, v: &str, requires: Vec<Requirement>) -> ModFile {
+        let mut f = file(id, v, &[]);
+        f.requires = requires;
+        f
+    }
+
     fn file(id: &str, v: &str, children: &[&str]) -> ModFile {
         ModFile {
             project: id.into(),
@@ -450,13 +634,19 @@ mod tests {
                 .map(|c| Requirement {
                     project: c.to_string(),
                     pin: None,
+                    optional: false,
                 })
                 .collect(),
             ..Default::default()
         }
     }
 
-    async fn solve(dir: PathBuf, root: &ModFile, files: Vec<ModFile>) -> Result<Plan, String> {
+    async fn solve(
+        dir: PathBuf,
+        root: &ModFile,
+        files: Vec<ModFile>,
+        selected: &HashSet<String>,
+    ) -> Result<Plan, String> {
         let mut plan = Plan::new(dir)?;
         plan.resolve(
             root,
@@ -464,6 +654,7 @@ mod tests {
             "fabric",
             &net::Progress::new("测试"),
             async |id| Ok(files.iter().filter(|f| f.project == id).cloned().collect()),
+            selected,
         )
         .await?;
         Ok(plan)
@@ -481,6 +672,7 @@ mod tests {
                 file("lib", "old", &["base"]),
                 file("base", "1", &[]),
             ],
+            &selected(&[]),
         )
         .await
         .unwrap();
@@ -501,6 +693,7 @@ mod tests {
                 file("a", "2", &["b", "main"]),
                 file("b", "1", &["a"]),
             ],
+            &selected(&[]),
         )
         .await
         .unwrap();
@@ -523,6 +716,7 @@ mod tests {
                 dir.clone(),
                 &root,
                 vec![file("lib", "old", &[]), file("lib", "new", &[])],
+                &selected(&[]),
             )
             .await;
             assert!(result.err().unwrap().contains(issue));
@@ -539,13 +733,19 @@ mod tests {
         other.loaders = vec!["Forge".into()];
         let mut beta = file("lib", "3", &[]);
         beta.rank = 2;
-        assert!(solve(fixture(), &root, vec![wrong.clone(), other.clone()])
-            .await
-            .is_err());
+        assert!(solve(
+            fixture(),
+            &root,
+            vec![wrong.clone(), other.clone()],
+            &selected(&[])
+        )
+        .await
+        .is_err());
         let plan = solve(
             fixture(),
             &root,
             vec![wrong, other, beta, file("lib", "stable", &[])],
+            &selected(&[]),
         )
         .await
         .unwrap();
@@ -571,23 +771,586 @@ mod tests {
     }
 
     #[test]
-    fn both_sources_keep_only_required_edges() {
+    fn both_sources_keep_required_and_optional_edges() {
         let mr: modrinth::Version = serde_json::from_value(serde_json::json!({
-            "dependencies":[{"project_id":"dep","version_id":"v5","dependency_type":"required"},
-                {"dependency_type":"optional"},{"dependency_type":"embedded"},{"dependency_type":"incompatible"}]
-        })).unwrap();
+            "dependencies":[
+                {"project_id":"dep","version_id":"v5","dependency_type":"required"},
+                {"project_id":"opt","version_id":"v6","dependency_type":"optional"},
+                {"project_id":"emb","dependency_type":"embedded"},
+                {"project_id":"bad","dependency_type":"incompatible"}
+            ]
+        }))
+        .unwrap();
         let f = ModFile::mr(&mr, &Default::default());
-        assert_eq!(f.requires.len(), 1);
+        assert_eq!(f.requires.len(), 2);
+        assert!(!f.requires[0].optional);
+        assert_eq!(f.requires[0].project, "dep");
         assert_eq!(f.requires[0].pin.as_deref(), Some("v5"));
+        assert!(f.requires[1].optional);
+        assert_eq!(f.requires[1].project, "opt");
+        assert_eq!(f.requires[1].pin.as_deref(), Some("v6"));
+        assert!(f.has_deps());
         let cf: curseforge::CfFile = serde_json::from_value(serde_json::json!({
             "id":23, "modId":13, "gameVersions":["Fabric","1.21"],
-            "dependencies":[{"modId":15,"relationType":3},{"modId":17,"relationType":2}]
+            "dependencies":[
+                {"modId":15,"relationType":3},
+                {"modId":17,"relationType":2},
+                {"modId":19,"relationType":1}
+            ]
         }))
         .unwrap();
         let f = ModFile::cf(&cf);
         assert!(f.supports("1.21", "fabric"));
-        assert_eq!(f.requires.len(), 1);
+        assert_eq!(f.requires.len(), 2);
         assert_eq!(f.requires[0].project, "15");
+        assert!(!f.requires[0].optional);
+        assert_eq!(f.requires[1].project, "17");
+        assert!(f.requires[1].optional);
+        assert!(f.requires[1].pin.is_none());
+        assert!(f.has_deps());
+    }
+
+    #[tokio::test]
+    async fn both_sources_optional_only_default_does_no_query_or_download() {
+        let mr: modrinth::Version = serde_json::from_value(serde_json::json!({
+            "id":"root-v", "project_id":"root",
+            "game_versions":["1.21"], "loaders":["fabric"],
+            "dependencies":[
+                {"project_id":"opt","version_id":"v2","dependency_type":"optional"}
+            ]
+        }))
+        .unwrap();
+        let mr_root = ModFile::mr(
+            &mr,
+            &modrinth::File {
+                filename: "root.jar".into(),
+                ..Default::default()
+            },
+        );
+        let cf: curseforge::CfFile = serde_json::from_value(serde_json::json!({
+            "id":10, "modId":9, "fileName":"root-cf.jar",
+            "gameVersions":["Fabric","1.21"],
+            "dependencies":[{"modId":77,"relationType":2}]
+        }))
+        .unwrap();
+        let cf_root = ModFile::cf(&cf);
+        for (root, opt_id) in [(mr_root, "opt"), (cf_root, "77")] {
+            assert!(root.requires.iter().all(|r| r.optional));
+            let mut plan = Plan::new(fixture()).unwrap();
+            let calls = std::cell::Cell::new(0);
+            plan.resolve(
+                &root,
+                "",
+                "",
+                &net::Progress::new("测试"),
+                async |_id| {
+                    calls.set(calls.get() + 1);
+                    Ok::<Vec<ModFile>, String>(Vec::new())
+                },
+                &selected(&[]),
+            )
+            .await
+            .unwrap();
+            assert_eq!(calls.get(), 0);
+            assert!(plan.missing.is_empty());
+            assert!(plan.reused.is_empty());
+            assert_eq!(plan.optional, [opt_id]);
+        }
+    }
+
+    #[tokio::test]
+    async fn selected_optionals_dedupe_shared_dependency_and_recompute_on_unselect() {
+        let dir = fixture();
+        let sentinel = dir.join("keep.txt");
+        fs::write(&sentinel, "keep").unwrap();
+        let root = file_with(
+            "main",
+            "1",
+            vec![req("a", None, true), req("b", None, true)],
+        );
+        let files = [
+            file("a", "1", &["c"]),
+            file("b", "1", &["c"]),
+            file("c", "1", &[]),
+        ];
+        let queries = std::cell::RefCell::new(Vec::<String>::new());
+        let mut plan = Plan::new(dir.clone()).unwrap();
+        let prog = net::Progress::new("测试");
+        plan.resolve(
+            &root,
+            "1.21",
+            "fabric",
+            &prog,
+            async |id| {
+                queries.borrow_mut().push(id.to_string());
+                Ok(files.iter().filter(|f| f.project == id).cloned().collect())
+            },
+            &selected(&["a", "b"]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            queries
+                .borrow()
+                .iter()
+                .filter(|id| id.as_str() == "c")
+                .count(),
+            1
+        );
+        let projects: Vec<_> = plan.missing.iter().map(|f| f.project.as_str()).collect();
+        for expected in ["a", "b", "c"] {
+            assert_eq!(projects.iter().filter(|p| **p == expected).count(), 1);
+        }
+        assert_eq!(plan.optional, ["a", "b"]);
+
+        plan.resolve(
+            &root,
+            "1.21",
+            "fabric",
+            &prog,
+            async |id| Ok(files.iter().filter(|f| f.project == id).cloned().collect()),
+            &selected(&["b"]),
+        )
+        .await
+        .unwrap();
+        let projects: Vec<_> = plan.missing.iter().map(|f| f.project.as_str()).collect();
+        assert_eq!(projects, ["b", "c"]);
+        assert_eq!(plan.optional, ["a", "b"]);
+
+        let calls = std::cell::Cell::new(0);
+        plan.resolve(
+            &root,
+            "1.21",
+            "fabric",
+            &prog,
+            async |_id| {
+                calls.set(calls.get() + 1);
+                Ok::<Vec<ModFile>, String>(Vec::new())
+            },
+            &selected(&[]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.get(), 0);
+        assert!(plan.missing.is_empty());
+        assert!(plan.reused.is_empty());
+        assert_eq!(plan.optional, ["a", "b"]);
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "keep");
+        assert!(!dir.join("a-1.jar").exists());
+        assert!(!dir.join("b-1.jar").exists());
+        assert!(!dir.join("c-1.jar").exists());
+    }
+
+    #[tokio::test]
+    async fn selected_optional_reuses_renamed_old_version_and_unselect_keeps_it() {
+        let dir = fixture();
+        let renamed = dir.join("[中文]改名.jar");
+        fs::write(&renamed, "lib-old").unwrap();
+        let root = file_with("main", "1", vec![req("lib", None, true)]);
+        let files = vec![
+            file("lib", "latest", &["wrong"]),
+            file("lib", "old", &["base"]),
+            file("base", "1", &[]),
+        ];
+        let plan = solve(dir.clone(), &root, files.clone(), &selected(&["lib"]))
+            .await
+            .unwrap();
+        assert_eq!(plan.reused, ["[中文]改名.jar"]);
+        assert_eq!(plan.missing.len(), 1);
+        assert_eq!(plan.missing[0].project, "base");
+        assert_eq!(plan.optional, ["lib"]);
+        assert_eq!(fs::read_to_string(&renamed).unwrap(), "lib-old");
+
+        let plan = solve(dir.clone(), &root, files, &selected(&[]))
+            .await
+            .unwrap();
+        assert!(plan.missing.is_empty());
+        assert!(plan.reused.is_empty());
+        assert_eq!(plan.optional, ["lib"]);
+        assert_eq!(fs::read_to_string(&renamed).unwrap(), "lib-old");
+        assert!(!dir.join("base-1.jar").exists());
+    }
+
+    #[tokio::test]
+    async fn required_path_overrides_optional_candidate_and_cycle_resolves_once() {
+        let root = file_with(
+            "main",
+            "1",
+            vec![req("a", None, true), req("r", None, false)],
+        );
+        let files = [
+            file("r", "1", &["a"]),
+            file("a", "1", &["b"]),
+            file("b", "1", &["a"]),
+        ];
+        let queries = std::cell::RefCell::new(Vec::<String>::new());
+        let mut plan = Plan::new(fixture()).unwrap();
+        plan.resolve(
+            &root,
+            "1.21",
+            "fabric",
+            &net::Progress::new("测试"),
+            async |id| {
+                queries.borrow_mut().push(id.to_string());
+                Ok(files.iter().filter(|f| f.project == id).cloned().collect())
+            },
+            &selected(&["a"]),
+        )
+        .await
+        .unwrap();
+        assert!(plan.optional.is_empty());
+        let projects: Vec<_> = plan.missing.iter().map(|f| f.project.as_str()).collect();
+        assert_eq!(projects.len(), 3);
+        for id in ["r", "a", "b"] {
+            assert_eq!(projects.iter().filter(|p| **p == id).count(), 1);
+            assert_eq!(
+                queries
+                    .borrow()
+                    .iter()
+                    .filter(|q| q.as_str() == id)
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn selected_optional_cycle_terminates_and_keeps_candidates() {
+        let root = file_with("main", "1", vec![req("a", None, true)]);
+        let files = [
+            file_with("a", "1", vec![req("b", None, true)]),
+            file_with("b", "1", vec![req("a", None, true)]),
+        ];
+        let queries = std::cell::RefCell::new(Vec::<String>::new());
+        let mut plan = Plan::new(fixture()).unwrap();
+        plan.resolve(
+            &root,
+            "1.21",
+            "fabric",
+            &net::Progress::new("测试"),
+            async |id| {
+                queries.borrow_mut().push(id.to_string());
+                Ok(files.iter().filter(|f| f.project == id).cloned().collect())
+            },
+            &selected(&["a", "b"]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(plan.optional, ["a", "b"]);
+        assert_eq!(plan.missing.len(), 2);
+        assert_eq!(queries.borrow().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn mixed_cycle_keeps_selected_optional_cancellable() {
+        let root = file_with("main", "1", vec![req("a", None, true)]);
+        let files = vec![file("a", "1", &["b"]), file("b", "1", &["a"])];
+        let plan = solve(fixture(), &root, files, &selected(&["a"]))
+            .await
+            .unwrap();
+        assert_eq!(plan.optional, ["a"]);
+        assert_eq!(plan.missing.len(), 2);
+        let projects: Vec<_> = plan.missing.iter().map(|f| f.project.as_str()).collect();
+        for expected in ["a", "b"] {
+            assert_eq!(projects.iter().filter(|p| **p == expected).count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn selected_optional_pin_conflict_with_required_pin_is_order_independent() {
+        let files = [
+            file("a", "1", &[]),
+            file("a", "2", &[]),
+            file_with("b", "1", vec![req("a", Some("2"), false)]),
+        ];
+        for order in [
+            vec![req("a", Some("1"), true), req("b", None, true)],
+            vec![req("b", None, true), req("a", Some("1"), true)],
+        ] {
+            let root = file_with("main", "1", order);
+            let mut plan = Plan::new(fixture()).unwrap();
+            let err = plan
+                .resolve(
+                    &root,
+                    "1.21",
+                    "fabric",
+                    &net::Progress::new("测试"),
+                    async |id| Ok(files.iter().filter(|f| f.project == id).cloned().collect()),
+                    &selected(&["a", "b"]),
+                )
+                .await
+                .unwrap_err();
+            assert!(err.contains("不同版本"));
+            assert!(plan.optional.contains(&"a".to_string()));
+            assert!(plan.optional.contains(&"b".to_string()));
+        }
+    }
+
+    #[tokio::test]
+    async fn required_unpinned_edge_keeps_selected_optional_pin_in_both_orders() {
+        let mut pinned = file("a", "1", &[]);
+        pinned.rank = 2;
+        let files = [
+            file("a", "2", &[]),
+            pinned,
+            file_with("b", "1", vec![req("a", None, false)]),
+        ];
+        for order in [
+            vec![req("a", Some("1"), true), req("b", None, true)],
+            vec![req("b", None, true), req("a", Some("1"), true)],
+        ] {
+            let root = file_with("main", "1", order);
+            let plan = solve(
+                fixture(),
+                &root,
+                files.to_vec(),
+                &selected(&["a", "b"]),
+            )
+            .await
+            .unwrap();
+            assert_eq!(plan.optional, ["b"]);
+            assert_eq!(plan.missing.len(), 2);
+            let a = plan.missing.iter().find(|f| f.project == "a").unwrap();
+            assert_eq!(a.version, "1");
+            let b = plan.missing.iter().find(|f| f.project == "b").unwrap();
+            assert_eq!(b.version, "1");
+        }
+    }
+
+    #[tokio::test]
+    async fn optional_pin_is_kept_and_conflict_only_blocks_when_selected() {
+        let dir = fixture();
+        let root = file_with("main", "1", vec![req("lib", Some("1"), true)]);
+        let files = [file("lib", "1", &[]), file("lib", "2", &[])];
+        let queries = std::cell::Cell::new(0);
+        let mut plan = Plan::new(dir).unwrap();
+        let prog = net::Progress::new("测试");
+        plan.resolve(
+            &root,
+            "1.21",
+            "fabric",
+            &prog,
+            async |_id| {
+                queries.set(queries.get() + 1);
+                Ok(files.iter().filter(|f| f.project == "lib").cloned().collect())
+            },
+            &selected(&["lib"]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(queries.get(), 1);
+        assert_eq!(plan.missing.len(), 1);
+        assert_eq!(plan.missing[0].version, "1");
+        assert_eq!(plan.optional, ["lib"]);
+
+        let conflict_root = file_with(
+            "main",
+            "1",
+            vec![req("lib", Some("1"), true), req("lib", Some("2"), true)],
+        );
+        let calls = std::cell::Cell::new(0);
+        plan.resolve(
+            &conflict_root,
+            "1.21",
+            "fabric",
+            &prog,
+            async |_id| {
+                calls.set(calls.get() + 1);
+                Ok(files.iter().filter(|f| f.project == "lib").cloned().collect())
+            },
+            &selected(&[]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.get(), 0);
+        assert_eq!(plan.optional, ["lib"]);
+        assert!(plan.missing.is_empty());
+        let err = plan
+            .resolve(
+                &conflict_root,
+                "1.21",
+                "fabric",
+                &prog,
+                async |_id| {
+                    calls.set(calls.get() + 1);
+                    Ok(files.iter().filter(|f| f.project == "lib").cloned().collect())
+                },
+                &selected(&["lib"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("不同版本"));
+        assert_eq!(calls.get(), 0);
+        assert_eq!(plan.optional, ["lib"]);
+        assert!(plan.missing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn required_pin_conflict_still_errors() {
+        let root = file_with(
+            "main",
+            "1",
+            vec![req("a", Some("1"), false), req("b", None, false)],
+        );
+        let files = vec![
+            file("a", "1", &[]),
+            file_with("b", "1", vec![req("a", Some("2"), false)]),
+        ];
+        let err = solve(fixture(), &root, files, &selected(&[]))
+            .await
+            .err()
+            .unwrap();
+        assert!(err.contains("不同版本"));
+    }
+
+    #[tokio::test]
+    async fn disabled_optional_blocks_only_when_selected_and_keeps_candidate() {
+        let dir = fixture();
+        let disabled = dir.join("lib-old.jar.disabled");
+        fs::write(&disabled, "lib-old").unwrap();
+        let root = file_with("main", "1", vec![req("lib", None, true)]);
+        let files = vec![file("lib", "old", &[])];
+        let plan = solve(dir.clone(), &root, files.clone(), &selected(&[]))
+            .await
+            .unwrap();
+        assert!(plan.missing.is_empty());
+        assert_eq!(plan.optional, ["lib"]);
+        assert_eq!(fs::read_to_string(&disabled).unwrap(), "lib-old");
+
+        let mut plan = Plan::new(dir).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let err = plan
+            .resolve(
+                &root,
+                "1.21",
+                "fabric",
+                &net::Progress::new("测试"),
+                async |_id| {
+                    calls.set(calls.get() + 1);
+                    Ok(files.iter().filter(|f| f.project == "lib").cloned().collect())
+                },
+                &selected(&["lib"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("禁用"));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(plan.optional, ["lib"]);
+        assert!(plan.missing.is_empty());
+        assert_eq!(fs::read_to_string(&disabled).unwrap(), "lib-old");
+    }
+
+    #[tokio::test]
+    async fn same_name_different_hash_blocks_selected_optional_only() {
+        let dir = fixture();
+        let existing = dir.join("lib-old.jar");
+        fs::write(&existing, "bad").unwrap();
+        let root = file_with("main", "1", vec![req("lib", None, true)]);
+        let files = vec![file("lib", "old", &[])];
+        let plan = solve(dir.clone(), &root, files.clone(), &selected(&[]))
+            .await
+            .unwrap();
+        assert!(plan.missing.is_empty());
+        assert_eq!(plan.optional, ["lib"]);
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "bad");
+
+        let mut plan = Plan::new(dir).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let err = plan
+            .resolve(
+                &root,
+                "1.21",
+                "fabric",
+                &net::Progress::new("测试"),
+                async |_id| {
+                    calls.set(calls.get() + 1);
+                    Ok(files.iter().filter(|f| f.project == "lib").cloned().collect())
+                },
+                &selected(&["lib"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("校验值"));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(plan.optional, ["lib"]);
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "bad");
+
+        let mut collision = file("other", "1", &[]);
+        collision.fname = "main-1.jar".into();
+        let root = file_with("main", "1", vec![req("other", None, true)]);
+        let mut plan = Plan::new(fixture()).unwrap();
+        let err = plan
+            .resolve(
+                &root,
+                "1.21",
+                "fabric",
+                &net::Progress::new("测试"),
+                async |_id| Ok(vec![collision.clone()]),
+                &selected(&["other"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("相同文件名"));
+        assert_eq!(plan.optional, ["other"]);
+        assert!(plan.missing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn optional_query_failure_keeps_candidate_and_does_not_block_default() {
+        let root = file_with("main", "1", vec![req("missing", None, true)]);
+        let mut plan = Plan::new(fixture()).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let prog = net::Progress::new("测试");
+        plan.resolve(
+            &root,
+            "1.21",
+            "fabric",
+            &prog,
+            async |_id| {
+                calls.set(calls.get() + 1);
+                Err::<Vec<ModFile>, String>("网络断开".into())
+            },
+            &selected(&[]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.get(), 0);
+        assert_eq!(plan.optional, ["missing"]);
+        assert!(plan.missing.is_empty());
+
+        let err = plan
+            .resolve(
+                &root,
+                "1.21",
+                "fabric",
+                &prog,
+                async |_id| {
+                    calls.set(calls.get() + 1);
+                    Err::<Vec<ModFile>, String>("网络断开".into())
+                },
+                &selected(&["missing"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("查询失败"));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(plan.optional, ["missing"]);
+        assert!(plan.missing.is_empty());
+
+        let err = plan
+            .resolve(
+                &root,
+                "1.21",
+                "fabric",
+                &prog,
+                async |_id| Ok(Vec::<ModFile>::new()),
+                &selected(&["missing"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("没有符合要求"));
+        assert_eq!(plan.optional, ["missing"]);
+        assert!(plan.missing.is_empty());
     }
 
     #[tokio::test]
@@ -605,9 +1368,14 @@ mod tests {
         let prog = net::Progress::new("检查前置");
         let mut plan = Plan::new(dir.clone()).unwrap();
         plan.check_main(root, &files).unwrap();
-        plan.resolve(root, "1.21.1", "fabric", &prog, async |id| {
-            versions(cf, ua, id, "1.21.1", "fabric").await
-        })
+        plan.resolve(
+            root,
+            "1.21.1",
+            "fabric",
+            &prog,
+            async |id| versions(cf, ua, id, "1.21.1", "fabric").await,
+            &selected(&[]),
+        )
         .await
         .unwrap();
         assert!(plan.missing.len() >= 2);
@@ -622,9 +1390,14 @@ mod tests {
         fs::rename(dir.join(&plan.missing[0].fname), dir.join("renamed.jar")).unwrap();
         let mut again = Plan::new(dir).unwrap();
         again
-            .resolve(root, "1.21.1", "fabric", &prog, async |id| {
-                versions(cf, ua, id, "1.21.1", "fabric").await
-            })
+            .resolve(
+                root,
+                "1.21.1",
+                "fabric",
+                &prog,
+                async |id| versions(cf, ua, id, "1.21.1", "fabric").await,
+                &selected(&[]),
+            )
             .await
             .unwrap();
         assert!(again.missing.is_empty());

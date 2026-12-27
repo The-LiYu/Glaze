@@ -74,7 +74,7 @@ pub(super) fn open(
     session
 }
 
-struct Job {
+pub(super) struct Job {
     session: Session,
     plan: Plan,
     file_id: String,
@@ -96,6 +96,14 @@ fn busy(u: &AppWindow) -> bool {
 }
 
 impl Job {
+    pub(super) fn old_name(&self) -> Option<String> {
+        self.plan
+            .old
+            .as_ref()
+            .and_then(|(p, _)| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+    }
+
     fn visible(&self, u: &AppWindow) -> bool {
         if !self.session.target_current(u) {
             return false;
@@ -150,7 +158,7 @@ impl Job {
         }
     }
 
-    async fn run(
+    pub(super) async fn run(
         &mut self,
         weak: &slint::Weak<AppWindow>,
         prog: &net::Progress,
@@ -169,6 +177,50 @@ impl Job {
         self.plan
             .install(&self.url, prog, emitter, self.check(weak))
             .await
+    }
+
+    pub(super) fn finish_ui(&self, u: &AppWindow, result: Result<Option<String>, String>) {
+        let s = &self.session;
+        match result {
+            Ok(custom) => {
+                if !self.quick && s.current(u) {
+                    refresh_installed(s.cat, &s.version, s.isolation);
+                }
+                self.update(u, if self.quick { "已下载" } else { "" });
+                let msg = custom.unwrap_or_else(|| {
+                    let action = if self.plan.old.is_some() {
+                        "已替换"
+                    } else {
+                        "已下载"
+                    };
+                    let name = self
+                        .plan
+                        .dest
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy();
+                    format!("{action}到 {}\\{name}", modrinth::dir_label(s.cat))
+                });
+                toast(u, msg);
+            }
+            Err(e) if e.contains("取消") && !e.contains("恢复失败") => {
+                self.update(u, "");
+                toast(u, e);
+            }
+            Err(e) if self.url.trim().is_empty() && s.src == 1 && s.current(u) => {
+                self.update(u, "无直链");
+                if let Some(ResDetail::Cf { m, .. }) =
+                    &*res_detail_cur().lock().unwrap_or_else(|e| e.into_inner())
+                {
+                    open_url(&curseforge::mod_url(s.cat, &m.slug, m.id));
+                }
+                toast(u, format!("{e}，请到 CurseForge 项目页下载"));
+            }
+            Err(e) => {
+                self.update(u, "失败");
+                show_error_brief(u, format!("下载失败：{e}"));
+            }
+        }
     }
 
     fn start(mut self, u: &AppWindow, candidate: crate::ResDeliveryRow) {
@@ -196,83 +248,18 @@ impl Job {
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(u) = weak.upgrade() else { return };
                 DownloadSlot::Resource.finish(&u);
-                let s = &self.session;
-                match result {
-                    Ok(()) => {
-                        if !self.quick && s.current(&u) {
-                            refresh_installed(s.cat, &s.version, s.isolation);
-                        }
-                        self.update(&u, if self.quick { "已下载" } else { "" });
-                        let action = if self.plan.old.is_some() {
-                            "已替换"
-                        } else {
-                            "已下载"
-                        };
-                        let name = self
-                            .plan
-                            .dest
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy();
-                        toast(
-                            &u,
-                            format!("{action}到 {}\\{name}", modrinth::dir_label(s.cat)),
-                        );
-                    }
-                    Err(e) if e.contains("取消") && !e.contains("恢复失败") => {
-                        self.update(&u, "");
-                        toast(&u, e);
-                    }
-                    Err(e) if self.url.trim().is_empty() && s.src == 1 && s.current(&u) => {
-                        self.update(&u, "无直链");
-                        if let Some(ResDetail::Cf { m, .. }) =
-                            &*res_detail_cur().lock().unwrap_or_else(|e| e.into_inner())
-                        {
-                            open_url(&curseforge::mod_url(s.cat, &m.slug, m.id));
-                        }
-                        toast(&u, format!("{e}，请到 CurseForge 项目页下载"));
-                    }
-                    Err(e) => {
-                        self.update(&u, "失败");
-                        show_error_brief(&u, format!("下载失败：{e}"));
-                    }
-                }
+                self.finish_ui(&u, result.map(|()| None));
             });
         });
     }
 }
 
-fn select(u: &AppWindow, state: &AppState, idx: usize) -> Result<(), String> {
-    PENDING.take();
-    if busy(u) {
-        return Ok(());
-    }
-    let session = DETAIL
-        .with_borrow(Clone::clone)
-        .filter(|s| s.current(u))
-        .ok_or("目标已变化，请重新打开资源详情")?;
-    let rows = res_vers().lock().unwrap_or_else(|e| e.into_inner());
+pub(super) fn build_row_job(
+    session: Session,
+    rows: &[ResVer],
+    idx: usize,
+) -> Result<(Job, String, String), String> {
     let row = rows.get(idx).ok_or("请刷新版本列表")?;
-    if row.file_id.is_empty() || row.file_id == "0" {
-        return Err("缺少资源文件标识，请刷新版本列表".into());
-    }
-    if row.installed {
-        toast(u, "这个版本已经安装过了，不用重复安装");
-        return Ok(());
-    }
-    if session.cat == 0 {
-        if let Some(file) = row.mod_file.as_ref().filter(|f| f.has_deps()) {
-            let source = Source::Row {
-                file: Box::new(file.clone()),
-                previous: rows.iter().filter_map(|v| v.mod_file.clone()).collect(),
-            };
-            drop(rows);
-            mod_install::start(u, state, source);
-            return Ok(());
-        }
-    }
-    let candidate = u.get_resource_delivery_candidate();
-    u.set_resource_delivery_candidate(Default::default());
     let names: Vec<_> = rows
         .iter()
         .map(|v| v.spec.name.to_ascii_lowercase())
@@ -296,7 +283,44 @@ fn select(u: &AppWindow, state: &AppState, idx: usize) -> Result<(), String> {
         url: row.url.clone(),
         quick: false,
     };
-    let new_number = row.number.clone();
+    Ok((job, number, row.number.clone()))
+}
+
+fn select(u: &AppWindow, state: &AppState, idx: usize) -> Result<(), String> {
+    PENDING.take();
+    if busy(u) {
+        return Ok(());
+    }
+    let session = DETAIL
+        .with_borrow(Clone::clone)
+        .filter(|s| s.current(u))
+        .ok_or("目标已变化，请重新打开资源详情")?;
+    let rows = res_vers().lock().unwrap_or_else(|e| e.into_inner());
+    let row = rows.get(idx).ok_or("请刷新版本列表")?;
+    if row.file_id.is_empty() || row.file_id == "0" {
+        return Err("缺少资源文件标识，请刷新版本列表".into());
+    }
+    if row.installed {
+        toast(u, "这个版本已经安装过了，不用重复安装");
+        return Ok(());
+    }
+    if session.cat == 0 {
+        if let Some(file) = row.mod_file.as_ref().filter(|f| f.has_deps()) {
+            let single = build_row_job(session.clone(), &rows, idx).map(|(job, _, _)| job);
+            let source = Source::Row {
+                file: Box::new(file.clone()),
+                previous: rows.iter().filter_map(|v| v.mod_file.clone()).collect(),
+                session,
+                single: Box::new(single),
+            };
+            drop(rows);
+            mod_install::start(u, state, source);
+            return Ok(());
+        }
+    }
+    let candidate = u.get_resource_delivery_candidate();
+    u.set_resource_delivery_candidate(Default::default());
+    let (job, number, new_number) = build_row_job(session, &rows, idx)?;
     drop(rows);
     if let Some((path, _)) = &job.plan.old {
         u.set_res_replace_tip(format!("旧版  {number}（{}）\n新版  {new_number}（{}）\n目标  {}\n\n新文件下载并校验通过后才会替换旧版。",
