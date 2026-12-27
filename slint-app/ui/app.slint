@@ -289,6 +289,18 @@ export component AppWindow inherits Window {
     in-out property <string> edit-value: "";
     // 删除确认弹窗
     in-out property <bool> show-del: false;
+    in-out property <[string]> del-saves;
+    in-out property <string> del-target: "";
+    in-out property <bool> del-ready: false;
+    in-out property <bool> del-busy: false;
+    in-out property <string> del-error: "";
+    changed show-del => {
+        if (root.show-del) {
+            root.prepare-delete();
+        } else if (!root.del-busy) {
+            root.cancel-delete();
+        }
+    }
     // 删除账号确认
     in-out property <bool> show-acc-del: false;
     in-out property <string> acc-del-name: "";
@@ -559,6 +571,8 @@ export component AppWindow inherits Window {
     callback recheck-pack-missing();
     callback open-pack-missing-link(string);
     callback cancel-pack-missing-retry();
+    callback prepare-delete();
+    callback cancel-delete();
     callback delete-version();
     callback ms-login();
     /// 关闭账号弹窗：同时清掉设备码等待状态，下次打开回到初始界面
@@ -1202,26 +1216,102 @@ export component AppWindow inherits Window {
     // ---------- 删除版本确认 ----------
     Dialog {
         open: root.show-del;
-        dismissed => { root.show-del = false; }
-        card-width: 420px;
+        dismissed => { if (!root.del-busy) { root.cancel-delete(); } }
+        card-width: 460px;
         Text {
             text: "删除版本";
             color: Theme.text-primary;
             font-size: 17px;
             font-weight: 600;
         }
-        Text {
-            text: "将删除版本「" + root.sel-name + "」的整个目录（含存档、模组与日志），不可恢复。";
+        if !root.del-ready && !root.del-busy && root.del-error == "" : Text {
+            text: "正在检查版本「" + (root.del-target != "" ? root.del-target : root.sel-name) + "」中的独立存档，请稍候…";
             color: Theme.text-secondary;
             font-size: 12.5px;
             wrap: word-wrap;
+        }
+        if !root.del-ready && !root.del-busy && root.del-error != "" : Text {
+            text: "无法准备删除「" + (root.del-target != "" ? root.del-target : root.sel-name) + "」：" + root.del-error;
+            color: Theme.danger-text;
+            font-size: 12.5px;
+            wrap: word-wrap;
+        }
+        if root.del-busy : Text {
+            text: root.del-saves.length > 0
+                ? "正在备份「" + root.del-target + "」的存档并删除实例，请勿关闭…"
+                : "正在删除版本「" + root.del-target + "」，请稍候…";
+            color: Theme.text-secondary;
+            font-size: 12.5px;
+            wrap: word-wrap;
+        }
+        if root.del-ready && !root.del-busy && root.del-saves.length > 0 : Text {
+            text: "版本「" + root.del-target + "」包含以下 " + root.del-saves.length + " 个独立存档。删除前会先将它们备份到实例目录之外并校验，备份失败将停止删除。";
+            color: Theme.text-secondary;
+            font-size: 12.5px;
+            wrap: word-wrap;
+        }
+        if root.del-ready && !root.del-busy && root.del-saves.length == 0 : Text {
+            text: "将删除版本「" + root.del-target + "」的整个目录（未发现需要备份的独立存档；模组、配置与日志将被删除，不可恢复）。";
+            color: Theme.text-secondary;
+            font-size: 12.5px;
+            wrap: word-wrap;
+        }
+        if root.show-del && root.del-saves.length > 0 : Rectangle {
+            height: min(180px, root.del-saves.length * 32px + 16px);
+            border-radius: Theme.radius-control;
+            background: Theme.inset;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+            clip: true;
+            ScrollView {
+                width: 100%;
+                height: 100%;
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 4px;
+                    alignment: start;
+                    for save in root.del-saves : Rectangle {
+                        height: 28px;
+                        border-radius: Theme.radius-sm;
+                        background: Theme.surface-2;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            Text {
+                                text: save;
+                                color: Theme.text-primary;
+                                font-size: 12.5px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+            }
         }
         HorizontalLayout {
             width: 100%;
             spacing: 8px;
             Rectangle { horizontal-stretch: 1; }
-            GhostButton { text: "取消"; width: 86px; clicked => { root.show-del = false; } }
-            DangerButton { text: "删除"; width: 86px; clicked => { root.delete-version(); } }
+            GhostButton {
+                text: "取消";
+                width: 86px;
+                clickable: !root.del-busy;
+                clicked => { root.cancel-delete(); }
+            }
+            if root.del-ready && !root.del-busy : DangerButton {
+                text: root.del-saves.length > 0 ? "备份并删除" : "删除";
+                width: root.del-saves.length > 0 ? 112px : 86px;
+                clicked => { root.delete-version(); }
+            }
+            if root.del-busy : GhostButton {
+                text: root.del-saves.length > 0 ? "备份并删除中…" : "删除中…";
+                danger: true;
+                clickable: false;
+                width: root.del-saves.length > 0 ? 124px : 96px;
+            }
         }
     }
 

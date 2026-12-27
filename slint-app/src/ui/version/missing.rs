@@ -34,6 +34,13 @@ impl InstanceKey {
 enum OpKind {
     Recheck,
     Retry { cancel: Arc<AtomicBool> },
+    Delete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BusyReason {
+    Missing,
+    Delete,
 }
 
 #[derive(Clone)]
@@ -88,16 +95,61 @@ fn active_op_for(key: &InstanceKey) -> Option<ActiveOp> {
     })
 }
 
-/// 判断指定游戏根目录下的实例是否存在在途的缺失文件重检/重试操作（与版本隔离设置无关）。
+/// 判断指定游戏根目录下的实例是否存在在途的缺失文件重检/重试或删除操作（与版本隔离设置无关）。
 /// 仅按 `(game_root, name)` 匹配，同名但不同游戏根目录的实例互不阻塞。
+#[allow(dead_code)]
 pub(crate) fn instance_busy(game_root: &Path, name: &str) -> bool {
-    active_op_for(&InstanceKey::new(game_root, name)).is_some()
+    busy_reason(game_root, name).is_some()
+}
+
+pub(crate) fn busy_reason(game_root: &Path, name: &str) -> Option<BusyReason> {
+    active_op_for(&InstanceKey::new(game_root, name)).map(|op| match op.kind {
+        OpKind::Recheck | OpKind::Retry { .. } => BusyReason::Missing,
+        OpKind::Delete => BusyReason::Delete,
+    })
+}
+
+/// 在 UI 线程登记 `OpKind::Delete` 占用（复用 `InstanceKey`、`ActiveOp` 与统一代次，不占全局安装槽）。
+pub(crate) fn try_begin_delete(game_root: &Path, name: &str) -> Result<u64, BusyReason> {
+    let key = InstanceKey::new(game_root, name);
+    if let Some(op) = active_op_for(&key) {
+        return Err(match op.kind {
+            OpKind::Recheck | OpKind::Retry { .. } => BusyReason::Missing,
+            OpKind::Delete => BusyReason::Delete,
+        });
+    }
+    let op_gen = next_generation();
+    set_active_op(
+        &key,
+        ActiveOp {
+            op_gen,
+            kind: OpKind::Delete,
+        },
+    );
+    Ok(op_gen)
+}
+
+/// 按原代次释放 `OpKind::Delete` 占用，并在缺件面板跟踪同一实例时同步忙碌状态。
+pub(crate) fn end_delete(u: Option<&AppWindow>, game_root: &Path, name: &str, op_gen: u64) {
+    let key = InstanceKey::new(game_root, name);
+    clear_active_op(&key, op_gen);
+    if let Some(u) = u {
+        if panel_tracks_instance(&key) {
+            sync_panel_ui(u);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reset_test_state() {
+    TARGETS.with_borrow_mut(Vec::clear);
+    PANEL.take();
 }
 
 fn active_retry_cancel(key: &InstanceKey) -> Option<Arc<AtomicBool>> {
     match active_op_for(key)?.kind {
         OpKind::Retry { cancel } => Some(cancel),
-        OpKind::Recheck => None,
+        OpKind::Recheck | OpKind::Delete => None,
     }
 }
 
@@ -753,7 +805,16 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let Some(panel) = current_panel() else { return };
             let target = panel.target;
             let key = InstanceKey::of(&target);
-            if panel.loading || active_op_for(&key).is_some() {
+            if let Some(op) = active_op_for(&key) {
+                let msg = match op.kind {
+                    OpKind::Delete => "该版本正在删除，无法重新检测缺失文件",
+                    OpKind::Recheck | OpKind::Retry { .. } => "正在处理缺失文件，请稍候",
+                };
+                u.set_toast_text(SharedString::from(msg));
+                u.set_show_toast(true);
+                return;
+            }
+            if panel.loading {
                 u.set_toast_text(SharedString::from("正在处理缺失文件，请稍候"));
                 u.set_show_toast(true);
                 return;
@@ -888,7 +949,16 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let Some(panel) = current_panel() else { return };
             let target = panel.target;
             let key = InstanceKey::of(&target);
-            if panel.loading || active_op_for(&key).is_some() {
+            if let Some(op) = active_op_for(&key) {
+                let msg = match op.kind {
+                    OpKind::Delete => "该版本正在删除，无法重试缺失文件",
+                    OpKind::Recheck | OpKind::Retry { .. } => "正在处理缺失文件，请稍候",
+                };
+                u.set_toast_text(SharedString::from(msg));
+                u.set_show_toast(true);
+                return;
+            }
+            if panel.loading {
                 u.set_toast_text(SharedString::from("正在处理缺失文件，请稍候"));
                 u.set_show_toast(true);
                 return;

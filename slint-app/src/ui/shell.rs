@@ -27,6 +27,13 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
         let u = ui.as_weak();
         ui.on_quit(move || {
             if let Some(u) = u.upgrade() {
+                if u.get_del_busy() {
+                    u.set_toast_text(SharedString::from(
+                        "正在备份并删除版本，请等待完成后再关闭启动器",
+                    ));
+                    u.set_show_toast(true);
+                    return;
+                }
                 // 自绘关闭按钮不会触发系统的 close_requested，尺寸得自己记
                 crate::window_state::capture(u.window());
                 let _ = u.hide();
@@ -51,6 +58,14 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
             let name = u.get_sel_name().to_string();
             if name.is_empty() {
                 u.set_toast_text(SharedString::from("先从左侧选一个版本"));
+                u.set_show_toast(true);
+                return;
+            }
+            if u.get_del_busy()
+                || crate::ui::version::missing::busy_reason(&paths::game_dir(), &name)
+                    == Some(crate::ui::version::missing::BusyReason::Delete)
+            {
+                u.set_toast_text(SharedString::from("正在备份并删除版本，请等待完成后再启动"));
                 u.set_show_toast(true);
                 return;
             }

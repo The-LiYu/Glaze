@@ -213,13 +213,26 @@ pub(crate) fn capture(win: &slint::Window) {
     let _ = cfg.save();
 }
 
+pub(crate) fn handle_close_request(u: &AppWindow) -> slint::CloseRequestResponse {
+    if u.get_del_busy() {
+        u.set_toast_text(SharedString::from(
+            "正在备份并删除版本，请等待完成后再关闭启动器",
+        ));
+        u.set_show_toast(true);
+        return slint::CloseRequestResponse::KeepWindowShown;
+    }
+    capture(u.window());
+    slint::CloseRequestResponse::HideWindow
+}
+
 /// 系统级关闭（Alt+F4、任务栏右键关闭）走这里；自绘的关闭按钮在 ui/shell.rs 里单独调 capture
 pub(crate) fn watch_close(ui: &AppWindow) {
     let u = ui.as_weak();
     ui.window().on_close_requested(move || {
         if let Some(u) = u.upgrade() {
-            capture(u.window());
+            handle_close_request(&u)
+        } else {
+            slint::CloseRequestResponse::HideWindow
         }
-        slint::CloseRequestResponse::HideWindow
     });
 }

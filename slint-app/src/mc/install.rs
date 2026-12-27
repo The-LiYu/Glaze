@@ -8,6 +8,9 @@ use super::model::*;
 use crate::net::{self, DlTask, Mirror, Progress};
 use crate::paths;
 
+mod delete;
+pub(crate) use delete::{delete_version, plan_delete_version, DeletePlan};
+
 const MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 
 
@@ -558,14 +561,6 @@ async fn install_inner(
     }
 
     Ok(())
-}
-
-pub fn delete_version(id: &str) -> Result<(), String> {
-    let dir = paths::versions_dir().join(id);
-    if !dir.exists() {
-        return Ok(());
-    }
-    std::fs::remove_dir_all(&dir).map_err(|e| format!("删除失败：{e}"))
 }
 
 /// 已知的愚人节版本（清单里的 releaseTime 也都在 4 月 1 日，这里是兜底）
