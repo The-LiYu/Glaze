@@ -1,8 +1,163 @@
 //! 版本设置页 - skin
 
 use crate::prelude::*;
+use slint::Model;
+
+enum CapeAction {
+    Refresh,
+    Apply(Option<String>),
+}
+
+enum CapeResult {
+    List(Vec<auth::CapeEntry>),
+    Changed,
+}
+
+fn cape_choices(capes: Vec<auth::CapeEntry>) -> (Vec<CapeItem>, i32) {
+    // 只有第 0 行代表卸下，缺少 ID 的服务端记录不能当成卸下请求。
+    let mut items = vec![CapeItem { id: "".into(), name: "不佩戴披风".into() }];
+    let mut active = 0;
+    for cape in capes.into_iter().filter(|c| !c.id.trim().is_empty()) {
+        if cape.state.eq_ignore_ascii_case("active") {
+            active = items.len() as i32;
+        }
+        let name = match cape.alias.trim() {
+            "Migrator" => "迁移者",
+            "Vanilla" => "原版",
+            "Cherry Blossom" => "樱花",
+            "15th Anniversary" => "15 周年纪念",
+            "Purple Heart" => "紫色之心",
+            "MCC 15th Year" => "MCC 15 周年",
+            "Mojang Office" => "Mojang 办公室",
+            "" => &cape.id,
+            alias => alias,
+        };
+        items.push(CapeItem { name: name.into(), id: cape.id.into() });
+    }
+    (items, active)
+}
+
+async fn request_capes(
+    action: &CapeAction,
+    acc: &settings::Account,
+    client_id: &str,
+    renewed: &mut Option<auth::MsProfile>,
+) -> Result<CapeResult, String> {
+    let result = if acc.access_token.is_empty() {
+        Err(auth::MC_LOGIN_EXPIRED.to_string())
+    } else {
+        match action {
+            CapeAction::Refresh => auth::fetch_profile(&acc.access_token).await.and_then(|p| {
+                if p.id != acc.uuid {
+                    return Err("档案与当前账号不匹配，请重新登录".into());
+                }
+                Ok(CapeResult::List(p.capes))
+            }),
+            CapeAction::Apply(id) => auth::set_active_cape(&acc.access_token, id.as_deref())
+                .await.map(|()| CapeResult::Changed),
+        }
+    };
+    if !matches!(&result, Err(e) if e == auth::MC_LOGIN_EXPIRED) || acc.refresh_token.is_empty() {
+        return result;
+    }
+    // 只在登录过期时续签一次。即使后续更换失败，也要保留新的登录凭据。
+    let (access, refresh, expiry) = auth::refresh_ms(client_id, &acc.refresh_token)
+        .await.map_err(|_| auth::MC_LOGIN_EXPIRED)?;
+    let mut profile = auth::login_with_ms(&access, &refresh, expiry).await?;
+    if profile.uuid != acc.uuid {
+        return Err("续签账号不匹配，请重新登录".into());
+    }
+    let capes = std::mem::take(&mut profile.capes);
+    let profile = renewed.insert(profile);
+    match action {
+        CapeAction::Refresh => Ok(CapeResult::List(capes)),
+        CapeAction::Apply(id) => auth::set_active_cape(&profile.access_token, id.as_deref())
+            .await.map(|()| CapeResult::Changed),
+    }
+}
+
+fn start_cape_action(ui: &AppWindow, action: CapeAction) {
+    if ui.get_cape_busy() {
+        return;
+    }
+    let cfg = settings::Settings::load();
+    let Some(acc) = cfg.current_account().filter(|a| a.kind == "microsoft").cloned() else {
+        return;
+    };
+    if acc.uuid.is_empty() || ui.get_cape_owner() != acc.uuid.as_str() {
+        show_error_brief(ui, "请重新选择正版账号");
+        return;
+    }
+    ui.set_cape_busy(true);
+    let client_id = auth::resolve_client_id(&cfg.ms_client_id);
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let mut renewed = None;
+        let result = tokio::runtime::Builder::new_current_thread().enable_all().build()
+            .map_err(|e| format!("无法创建运行时：{e}"))
+            .and_then(|rt| rt.block_on(request_capes(&action, &acc, &client_id, &mut renewed)));
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.set_cape_busy(false);
+            let mut cfg = settings::Settings::load();
+            // 账号可能已被删除、重登或换序，不能按请求发出时的下标回写。
+            let Some(account) = cfg.accounts.iter_mut().find(|a| {
+                a.kind == "microsoft" && a.uuid == acc.uuid && a.access_token == acc.access_token
+            }) else { return };
+            if let Some(p) = renewed {
+                account.access_token = p.access_token;
+                if !p.refresh_token.is_empty() {
+                    account.refresh_token = p.refresh_token;
+                }
+                account.expires_at = p.expires_at;
+                account.xuid = p.xuid;
+                if let Err(e) = cfg.save() {
+                    show_error_brief(&ui, format!("保存登录信息失败：{e}"));
+                }
+            }
+            if ui.get_cape_owner() != acc.uuid.as_str() {
+                return;
+            }
+            match result {
+                Ok(CapeResult::List(capes)) => {
+                    let (items, active) = cape_choices(capes);
+                    ui.set_cape_items(ModelRc::new(VecModel::from(items)));
+                    ui.set_active_cape(active);
+                    ui.set_selected_cape(active);
+                    ui.set_show_capes(ui.get_page() == 5);
+                }
+                Ok(CapeResult::Changed) => {
+                    let selected = ui.get_selected_cape();
+                    ui.set_active_cape(selected);
+                    ui.set_show_capes(false);
+                    let tip = if selected == 0 { "已卸下披风" } else { "已更换披风" };
+                    ui.set_toast_text(tip.into());
+                    ui.set_show_toast(true);
+                }
+                Err(e) => show_error_brief(&ui, e),
+            }
+        });
+    });
+}
 
 pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
+    let weak = ui.as_weak();
+    ui.on_refresh_capes(move || {
+        if let Some(ui) = weak.upgrade() {
+            start_cape_action(&ui, CapeAction::Refresh);
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_apply_cape(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let selected = ui.get_selected_cape();
+        if !ui.get_show_capes() || selected == ui.get_active_cape() {
+            return;
+        }
+        let Some(item) = ui.get_cape_items().row_data(selected as usize) else { return };
+        let id = (selected != 0).then(|| item.id.to_string());
+        start_cape_action(&ui, CapeAction::Apply(id));
+    });
     // 换肤：选 PNG
     {
         let u = ui.as_weak();
@@ -172,5 +327,36 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                 Err(e) => show_error_brief(&u, format!("保存失败：{e}")),
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cape_list_keeps_server_ids_and_selects_active_after_filtering() {
+        let capes = serde_json::from_str(r#"[
+            {"id":"a","alias":"Cherry Blossom","state":"INACTIVE"},
+            {"alias":"broken"},
+            {"id":"b","alias":"New Cape","state":"ACTIVE"},
+            {"id":"c"}
+        ]"#).unwrap();
+        let (items, active) = cape_choices(capes);
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[1].name, "樱花");
+        assert_eq!(active, 2);
+        assert_eq!(items[2].id, "b");
+        assert_eq!(items[2].name, "New Cape");
+        assert_eq!(items[3].name, "c");
+    }
+
+    #[test]
+    fn cape_list_never_equips_first_cape_by_default() {
+        for json in ["[]", r#"[{"id":"a","state":"INACTIVE"}]"#] {
+            let (items, active) = cape_choices(serde_json::from_str(json).unwrap());
+            assert_eq!(active, 0);
+            assert!(items[0].id.is_empty());
+        }
     }
 }

@@ -77,6 +77,9 @@ pub struct MsProfile {
     pub xuid: String,
     /// 当前皮肤图地址（登录/刷新时顺手记下，给账号头像用）
     pub skin_url: String,
+    /// 续签时已获取档案，刷新披风无需再请求一次。
+    #[serde(skip)]
+    pub capes: Vec<CapeEntry>,
 }
 
 fn auth_err(resp: &TokenResponse) -> String {
@@ -344,6 +347,8 @@ pub struct CapeEntry {
     pub alias: String,
 }
 
+pub const MC_LOGIN_EXPIRED: &str = "登录已过期，请重新登录微软账号";
+
 pub async fn fetch_profile(mc_token: &str) -> Result<McProfileInfo, String> {
     let resp = net::client()
         .get("https://api.minecraftservices.com/minecraft/profile")
@@ -355,11 +360,42 @@ pub async fn fetch_profile(mc_token: &str) -> Result<McProfileInfo, String> {
         return Err("这个账号没有购买 Minecraft Java 版".into());
     }
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return Err("登录已过期，请重新登录微软账号".into());
+        return Err(MC_LOGIN_EXPIRED.into());
+    }
+    if !resp.status().is_success() {
+        return Err(format!("获取档案失败：HTTP {}", resp.status().as_u16()));
     }
     resp.json::<McProfileInfo>()
         .await
         .map_err(|e| format!("档案解析失败：{e}"))
+}
+
+fn cape_request(mc_token: &str, cape_id: Option<&str>) -> reqwest::RequestBuilder {
+    const URL: &str = "https://api.minecraftservices.com/minecraft/profile/capes/active";
+    let client = net::client();
+    match cape_id {
+        Some(id) => client.put(URL).json(&serde_json::json!({ "capeId": id })),
+        None => client.delete(URL),
+    }
+    .bearer_auth(mc_token)
+    .timeout(Duration::from_secs(25))
+}
+
+/// 仅在用户确认后调用，None 表示卸下。成功时服务端可能返回空响应。
+pub async fn set_active_cape(mc_token: &str, cape_id: Option<&str>) -> Result<(), String> {
+    let resp = cape_request(mc_token, cape_id)
+        .send()
+        .await
+        .map_err(|e| format!("更换披风失败：{e}"))?;
+    match resp.status() {
+        status if status.is_success() => Ok(()),
+        reqwest::StatusCode::UNAUTHORIZED => Err(MC_LOGIN_EXPIRED.into()),
+        reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::NOT_FOUND => {
+            Err("披风不可用，请重新刷新披风列表".into())
+        }
+        reqwest::StatusCode::TOO_MANY_REQUESTS => Err("操作太频繁，请稍后重试".into()),
+        status => Err(format!("更换披风失败：HTTP {}", status.as_u16())),
+    }
 }
 
 /// 判断皮肤模型并校验尺寸（Mojang 只收 64×64，老皮肤 64×32 也按经典模型算）
@@ -454,6 +490,7 @@ pub async fn login_with_ms(
         expires_at: now_secs() + if mc_expires == 0 { 3600 } else { mc_expires },
         xuid: uhs,
         skin_url,
+        capes: profile.capes,
     })
 }
 
@@ -787,6 +824,21 @@ fn sha256_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::normalize_api_root;
+
+    #[test]
+    fn cape_requests_use_profile_endpoint_and_only_send_id_when_equipping() {
+        let put = super::cape_request("test", Some("cape-a")).build().unwrap();
+        assert_eq!(put.method(), reqwest::Method::PUT);
+        assert_eq!(put.url().as_str(), "https://api.minecraftservices.com/minecraft/profile/capes/active");
+        assert_eq!(put.headers()["authorization"], "Bearer test");
+        assert_eq!(put.body().unwrap().as_bytes().unwrap(), br#"{"capeId":"cape-a"}"#);
+
+        let delete = super::cape_request("test", None).build().unwrap();
+        assert_eq!(delete.url(), put.url());
+        assert_eq!(delete.method(), reqwest::Method::DELETE);
+        assert_eq!(delete.headers()["authorization"], "Bearer test");
+        assert!(delete.body().is_none());
+    }
 
     #[test]
     fn api_root_strips_suffix_and_adds_scheme() {

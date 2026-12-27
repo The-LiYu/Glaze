@@ -368,6 +368,14 @@ pub(crate) fn refresh_accounts(ui: &AppWindow, cfg: &settings::Settings) {
     }));
     // 皮肤页按账号类型给提示（离线/外置的皮肤行为和正版不一样）
     ui.set_acc_kind(SharedString::from(raw_kind.as_str()));
+    let owner = cfg.current_account().filter(|a| a.kind == "microsoft")
+        .map(|a| a.uuid.as_str()).unwrap_or_default();
+    if ui.get_cape_owner() != owner {
+        ui.set_show_capes(false);
+        ui.set_active_cape(0);
+        ui.set_cape_items(ModelRc::default());
+        ui.set_cape_owner(owner.into());
+    }
     refresh_skin(ui, cfg);
 }
 

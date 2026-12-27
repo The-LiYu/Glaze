@@ -14,6 +14,8 @@ export component SkinPage inherits Rectangle {
     in property <string> skin-model;
     in property <string> skin-note;
     in property <bool> skin-has;
+    in property <bool> cape-busy;
+    in property <string> cape-note;
     // ---- 页面内可写（双向） ----
     in-out property <int> page;
     // ---- 动作（父级转发到 AppWindow） ----
@@ -23,6 +25,7 @@ export component SkinPage inherits Rectangle {
     callback clear-skin();
     /// 外置账号：从皮肤站重新拉取皮肤，无需重新登录
     callback sync-skin();
+    callback refresh-capes();
 
     // ---- 视图 ----
     Rectangle {
@@ -175,6 +178,27 @@ export component SkinPage inherits Rectangle {
                                         wrap: word-wrap;
                                         min-width: 0px;
                                     }
+                                }
+                            }
+                            if root.acc-kind == "microsoft" : HorizontalLayout {
+                                height: 34px;
+                                spacing: 10px;
+                                Text { text: "披风"; color: Theme.text-muted; font-size: Theme.font-caption; vertical-alignment: center; }
+                                Text {
+                                    text: root.cape-note;
+                                    color: Theme.text-primary;
+                                    font-size: Theme.font-small;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                }
+                                GhostButton {
+                                    text: root.cape-busy ? "刷新中…" : "刷新披风";
+                                    width: 100px;
+                                    height: 34px;
+                                    clickable: !root.cape-busy;
+                                    clicked => { root.refresh-capes(); }
                                 }
                             }
                             Rectangle { vertical-stretch: 1; }

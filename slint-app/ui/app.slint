@@ -5,6 +5,7 @@ import { ListView, ScrollView } from "std-widgets.slint";
 
 import { ChangelogBlock, VersionItem, DlItem, DownloadTask, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ResDepItem, ModItem, ExportItem, ResDeliveryRow } from "types.slint";
 
+import { CapeItem } from "types.slint";
 import { SkinPage } from "pages/skin.slint";
 import { ModsPage } from "pages/mods.slint";
 import { SettingsPage } from "pages/settings.slint";
@@ -240,6 +241,12 @@ export component AppWindow inherits Window {
     in-out property <image> skin-full;
     in-out property <bool> skin-full-has: false;
     in-out property <string> skin-model: "未知";
+    in-out property <bool> cape-busy;
+    in-out property <bool> show-capes;
+    in-out property <string> cape-owner;
+    in-out property <[CapeItem]> cape-items;
+    in-out property <int> active-cape;
+    in-out property <int> selected-cape;
     in-out property <string> new-acc-name: "";
     in-out property <int> dl-count: 0;
     in-out property <string> dl-filter: "release";
@@ -522,6 +529,8 @@ export component AppWindow inherits Window {
     callback clear-skin();
     /// 外置账号：重新从皮肤站拉一次皮肤，不需要再登录
     callback sync-skin();
+    callback refresh-capes();
+    callback apply-cape();
     callback add-offline();
     callback edit-confirm();
     callback confirm-root-edit();
@@ -1046,6 +1055,10 @@ export component AppWindow inherits Window {
                     skin-model: root.skin-model;
                     skin-note: root.skin-note;
                     skin-has: root.skin-has;
+                    cape-busy: root.cape-busy && !root.show-capes;
+                    cape-note: root.cape-items.length == 0 ? "刷新后可查看或更换"
+                        : root.cape-items.length == 1 ? "暂无披风" : root.cape-items[root.active-cape].name;
+                    refresh-capes() => { root.refresh-capes(); }
                     page <=> root.page;
                     nav(a) => { root.nav(a); }
                     open-account() => { root.open-account(); }
@@ -1281,6 +1294,86 @@ export component AppWindow inherits Window {
             Rectangle { horizontal-stretch: 1; }
             GhostButton { text: "取消"; width: 86px; clicked => { root.show-clean = false; } }
             PrimaryButton { text: "清理"; width: 86px; clicked => { root.show-clean = false; root.clean-cache(); } }
+        }
+    }
+
+    Dialog {
+        open: root.show-capes;
+        dismissed => { if (!root.cape-busy) { root.show-capes = false; } }
+        card-width: 420px;
+        Text { text: "选择披风"; height: 22px; color: Theme.text-primary; font-size: 17px; font-weight: 600; }
+        Text {
+            text: root.cape-items.length <= 1 ? "此账号还没有披风。"
+                : root.acc-name + "  ·  共 " + (root.cape-items.length - 1) + " 件披风";
+            height: 18px;
+            color: Theme.text-secondary;
+            font-size: Theme.font-small;
+        }
+        if root.cape-items.length > 1 : ListView {
+            height: min(288px, root.cape-items.length * 48px);
+            for cape[i] in root.cape-items : Rectangle {
+                height: 48px;
+                accessible-role: radio-button;
+                accessible-label: cape.name;
+                accessible-checkable: true;
+                accessible-checked: i == root.selected-cape;
+                accessible-enabled: !root.cape-busy;
+                accessible-action-default => { if (!root.cape-busy) { root.selected-cape = i; } }
+                Rectangle {
+                    height: 42px;
+                    x: 0px;
+                    width: parent.width - 10px;
+                    border-radius: Theme.radius-control;
+                    background: i == root.selected-cape ? Theme.accent-soft : row.has-hover ? Theme.control-bg-hover : Theme.surface-2;
+                    border-width: 1px;
+                    border-color: i == root.selected-cape ? Theme.accent-border : Theme.border-subtle;
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 10px;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 14px;
+                                height: 14px;
+                                border-radius: 7px;
+                                border-width: 1px;
+                                border-color: i == root.selected-cape ? Theme.accent : Theme.text-muted;
+                                if i == root.selected-cape : Rectangle {
+                                    width: 8px; height: 8px; border-radius: 4px; background: Theme.accent;
+                                }
+                            }
+                        }
+                        Text { text: cape.name; color: Theme.text-primary; font-size: 13px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                        if i == root.active-cape : Text {
+                            text: "当前"; color: Theme.accent-text; font-size: Theme.font-caption; vertical-alignment: center;
+                        }
+                    }
+                    row := TouchArea {
+                        enabled: !root.cape-busy;
+                        mouse-cursor: pointer;
+                        clicked => { root.selected-cape = i; }
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            height: 32px;
+            spacing: 8px;
+            Rectangle { horizontal-stretch: 1; }
+            GhostButton {
+                text: root.cape-items.length <= 1 ? "关闭" : "取消";
+                clickable: !root.cape-busy;
+                width: 84px;
+                clicked => { root.show-capes = false; }
+            }
+            if root.cape-items.length > 1 : GhostButton {
+                text: root.cape-busy ? "保存中…" : root.selected-cape == 0 ? "卸下披风" : "佩戴披风";
+                accent: true;
+                clickable: !root.cape-busy && root.selected-cape != root.active-cape;
+                width: 104px;
+                clicked => { root.apply-cape(); }
+            }
         }
     }
 

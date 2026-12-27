@@ -10,6 +10,7 @@ pub(crate) use crate::util::*;
 
 // Slint 生成的界面类型与数据结构都在 crate 根
 pub(crate) use crate::{
+    CapeItem,
     AccountItem, AppWindow, DlItem, DownloadTask, ExportItem, JavaItem, ModItem, ResDepItem, ResItem, ResVerItem,
     RootItem, VersionItem,
 };
