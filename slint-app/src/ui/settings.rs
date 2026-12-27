@@ -2,55 +2,28 @@
 
 use crate::prelude::*;
 
-/// 递归统计目录占用；没权限/读不到的项直接跳过，别为统计报错
-fn dir_size(dir: &std::path::Path) -> u64 {
-    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
-    let mut total = 0;
-    for e in rd.flatten() {
-        let p = e.path();
-        match e.file_type() {
-            Ok(t) if t.is_dir() => total += dir_size(&p),
-            Ok(_) => total += e.metadata().map(|m| m.len()).unwrap_or(0),
-            _ => {}
-        }
-    }
-    total
-}
+use crate::cache;
 
-/// 缓存占用文案，给设置页的「缓存占用」那一行
-fn cache_size_text() -> String {
-    let n = dir_size(&paths::cache_dir());
-    if n == 0 {
-        "0 B".to_string()
-    } else {
-        human_size(n)
-    }
-}
-
-/// 清空某个目录里的内容（保留目录本身），返回清掉的字节数
-fn clear_dir_contents(dir: &Path) -> u64 {
-    let before = dir_size(dir);
-    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            let _ = std::fs::remove_dir_all(&p);
-        } else {
-            let _ = std::fs::remove_file(&p);
-        }
-    }
-    before
-}
-
-/// 清空缓存目录
-fn clear_cache() -> u64 {
-    clear_dir_contents(&paths::cache_dir())
+fn busy(u: &AppWindow) {
+    u.set_toast_text("缓存正在使用，请稍后重试".into());
+    u.set_show_toast(true);
 }
 
 /// 注册本页所有回调；ui 与 state 由 main 传入，回调内部各自 clone。
 pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
-    // 进设置页就把缓存占用算出来（磁盘遍历很快，不值得开线程）
-    ui.set_cfg_cache_size(SharedString::from(cache_size_text()));
+    let weak = ui.as_weak();
+    cache::start(ui.get_cfg_cache_limit() as u32, move |root, size, freed| {
+        let _ = weak.upgrade_in_event_loop(move |u| {
+            if root != paths::cache_dir() { return; }
+            u.set_cfg_cache_size(human_size(size).into());
+            if let Some(bytes) = freed {
+                let msg = if bytes == 0 { "没有可清理的缓存".into() }
+                    else { format!("已清理 {}", human_size(bytes)) };
+                u.set_toast_text(SharedString::from(msg));
+                u.set_show_toast(true);
+            }
+        });
+    });
     // 设置页「申请」按钮：浏览器打开 CurseForge 控制台（key 就在那页生成）
     ui.on_open_cf_console(|| open_url("https://console.curseforge.com/"));
     // 运行日志：直接打开 logs 目录，方便反馈时附带最新一份
@@ -156,13 +129,15 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let Some(dir) = picked else { return };
             let raw = dir.to_string_lossy().to_string();
             let mut cfg = settings::Settings::load();
+            let Ok(_guard) = cache::GATE.try_write() else { return busy(&u) };
             cfg.cache_dir = raw.clone();
             match cfg.save() {
                 Ok(_) => {
                     paths::set_cache_dir(&raw);
                     let _ = paths::ensure_dirs();
                     u.set_cfg_cache(SharedString::from(raw.as_str()));
-                    u.set_cfg_cache_size(SharedString::from(cache_size_text()));
+                    drop(_guard);
+                    cache::refresh();
                     u.set_toast_text(SharedString::from("缓存目录已切换"));
                     u.set_show_toast(true);
                 }
@@ -177,12 +152,17 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         ui.on_reset_cache(move || {
             let Some(u) = u.upgrade() else { return };
             let mut cfg = settings::Settings::load();
+            let Ok(_guard) = cache::GATE.try_write() else { return busy(&u) };
             cfg.cache_dir = String::new();
-            let _ = cfg.save();
+            if let Err(e) = cfg.save() {
+                show_error_brief(&u, format!("保存失败：{e}"));
+                return;
+            }
             paths::set_cache_dir("");
             let _ = paths::ensure_dirs();
             u.set_cfg_cache(SharedString::default());
-            u.set_cfg_cache_size(SharedString::from(cache_size_text()));
+            drop(_guard);
+            cache::refresh();
             u.set_toast_text(SharedString::from("缓存目录已恢复默认"));
             u.set_show_toast(true);
         });
@@ -192,22 +172,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let weak = ui.as_weak();
         ui.on_clean_cache(move || {
             let Some(u) = weak.upgrade() else { return };
-            let weak2 = u.as_weak();
-            std::thread::spawn(move || {
-                let freed = clear_cache();
-                let size = cache_size_text();
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(u) = weak2.upgrade() else { return };
-                    u.set_cfg_cache_size(SharedString::from(size));
-                    let msg = if freed > 0 {
-                        format!("已清理 {}", human_size(freed))
-                    } else {
-                        "缓存本来就是空的".to_string()
-                    };
-                    u.set_toast_text(SharedString::from(msg));
-                    u.set_show_toast(true);
-                });
-            });
+            if !cache::manual() { busy(&u); }
         });
     }
     // Java 手动指定
@@ -272,6 +237,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             if invalid_threads {
                 u.set_cfg_threads(SharedString::from("32"));
             }
+            cfg.cache_limit_mib = u.get_cfg_cache_limit().max(0) as u32;
             cfg.download_threads = threads;
             cfg.theme = settings::normalize_theme(u.get_cfg_theme().as_ref()).into();
             cfg.auto_memory = u.get_cfg_auto_memory();
@@ -295,6 +261,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             cfg.height = num(u.get_cfg_win_h(), cfg.height.max(240), 240, 4320);
             let show_toast = match cfg.save() {
                 Ok(_) => {
+                    cache::set_limit(cfg.cache_limit_mib);
                     // key 与来源立刻生效：资源页提示条、详情页请求都用新值，不用重启
                     curseforge::set_mode(&cfg.curseforge_key_mode);
                     curseforge::set_key(&cfg.curseforge_key);
@@ -321,26 +288,5 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 u.set_show_toast(true);
             }
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn clear_dir_contents_keeps_dir_and_reports_freed() {
-        let d = std::env::temp_dir().join("glaze-clear-cache-test");
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(d.join("sub")).unwrap();
-        std::fs::write(d.join("a.bin"), vec![0u8; 1024]).unwrap();
-        std::fs::write(d.join("sub").join("b.bin"), vec![0u8; 2048]).unwrap();
-        assert_eq!(dir_size(&d), 3072);
-
-        assert_eq!(clear_dir_contents(&d), 3072);
-        assert!(d.is_dir(), "缓存目录本身要留着");
-        assert_eq!(dir_size(&d), 0);
-
-        let _ = std::fs::remove_dir_all(&d);
     }
 }

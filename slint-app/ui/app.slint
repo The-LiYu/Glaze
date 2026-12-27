@@ -292,6 +292,7 @@ export component AppWindow inherits Window {
     in-out property <bool> show-root-edit: false;
     in-out property <string> root-edit-id: "";
     in-out property <string> root-edit-value: "";
+    in-out property <int> cfg-cache-limit: 256;
     in-out property <string> cfg-cache: "";
     // 缓存占用的可读大小（Rust 算好塞进来，清完再刷新）
     in-out property <string> cfg-cache-size: "";
@@ -1029,6 +1030,7 @@ export component AppWindow inherits Window {
                     cfg-optimize <=> root.cfg-optimize;
                     cfg-isolation <=> root.cfg-isolation;
                     cfg-update-dialog <=> root.cfg-update-dialog;
+                    cfg-cache-limit <=> root.cfg-cache-limit;
                     cfg-cache <=> root.cfg-cache;
                     cfg-cache-size <=> root.cfg-cache-size;
                     cfg-java <=> root.cfg-java;
@@ -1283,7 +1285,7 @@ export component AppWindow inherits Window {
             font-weight: 600;
         }
         Text {
-            text: "将清空缓存目录里的全部文件（当前 " + root.cfg-cache-size + "）。版本、存档、模组都不受影响，下次下载会重新补齐。";
+            text: "将清理原版客户端缓存、加载器安装器和过期下载残留。保留可续传进度和其他文件。";
             color: Theme.text-secondary;
             font-size: 12.5px;
             wrap: word-wrap;

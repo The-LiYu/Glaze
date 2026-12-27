@@ -127,6 +127,7 @@ export component SettingsPage inherits Rectangle {
     in-out property <bool> cfg-optimize;
     in-out property <bool> cfg-isolation;
     in-out property <bool> cfg-update-dialog;
+    in-out property <int> cfg-cache-limit;
     in-out property <string> cfg-cache;
     in-out property <string> cfg-cache-size;
     in-out property <string> cfg-java;
@@ -333,8 +334,19 @@ export component SettingsPage inherits Rectangle {
                                 }
                             }
                             FieldRow {
+                                label: "缓存上限";
+                                desc: "原版客户端和安装器共用，优先清理最久未使用的版本。";
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Chip { text: "128 MiB"; active: root.cfg-cache-limit == 128; clicked => { root.cfg-cache-limit = 128; root.cfg-changed(); } }
+                                    Chip { text: "256 MiB"; active: root.cfg-cache-limit == 256; clicked => { root.cfg-cache-limit = 256; root.cfg-changed(); } }
+                                    Chip { text: "512 MiB"; active: root.cfg-cache-limit == 512; clicked => { root.cfg-cache-limit = 512; root.cfg-changed(); } }
+                                    Chip { text: "不限"; active: root.cfg-cache-limit == 0; clicked => { root.cfg-cache-limit = 0; root.cfg-changed(); } }
+                                }
+                            }
+                            FieldRow {
                                 label: "缓存占用";
-                                desc: root.cfg-cache-size + " · 版本文件、加载器、图标等，清理后用到会重新下载";
+                                desc: root.cfg-cache-size + " · 原版客户端与安装器，安装结束后自动整理";
                                 GhostButton { text: "清理缓存"; danger: true; clicked => { root.clean-cache(); } }
                             }
                         }

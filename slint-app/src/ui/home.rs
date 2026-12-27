@@ -246,7 +246,6 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 return;
             }
             paths::set_game_root(&cfg.active_root_path().to_string_lossy());
-            paths::set_cache_dir(&cfg.cache_dir);
             let _ = paths::ensure_dirs();
             {
                 let mut s = st.borrow_mut();

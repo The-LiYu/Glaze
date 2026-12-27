@@ -135,6 +135,8 @@ pub struct Settings {
     pub auto_memory: bool,
     /// 自动附加 JVM 优化参数
     pub optimize_jvm: bool,
+    /// 原版与安装器缓存上限（MiB），0 不限制
+    pub cache_limit_mib: u32,
     /// 自定义缓存目录；空 = 根目录下 cache
     pub cache_dir: String,
     pub jvm_args: String,
@@ -192,6 +194,7 @@ impl Default for Settings {
             memory_mb: 4096,
             auto_memory: true,
             optimize_jvm: true,
+            cache_limit_mib: 256,
             cache_dir: String::new(),
             jvm_args: String::new(),
             java_path: String::new(),

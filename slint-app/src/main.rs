@@ -9,6 +9,7 @@ slint::include_modules!();
 
 mod auth;
 mod boot;
+mod cache;
 mod changelog;
 mod crash;
 mod curseforge;
@@ -198,6 +199,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_cfg_cf_key(SharedString::from(settings.curseforge_key.as_str()));
     ui.set_cfg_cf_mode(SharedString::from(settings.curseforge_key_mode.as_str()));
     ui.set_cf_key_set(curseforge::has_key());
+    ui.set_cfg_cache_limit(settings.cache_limit_mib.min(i32::MAX as u32) as i32);
     ui.set_cfg_cache(SharedString::from(settings.cache_dir.as_str()));
     ui.set_cfg_java(SharedString::from(settings.java_path.as_str()));
     ui.set_cfg_threads(SharedString::from(settings.download_threads.to_string()));

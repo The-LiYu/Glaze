@@ -27,11 +27,14 @@ pub(crate) async fn ensure_vanilla(
         let cached_json = cache.join(format!("{mc}.json"));
         let cached_jar = cache.join(format!("{mc}.jar"));
         let dir = paths::versions_dir().join(mc);
-        if cached_json.exists() && cached_jar.exists() {
+        if crate::cache::safe_target(&cached_json) && crate::cache::safe_target(&cached_jar)
+            && cached_json.exists() && cached_jar.exists()
+        {
             prog.set_label(&format!("恢复原版 {mc}"));
             std::fs::create_dir_all(&dir).map_err(|e| format!("创建原版目录失败：{e}"))?;
             std::fs::copy(&cached_json, &json).map_err(|e| format!("还原原版 json 失败：{e}"))?;
             std::fs::copy(&cached_jar, &jar).map_err(|e| format!("还原原版 jar 失败：{e}"))?;
+            crate::cache::touch(&cached_jar);
             restored = true;
         }
     }
@@ -60,7 +63,7 @@ pub(crate) fn vanilla_cache_dir(mc: &str) -> PathBuf {
     paths::cache_dir().join("vanilla").join(mc)
 }
 
-fn installer_usable(path: &Path) -> bool {
+pub(crate) fn installer_usable(path: &Path) -> bool {
     std::fs::File::open(path).ok()
         .and_then(|file| zip::ZipArchive::new(file).ok())
         .is_some_and(|mut archive| archive.by_name("install_profile.json").is_ok())
@@ -69,10 +72,16 @@ fn installer_usable(path: &Path) -> bool {
 /// 把底座的原版 json 与客户端 jar 留一份在缓存里（失败不影响安装）
 pub(crate) fn write_vanilla_cache(mc: &str) -> Option<()> {
     let dir = vanilla_cache_dir(mc);
+    if !crate::cache::safe_target(&dir.join(format!("{mc}.json")))
+        || !crate::cache::safe_target(&dir.join(format!("{mc}.jar")))
+    {
+        return None;
+    }
     std::fs::create_dir_all(&dir).ok()?;
     let src_dir = paths::versions_dir().join(mc);
     std::fs::copy(src_dir.join(format!("{mc}.json")), dir.join(format!("{mc}.json"))).ok()?;
     std::fs::copy(src_dir.join(format!("{mc}.jar")), dir.join(format!("{mc}.jar"))).ok()?;
+    crate::cache::touch(&dir.join(format!("{mc}.jar")));
     Some(())
 }
 
@@ -199,6 +208,9 @@ pub(crate) async fn prepare_forgelike(
         ),
     };
     let installer = paths::cache_dir().join("loaders").join(&installer_name);
+    if !crate::cache::safe_target(&installer) {
+        return Err("安装器缓存路径不安全，请检查缓存目录".into());
+    }
     let usable = installer_usable(&installer);
     if !usable {
         crate::install_log::stage("下载安装器");
@@ -210,6 +222,13 @@ pub(crate) async fn prepare_forgelike(
         } else {
             installer.clone()
         };
+        for suffix in ["", ".part", ".v2.part", ".v2.part.meta", ".v2.part.meta.new"] {
+            let mut path = target.as_os_str().to_owned();
+            path.push(suffix);
+            if !crate::cache::safe_target(Path::new(&path)) {
+                return Err("安装器下载缓存路径不安全，请检查缓存目录".into());
+            }
+        }
         if target != installer && target.exists() && !installer_usable(&target) {
             tokio::fs::remove_file(&target).await
                 .map_err(|e| format!("清理损坏安装器临时文件失败：{e}"))?;
@@ -240,6 +259,7 @@ pub(crate) async fn prepare_forgelike(
         }
     }
 
+    crate::cache::touch(&installer);
     Ok(installer)
 }
 
