@@ -456,7 +456,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_page(if state == "updatehome" { 0 } else { 4 });
                 ui.set_update_status(SharedString::from("available"));
                 ui.set_update_version(SharedString::from("v9.9.9"));
-                ui.set_update_notes(SharedString::from("- 调试用更新说明\n- 修复了一些问题"));
+                let notes = changelog::current().unwrap_or_else(|| "- 调试用更新说明\n- 修复了一些问题".into());
+                ui.set_update_blocks(ModelRc::new(VecModel::from(changelog::render(&notes))));
                 ui.set_update_msg(SharedString::from("发现新版本 v9.9.9"));
                 if state == "updatedlg" {
                     ui.set_show_update(true);

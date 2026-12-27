@@ -6,6 +6,13 @@ use crate::update;
 static BUSY: AtomicBool = AtomicBool::new(false);
 static LATEST: Mutex<Option<update::Release>> = Mutex::new(None);
 
+fn show_available(ui: &AppWindow, rel: &update::Release) {
+    ui.set_update_status(SharedString::from("available"));
+    ui.set_update_version(SharedString::from(rel.tag.as_str()));
+    ui.set_update_blocks(ModelRc::new(VecModel::from(crate::changelog::render(&rel.notes))));
+    ui.set_update_msg(SharedString::from(format!("发现新版本 {}", rel.tag)));
+}
+
 /// 启动后的静默检查：发现新版本才提示，出错不打扰
 pub(crate) fn startup_check(ui: &AppWindow) {
     let weak = ui.as_weak();
@@ -22,10 +29,7 @@ pub(crate) fn startup_check(ui: &AppWindow) {
                             let mut g = LATEST.lock().unwrap_or_else(|e| e.into_inner());
                             *g = Some(rel.clone());
                         }
-                        u.set_update_status(SharedString::from("available"));
-                        u.set_update_version(SharedString::from(rel.tag.as_str()));
-                        u.set_update_notes(SharedString::from(rel.notes.as_str()));
-                        u.set_update_msg(SharedString::from(format!("发现新版本 {}", rel.tag)));
+                        show_available(&u, &rel);
                         if u.get_cfg_update_dialog() {
                             u.set_show_update(true);
                         } else {
@@ -72,14 +76,11 @@ pub fn bind(ui: &AppWindow) {
                                     let mut g = LATEST.lock().unwrap_or_else(|e| e.into_inner());
                                     *g = Some(rel.clone());
                                 }
-                                u.set_update_status(SharedString::from("available"));
-                                u.set_update_version(SharedString::from(rel.tag.as_str()));
-                                u.set_update_notes(SharedString::from(rel.notes.as_str()));
-                                u.set_update_msg(SharedString::from(format!("发现新版本 {}", rel.tag)));
+                                show_available(&u, &rel);
                             } else {
                                 u.set_update_status(SharedString::from("latest"));
                                 u.set_update_version(SharedString::default());
-                                u.set_update_notes(SharedString::default());
+                                u.set_update_blocks(ModelRc::default());
                                 u.set_update_msg(SharedString::from(format!(
                                     "已是最新版本（v{}）",
                                     env!("CARGO_PKG_VERSION")

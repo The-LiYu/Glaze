@@ -58,6 +58,53 @@ component Dialog inherits Rectangle {
     }
 }
 
+component ReleaseNotes inherits VerticalLayout {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <[ChangelogBlock]> blocks;
+    spacing: 14px;
+    Text {
+        text: root.title;
+        height: 24px;
+        vertical-stretch: 0;
+        color: Theme.text-primary;
+        font-size: 17px;
+        font-weight: 600;
+    }
+    Text {
+        text: root.subtitle;
+        height: 20px;
+        vertical-stretch: 0;
+        vertical-alignment: top;
+        color: Theme.text-secondary;
+        font-size: 12.5px;
+        wrap: word-wrap;
+    }
+    if root.blocks.length > 0 : Rectangle {
+        // 日志区占据卡片主体，短提示不参与纵向拉伸。
+        height: 400px;
+        border-radius: Theme.radius-control;
+        background: Theme.inset;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+        ScrollView {
+            width: 100%;
+            height: 100%;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+                for block in root.blocks : StyledText {
+                    text: block.content;
+                    vertical-alignment: top;
+                    default-color: block.heading ? Theme.text-primary : Theme.text-secondary;
+                    default-font-size: block.heading ? 16px : 14px;
+                    link-color: Theme.accent;
+                }
+            }
+        }
+    }
+}
+
 // 游戏安装确认卡片本身参与离场动画，保留实际表单内容，不另造一张任务卡。
 component InstallDeliveryDialog inherits Rectangle {
     in property <bool> open: false;
@@ -296,7 +343,7 @@ export component AppWindow inherits Window {
     // "" / checking / available / downloading / installing / latest / error
     in-out property <string> update-status: "";
     in-out property <string> update-version: "";
-    in-out property <string> update-notes: "";
+    in-out property <[ChangelogBlock]> update-blocks;
     in-out property <string> update-msg: "";
     in-out property <float> update-prog: 0.0;
     in-out property <bool> update-busy: false;
@@ -1141,40 +1188,14 @@ export component AppWindow inherits Window {
     Dialog {
         open: root.show-update;
         dismissed => { root.dismiss-update(); }
-        card-width: 480px;
-        Text {
-            text: "发现新版本 " + root.update-version;
-            color: Theme.text-primary;
-            font-size: 17px;
-            font-weight: 600;
-        }
-        Text {
-            text: "当前版本 " + root.ver-text + "，更新后将自动替换并重启启动器。";
-            color: Theme.text-secondary;
-            font-size: 12.5px;
-            wrap: word-wrap;
-        }
-        if root.update-notes != "" : Rectangle {
-            height: 140px;
-            border-radius: Theme.radius-control;
-            background: Theme.inset;
-            border-width: 1px;
-            border-color: Theme.border-subtle;
-            ScrollView {
-                width: 100%;
-                height: 100%;
-                VerticalLayout {
-                    padding: 10px;
-                    Text {
-                        text: root.update-notes;
-                        color: Theme.text-secondary;
-                        font-size: Theme.font-small;
-                        wrap: word-wrap;
-                    }
-                }
-            }
+        card-width: 560px;
+        ReleaseNotes {
+            title: "发现新版本 " + root.update-version;
+            subtitle: "当前版本 " + root.ver-text + "，更新后将自动替换并重启启动器。";
+            blocks: root.update-blocks;
         }
         if root.update-busy : VerticalLayout {
+            height: 32px;
             spacing: 6px;
             Rectangle {
                 height: 6px;
@@ -1182,26 +1203,38 @@ export component AppWindow inherits Window {
                 background: Theme.control-bg;
                 clip: true;
                 Rectangle {
+                    x: 0px;
                     height: parent.height;
-                    width: max(0px, (parent.width - 2px) * root.update-prog);
+                    width: parent.width * root.update-prog;
                     border-radius: 3px;
                     background: Theme.accent;
                     animate width { duration: 120ms; easing: ease-out; }
                 }
             }
+            Text {
+                text: root.update-msg;
+                color: Theme.text-muted;
+                font-size: Theme.font-caption;
+            }
         }
-        Text {
-            text: root.update-msg;
-            color: Theme.text-muted;
-            font-size: Theme.font-caption;
-            wrap: word-wrap;
+        if !root.update-busy && root.update-status == "error" : ScrollView {
+            height: min(56px, failure.preferred-height);
+            VerticalLayout {
+                failure := Text {
+                    text: root.update-msg;
+                    color: Theme.danger-text;
+                    font-size: Theme.font-caption;
+                    wrap: char-wrap;
+                }
+            }
         }
-        HorizontalLayout {
+        if !root.update-busy : HorizontalLayout {
+            height: 32px;
             width: 100%;
             spacing: 8px;
             Rectangle { horizontal-stretch: 1; }
-            if !root.update-busy : GhostButton { text: "稍后"; width: 86px; clicked => { root.dismiss-update(); } }
-            if !root.update-busy : PrimaryButton { text: "立即更新"; width: 102px; clicked => { root.install-update(); } }
+            GhostButton { text: "稍后"; width: 86px; clicked => { root.dismiss-update(); } }
+            PrimaryButton { text: "立即更新"; width: 102px; clicked => { root.install-update(); } }
         }
     }
 
@@ -1210,45 +1243,10 @@ export component AppWindow inherits Window {
         open: root.show-changelog;
         dismissed => { root.show-changelog = false; }
         card-width: 560px;
-        Text {
-            text: "更新日志 " + root.changelog-version;
-            height: 24px;
-            vertical-stretch: 0;
-            color: Theme.text-primary;
-            font-size: 17px;
-            font-weight: 600;
-        }
-        Text {
-            text: "已更新到新版本，以下是本次更新内容。";
-            height: 20px;
-            vertical-stretch: 0;
-            vertical-alignment: top;
-            color: Theme.text-secondary;
-            font-size: 12.5px;
-            wrap: word-wrap;
-        }
-        Rectangle {
-            // 日志区占据卡片主体，短提示不参与纵向拉伸。
-            height: 400px;
-            border-radius: Theme.radius-control;
-            background: Theme.inset;
-            border-width: 1px;
-            border-color: Theme.border-subtle;
-            ScrollView {
-                width: 100%;
-                height: 100%;
-                VerticalLayout {
-                    padding: 12px;
-                    spacing: 8px;
-                    for block in root.changelog-blocks : StyledText {
-                        text: block.content;
-                        vertical-alignment: top;
-                        default-color: block.heading ? Theme.text-primary : Theme.text-secondary;
-                        default-font-size: block.heading ? 16px : 14px;
-                        link-color: Theme.accent;
-                    }
-                }
-            }
+        ReleaseNotes {
+            title: "更新日志 " + root.changelog-version;
+            subtitle: "已更新到新版本，以下是本次更新内容。";
+            blocks: root.changelog-blocks;
         }
         HorizontalLayout {
             height: 32px;
