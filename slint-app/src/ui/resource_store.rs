@@ -22,6 +22,7 @@ pub(crate) fn cf_ver_row(f: curseforge::CfFile) -> Option<ResVer> {
         .cloned()
         .collect();
     Some(ResVer {
+        mod_file: Some(mc::dependencies::ModFile::cf(&f)),
         number: if f.display_name.is_empty() { name.clone() } else { f.display_name.clone() },
         kind: match f.release_type {
             1 => "release",

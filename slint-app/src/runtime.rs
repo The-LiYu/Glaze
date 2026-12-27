@@ -41,6 +41,7 @@ pub(crate) struct ResEntry {
 
 /// 详情页每一个可下载版本
 pub(crate) struct ResVer {
+    pub(crate) mod_file: Option<crate::mc::dependencies::ModFile>,
     pub(crate) number: String,
     pub(crate) kind: String,
     pub(crate) date: String,

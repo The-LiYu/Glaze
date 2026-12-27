@@ -1,6 +1,7 @@
 //! 资源下载页 - download
 
 use crate::prelude::*;
+use super::mod_install::{self, Source};
 
 /// 真正开始下载详情页的某一版本（确认过「先卸载再安装」之后也走这里）
 fn start_ver_download(u: &AppWindow, st: &Rc<RefCell<AppState>>, idx: usize) {
@@ -140,6 +141,11 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     res_title_of(&id),
                 )
             };
+            if cat == 0 {
+                let s = st.borrow();
+                mod_install::start(&u, &s, Source::Quick { project: id, cf: s.res_src == 1 });
+                return;
+            }
             set_res_state_of(&id, "下载中…");
             u.set_res_items(ModelRc::new(VecModel::from(res_items())));
             u.set_toast_text(SharedString::from(format!("开始下载 {title}")));
@@ -208,6 +214,21 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 u.set_toast_text(SharedString::from("这个版本已经安装过了，不用重复安装".to_string()));
                 u.set_show_toast(true);
                 return;
+            }
+            if st.borrow().res_cat == 0 {
+                let source = {
+                    let rows = res_vers().lock().unwrap_or_else(|e| e.into_inner());
+                    rows.get(idx).and_then(|row| row.mod_file.as_ref())
+                        .filter(|file| file.has_deps())
+                        .map(|file| Source::Row {
+                            file: Box::new(file.clone()),
+                            previous: rows.iter().filter_map(|row| row.mod_file.clone()).collect(),
+                        })
+                };
+                if let Some(source) = source {
+                    mod_install::start(&u, &st.borrow(), source);
+                    return;
+                }
             }
             let Some(old_idx) = installed_at else {
                 *res_pending().lock().unwrap_or_else(|e| e.into_inner()) = None;

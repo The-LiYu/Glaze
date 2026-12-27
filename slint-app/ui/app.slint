@@ -205,6 +205,12 @@ export component AppWindow inherits Window {
     // 已装某版本又点另一个版本时：确认「先卸载再安装」
     in-out property <bool> show-res-replace: false;
     in-out property <string> res-replace-tip: "";
+    in-out property <bool> show-mod-plan: false;
+    in-out property <string> mod-plan-title;
+    in-out property <string> mod-plan-text;
+    in-out property <bool> mod-plan-blocked;
+    in-out property <bool> mod-plan-includes-deps;
+    callback mod-plan-choice(int);
     // 资源下载进度（详情页那一条，和安装进度互不干扰）
     in-out property <int> res-page: 1;
     in-out property <int> res-pages: 0;
@@ -2014,6 +2020,56 @@ export component AppWindow inherits Window {
             Rectangle { horizontal-stretch: 1; }
             GhostButton { text: "取消"; width: 86px; clicked => { root.show-mod-del = false; } }
             DangerButton { text: "卸载"; width: 86px; clicked => { root.mod-del-confirm(); } }
+        }
+    }
+
+    Dialog {
+        open: root.show-mod-plan;
+        dismissed => { root.mod-plan-choice(0); }
+        card-width: 510px;
+        Text { text: root.mod-plan-title; height: 24px; color: Theme.text-primary; font-size: 17px; font-weight: 600; }
+        Rectangle {
+            height: 218px;
+            background: Theme.inset;
+            border-radius: Theme.radius-control;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+            if root.show-mod-plan : ScrollView {
+                width: 100%;
+                height: 100%;
+                VerticalLayout {
+                    padding: 12px;
+                    alignment: start;
+                    Text {
+                        text: root.mod-plan-text;
+                        font-size: 13px;
+                        color: Theme.text-primary;
+                        wrap: char-wrap;
+                    }
+                }
+            }
+        }
+        Text {
+            text: root.mod-plan-blocked ? "前置未补齐，游戏可能无法启动。" : "已安装的兼容前置将保留，不会重复下载。";
+            height: 18px;
+            color: root.mod-plan-blocked ? Theme.danger-text : Theme.text-secondary;
+            font-size: 12px;
+        }
+        HorizontalLayout {
+            height: 32px;
+            spacing: 8px;
+            Rectangle { horizontal-stretch: 1; }
+            GhostButton { text: "取消"; width: 76px; clicked => { root.mod-plan-choice(0); } }
+            if root.mod-plan-blocked || root.mod-plan-includes-deps : GhostButton {
+                text: "仅安装主模组";
+                width: 120px;
+                clicked => { root.mod-plan-choice(1); }
+            }
+            if !root.mod-plan-blocked : PrimaryButton {
+                text: root.mod-plan-includes-deps ? "一起安装" : "确认替换";
+                width: 106px;
+                clicked => { root.mod-plan-choice(2); }
+            }
         }
     }
 

@@ -440,6 +440,7 @@ fn open_detail(u: &AppWindow, st: &Rc<RefCell<AppState>>, id: String, src: i32, 
                             continue;
                         }
                         rows.push(ResVer {
+                            mod_file: (cat == 0).then(|| mc::dependencies::ModFile::mr(&v, &f)),
                             number: if v.version_number.is_empty() { v.name.clone() } else { v.version_number.clone() },
                             kind: v.version_type.clone(),
                             date: v.date_published.get(0..10).unwrap_or(&v.date_published).to_string(),

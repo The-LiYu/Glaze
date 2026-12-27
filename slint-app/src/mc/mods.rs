@@ -103,7 +103,7 @@ pub fn set_disabled(entry: &ModEntry, disabled: bool) -> Result<PathBuf, String>
 }
 
 #[cfg(windows)]
-fn rename_without_overwrite(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(super) fn rename_without_overwrite(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileW;
     let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -115,7 +115,7 @@ fn rename_without_overwrite(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn rename_without_overwrite(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(super) fn rename_without_overwrite(from: &Path, to: &Path) -> std::io::Result<()> {
     // 硬链接在目标已存在时失败，避免 Unix rename 覆盖文件。
     std::fs::hard_link(from, to)?;
     if let Err(e) = std::fs::remove_file(from) {
@@ -171,6 +171,14 @@ impl Meta {
 }
 
 fn read_meta(path: &Path, stem: &str) -> ModEntry {
+    read_entry(path, stem, true)
+}
+
+pub(super) fn mod_id(path: &Path) -> String {
+    read_entry(path, "", false).id
+}
+
+fn read_entry(path: &Path, stem: &str, with_icon: bool) -> ModEntry {
     let mut entry = ModEntry {
         name: stem.to_string(),
         id: stem.to_string(),
@@ -218,6 +226,9 @@ fn read_meta(path: &Path, stem: &str) -> ModEntry {
 
     if !meta.id.trim().is_empty() {
         entry.id = clean_line(&meta.id);
+    }
+    if !with_icon {
+        return entry;
     }
     if !meta.name.trim().is_empty() {
         let n = clean_line(&meta.name);

@@ -4,6 +4,7 @@ use crate::prelude::*;
 mod search;
 mod detail;
 mod download;
+mod mod_install;
 
 pub(crate) use detail::open_mod;
 
