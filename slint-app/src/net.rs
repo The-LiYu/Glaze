@@ -1456,6 +1456,79 @@ where
     result
 }
 
+/// 整合包缺件补全专用的 v1 下载：并发执行，每项独立返回失败，不因单项失败中断整批。
+///
+/// 保留取消语义与按文件并发，复用 v1 的 `download_one`（含断点续传、备用 URL、
+/// 校验与无覆盖改名到暂存路径）。取消返回 `Err("已取消")`。
+pub(crate) async fn download_items_v1(
+    app: Option<Emitter>,
+    tasks: Vec<DlTask>,
+    prog: &Progress,
+    concurrency: usize,
+) -> Result<Vec<(PathBuf, String)>, String> {
+    prog.begin_batch();
+    for t in &tasks {
+        prog.add_total_file();
+        if t.size > 0 {
+            prog.add_total_bytes(t.size);
+        }
+    }
+    let stop = prog.spawn_reporter(app, "install-progress");
+    let mut failures = Vec::new();
+    let conc = concurrency.max(1);
+    let mut iter = tasks.into_iter();
+    let mut futs = FuturesUnordered::new();
+    let run = |t: DlTask, p: Progress| async move {
+        let result = download_one(&t, &p).await;
+        (t.path, result)
+    };
+    for _ in 0..conc {
+        if let Some(t) = iter.next() {
+            futs.push(run(t, prog.clone()));
+        }
+    }
+    while !futs.is_empty() {
+        if prog.cancelled() {
+            stop.store(true, Ordering::Relaxed);
+            return Err("已取消".into());
+        }
+        let next = tokio::select! {
+            next = futs.next() => next,
+            _ = async {
+                while !prog.cancelled() {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+            } => {
+                stop.store(true, Ordering::Relaxed);
+                return Err("已取消".into());
+            }
+        };
+        let Some((path, res)) = next else { break };
+        match res {
+            Ok(()) => {}
+            Err(e) if e == "已取消" || prog.cancelled() => {
+                stop.store(true, Ordering::Relaxed);
+                return Err("已取消".into());
+            }
+            Err(e) => failures.push((path, e)),
+        }
+        if prog.cancelled() {
+            stop.store(true, Ordering::Relaxed);
+            return Err("已取消".into());
+        }
+        if let Some(t) = iter.next() {
+            futs.push(run(t, prog.clone()));
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    if prog.cancelled() {
+        return Err("已取消".into());
+    }
+    prog.raise_percent(100.0);
+    Ok(failures)
+}
+
 /// v1：并发按文件算，每个大文件再切 8 段。
 pub(crate) async fn download_all_v1(app: Option<Emitter>, tasks: Vec<DlTask>, prog: &Progress, concurrency: usize) -> Result<(), String> {
     // 这一批从现在开始自己算百分比，先把上一阶段的残留清干净

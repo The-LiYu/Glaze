@@ -204,6 +204,8 @@ pub struct Mod {
     pub download_count: u64,
     #[serde(default)]
     pub class_id: Option<u32>,
+    #[serde(default)]
+    pub allow_mod_distribution: Option<bool>,
     #[serde(default, deserialize_with = "null_str")]
     pub date_modified: String,
     #[serde(default)]
@@ -422,22 +424,26 @@ pub(crate) async fn batch_file_meta(ids: &[(u64, u64)]) -> Result<Vec<((u64, u64
         fetch_request("/mods", Vec::new(), Some(serde_json::json!({"modIds": projects}))),
         fetch_request("/mods/files", Vec::new(), Some(serde_json::json!({"fileIds": files}))),
     )?;
-    let classes: HashMap<_, _> = projects.data.into_iter().map(|m| (m.id, m.class_id.unwrap_or(6))).collect();
+    let classes: HashMap<_, _> = projects.data.into_iter()
+        .map(|m| (m.id, (m.class_id.unwrap_or(6), m.allow_mod_distribution != Some(false))))
+        .collect();
     let mut result = Vec::new();
     for file in files.data {
         let key = (file.mod_id, file.id);
         if !ids.contains(&key) {
             continue;
         }
-        let Some(&class_id) = classes.get(&file.mod_id) else { continue };
-        let Some(url) = file.download_url.as_ref().filter(|url| !url.trim().is_empty()) else {
-            // 缺直链时由原路径查询，保留作者分发限制的现有处理。
+        let Some(&(class_id, allowed)) = classes.get(&file.mod_id) else { continue };
+        let url = file.download_url.as_ref().filter(|u| !u.trim().is_empty());
+        if allowed && url.is_none() {
+            // 只有未明确禁分发的项目才允许继续查询直链。
             continue;
-        };
+        }
         result.push((key, FileMeta {
             sha1: file.sha1(),
             file_name: file.file_name,
-            url: Some(url.clone()),
+            url: url.filter(|_| allowed).cloned(),
+            url_error: None,
             size: file.file_length,
             class_id,
         }));
@@ -591,36 +597,60 @@ pub struct FileMeta {
     pub file_name: String,
     pub sha1: String,
     pub url: Option<String>,
+    /// 直链端点请求失败时仍保留文件名、分类与校验信息。
+    pub url_error: Option<String>,
     pub size: u64,
     /// 6 模组 / 12 资源包 / 6552 光影 / 6945 数据包
     pub class_id: u32,
 }
 
-pub async fn file_meta(
+async fn pack_url(
+    allowed: bool,
+    direct: Option<String>,
+    lookup: impl std::future::Future<Output = Result<One<Option<String>>, String>>,
+) -> (Option<String>, Option<String>) {
+    if !allowed {
+        return (None, None);
+    }
+    if let Some(url) = direct.filter(|s| !s.trim().is_empty()) {
+        return (Some(url), None);
+    }
+    match lookup.await {
+        Ok(res) => (res.data.filter(|s| !s.trim().is_empty()), None),
+        Err(e) => (None, Some(e)),
+    }
+}
+
+pub(crate) async fn file_meta(
     project_id: u64,
     file_id: u64,
-    class: &tokio::sync::OnceCell<u32>,
+    class: &tokio::sync::OnceCell<(u32, bool)>,
 ) -> Result<FileMeta, String> {
     let file_path = format!("/mods/{project_id}/files/{file_id}");
     let project_path = format!("/mods/{project_id}");
-    let (f, class_id): (One<CfFile>, &u32) = tokio::try_join!(
+    let (f, &(class_id, allowed)): (One<CfFile>, &(u32, bool)) = tokio::try_join!(
         fetch(&file_path, Vec::new()),
         class.get_or_try_init(|| async {
             let project: One<Mod> = fetch(&project_path, Vec::new()).await?;
-            Ok::<_, String>(project.data.class_id.unwrap_or(6))
+            if project.data.id != project_id {
+                return Err("CurseForge 返回的项目 ID 不匹配".to_string());
+            }
+            Ok::<_, String>((project.data.class_id.unwrap_or(6), project.data.allow_mod_distribution != Some(false)))
         }),
     )?;
     let file = f.data;
-    let url = match &file.download_url {
-        Some(u) if !u.trim().is_empty() => Some(u.clone()),
-        _ => download_url(&project_id.to_string(), file_id).await,
-    };
+    if file.id != file_id || file.mod_id != project_id {
+        return Err("CurseForge 返回的文件或项目 ID 不匹配".into());
+    }
+    let endpoint = format!("{file_path}/download-url");
+    let (url, url_error) = pack_url(allowed, file.download_url.clone(), fetch(&endpoint, Vec::new())).await;
     Ok(FileMeta {
         sha1: file.sha1(),
         file_name: file.file_name,
         url,
         size: file.file_length,
-        class_id: *class_id,
+        class_id,
+        url_error,
     })
 }
 
@@ -640,4 +670,24 @@ pub fn search_url(text: &str) -> String {
         "https://www.curseforge.com/minecraft/search?search={}",
         crate::url_escape(text)
     )
+}
+
+#[cfg(test)]
+mod pack_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pack_link_distinguishes_transport_failure_and_distribution_refusal() {
+        for error in ["连接超时", "HTTP 429", "无权限（403）"] {
+            let (url, err) = pack_url(true, None, async { Err(error.to_string()) }).await;
+            assert!(url.is_none());
+            assert_eq!(err.as_deref(), Some(error));
+        }
+        let empty = pack_url(true, None, async { Ok(One { data: None }) }).await;
+        assert_eq!(empty, (None, None));
+        let refused = pack_url(false, Some("https://edge.forgecdn.net/file".into()), async {
+            panic!("禁分发项目不应请求直链")
+        }).await;
+        assert_eq!(refused, (None, None));
+    }
 }

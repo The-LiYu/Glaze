@@ -3,9 +3,10 @@
 
 import { ListView, ScrollView } from "std-widgets.slint";
 
-import { ChangelogBlock, VersionItem, DlItem, DownloadTask, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ResDepItem, ModItem, ExportItem, ResDeliveryRow } from "types.slint";
+import { ChangelogBlock, VersionItem, DlItem, DownloadTask, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ResDepItem, ModItem, ExportItem, PackMissingItem, ResDeliveryRow } from "types.slint";
 
 import { CapeItem } from "types.slint";
+import { PackMissingDialog } from "pack_missing.slint";
 import { SkinPage } from "pages/skin.slint";
 import { ModsPage } from "pages/mods.slint";
 import { SettingsPage } from "pages/settings.slint";
@@ -386,6 +387,16 @@ export component AppWindow inherits Window {
     out property <length> dbg-root: root-layout.width;
     out property <length> dbg-tb: toolbar.width;
 
+    // ---- 整合包缺失文件补全 ----
+    in-out property <bool> show-pack-missing: false;
+    in-out property <string> pack-missing-name: "";
+    in-out property <[PackMissingItem]> pack-missing-items;
+    in-out property <int> pack-missing-count: 0;
+    in-out property <bool> pack-missing-busy: false;
+    in-out property <bool> pack-missing-can-cancel: false;
+    in-out property <int> pack-missing-retryable: 0;
+    in-out property <string> pack-missing-error: "";
+
     // ---- 导出整合包 ----
     in-out property <bool> exp-open: false;
     in-out property <string> exp-name: "";
@@ -543,6 +554,11 @@ export component AppWindow inherits Window {
     callback edit-confirm();
     callback confirm-root-edit();
     callback repair-version();
+    callback open-pack-missing();
+    callback retry-pack-missing();
+    callback recheck-pack-missing();
+    callback open-pack-missing-link(string);
+    callback cancel-pack-missing-retry();
     callback delete-version();
     callback ms-login();
     /// 关闭账号弹窗：同时清掉设备码等待状态，下次打开回到初始界面
@@ -984,6 +1000,7 @@ export component AppWindow inherits Window {
                     game-path: root.game-path;
                     sel-dir: root.sel-dir;
                     has-sel: root.has-sel;
+                    pack-missing-count: root.pack-missing-count;
                     page <=> root.page;
                     sel-loader <=> root.sel-loader;
                     sel-note <=> root.sel-note;
@@ -1000,6 +1017,7 @@ export component AppWindow inherits Window {
                     select-version(a) => { root.select-version(a); }
                     open-dir(a) => { root.open-dir(a); }
                     repair-version() => { root.repair-version(); }
+                    open-pack-missing() => { root.open-pack-missing(); }
                     open-ins() => { root.open-ins(); }
                     export-pack() => { root.open-export(); }
                 }
@@ -2099,6 +2117,22 @@ export component AppWindow inherits Window {
                 clicked => { root.res-replace-confirm(); }
             }
         }
+    }
+
+    // ---------- 整合包缺失文件补全 ----------
+    PackMissingDialog {
+        open: root.show-pack-missing;
+        name: root.pack-missing-name;
+        items: root.pack-missing-items;
+        busy: root.pack-missing-busy;
+        can-cancel: root.pack-missing-can-cancel;
+        retryable-count: root.pack-missing-retryable;
+        load-error: root.pack-missing-error;
+        close => { root.show-pack-missing = false; }
+        retry => { root.retry-pack-missing(); }
+        recheck => { root.recheck-pack-missing(); }
+        open-link(key) => { root.open-pack-missing-link(key); }
+        cancel-retry => { root.cancel-pack-missing-retry(); }
     }
 
     // ---------- 错误弹窗 ----------

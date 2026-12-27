@@ -26,6 +26,17 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     u.set_show_edit(false);
                     return;
                 }
+                let game_root = paths::game_dir();
+                if super::missing::instance_busy(&game_root, &name)
+                    || super::missing::instance_busy(&game_root, &val)
+                {
+                    u.set_show_edit(false);
+                    u.set_toast_text(SharedString::from(format!(
+                        "「{name}」正在补全或检测缺失文件，请等待完成或取消后再重命名"
+                    )));
+                    u.set_show_toast(true);
+                    return;
+                }
                 if let Err(e) = mc::install::validate_name(&val) {
                     u.set_toast_text(SharedString::from(e));
                     u.set_show_toast(true);
@@ -123,6 +134,14 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 u.set_show_toast(true);
                 return;
             };
+            if super::missing::instance_busy(&paths::game_dir(), &name) {
+                u.set_show_del(false);
+                u.set_toast_text(SharedString::from(format!(
+                    "「{name}」正在补全或检测缺失文件，请等待完成或取消后再删除"
+                )));
+                u.set_show_toast(true);
+                return;
+            }
             if !paths::versions_dir().join(&name).join(format!("{name}.json")).exists() {
                 u.set_show_del(false);
                 u.set_toast_text(SharedString::from(format!("找不到版本 {name}")));

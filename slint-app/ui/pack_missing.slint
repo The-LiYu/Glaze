@@ -1,0 +1,337 @@
+//! 整合包缺失文件补全弹层（导入结果与版本设置页共用）
+
+import { PackMissingItem } from "types.slint";
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { GhostButton } from "components.slint";
+
+export component PackMissingDialog inherits Rectangle {
+    in property <bool> open: false;
+    in property <string> name: "";
+    in property <[PackMissingItem]> items;
+    in property <bool> busy: false;
+    in property <bool> can-cancel: false;
+    in property <int> retryable-count: 0;
+    in property <string> load-error: "";
+    callback close();
+    callback retry();
+    callback recheck();
+    callback open-link(string);
+    callback cancel-retry();
+
+    visible: root.open;
+    opacity: root.open ? 1 : 0;
+    animate opacity { duration: Theme.motion-base; easing: ease-out; }
+    width: 100%;
+    height: 100%;
+    background: Theme.overlay;
+
+    TouchArea {
+        enabled: !root.busy;
+        clicked => { root.close(); }
+    }
+
+    VerticalLayout {
+        Rectangle { vertical-stretch: 1; }
+        HorizontalLayout {
+            Rectangle { horizontal-stretch: 1; }
+            Rectangle {
+                width: 660px;
+                border-radius: Theme.radius-modal;
+                background: Theme.modal;
+                border-width: 1px;
+                border-color: Theme.border-strong;
+                drop-shadow-blur: 24px;
+                drop-shadow-offset-y: 8px;
+                drop-shadow-color: Theme.shadow;
+                TouchArea { }
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 14px;
+
+                    // 标题栏：标题 + 缺件数徽标 + 关闭按钮
+                    HorizontalLayout {
+                        height: 28px;
+                        width: 100%;
+                        spacing: 8px;
+                        Text {
+                            text: "整合包缺失文件";
+                            color: Theme.text-primary;
+                            font-size: 17px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                        if root.items.length > 0 : VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                height: 20px;
+                                border-radius: 10px;
+                                background: Theme.warning-soft;
+                                border-width: 1px;
+                                border-color: Theme.warning-border;
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    Text {
+                                        text: root.items.length + " 项缺失";
+                                        color: Theme.warning-text;
+                                        font-size: Theme.font-micro;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Rectangle {
+                            width: 28px;
+                            height: 28px;
+                            border-radius: Theme.radius-control;
+                            background: close-ta.has-hover ? Theme.surface-4 : transparent;
+                            Path {
+                                width: 10px;
+                                height: 10px;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                viewbox-width: 10;
+                                viewbox-height: 10;
+                                commands: "M 1 1 L 9 9 M 9 1 L 1 9";
+                                stroke: close-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+                                stroke-width: 1.3px;
+                            }
+                            close-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.close(); }
+                            }
+                        }
+                    }
+
+                    // 实例名与状态摘要
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text {
+                            text: "实例：" + (root.name == "" ? "—" : root.name);
+                            color: Theme.text-primary;
+                            font-size: Theme.font-body;
+                            font-weight: 500;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: root.busy
+                                ? "正在处理缺失文件，请稍候…"
+                                : (root.load-error != ""
+                                    ? "读取缺失文件清单失败，暂时无法确认当前实例的文件完整性。"
+                                    : (root.items.length > 0
+                                        ? "共 " + root.items.length + " 个缺失文件；点击「重试可下载项」将仅重试允许下载的文件，其余请通过官网手动放入对应路径后重新检测。"
+                                        : "当前实例没有待补全的缺失文件。"));
+                            color: root.load-error != "" && !root.busy ? Theme.danger-text : Theme.text-secondary;
+                            font-size: Theme.font-small;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    // 缺件清单 / 空态
+                    Rectangle {
+                        height: 360px;
+                        border-radius: Theme.radius-control;
+                        background: Theme.inset;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+
+                        if root.open && root.items.length > 0 && root.load-error == "" : ScrollView {
+                            width: 100%;
+                            height: 100%;
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 8px;
+                                alignment: start;
+                                for item in root.items : Rectangle {
+                                    border-radius: Theme.radius-control;
+                                    background: Theme.surface-2;
+                                    border-width: 1px;
+                                    border-color: Theme.border-subtle;
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 6px;
+
+                                        // 目标路径 + 标签 + 逐项官网按钮
+                                        HorizontalLayout {
+                                            width: 100%;
+                                            spacing: 8px;
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                spacing: 4px;
+                                                Text {
+                                                    text: item.path;
+                                                    color: Theme.text-primary;
+                                                    font-size: Theme.font-body;
+                                                    font-weight: 600;
+                                                    wrap: char-wrap;
+                                                }
+                                                HorizontalLayout {
+                                                    spacing: 6px;
+                                                    Rectangle {
+                                                        height: 20px;
+                                                        horizontal-stretch: 0;
+                                                        border-radius: Theme.radius-sm;
+                                                        background: Theme.neutral-soft;
+                                                        border-width: 1px;
+                                                        border-color: Theme.neutral-border;
+                                                        HorizontalLayout {
+                                                            padding-left: 7px;
+                                                            padding-right: 7px;
+                                                            Text {
+                                                                text: item.source;
+                                                                color: Theme.neutral-text;
+                                                                font-size: Theme.font-micro;
+                                                                vertical-alignment: center;
+                                                            }
+                                                        }
+                                                    }
+                                                    Rectangle {
+                                                        height: 20px;
+                                                        horizontal-stretch: 0;
+                                                        border-radius: Theme.radius-sm;
+                                                        background: item.retryable ? Theme.info-soft : Theme.warning-soft;
+                                                        border-width: 1px;
+                                                        border-color: item.retryable ? Theme.info-border : Theme.warning-border;
+                                                        HorizontalLayout {
+                                                            padding-left: 7px;
+                                                            padding-right: 7px;
+                                                            Text {
+                                                                text: item.retryable ? "可重试" : "需手动下载";
+                                                                color: item.retryable ? Theme.info-text : Theme.warning-text;
+                                                                font-size: Theme.font-micro;
+                                                                vertical-alignment: center;
+                                                            }
+                                                        }
+                                                    }
+                                                    if item.ids != "" : Text {
+                                                        text: item.ids;
+                                                        color: Theme.text-muted;
+                                                        font-size: Theme.font-caption;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                        horizontal-stretch: 1;
+                                                    }
+                                                    if item.ids == "" : Rectangle {
+                                                        horizontal-stretch: 1;
+                                                    }
+                                                }
+                                            }
+                                            if item.has-link : VerticalLayout {
+                                                alignment: start;
+                                                GhostButton {
+                                                    text: "官网";
+                                                    height: 28px;
+                                                    min-width: 60px;
+                                                    clickable: !root.busy;
+                                                    clicked => { root.open-link(item.key); }
+                                                }
+                                            }
+                                        }
+
+                                        // 缺失原因
+                                        Text {
+                                            text: "原因：" + item.reason;
+                                            color: Theme.text-secondary;
+                                            font-size: Theme.font-small;
+                                            wrap: char-wrap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.open && !root.busy && root.load-error != "" : VerticalLayout {
+                            width: 100%;
+                            height: 100%;
+                            alignment: center;
+                            padding: 24px;
+                            spacing: 8px;
+                            Text {
+                                text: "读取缺失文件清单失败";
+                                color: Theme.danger-text;
+                                font-size: Theme.font-section;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                            }
+                            Text {
+                                text: root.load-error;
+                                color: Theme.text-secondary;
+                                font-size: Theme.font-small;
+                                horizontal-alignment: center;
+                                wrap: char-wrap;
+                            }
+                            Text {
+                                text: "请检查实例目录权限或清单文件后，点击左下角「重新检测」重试。";
+                                color: Theme.text-muted;
+                                font-size: Theme.font-caption;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        if root.items.length == 0 && (root.busy || root.load-error == "") : VerticalLayout {
+                            width: 100%;
+                            height: 100%;
+                            alignment: center;
+                            padding: 24px;
+                            spacing: 8px;
+                            Text {
+                                text: root.busy ? "正在加载缺失文件清单…" : "没有缺失文件";
+                                color: Theme.text-primary;
+                                font-size: Theme.font-section;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                            }
+                            Text {
+                                text: root.busy
+                                    ? "正在检查本地记录与文件状态"
+                                    : "该实例记录的所有整合包文件均已就绪；如果刚刚手动调整过文件，可点击左下角「重新检测」。";
+                                color: Theme.text-muted;
+                                font-size: Theme.font-small;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // 底部操作区
+                    HorizontalLayout {
+                        height: 32px;
+                        width: 100%;
+                        spacing: 8px;
+                        GhostButton {
+                            text: "重新检测";
+                            clickable: !root.busy;
+                            width: 92px;
+                            clicked => { root.recheck(); }
+                        }
+                        if root.can-cancel : GhostButton {
+                            text: "取消重试";
+                            danger: true;
+                            width: 92px;
+                            clicked => { root.cancel-retry(); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        GhostButton {
+                            text: "关闭";
+                            width: 76px;
+                            clicked => { root.close(); }
+                        }
+                        GhostButton {
+                            text: root.busy ? "处理中…" : (root.retryable-count > 0 ? "重试可下载项 (" + root.retryable-count + ")" : "重试可下载项");
+                            accent: true;
+                            clickable: !root.busy && root.retryable-count > 0;
+                            width: 132px;
+                            clicked => { root.retry(); }
+                        }
+                    }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        Rectangle { vertical-stretch: 1; }
+    }
+}

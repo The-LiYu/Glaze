@@ -296,10 +296,12 @@ pub(crate) fn fill_sel(ui: &AppWindow, st: &AppState) {
     if !v.pack.is_empty() {
         badges.push(SharedString::from(v.pack.as_str()));
     }
-    if settings::Settings::load().version_isolation {
+    let isolated = settings::Settings::load().version_isolation;
+    if isolated {
         badges.push(SharedString::from("版本隔离"));
     }
     ui.set_sel_badges(ModelRc::new(VecModel::from(badges)));
+    crate::ui::version::missing::refresh_selected_count(ui, &v.name, isolated);
 
     // 版本 JSON 详情
     match mc::install::detail(&v.name) {
@@ -343,6 +345,7 @@ pub(crate) fn clear_sel(ui: &AppWindow) {
     ui.set_sel_libs(SharedString::default());
     ui.set_sel_base(SharedString::default());
     ui.set_sel_badges(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+    ui.set_pack_missing_count(0);
 }
 
 pub(crate) fn refresh_dl(ui: &AppWindow, st: &AppState) {

@@ -28,10 +28,12 @@ pub(crate) fn start(u: &AppWindow, path: PathBuf) {
     u.set_toast_text(SharedString::from(format!("开始导入 {file_name}")));
     u.set_show_toast(true);
 
+    let game_root = paths::game_dir();
     let weak = u.as_weak();
 
     std::thread::spawn(move || {
         let cfg = settings::Settings::load();
+        let isolated = cfg.version_isolation;
 
         let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
             Ok(rt) => rt,
@@ -55,12 +57,22 @@ pub(crate) fn start(u: &AppWindow, path: PathBuf) {
                     let text = if r.files_missing.is_empty() {
                         format!("已导入 {}", r.name)
                     } else {
-                        format!("已导入 {}（{} 个文件需手动补）", r.name, r.files_missing.len())
+                        format!("已导入 {}（有 {} 个缺失文件）", r.name, r.files_missing.len())
                     };
                     // 先刷新列表（它会弹「已扫描到 N 个版本」），再用结果文案盖回去
                     u.invoke_rescan();
                     u.set_toast_text(SharedString::from(text));
                     u.set_show_toast(true);
+                    if !r.files_missing.is_empty() {
+                        crate::ui::version::missing::open_target(
+                            &u,
+                            mc::modpack::missing::Target {
+                                game_root,
+                                name: r.name,
+                                isolated,
+                            },
+                        );
+                    }
                 }
                 Err(e) => {
                     let cancelled = e.contains("取消");

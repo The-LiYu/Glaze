@@ -15,18 +15,18 @@ use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zip::ZipArchive;
 
-use crate::curseforge;
 use crate::report::Emitter;
 
-use super::{install, loader, manifest};
-use crate::net::{self, DlTask, Mirror, Progress};
+use super::{install, loader, manifest, mods};
+use crate::net::Progress;
 use crate::paths;
 use crate::settings::Settings;
+
+pub(crate) mod missing;
 
 const COPY_BUFFER_SIZE: usize = 256 * 1024;
 
@@ -212,26 +212,6 @@ pub fn pick_name(hint: &str, pack_name: &str) -> String {
         }
     }
     name
-}
-
-/// 相对路径 → 实例内绝对路径，顺手挡掉 `..` 之类的穿越
-fn safe_join(root: &Path, rel: &str) -> Option<PathBuf> {
-    let rel = rel.replace('\\', "/");
-    if rel.is_empty() || rel.starts_with('/') {
-        return None;
-    }
-    let mut out = root.to_path_buf();
-    for seg in rel.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
-            return None;
-        }
-        // 盘符之类
-        if seg.contains(':') {
-            return None;
-        }
-        out.push(seg);
-    }
-    Some(out)
 }
 
 // ---------------------------------------------------------------- 认包
@@ -426,9 +406,9 @@ fn unwrap_mrpack<R: Read + Seek>(
         .chars()
         .map(|c| if "\\/:*?\"<>|".contains(c) || (c as u32) < 0x20 { '_' } else { c })
         .collect();
-    let out = dir.join(format!("{}-{}.mrpack", clean, std::process::id()));
+    let out = dir.join(format!("{}-{}.mrpack", clean, uuid::Uuid::new_v4()));
     let mut src = zip.by_name(entry).map_err(|e| format!("读 {entry} 失败：{e}"))?;
-    let mut dst = std::fs::File::create(&out).map_err(|e| format!("写临时文件失败：{e}"))?;
+    let mut dst = std::fs::File::create_new(&out).map_err(|e| format!("写临时文件失败：{e}"))?;
     let mut buf = vec![0; COPY_BUFFER_SIZE];
     copy_with_buffer(&mut src, &mut dst, &mut buf).map_err(|e| format!("解出 {entry} 失败：{e}"))?;
     Ok(out)
@@ -473,6 +453,7 @@ async fn import_mrpack<R: Read + Seek>(
 
     let name = pick_name(name_hint, &index.name);
     install::validate_name(&name)?;
+    missing::check_new_instance(&paths::game_dir(), &name)?;
 
     // 安装加载器前先按包内文件总大小预检磁盘空间，空间不够就别把底座装一半
     let pack_bytes: u64 = index
@@ -480,8 +461,8 @@ async fn import_mrpack<R: Read + Seek>(
         .iter()
         .filter(|f| f.env.as_ref().and_then(|e| e.client.as_deref()) != Some("unsupported"))
         .filter(|f| f.downloads.iter().any(|u| !u.trim().is_empty()))
-        .map(|f| f.file_size)
-        .sum();
+        .try_fold(0u64, |sum, f| sum.checked_add(f.file_size))
+        .ok_or_else(|| "整合包声明的文件总大小溢出".to_string())?;
     crate::util::ensure_disk_space(&paths::game_dir(), pack_bytes, "导入整合包")?;
 
     // 1. 原版 + 加载器
@@ -524,65 +505,58 @@ async fn import_mrpack<R: Read + Seek>(
         t_extract.elapsed().as_secs_f64()
     ));
 
-    // 3. 资源文件
-    let mirror = Mirror::from_settings(settings);
-    let mut tasks: Vec<DlTask> = Vec::new();
-    let mut missing: Vec<String> = Vec::new();
-    let mut total = 0usize;
+    // 3. 资源文件：统一走暂存、校验、二次检查与无覆盖提交
+    let mut entries = Vec::new();
     for f in &index.files {
         if let Some(env) = &f.env {
             if env.client.as_deref() == Some("unsupported") {
                 continue;
             }
         }
-        total += 1;
-        let rel = f.path.replace('\\', "/");
-        let Some(dest) = safe_join(&inst_dir, &rel) else {
-            missing.push(rel);
-            continue;
-        };
-        let Some(url) = f.downloads.iter().find(|u| !u.trim().is_empty()) else {
-            // 作者未授权分发
-            missing.push(rel);
-            continue;
-        };
-        let sha1 = f.hashes.get("sha1").cloned().filter(|s| !s.is_empty());
-        let mut task = DlTask::new(&mirror, url, dest, sha1, f.file_size);
-        if task.sha1.is_none() {
-            task.sha512 = f.hashes.get("sha512").cloned().filter(|s| !s.is_empty());
-        }
-        task.extra_urls = f.downloads.iter().filter(|u| !u.trim().is_empty() && *u != url)
-            .cloned().collect();
-        tasks.push(task);
+        entries.push(missing::ImportEntry::Modrinth {
+            path: f.path.clone(),
+            downloads: f.downloads.clone(),
+            size: f.file_size,
+            sha1: f.hashes.get("sha1").cloned(),
+            sha512: f.hashes.get("sha512").cloned(),
+        });
     }
 
+    let target = missing::Target {
+        game_root: paths::game_dir(),
+        name: name.clone(),
+        isolated: settings.version_isolation,
+    };
+    let pack_meta = PackMeta {
+        pack: index.name.clone(),
+        pack_version: index.version_id.clone(),
+        mc: mc.clone(),
+        loader: loader_label,
+        loader_version: loader_ver,
+    };
     prog.set_label("下载整合包文件");
-    let tasks_len = tasks.len();
     let t_dl = Instant::now();
-    if tasks_len > 0 {
-        net::download_all(Some(app.clone()), tasks, prog, settings.download_threads as usize).await?;
-    }
+    let outcome = missing::process_import(
+        &target,
+        &pack_meta,
+        "modrinth",
+        entries,
+        app,
+        settings,
+        prog,
+    )
+    .await?;
     log_timing(format!(
-        "[import] 下载 {} 个文件：{:.1}s",
-        tasks_len,
+        "[import] 下载 {} 个文件（成功 {}，缺失 {}）：{:.1}s",
+        outcome.total,
+        outcome.ok,
+        outcome.missing_lines.len(),
         t_dl.elapsed().as_secs_f64()
     ));
     log_timing(format!("[import] 导入总耗时：{:.1}s", t_start.elapsed().as_secs_f64()));
 
-    finish_pack(
-        &name,
-        &PackMeta {
-            pack: index.name.clone(),
-            pack_version: index.version_id.clone(),
-            mc: mc.clone(),
-            loader: loader_label,
-            loader_version: loader_ver,
-        },
-        total,
-        tasks_len,
-        missing,
-        overrides,
-    )
+    prog.ensure_not_cancelled()?;
+    finish_pack(&name, &pack_meta, outcome, overrides)
 }
 
 // ---------------------------------------------------------------- CurseForge 包
@@ -615,6 +589,7 @@ async fn import_curseforge<R: Read + Seek>(
 
     let name = pick_name(name_hint, &m.name);
     install::validate_name(&name)?;
+    missing::check_new_instance(&paths::game_dir(), &name)?;
 
     let (loader_label, loader_ver);
     match loader_parsed {
@@ -645,149 +620,58 @@ async fn import_curseforge<R: Read + Seek>(
         overrides = extract_dirs(zip, &inst_dir, &[&format!("{ov}/")], prog)?;
     }
 
-    // 逐文件问 CF 要直链
+    // 逐文件问 CF 要元数据（保留批量查询 + 单文件回退），再统一走缺件与暂存管线
     prog.set_label(&format!("查询整合包文件（0/{}）", m.files.len()));
     prog.clear_percent();
-    let mirror = Mirror::from_settings(settings);
-    let mut classes = HashMap::new();
     let mut seen = HashSet::new();
     let files: Vec<_> = m.files.iter().filter(|f| seen.insert((f.project_id, f.file_id))).cloned().collect();
-    for f in &files {
-        classes.entry(f.project_id).or_insert_with(tokio::sync::OnceCell::new);
-    }
-    let file_count = files.len();
-    let total = file_count;
-    // 内置代理当前只开放 GET；个人 Key 对应官方支持的批量 POST。
-    let batch_supported = std::sync::atomic::AtomicBool::new(!curseforge::use_builtin());
-    let results = stream::iter(files)
-        .chunks(20)
-        .then(|chunk| {
-            let supported = &batch_supported;
-            async move {
-                let ids: Vec<_> = chunk.iter().map(|f| (f.project_id, f.file_id)).collect();
-                let mut metadata = HashMap::new();
-                if supported.load(std::sync::atomic::Ordering::Relaxed) {
-                    match curseforge::batch_file_meta(&ids).await {
-                        Ok(items) => metadata.extend(items),
-                        Err(e) => {
-                            crate::log_warn!("CurseForge 批量查询不可用，回退单文件查询：{e}");
-                            supported.store(false, std::sync::atomic::Ordering::Relaxed);
-                        }
-                    }
-                }
-                chunk.into_iter().map(|f| {
-                    let meta = metadata.remove(&(f.project_id, f.file_id));
-                    (f, meta)
-                }).collect::<Vec<_>>()
+    let ids: Vec<_> = files.iter().map(|f| (f.project_id, f.file_id)).collect();
+    let results = missing::cancellable(
+        prog,
+        missing::lookup_cf_meta(ids, settings.download_threads as usize),
+    ).await?;
+    let mut result_map: HashMap<(u64, u64), Result<crate::curseforge::FileMeta, String>> =
+        results.into_iter().collect();
+    let entries = files
+        .into_iter()
+        .map(|f| {
+            let key = (f.project_id, f.file_id);
+            let meta = result_map
+                .remove(&key)
+                .unwrap_or_else(|| Err("CurseForge 查询无结果".into()));
+            missing::ImportEntry::CurseForge {
+                project_id: f.project_id,
+                file_id: f.file_id,
+                meta,
             }
         })
-        .flat_map(stream::iter)
-        .map(|(f, meta)| {
-            let class = &classes[&f.project_id];
-            async move {
-                let meta = match meta {
-                    Some(meta) => Ok(meta),
-                    None => curseforge::file_meta(f.project_id, f.file_id, class).await,
-                };
-                (meta, f)
-            }
-        })
-        .buffer_unordered((settings.download_threads as usize).clamp(1, 4))
-        .enumerate()
-        .map(|(i, (meta, f))| {
-            let res = match meta {
-                Ok(meta) => {
-                    let sub = cf_subdir(meta.class_id);
-                    let file = sanitize_file_name(&meta.file_name);
-                    if file.is_empty() {
-                        Ok(None)
-                    } else {
-                        match &meta.url {
-                            Some(url) if !url.trim().is_empty() => {
-                                let dest = inst_dir.join(sub).join(&file);
-                                let sha1 = (!meta.sha1.is_empty()).then(|| meta.sha1.clone());
-                                Ok(Some(DlTask::new(&mirror, url, dest, sha1, meta.size)))
-                            }
-                            _ => Ok(None),
-                        }
-                    }
-                }
-                Err(e) => Err(format!("项目 {}/文件 {}：{e}", f.project_id, f.file_id)),
-            };
-            (i, res)
-        });
-
-    let mut missing = Vec::new();
-    let mut ok: usize = 0;
-    if settings.download_engine == "v2" {
-        let mut destinations = HashMap::<PathBuf, (u64, Option<String>, String)>::new();
-        let source = results.map(|(_i, res)| {
-            match res {
-                Ok(Some(t)) => {
-                    if let Some(previous) = destinations.get(&t.path) {
-                        if previous.0 != t.size || previous.1 != t.sha1
-                            || (t.sha1.is_none() && previous.2 != t.url)
-                        {
-                            return Err(format!("整合包下载目标冲突：{}", t.path.display()));
-                        }
-                        ok += 1;
-                        return Ok(None);
-                    }
-                    crate::util::ensure_disk_space(&paths::game_dir(), t.size, "导入整合包")?;
-                    destinations.insert(t.path.clone(), (t.size, t.sha1.clone(), t.url.clone()));
-                    ok += 1;
-                    Ok(Some(t))
-                }
-                Ok(None) => {
-                    missing.push("（作者未授权分发，需要手动下载）".to_string());
-                    Ok(None)
-                }
-                Err(e) => {
-                    missing.push(e);
-                    Ok(None)
-                }
-            }
-        });
-        prog.set_label("查询并下载整合包文件");
-        let failures = net::download_stream(source, file_count, prog, settings.download_threads as usize).await?;
-        for (path, error) in failures {
-            ok = ok.saturating_sub(1);
-            missing.push(format!("{}：{error}", path.display()));
-        }
-    } else {
-        let mut tasks = Vec::new();
-        futures_util::pin_mut!(results);
-        while let Some((_i, res)) = results.next().await {
-            match res {
-                Ok(Some(t)) => tasks.push(t),
-                Ok(None) => missing.push("（作者未授权分发，需要手动下载）".to_string()),
-                Err(e) => missing.push(e),
-            }
-        }
-        prog.set_label("下载整合包文件");
-        prog.ensure_not_cancelled()?;
-        let pack_bytes: u64 = tasks.iter().map(|t| t.size).sum();
-        crate::util::ensure_disk_space(&paths::game_dir(), pack_bytes, "导入整合包")?;
-        ok = tasks.len();
-        if ok > 0 {
-            net::download_all(Some(app.clone()), tasks, prog, settings.download_threads as usize).await?;
-        }
-    }
-
-    finish_pack(
-        &name,
-        &PackMeta {
-            pack: m.name.clone(),
-            pack_version: m.version.clone(),
-            mc,
-            loader: loader_label,
-            loader_version: loader_ver,
-        },
-        total,
-        ok,
-        missing,
-        overrides,
+        .collect::<Vec<_>>();
+    let target = missing::Target {
+        game_root: paths::game_dir(),
+        name: name.clone(),
+        isolated: settings.version_isolation,
+    };
+    let pack_meta = PackMeta {
+        pack: m.name.clone(),
+        pack_version: m.version.clone(),
+        mc,
+        loader: loader_label,
+        loader_version: loader_ver,
+    };
+    prog.set_label("查询并下载整合包文件");
+    let outcome = missing::process_import(
+        &target,
+        &pack_meta,
+        "curseforge",
+        entries,
+        app,
+        settings,
+        prog,
     )
+    .await?;
+
+    prog.ensure_not_cancelled()?;
+    finish_pack(&name, &pack_meta, outcome, overrides)
 }
 
 fn cf_subdir(class_id: u32) -> &'static str {
@@ -857,8 +741,10 @@ fn import_game_body<R: Read + Seek>(
         .unwrap_or_default();
     let name = pick_name(name_hint, if orig_id.is_empty() { &stem } else { &orig_id });
     install::validate_name(&name)?;
+    missing::check_new_instance(&paths::game_dir(), &name)?;
 
     let inst_root = paths::versions_dir().join(&name);
+    std::fs::create_dir(&inst_root).map_err(|e| format!("创建游戏实例失败：{e}"))?;
     let mut written = 0usize;
     prog.set_label("解压游戏本体");
 
@@ -877,10 +763,7 @@ fn import_game_body<R: Read + Seek>(
             let _ = std::fs::remove_dir_all(&inst_root);
             return Err("已取消".into());
         }
-        let mut entry = match zip.by_index(i) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
+        let mut entry = zip.by_index(i).map_err(|e| format!("读取游戏条目失败：{e}"))?;
         if entry.is_dir() {
             continue;
         }
@@ -892,14 +775,8 @@ fn import_game_body<R: Read + Seek>(
         } else {
             continue;
         };
-        let Some(dest) = safe_join(&inst_root, &rel) else { continue };
-        if let Some(dir) = dest.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(mut out) = std::fs::File::create(&dest) {
-            if copy_with_buffer(&mut entry, &mut out, &mut copy_buf).is_ok() {
-                written += 1;
-            }
+        if extract_one_no_overwrite(&inst_root, &rel, &mut entry, &mut copy_buf)?.is_some() {
+            written += 1;
         }
         body_done += 1;
         if body_done.is_multiple_of(16) || body_done == body_total {
@@ -912,7 +789,7 @@ fn import_game_body<R: Read + Seek>(
     let inst_dir = paths::instance_dir(&name, settings.version_isolation);
     let extras = ["mods/", "config/", "resourcepacks/", "shaderpacks/", "scripts/", "defaultconfigs/", "kubejs/"];
     if !body.prefix.is_empty() && inst_dir != inst_root {
-        let _ = extract_dirs(zip, &inst_dir, &extras, prog);
+        extract_dirs(zip, &inst_dir, &extras, prog)?;
     }
 
     // 改名：launch 只认 versions/<name>/<name>.jar + <name>.json
@@ -987,26 +864,10 @@ struct PackMeta {
 fn finish_pack(
     name: &str,
     meta: &PackMeta,
-    total: usize,
-    ok: usize,
-    missing: Vec<String>,
+    outcome: missing::ImportOutcome,
     overrides: usize,
 ) -> Result<PackReport, String> {
-    // 缺文件清单落盘，让人照着放
-    if !missing.is_empty() {
-        let list = paths::versions_dir()
-            .join(name)
-            .join("glaze")
-            .join("missing-files.txt");
-        if let Some(dir) = list.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let body = format!(
-            "以下文件没能自动下载，需要自己下载后放到对应位置：\n\n{}\n",
-            missing.join("\n")
-        );
-        let _ = std::fs::write(&list, body);
-    }
+    // 缺件记录（JSON 主数据 + TXT 兼容镜像）已由 missing::process_import 落盘。
 
     // 回写 install.json：source 记成 modpack，包名与版本一并留下
     let mut m = manifest::load(name).unwrap_or_default();
@@ -1035,9 +896,9 @@ fn finish_pack(
         mc: meta.mc.clone(),
         loader: meta.loader.clone(),
         loader_version: meta.loader_version.clone(),
-        files_total: total,
-        files_ok: ok,
-        files_missing: missing,
+        files_total: outcome.total,
+        files_ok: outcome.ok,
+        files_missing: outcome.missing_lines,
         overrides,
     })
 }
@@ -1064,6 +925,43 @@ fn count_entries<R: Read + Seek>(zip: &mut ZipArchive<R>, prefixes: &[&str]) -> 
     (total, bytes)
 }
 
+fn extract_one_no_overwrite<R: Read>(
+    root: &Path,
+    rel: &str,
+    entry: &mut R,
+    copy_buf: &mut [u8],
+) -> Result<Option<u64>, String> {
+    // 拒绝不安全的包内路径，真实文件系统错误则向上传递。
+    if missing::validate_relative(rel).is_err() {
+        return Ok(None);
+    }
+    let dest = missing::safe_join_checked(root, rel)?;
+    match std::fs::symlink_metadata(&dest) {
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("检查整合包目标 {rel} 失败：{e}")),
+    }
+    let dir = dest.parent().ok_or_else(|| "缺少解压目录".to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建解压目录失败：{e}"))?;
+    missing::safe_join_checked(root, rel)?;
+    let tmp = dir.join(format!(".glaze-extract-{}", uuid::Uuid::new_v4()));
+    let mut out = std::fs::File::create_new(&tmp).map_err(|e| format!("创建解压临时文件失败：{e}"))?;
+    let copied = copy_with_buffer(entry, &mut out, copy_buf)
+        .and_then(|n| out.flush().map(|_| n));
+    drop(out);
+    missing::safe_join_checked(root, rel)?;
+    let result = match copied {
+        Ok(n) => match mods::rename_without_overwrite(&tmp, &dest) {
+            Ok(()) => return Ok(Some(n)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+            Err(e) => Err(format!("保存整合包文件 {rel} 失败：{e}")),
+        },
+        Err(e) => Err(format!("解压整合包文件 {rel} 失败：{e}")),
+    };
+    let _ = std::fs::remove_file(&tmp);
+    result
+}
+
 fn extract_dirs<R: Read + Seek>(
     zip: &mut ZipArchive<R>,
     root: &Path,
@@ -1084,10 +982,7 @@ fn extract_dirs<R: Read + Seek>(
         if prog.cancelled() {
             return Err("已取消".into());
         }
-        let mut entry = match zip.by_index(i) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
+        let mut entry = zip.by_index(i).map_err(|e| format!("读取整合包条目失败：{e}"))?;
         if entry.is_dir() {
             continue;
         }
@@ -1099,16 +994,10 @@ fn extract_dirs<R: Read + Seek>(
         if rel.is_empty() {
             continue;
         }
-        let Some(dest) = safe_join(root, &rel) else { continue };
-        if let Some(dir) = dest.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        // 流式写，别把每个条目整个读进内存再落盘
-        if let Ok(mut out) = std::fs::File::create(&dest) {
-            if let Ok(n) = copy_with_buffer(&mut entry, &mut out, &mut copy_buf) {
-                count += 1;
-                written_bytes += n;
-            }
+        // 已有文件（共享目录或重导）一律保留：先写同目录临时文件，再无覆盖改名。
+        if let Some(n) = extract_one_no_overwrite(root, &rel, &mut entry, &mut copy_buf)? {
+            count += 1;
+            written_bytes += n;
         }
         done += 1;
         // 按字节推进度：小文件多、大文件少时，文件数几乎不动，字节数更接近真实进度
@@ -1216,6 +1105,33 @@ mod tests {
             1
         );
         assert_eq!(std::fs::read(root.join("config/test.bin")).unwrap(), data);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn extract_dirs_preserves_existing_files_and_rejects_escape() {
+        let mut zip = make_zip(&[
+            ("overrides/config/test.bin", b"new"),
+            ("overrides/../escape.txt", b"bad"),
+            ("overrides/GLAZE/missing-files.json", b"bad"),
+            ("overrides/Versions/Other/glaze/missing-files.txt", b"bad"),
+        ]);
+        let root = crate::util::temp_test_dir(&format!(
+            "modpack-extract-no-overwrite-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(root.join("config/test.bin"), b"keep").unwrap();
+        assert_eq!(
+            extract_dirs(&mut zip, &root, &["overrides/"], &Progress::default()).unwrap(),
+            0
+        );
+        assert_eq!(std::fs::read(root.join("config/test.bin")).unwrap(), b"keep");
+        assert!(!root.join("escape.txt").exists());
+        assert!(!root.join("GLAZE").exists());
+        assert!(!root.join("Versions").exists());
+        let mut broken = make_zip(&[("overrides/config/test.bin/child", b"bad")]);
+        assert!(extract_dirs(&mut broken, &root, &["overrides/"], &Progress::default()).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 

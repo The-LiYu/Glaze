@@ -130,3 +130,14 @@ export struct ExportItem {
     size: string,
     checked: bool,
 }
+
+// 整合包缺失文件条目（由后端快照映射，仅保留稳定 key 与展示字段）
+export struct PackMissingItem {
+    key: string,
+    source: string,
+    ids: string,
+    path: string,
+    reason: string,
+    retryable: bool,
+    has-link: bool,
+}
