@@ -154,8 +154,6 @@ fn open_detail(u: &AppWindow, st: &Rc<RefCell<AppState>>, id: String, src: i32, 
     if id.is_empty() {
         return;
     }
-    // 换项目了：上一条「卸载并安装」的待确认操作作废
-    *res_pending().lock().unwrap_or_else(|e| e.into_inner()) = None;
     // 返回栈：进前置模组那一步先记住来路
     if push {
         let cur = {
@@ -185,6 +183,7 @@ fn open_detail(u: &AppWindow, st: &Rc<RefCell<AppState>>, id: String, src: i32, 
             res_version_of(&s),
         )
     };
+    let session = super::download::open(u, src, &id, cat, &version, iso);
     // 先用列表里已有的信息把详情页铺上，别让页面空着
     let (title, sub, icon) = {
         let store = res_store().lock().unwrap_or_else(|e| e.into_inner());
@@ -271,7 +270,7 @@ fn open_detail(u: &AppWindow, st: &Rc<RefCell<AppState>>, id: String, src: i32, 
             });
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(u) = weak.upgrade() else { return };
-                if u.get_res_detail().as_str() != id {
+                if !session.current(&u) {
                     return;
                 }
                 let (project_ok, vers_ok) = (out.0.is_ok(), out.1.is_ok());
@@ -376,7 +375,7 @@ fn open_detail(u: &AppWindow, st: &Rc<RefCell<AppState>>, id: String, src: i32, 
         });
         let _ = slint::invoke_from_event_loop(move || {
             let Some(u) = weak.upgrade() else { return };
-            if u.get_res_detail().as_str() != id {
+            if !session.current(&u) {
                 // 用户已经点去别的项目了
                 return;
             }
@@ -446,11 +445,9 @@ fn open_detail(u: &AppWindow, st: &Rc<RefCell<AppState>>, id: String, src: i32, 
                             date: v.date_published.get(0..10).unwrap_or(&v.date_published).to_string(),
                             loader: v.loaders.join("/"),
                             game: v.game_versions.first().cloned().unwrap_or_default(),
-                            filename: name,
-                            size: f.size,
+                            spec: mc::resource_file::Spec { name, ..mc::resource_file::Spec::mr(&f) },
                             url: f.url,
-                            sha1: f.hashes.get("sha1").cloned().unwrap_or_default(),
-                            file_id: 0,
+                            file_id: v.id.clone(),
                             state: String::new(),
                             installed: false,
                         });
@@ -554,6 +551,7 @@ pub(crate) fn open_mod(u: &AppWindow, entry: &mc::mods::ModEntry) {
 
 /// 关掉详情页：清掉当前项目、版本行、前置列表，返回按钮文案复位
 fn close_detail(u: &AppWindow) {
+    super::download::close(u);
     u.set_res_detail(SharedString::from(""));
     u.set_res_back_label(SharedString::from("← 返回资源列表"));
     u.set_res_d_deps(ModelRc::new(VecModel::from(Vec::<ResDepItem>::new())));

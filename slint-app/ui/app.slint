@@ -202,7 +202,7 @@ export component AppWindow inherits Window {
     in-out property <string> res-back-label: "← 返回资源列表";
     // 详情页这次加载有没有失败（失败时显示「重试」）
     in-out property <bool> res-d-can-retry: false;
-    // 已装某版本又点另一个版本时：确认「先卸载再安装」
+    // 已装某版本又点另一个版本时：确认安全替换
     in-out property <bool> show-res-replace: false;
     in-out property <string> res-replace-tip: "";
     in-out property <bool> show-mod-plan: false;
@@ -496,6 +496,7 @@ export component AppWindow inherits Window {
     callback res-dl-cancel();
     callback res-dep-open(string, int);
     callback res-replace-confirm();
+    callback res-replace-cancel();
     callback res-page-go(int);
     callback nav(int);
     /// 设置页「申请 API Key」：浏览器打开 CurseForge 控制台
@@ -2073,14 +2074,16 @@ export component AppWindow inherits Window {
         }
     }
 
-    // ---------- 换版本：先卸载再安装 ----------
+    // ---------- 确认资源替换 ----------
     Dialog {
         open: root.show-res-replace;
-        dismissed => { root.show-res-replace = false; }
+        dismissed => { root.res-replace-cancel(); }
         card-width: 460px;
-        Text { text: "换一个版本安装"; color: Theme.text-primary; font-size: 17px; font-weight: 600; }
+        Text { text: "替换资源版本"; color: Theme.text-primary; font-size: 17px; font-weight: 600; }
         Text {
             text: root.res-replace-tip;
+            width: 100%;
+            overflow: clip;
             color: Theme.text-secondary;
             font-size: 12.5px;
             wrap: word-wrap;
@@ -2089,11 +2092,11 @@ export component AppWindow inherits Window {
             width: 100%;
             spacing: 8px;
             Rectangle { horizontal-stretch: 1; }
-            GhostButton { text: "取消"; width: 86px; clicked => { root.show-res-replace = false; } }
+            GhostButton { text: "取消"; width: 86px; clicked => { root.res-replace-cancel(); } }
             PrimaryButton {
-                text: "卸载并安装";
+                text: "确认替换";
                 width: 112px;
-                clicked => { root.show-res-replace = false; root.res-replace-confirm(); }
+                clicked => { root.res-replace-confirm(); }
             }
         }
     }

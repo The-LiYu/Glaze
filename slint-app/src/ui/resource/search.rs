@@ -82,6 +82,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 let mut vers = res_vers().lock().unwrap_or_else(|e| e.into_inner());
                 vers.clear();
             }
+            super::download::close(&u);
             u.set_res_src(v);
             u.set_res_items(ModelRc::new(VecModel::from(Vec::<ResItem>::new())));
             u.invoke_res_search();

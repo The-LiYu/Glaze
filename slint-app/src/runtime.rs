@@ -47,12 +47,10 @@ pub(crate) struct ResVer {
     pub(crate) date: String,
     pub(crate) loader: String,
     pub(crate) game: String,
-    pub(crate) filename: String,
-    pub(crate) size: u64,
+    pub(crate) spec: mc::resource_file::Spec,
     pub(crate) url: String,
-    pub(crate) sha1: String,
-    /// CurseForge 的 fileId（Modrinth 侧填 0）：直链缺失时要拿它去换 download-url
-    pub(crate) file_id: u64,
+    /// Modrinth version ID 或 CurseForge file ID。
+    pub(crate) file_id: String,
     pub(crate) state: String,
     /// 当前实例的对应目录里已经有这个文件（详情页那一行显示「已安装」）
     pub(crate) installed: bool,
@@ -110,12 +108,6 @@ pub(crate) fn res_hist() -> &'static Mutex<Vec<(String, i32)>> {
 pub(crate) fn res_from_mods() -> &'static AtomicBool {
     static F: OnceLock<AtomicBool> = OnceLock::new();
     F.get_or_init(|| AtomicBool::new(false))
-}
-
-/// 正在等「卸载并安装」确认的那个版本行下标；None 表示没有待确认的操作
-pub(crate) fn res_pending() -> &'static Mutex<Option<usize>> {
-    static S: OnceLock<Mutex<Option<usize>>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(None))
 }
 
 pub(crate) fn res_detail_cur() -> &'static Mutex<Option<ResDetail>> {

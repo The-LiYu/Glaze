@@ -33,11 +33,9 @@ pub(crate) fn cf_ver_row(f: curseforge::CfFile) -> Option<ResVer> {
         date: f.file_date.get(0..10).unwrap_or("").to_string(),
         loader: loaders.join("/"),
         game,
-        filename: name,
-        size: f.file_length,
+        spec: mc::resource_file::Spec { name, ..mc::resource_file::Spec::cf(&f) },
         url: f.download_url.clone().unwrap_or_default(),
-        sha1: f.sha1(),
-        file_id: f.id,
+        file_id: f.id.to_string(),
         state: String::new(),
         installed: false,
     })
@@ -212,7 +210,7 @@ pub(crate) fn res_ver_items() -> Vec<ResVerItem> {
                     _ => 2,
                 },
                 meta: SharedString::from(meta),
-                file: SharedString::from(format!("{} · {:.1} MB", v.filename, v.size as f64 / 1_048_576.0)),
+                file: SharedString::from(format!("{} · {:.1} MB", v.spec.name, v.spec.size as f64 / 1_048_576.0)),
                 state: SharedString::from(v.state.as_str()),
                 installed: v.installed,
             }
@@ -249,89 +247,19 @@ pub(crate) fn res_dep_items() -> Vec<ResDepItem> {
         .collect()
 }
 
-/// 目标目录里已有的文件名（小写、去掉 .disabled）。用来判断某个版本是否已经装过
-pub(crate) fn installed_names(cat: i32, version: &str, isolation: bool) -> Vec<String> {
-    let dir = modrinth::dest_dir(cat, version, isolation);
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    let mut out: Vec<String> = Vec::new();
-    for item in rd.flatten() {
-        if !item.path().is_file() {
-            continue;
-        }
-        let Some(name) = item.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        let lower = name.to_ascii_lowercase();
-        // 禁用状态只是把后缀改成 .disabled，文件本身还算装着的
-        let stem = lower.strip_suffix(".disabled").unwrap_or(&lower);
-        out.push(stem.to_string());
-    }
-    out
-}
-
-/// 按文件名把「已安装」刷到每个版本行上：文件名和远端一致，所以能精确对上版本。
-/// 整合包常见做法是给文件名加「[中文名] 」前缀，所以按后缀匹配。
+/// 后缀只用于展示候选。同名版本用摘要区分，实际替换还会重新验明原件。
 pub(crate) fn refresh_installed(cat: i32, version: &str, isolation: bool) {
-    let names = installed_names(cat, version, isolation);
+    let dir = modrinth::dest_dir(cat, version, isolation);
     let mut store = res_vers().lock().unwrap_or_else(|e| e.into_inner());
+    let names: Vec<_> = store.iter().map(|v| v.spec.name.to_ascii_lowercase()).collect();
+    let paths = mc::resource_file::candidates(&dir, &names).unwrap_or_default();
     for v in store.iter_mut() {
-        let lower = v.filename.to_ascii_lowercase();
-        v.installed = !lower.is_empty() && names.iter().any(|n| *n == lower || n.ends_with(&lower));
-        // 已安装的行不用再显示「已下载」，否则两个标签重复
+        let duplicate = names.iter().filter(|n| n.eq_ignore_ascii_case(&v.spec.name)).nth(1).is_some();
+        v.installed = paths.iter().any(|p| v.spec.candidate(p) && (!duplicate || v.spec.matches(p)));
         if v.installed {
             v.state.clear();
         }
     }
-}
-
-/// 卸载已安装的版本行：删掉目标目录里的文件（含 .disabled 状态），返回删掉的文件名
-pub(crate) fn remove_installed(cat: i32, version: &str, isolation: bool) -> Result<Vec<String>, String> {
-    let dir = modrinth::dest_dir(cat, version, isolation);
-    let files: Vec<String> = {
-        let store = res_vers().lock().unwrap_or_else(|e| e.into_inner());
-        store
-            .iter()
-            .filter(|v| v.installed)
-            .map(|v| v.filename.to_ascii_lowercase())
-            .collect()
-    };
-    if files.is_empty() {
-        return Ok(Vec::new());
-    }
-    // 先列出磁盘上的真实文件名（可能带「[中文名] 」前缀），再按后缀认领
-    let mut on_disk: Vec<(String, String)> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&dir) {
-        for item in rd.flatten() {
-            if !item.path().is_file() {
-                continue;
-            }
-            let Some(name) = item.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            let lower = name.to_ascii_lowercase();
-            let stem = lower.strip_suffix(".disabled").unwrap_or(&lower).to_string();
-            on_disk.push((stem, name));
-        }
-    }
-    let mut hits: Vec<String> = Vec::new();
-    for (stem, name) in &on_disk {
-        // 远端文件名落到本地前已经截过路径，这里再兜一次
-        if files
-            .iter()
-            .any(|f| !f.is_empty() && !f.contains('/') && !f.contains('\\') && (stem == f || stem.ends_with(f)))
-        {
-            hits.push(name.clone());
-        }
-    }
-    let mut removed: Vec<String> = Vec::new();
-    for name in hits {
-        let p = dir.join(&name);
-        std::fs::remove_file(&p).map_err(|e| format!("删除 {name} 失败：{e}"))?;
-        removed.push(name);
-    }
-    Ok(removed)
 }
 
 pub(crate) fn set_res_state_of(id: &str, state: &str) {
@@ -349,105 +277,3 @@ pub(crate) fn res_title_of(id: &str) -> String {
         .map(|e| e.hit.title.clone())
         .unwrap_or_default()
 }
-
-/// 把一个具体文件下到 cat 对应的目录；`ver_idx` 有值时顺手更新详情页那一行的状态
-/// 一次资源文件下载要带的信息。参数太多，打包成结构体，调用处也更清楚。
-pub(crate) struct ResFileJob {
-    pub cat: i32,
-    pub version_name: String,
-    pub isolation: bool,
-    pub filename: String,
-    pub url: String,
-    pub sha1: String,
-    pub sha512: Option<String>,
-    pub size: u64,
-    pub ver_idx: Option<usize>,
-    pub project_id: Option<String>,
-    pub delivery: Option<crate::ResDeliveryRow>,
-}
-
-pub(crate) fn spawn_res_file_download(ui: &AppWindow, job: ResFileJob) {
-    let ResFileJob { cat, version_name, isolation, filename, url, sha1, sha512, size, ver_idx, project_id, delivery } = job;
-    if ui.get_res_dl_busy() {
-        if let Some(id) = &project_id {
-            set_res_state_of(id, "");
-            ui.set_res_items(ModelRc::new(VecModel::from(res_items())));
-        }
-        if let Some(i) = ver_idx {
-            if let Some(v) = res_vers().lock().unwrap_or_else(|e| e.into_inner()).get_mut(i) {
-                v.state.clear();
-            }
-            ui.set_res_d_vers(ModelRc::new(VecModel::from(res_ver_items())));
-        }
-        ui.set_toast_text(SharedString::from("已有资源下载正在进行"));
-        ui.set_show_toast(true);
-        return;
-    }
-    let dir = modrinth::dest_dir(cat, &version_name, isolation);
-    let dir_name = modrinth::dir_label(cat);
-    let weak = ui.as_weak();
-    let (prog, emitter) = DownloadSlot::Resource.start(ui, &filename, "资源下载", "下载资源文件");
-    if let Some(row) = delivery {
-        ui.invoke_deliver_resource_row(row);
-    }
-    std::thread::spawn(move || {
-        let res = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Err(e) => Err(format!("创建运行时失败：{e}")),
-            Ok(rt) => rt.block_on(async {
-            if let Some(parent) = dir.parent() {
-                let _ = tokio::fs::create_dir_all(parent).await;
-            }
-            tokio::fs::create_dir_all(&dir).await.map_err(|e| format!("创建目录失败：{e}"))?;
-            let dest = dir.join(&filename);
-            let mirror = net::Mirror::new("official", "");
-            let sha = if sha1.trim().is_empty() { None } else { Some(sha1.clone()) };
-            let mut task = net::DlTask::new(&mirror, &url, dest, sha, size);
-            task.sha512 = sha512;
-            let _report = prog.keep_reporting(Some(emitter.clone()), "install-progress");
-            let threads = settings::Settings::load().download_threads as usize;
-            net::download_all(Some(emitter.clone()), vec![task], &prog, threads).await
-            }),
-        };
-        let _ = slint::invoke_from_event_loop(move || {
-            let Some(u) = weak.upgrade() else { return };
-            DownloadSlot::Resource.finish(&u);
-            let ok = res.is_ok();
-            let cancelled = matches!(&res, Err(e) if e.contains("取消"));
-            if let Some(id) = project_id {
-                set_res_state_of(&id, if ok { "已下载" } else if cancelled { "" } else { "失败" });
-                u.set_res_items(ModelRc::new(VecModel::from(res_items())));
-            }
-            if let Some(i) = ver_idx {
-                {
-                    let mut store = res_vers().lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(v) = store.get_mut(i) {
-                        v.state = if ok {
-                            "已下载".into()
-                        } else if cancelled {
-                            String::new()
-                        } else {
-                            "失败".into()
-                        };
-                    }
-                }
-                // 装完了就重新扫一遍目录，让那一行立刻变成「已安装」
-                if ok {
-                    refresh_installed(cat, &version_name, isolation);
-                }
-                u.set_res_d_vers(ModelRc::new(VecModel::from(res_ver_items())));
-            }
-            match res {
-                Ok(()) => {
-                    u.set_toast_text(SharedString::from(format!("已下载到 {dir_name}\\{filename}")));
-                    u.set_show_toast(true);
-                }
-                Err(e) if e.contains("取消") => {
-                    u.set_toast_text(SharedString::from("已取消下载"));
-                    u.set_show_toast(true);
-                }
-                Err(e) => show_error_brief(&u, format!("下载失败：{e}")),
-            }
-        });
-    });
-}
-
