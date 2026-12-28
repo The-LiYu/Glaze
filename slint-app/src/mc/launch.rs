@@ -135,7 +135,7 @@ fn publish_game_exit(
         Ok(s) => s.code().unwrap_or(-1),
         Err(_) => -1,
     };
-    let exit = finish_game_generation(pid, generation, code)?;
+    let exit = finish_game_generation(pid, generation, i64::from(code))?;
     if exit.stopped {
         crate::log_info!("游戏已主动结束：pid={pid} code={code}");
     } else if exit.is_crash() {
