@@ -58,6 +58,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 super::cloning::busy_conflict_for_instance(&u, &paths::game_dir(), &name)
                     .or_else(|| super::saves::busy_message_if_busy(&u))
                     .or_else(|| super::upgrade::busy_message_if_busy(&u))
+                    .or_else(|| super::health::busy_message_if_busy(&u))
             {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);
@@ -110,6 +111,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             match instance::save(&name, &ins) {
                 Ok(_) => {
                     u.set_show_ins(false);
+                    super::health::on_context_changed(&u);
                     push_log(&u, &format!("[Glaze] 已保存 {name} 的实例设置"));
                     u.set_toast_text(SharedString::from(format!("已保存 {name} 的实例设置")));
                 }
@@ -132,6 +134,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 super::cloning::busy_conflict_for_instance(&u, &paths::game_dir(), &name)
                     .or_else(|| super::saves::busy_message_if_busy(&u))
                     .or_else(|| super::upgrade::busy_message_if_busy(&u))
+                    .or_else(|| super::health::busy_message_if_busy(&u))
             {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);
@@ -140,6 +143,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             match instance::save(&name, &instance::InstanceSettings::default()) {
                 Ok(_) => {
                     u.set_show_ins(false);
+                    super::health::on_context_changed(&u);
                     push_log(&u, &format!("[Glaze] 已清除 {name} 的实例设置"));
                     u.set_toast_text(SharedString::from(format!("{name} 已回到跟随全局")));
                 }

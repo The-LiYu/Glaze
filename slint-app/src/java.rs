@@ -16,7 +16,7 @@ pub struct JavaInfo {
 
 const RUNTIME_ALL: &str = "https://launchermeta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json";
 
-fn parse_major(version: &str) -> Option<u32> {
+pub(crate) fn parse_major(version: &str) -> Option<u32> {
     let cleaned: String = version
         .chars()
         .skip_while(|c| !c.is_ascii_digit())

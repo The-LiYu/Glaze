@@ -1381,6 +1381,289 @@ fn bench_write(path: &str, engine: &str, files: usize, prog: &Progress, ok: bool
 
 /// 下载入口：按设置选引擎（v2 全局调度 / v1 旧的按文件分段）。
 pub async fn download_all(app: Option<Emitter>, tasks: Vec<DlTask>, prog: &Progress, concurrency: usize) -> Result<(), String> {
+    let engine = crate::settings::Settings::load().download_engine;
+    download_all_with_engine(app, tasks, prog, concurrency, &engine).await
+}
+
+/// G11 定向修复专用下载项：目标文件已由调用方以 create_new 预先创建并持有。
+/// 下载器只能写入调用方持有的文件句柄，不按路径打开/截断/改名，也不使用 `.part` 或断点续传。
+pub struct StagedDl {
+    pub task: DlTask,
+    pub file: Arc<Mutex<std::fs::File>>,
+}
+
+impl std::ops::Deref for StagedDl {
+    type Target = DlTask;
+    fn deref(&self) -> &DlTask {
+        &self.task
+    }
+}
+
+impl StagedDl {
+    /// 清空已持有句柄并回到开头（仅用于本下载器自己的重试与测试写入）。
+    pub fn reset_staged(&self) -> Result<(), String> {
+        use std::io::{Seek, SeekFrom};
+        let mut f = self.file.lock().map_err(|_| "暂存文件句柄锁失效".to_string())?;
+        f.set_len(0).map_err(|e| format!("清空暂存文件失败：{e}"))?;
+        f.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("定位暂存文件失败：{e}"))?;
+        Ok(())
+    }
+
+    /// 在已持有句柄中从 offset 写入一段数据。
+    pub fn write_staged_at(&self, offset: u64, bytes: &[u8]) -> Result<(), String> {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = self.file.lock().map_err(|_| "暂存文件句柄锁失效".to_string())?;
+        f.seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("定位暂存文件失败：{e}"))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("写入暂存文件失败：{e}"))?;
+        Ok(())
+    }
+
+    /// 测试钩子使用：在已持有句柄内整份写入并落盘。
+    #[cfg(test)]
+    pub fn write_staged_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+        use std::io::Write;
+        self.reset_staged()?;
+        self.write_staged_at(0, bytes)?;
+        let mut f = self.file.lock().map_err(|_| "暂存文件句柄锁失效".to_string())?;
+        f.flush().map_err(|e| format!("写入暂存文件失败：{e}"))?;
+        Ok(())
+    }
+}
+
+/// G11 安全定向下载单独使用的 client：完全禁止重定向，避免受信起点跳转到未授权来源。
+/// 其余超时、协议与 DNS 偏好沿用普通下载配置。
+fn staged_client() -> Client {
+    static C: OnceCell<Client> = OnceCell::new();
+    C.get_or_init(|| {
+        Client::builder()
+            .dns_resolver(Arc::new(PreferIpv4))
+            .connect_timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(1800))
+            .read_timeout(Duration::from_secs(30))
+            .http1_only()
+            .user_agent(crate::USER_AGENT)
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(8)
+            .build()
+            .expect("failed to build staged http client")
+    })
+    .clone()
+}
+
+async fn download_staged_one(item: StagedDl, prog: &Progress) -> Result<(), String> {
+    if prog.cancelled() {
+        return Err("已取消".into());
+    }
+    let Some(expected_sha1) = item
+        .sha1
+        .as_deref()
+        .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|s| s.to_ascii_lowercase())
+    else {
+        return Err("下载声明缺少可靠的 SHA1".into());
+    };
+    if item.size == 0 {
+        return Err("下载声明缺少可靠大小".into());
+    }
+    let urls = item.urls();
+    if urls.is_empty() {
+        return Err("缺少下载地址".into());
+    }
+    let max_attempts = 4usize.max(urls.len() * 2);
+    let mut last_err = "下载失败".to_string();
+    for attempt in 0..max_attempts {
+        if prog.cancelled() {
+            let _ = item.reset_staged();
+            return Err("已取消".into());
+        }
+        item.reset_staged()?;
+        let target = &urls[attempt % urls.len()];
+        let req = staged_client()
+            .get(target)
+            .header(reqwest::header::ACCEPT_ENCODING, "identity");
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                // reqwest 的 Display 可能带完整 URL，这里只给出不含 URL 的类别。
+                last_err = if e.is_timeout() {
+                    "下载请求超时".into()
+                } else if e.is_connect() {
+                    "连接下载源失败".into()
+                } else {
+                    "下载请求失败".into()
+                };
+                tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1))).await;
+                continue;
+            }
+        };
+        let status = resp.status();
+        if status.is_redirection() {
+            // 定向修复拒绝一切重定向（含跨 origin）。失败后由外层尝试下一个候选源。
+            last_err = "下载源返回重定向，已拒绝".into();
+            continue;
+        }
+        if !status.is_success() {
+            last_err = format!("HTTP {}", status.as_u16());
+            if status.as_u16() == 429 {
+                tokio::time::sleep(Duration::from_millis(800 * (attempt as u64 + 1))).await;
+            } else if !matches!(status.as_u16(), 404 | 410) {
+                tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1))).await;
+            }
+            continue;
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut hasher = Sha1::new();
+        let mut written = 0u64;
+        let mut failed: Option<String> = None;
+        while let Some(chunk) = stream.next().await {
+            if prog.cancelled() {
+                let _ = item.reset_staged();
+                return Err("已取消".into());
+            }
+            let chunk = match chunk {
+                Ok(c) => c,
+                Err(_) => {
+                    failed = Some("读取下载数据失败".into());
+                    break;
+                }
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+            written = written.saturating_add(chunk.len() as u64);
+            if written > item.size {
+                failed = Some("下载内容超过声明大小".into());
+                break;
+            }
+            let offset = written - chunk.len() as u64;
+            if let Err(e) = item.write_staged_at(offset, &chunk) {
+                let _ = item.reset_staged();
+                return Err(e);
+            }
+            hasher.update(&chunk);
+            prog.add_bytes(chunk.len() as u64);
+            prog.add_network_bytes(chunk.len() as u64);
+        }
+        if let Some(reason) = failed {
+            last_err = reason;
+            let _ = item.reset_staged();
+            prog.discard_bytes(written);
+            continue;
+        }
+        if written != item.size {
+            last_err = format!("下载大小不符（{} / {}）", written, item.size);
+            let _ = item.reset_staged();
+            prog.discard_bytes(written);
+            continue;
+        }
+        let actual_sha1 = format!("{:x}", hasher.finalize());
+        if !actual_sha1.eq_ignore_ascii_case(&expected_sha1) {
+            last_err = "下载文件 SHA1 校验失败".into();
+            let _ = item.reset_staged();
+            prog.discard_bytes(written);
+            continue;
+        }
+        let handle_size_ok = {
+            let f = item
+                .file
+                .lock()
+                .map_err(|_| "暂存文件句柄锁失效".to_string())?;
+            let meta = f.metadata().map_err(|e| format!("检查暂存文件失败：{e}"))?;
+            meta.is_file() && meta.len() == item.size
+        };
+        if !handle_size_ok {
+            let _ = item.reset_staged();
+            prog.discard_bytes(written);
+            last_err = "暂存文件大小与声明不符".into();
+            continue;
+        }
+        prog.add_done_file();
+        return Ok(());
+    }
+    let _ = item.reset_staged();
+    Err(last_err)
+}
+
+async fn download_staged_owned(item: StagedDl, prog: Progress) -> Result<(), String> {
+    download_staged_one(item, &prog).await
+}
+
+/// G11 定向修复下载入口：只写入调用方持有的安全句柄，按声明精确字节数与 SHA1 校验，
+/// 无 `.part`、无断点续传、无按路径重新打开目标。
+pub(crate) async fn download_staged_all(
+    tasks: Vec<StagedDl>,
+    prog: &Progress,
+    concurrency: usize,
+) -> Result<(), String> {
+    prog.begin_batch();
+    for t in &tasks {
+        prog.add_total_file();
+        prog.add_total_bytes(t.size);
+    }
+    let mut iter = tasks.into_iter();
+    let mut futs = FuturesUnordered::new();
+    let conc = concurrency.clamp(1, 16);
+    for _ in 0..conc {
+        if let Some(item) = iter.next() {
+            let p = prog.clone();
+            futs.push(download_staged_owned(item, p));
+        }
+    }
+    let mut first_err: Option<String> = None;
+    loop {
+        if prog.cancelled() {
+            return Err("已取消".into());
+        }
+        let next = tokio::select! {
+            next = futs.next() => next,
+            _ = async {
+                while !prog.cancelled() {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+            } => {
+                return Err("已取消".into());
+            }
+        };
+        let Some(res) = next else { break };
+        match res {
+            Ok(()) => {
+                if let Some(item) = iter.next() {
+                    let p = prog.clone();
+                    futs.push(download_staged_owned(item, p));
+                }
+            }
+            Err(e) if e == "已取消" || prog.cancelled() => {
+                return Err("已取消".into());
+            }
+            Err(e) => {
+                first_err = Some(e);
+                break;
+            }
+        }
+    }
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+    if prog.cancelled() {
+        return Err("已取消".into());
+    }
+    prog.raise_percent(100.0);
+    Ok(())
+}
+
+/// 使用显式指定的引擎执行同一套下载流程；供健康检查等调用方固定本次策略，
+/// 不重新读取当前设置。空值或未知值按默认 v2 处理，与原入口一致。
+pub(crate) async fn download_all_with_engine(
+    app: Option<Emitter>,
+    tasks: Vec<DlTask>,
+    prog: &Progress,
+    concurrency: usize,
+    engine: &str,
+) -> Result<(), String> {
     let files = tasks.len();
     let bytes: u64 = tasks.iter().map(|t| t.size).sum();
     let started = Instant::now();
@@ -1389,7 +1672,7 @@ pub async fn download_all(app: Option<Emitter>, tasks: Vec<DlTask>, prog: &Progr
         "下载开始：{files} 个文件，{:.1} MiB，{concurrency} 线程",
         bytes as f64 / 1048576.0
     );
-    let engine = crate::settings::Settings::load().download_engine;
+    let engine = engine.trim().to_string();
     let result = if engine == "v1" {
         download_all_v1(app, tasks, prog, concurrency).await
     } else {

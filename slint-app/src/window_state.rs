@@ -249,6 +249,11 @@ pub(crate) fn handle_close_request(u: &AppWindow) -> slint::CloseRequestResponse
         u.set_show_toast(true);
         return slint::CloseRequestResponse::KeepWindowShown;
     }
+    if u.get_health_busy() || crate::ui::version::health::busy() {
+        u.set_toast_text(SharedString::from("正在检查或修复实例，请等待完成或取消后再关闭启动器"));
+        u.set_show_toast(true);
+        return slint::CloseRequestResponse::KeepWindowShown;
+    }
     capture(u.window());
     slint::CloseRequestResponse::HideWindow
 }

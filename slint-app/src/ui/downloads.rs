@@ -88,6 +88,20 @@ impl DownloadSlot {
         self.set(ui, DownloadTask::default());
     }
 
+    /// 仅在当前槽位仍属于 `expected_cancel` 对应任务时清空槽位与 UI 任务卡，
+    /// 防止旧工作线程迟到收尾时误清下一次安装/修复任务。
+    pub(crate) fn finish_if_owner(
+        self,
+        ui: &AppWindow,
+        expected_cancel: &Arc<AtomicBool>,
+    ) -> bool {
+        if !clear_slot_if_owner(self.slot(), expected_cancel) {
+            return false;
+        }
+        self.set(ui, DownloadTask::default());
+        true
+    }
+
     fn cancel(self, ui: &AppWindow) {
         let slot = self.slot().lock().unwrap_or_else(|e| e.into_inner());
         let Some(prog) = slot.as_ref() else { return };
@@ -109,6 +123,21 @@ impl DownloadSlot {
         ui.set_toast_text(text.into());
         ui.set_show_toast(true);
     }
+}
+
+fn clear_slot_if_owner(
+    slot: &Mutex<Option<net::Progress>>,
+    expected_cancel: &Arc<AtomicBool>,
+) -> bool {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let is_owner = guard
+        .as_ref()
+        .is_some_and(|p| Arc::ptr_eq(&p.cancel, expected_cancel));
+    if !is_owner {
+        return false;
+    }
+    *guard = None;
+    true
 }
 
 pub(crate) fn bind(ui: &AppWindow) {
@@ -272,5 +301,31 @@ mod tests {
             stages.update("生成目录"),
             "下载游戏文件   ·   安装器   ·   解压游戏本体"
         );
+    }
+
+    #[test]
+    fn clear_slot_if_owner_only_clears_matching_progress() {
+        let slot: Mutex<Option<net::Progress>> = Mutex::new(None);
+        let prog_a = net::Progress::new("任务 A");
+        let prog_b = net::Progress::new("任务 B");
+
+        assert!(!clear_slot_if_owner(&slot, &prog_a.cancel));
+
+        *slot.lock().unwrap() = Some(prog_b.clone());
+        assert!(
+            !clear_slot_if_owner(&slot, &prog_a.cancel),
+            "旧任务句柄不得清掉新任务槽位"
+        );
+        assert!(slot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|p| Arc::ptr_eq(&p.cancel, &prog_b.cancel)));
+
+        assert!(
+            clear_slot_if_owner(&slot, &prog_b.cancel),
+            "当前所有者句柄应成功清空槽位"
+        );
+        assert!(slot.lock().unwrap().is_none());
     }
 }

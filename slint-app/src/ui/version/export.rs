@@ -110,6 +110,10 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let st = state.clone();
         ui.on_open_export(move || {
             let Some(u) = u.upgrade() else { return };
+            if let Some(msg) = super::health::busy_message_if_busy(&u) {
+                toast(&u, &msg);
+                return;
+            }
             let Some(id) = current(&st) else {
                 toast(&u, "先在左边选一个版本");
                 return;
@@ -209,6 +213,10 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let st = state.clone();
         ui.on_exp_start(move || {
             let Some(u) = u.upgrade() else { return };
+            if let Some(msg) = super::health::busy_message_if_busy(&u) {
+                toast(&u, &msg);
+                return;
+            }
             if u.get_exp_busy() {
                 return;
             }
@@ -238,6 +246,10 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let Some(out) = dialog.save_file() else {
                 return;
             };
+            if let Some(msg) = super::health::busy_message_if_busy(&u) {
+                toast(&u, &msg);
+                return;
+            }
             let pack_only = if u.get_exp_packs() {
                 Some(
                     u.get_exp_pack_items()

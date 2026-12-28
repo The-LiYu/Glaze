@@ -260,6 +260,9 @@ pub(crate) fn rescan_into(ui: &AppWindow, st: &mut AppState) {
     ))));
     ui.set_ver_count(st.versions.len() as i32);
     fill_sel(ui, st);
+    if ui.get_show_health() {
+        crate::ui::version::health::on_context_changed(ui);
+    }
 }
 
 fn selection_or_first(selection: Option<usize>, version_count: usize) -> Option<usize> {

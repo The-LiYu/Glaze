@@ -62,6 +62,11 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                     u.set_show_toast(true);
                     return;
                 }
+                if u.get_health_busy() || crate::ui::version::health::busy() {
+                    u.set_toast_text(SharedString::from("正在检查或修复实例，请等待完成或取消后再关闭启动器"));
+                    u.set_show_toast(true);
+                    return;
+                }
                 // 自绘关闭按钮不会触发系统的 close_requested，尺寸得自己记
                 crate::window_state::capture(u.window());
                 let _ = u.hide();
@@ -108,6 +113,7 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                 crate::ui::version::cloning::busy_conflict_for_launch(&u, &paths::game_dir(), &name)
                     .or_else(|| crate::ui::version::saves::busy_message_if_busy(&u))
                     .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(&u))
+                    .or_else(|| crate::ui::version::health::busy_message_if_busy(&u))
             {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);

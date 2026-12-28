@@ -3,12 +3,13 @@
 
 import { ListView, ScrollView } from "std-widgets.slint";
 
-import { ChangelogBlock, CloneOptionItem, SaveWorldItem, SaveBackupItem, UpgradeConfigItem, VersionItem, DlItem, DownloadTask, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ResDepItem, ModItem, ExportItem, PackMissingItem, ResDeliveryRow } from "types.slint";
+import { ChangelogBlock, CloneOptionItem, HealthIssueItem, SaveWorldItem, SaveBackupItem, UpgradeConfigItem, VersionItem, DlItem, DownloadTask, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ResDepItem, ModItem, ExportItem, PackMissingItem, ResDeliveryRow } from "types.slint";
 
 import { CapeItem } from "types.slint";
 import { PackMissingDialog } from "pack_missing.slint";
 import { SavesDialog } from "saves_dialog.slint";
 import { UpgradeDialog } from "upgrade_dialog.slint";
+import { HealthDialog } from "health_dialog.slint";
 import { SkinPage } from "pages/skin.slint";
 import { ModsPage } from "pages/mods.slint";
 import { SettingsPage } from "pages/settings.slint";
@@ -404,6 +405,36 @@ export component AppWindow inherits Window {
     changed upgrade-package => {
         root.upgrade-package-edited(root.upgrade-package);
     }
+    // 实例健康检查弹窗（G11）
+    in-out property <bool> show-health: false;
+    in-out property <bool> health-busy: false;
+    in-out property <bool> health-cancelling: false;
+    // idle | scanning | ready | confirm | repairing | rechecking | error
+    in-out property <string> health-phase: "idle";
+    in-out property <string> health-instance: "";
+    in-out property <string> health-root: "";
+    in-out property <bool> health-isolated: true;
+    in-out property <string> health-mc: "";
+    in-out property <string> health-loader: "";
+    in-out property <string> health-java: "";
+    in-out property <[HealthIssueItem]> health-items;
+    in-out property <int> health-error-count: 0;
+    in-out property <int> health-warning-count: 0;
+    in-out property <int> health-unknown-count: 0;
+    in-out property <int> health-repairable-count: 0;
+    in-out property <int> health-selected-count: 0;
+    in-out property <bool> health-incomplete: false;
+    in-out property <bool> health-can-confirm: false;
+    in-out property <string> health-summary: "";
+    in-out property <string> health-status: "";
+    in-out property <string> health-error: "";
+    in-out property <string> health-last-result: "";
+    in-out property <float> health-progress: 0;
+    in-out property <bool> health-indeterminate: true;
+    in-out property <string> health-progress-text: "";
+    in-out property <[string]> health-confirm-files;
+    in-out property <string> health-confirm-size: "";
+    in-out property <string> health-confirm-risk: "";
     // 删除账号确认
     in-out property <bool> show-acc-del: false;
     in-out property <string> acc-del-name: "";
@@ -723,6 +754,15 @@ export component AppWindow inherits Window {
     callback upgrade-toggle-config(string);
     callback upgrade-confirm();
     callback upgrade-cancel();
+    callback open-health();
+    callback health-rescan();
+    callback health-toggle(string);
+    callback health-select-all(bool);
+    callback health-preview();
+    callback health-back();
+    callback health-confirm();
+    callback health-cancel();
+    callback health-close();
     callback ms-login();
     /// 关闭账号弹窗：同时清掉设备码等待状态，下次打开回到初始界面
     callback close-account();
@@ -1191,6 +1231,7 @@ export component AppWindow inherits Window {
                     open-ins() => { root.open-ins(); }
                     open-clone() => { root.open-clone(); }
                     open-upgrade() => { root.open-upgrade(); }
+                    open-health() => { root.open-health(); }
                     export-pack() => { root.open-export(); }
                 }
 
@@ -3025,6 +3066,46 @@ export component AppWindow inherits Window {
         toggle-config(path) => { root.upgrade-toggle-config(path); }
         confirm => { root.upgrade-confirm(); }
         cancel => { root.upgrade-cancel(); }
+    }
+
+    // ---------- 实例健康检查 ----------
+    HealthDialog {
+        open: root.show-health;
+        busy: root.health-busy;
+        cancelling: root.health-cancelling;
+        phase: root.health-phase;
+        instance-name: root.health-instance;
+        game-root: root.health-root;
+        isolated: root.health-isolated;
+        mc: root.health-mc;
+        loader: root.health-loader;
+        java: root.health-java;
+        items: root.health-items;
+        error-count: root.health-error-count;
+        warning-count: root.health-warning-count;
+        unknown-count: root.health-unknown-count;
+        repairable-count: root.health-repairable-count;
+        selected-count: root.health-selected-count;
+        incomplete: root.health-incomplete;
+        can-confirm: root.health-can-confirm;
+        summary: root.health-summary;
+        status: root.health-status;
+        error: root.health-error;
+        last-result: root.health-last-result;
+        progress: root.health-progress;
+        indeterminate: root.health-indeterminate;
+        progress-text: root.health-progress-text;
+        confirm-files: root.health-confirm-files;
+        confirm-size: root.health-confirm-size;
+        confirm-risk: root.health-confirm-risk;
+        rescan => { root.health-rescan(); }
+        toggle(key) => { root.health-toggle(key); }
+        select-all(val) => { root.health-select-all(val); }
+        preview => { root.health-preview(); }
+        back => { root.health-back(); }
+        confirm => { root.health-confirm(); }
+        cancel => { root.health-cancel(); }
+        close => { root.health-close(); }
     }
 
     // ---------- 错误弹窗 ----------

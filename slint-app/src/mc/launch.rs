@@ -166,13 +166,33 @@ pub(crate) fn stop_pid_tree(pid: u32) -> Result<(), String> {
 
 /// group:artifact:version[:classifier] → group:artifact[:classifier]
 /// 用于 classpath 去重：同一个依赖只保留最后出现的那份。
-fn dep_key(name: &str) -> String {
+pub(crate) fn dep_key(name: &str) -> String {
     let p: Vec<&str> = name.split(':').collect();
     match p.len() {
         0 | 1 => name.to_string(),
         2 | 3 => format!("{}:{}", p[0], p[1]),
         _ => format!("{}:{}:{}", p[0], p[1], p[3..].join(":")),
     }
+}
+
+/// 启动时实际使用的 features 集合，供健康检查复用同一规则。
+pub(crate) fn launch_features(
+    window_mode: &str,
+    width: u32,
+    height: u32,
+) -> HashMap<String, bool> {
+    let windowed = window_mode == "window";
+    let mut m = HashMap::new();
+    m.insert(
+        "has_custom_resolution".to_string(),
+        windowed && width > 0 && height > 0,
+    );
+    m.insert("is_demo_user".to_string(), false);
+    m.insert("has_quick_plays_support".to_string(), false);
+    m.insert("is_quick_play_singleplayer".to_string(), false);
+    m.insert("is_quick_play_multiplayer".to_string(), false);
+    m.insert("is_quick_play_realms".to_string(), false);
+    m
 }
 
 fn main_jar(version: &str) -> Option<PathBuf> {
@@ -399,16 +419,7 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
     let windowed = settings.window_mode == "window";
 
     // 依赖与 classpath
-    let features: HashMap<String, bool> = {
-        let mut m = HashMap::new();
-        m.insert("has_custom_resolution".to_string(), windowed && settings.width > 0 && settings.height > 0);
-        m.insert("is_demo_user".to_string(), false);
-        m.insert("has_quick_plays_support".to_string(), false);
-        m.insert("is_quick_play_singleplayer".to_string(), false);
-        m.insert("is_quick_play_multiplayer".to_string(), false);
-        m.insert("is_quick_play_realms".to_string(), false);
-        m
-    };
+    let features = launch_features(&settings.window_mode, settings.width, settings.height);
 
     // classpath：同一个 group:artifact[:classifier] 只留最后出现的一份。
     // 版本 json 里经常残留旧依赖（如 asm 9.6 与 9.10.1 并存），

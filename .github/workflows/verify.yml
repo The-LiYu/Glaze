@@ -1,0 +1,93 @@
+name: Windows verification
+
+on:
+  push:
+    branches:
+      - 'ci/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-verification-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Windows x64 regression
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      RUST_TEST_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: slint-app
+          shared-key: glaze-windows-regression
+          cache-on-failure: false
+      - name: Strict Clippy
+        shell: pwsh
+        working-directory: slint-app
+        run: cargo clippy --locked --release --all-targets -- -D warnings
+      - name: Full offline regression
+        shell: pwsh
+        working-directory: slint-app
+        run: cargo test --locked --release -- --test-threads=1
+      - name: Windows Slint callback verification
+        shell: pwsh
+        working-directory: slint-app
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $callbacks = @(
+            'health_callbacks',
+            'pack_upgrade_callbacks',
+            'save_manager_callbacks',
+            'clone_version_callbacks',
+            'mod_batch_callbacks',
+            'mod_update_callbacks',
+            'optional_dependencies_callbacks',
+            'optional_detail_single_replace_uses_g02_safely',
+            'delete_saves_callbacks',
+            'pack_missing_callbacks',
+            'replacement_callbacks_preserve_files_and_release_slot'
+          )
+          foreach ($test in $callbacks) {
+            Write-Host "Verifying $test"
+            cargo test --locked --release $test -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -Variable callbackOutput
+            if ($LASTEXITCODE -ne 0) { throw "Callback failed: $test" }
+            if (-not ($callbackOutput | Where-Object { "$_" -match 'test result: ok\. 1 passed; 0 failed; 0 ignored;' })) {
+              throw "Expected exactly one passing callback test for $test; inspect the output rather than treating zero tests as success."
+            }
+          }
+      - name: Release compile
+        shell: pwsh
+        working-directory: slint-app
+        run: cargo build --locked --release
+      - name: Record test build checksum
+        shell: pwsh
+        run: |
+          $file = 'slint-app/target/release/glaze-slint.exe'
+          $sha = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY "Test executable SHA-256: $sha"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glaze-windows-verification-${{ github.sha }}
+          path: slint-app/target/release/glaze-slint.exe
+          if-no-files-found: error
+          retention-days: 2
+      - name: Verification summary
+        if: ${{ always() }}
+        shell: pwsh
+        run: |
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY "Commit: $env:GITHUB_SHA"
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY "This is a test-only run. No tags, release, deployment, or write token."
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY "Read individual step results above; no skipped/failed test is counted as a pass."

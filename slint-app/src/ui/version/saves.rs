@@ -652,6 +652,7 @@ fn reverse_conflict(
     // 1. G08 实例克隆 / G10 整合包升级
     if let Some(msg) = super::cloning::busy_message_if_busy(u)
         .or_else(|| super::upgrade::busy_message_if_busy(u))
+        .or_else(|| super::health::busy_message_if_busy(u))
     {
         return Some(msg);
     }

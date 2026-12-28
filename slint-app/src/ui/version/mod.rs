@@ -4,6 +4,7 @@ use crate::prelude::*;
 pub(crate) mod cloning;
 mod edit;
 mod export;
+pub(crate) mod health;
 mod loader;
 mod instance;
 pub(crate) mod missing;
@@ -20,5 +21,6 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
     missing::bind(ui, state.clone());
     saves::bind(ui, state.clone());
     upgrade::bind(ui, state.clone());
+    health::bind(ui, state.clone());
     skin::bind(ui, state);
 }

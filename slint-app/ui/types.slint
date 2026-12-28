@@ -179,3 +179,18 @@ export struct UpgradeConfigItem {
     path: string,
     keep-old: bool,
 }
+
+// 实例健康检查弹窗：单条诊断条目（由后端构造稳定 key 与展示文本）
+export struct HealthIssueItem {
+    key: string,
+    group: string,
+    level: string,
+    title: string,
+    files: [string],
+    evidence: string,
+    advice: string,
+    repairable: bool,
+    selected: bool,
+    size-text: string,
+    shared: bool,
+}
