@@ -496,18 +496,20 @@ fn start_poll_timer(u: &AppWindow, op_gen: u64, prog: net::Progress) {
     });
 }
 
-/// 反向冲突检查：G03 缺件（含共享 mods）、G04 删除、G07 批量更新/撤销/恢复、
-/// 运行或启动中的游戏（含共享模式同根实例）、全局安装槽及资源下载槽。
-fn reverse_conflict(
+/// 反向冲突检查基础集合：G04 删除、G03 缺件（含共享 mods）、G07 批量更新/撤销/恢复、
+/// 运行或启动中的游戏（含共享模式同根实例）、全局安装槽、资源下载槽及自更新。
+/// 供 G08 克隆与 G10 整合包升级共用，避免复制整套检查逻辑。
+pub(super) fn reverse_conflict_base(
     u: &AppWindow,
     game_root: &Path,
     source: &str,
     target: Option<&str>,
     isolated: bool,
+    action: &str,
 ) -> Option<String> {
     // 1. G04 删除
     if u.get_del_busy() {
-        return Some("正在备份并删除版本，请等待完成后再克隆实例".to_string());
+        return Some(format!("正在备份并删除版本，请等待完成后再{action}"));
     }
     // 2. G03 缺失文件补全 / 删除（含共享目录兄弟实例）
     let mods_dir = if isolated {
@@ -517,20 +519,20 @@ fn reverse_conflict(
     };
     if let Some(reason) = super::missing::busy_reason_sharing_mods(game_root, source, &mods_dir) {
         return Some(match reason {
-            BusyReason::Delete => format!("「{source}」正在删除，无法克隆实例"),
-            BusyReason::Missing => {
-                "当前实例或共享目录正在补全或检测缺失文件，请等待完成或取消后再克隆".to_string()
-            }
+            BusyReason::Delete => format!("「{source}」正在删除，无法{action}"),
+            BusyReason::Missing => format!(
+                "当前实例或共享目录正在补全或检测缺失文件，请等待完成或取消后再{action}"
+            ),
         });
     }
     if let Some((tgt, reason)) =
         target.and_then(|tgt| super::missing::busy_reason(game_root, tgt).map(|r| (tgt, r)))
     {
         return Some(match reason {
-            BusyReason::Delete => format!("「{tgt}」正在删除，无法克隆到此名称"),
-            BusyReason::Missing => {
-                format!("「{tgt}」正在补全或检测缺失文件，请等待完成后再克隆")
-            }
+            BusyReason::Delete => format!("「{tgt}」正在删除，无法{action}到此名称"),
+            BusyReason::Missing => format!(
+                "「{tgt}」正在补全或检测缺失文件，请等待完成后再{action}"
+            ),
         });
     }
     // 3. G07 Mod 批量更新 / 撤销 / 恢复（覆盖隔离与共享模式）
@@ -546,10 +548,10 @@ fn reverse_conflict(
         return Some(msg);
     }
     if u.get_mod_batch_busy() {
-        return Some("正在执行 Mod 批量更新、撤销或恢复，请等待完成后再克隆实例".to_string());
+        return Some(format!("正在执行 Mod 批量更新、撤销或恢复，请等待完成后再{action}"));
     }
     // 4. 运行或启动中的游戏（共享模式覆盖同游戏根下其他共用目录实例）
-    if let Some(msg) = game_conflict(u, game_root, source, target, isolated) {
+    if let Some(msg) = game_conflict(u, game_root, source, target, isolated, action) {
         return Some(msg);
     }
     // 5. 全局安装槽与资源下载槽
@@ -559,7 +561,7 @@ fn reverse_conflict(
             .unwrap_or_else(|e| e.into_inner())
             .is_some()
     {
-        return Some("正在执行安装或修复任务，请等待完成后再克隆实例".to_string());
+        return Some(format!("正在执行安装或修复任务，请等待完成后再{action}"));
     }
     if u.get_res_dl_busy()
         || res_slot()
@@ -567,17 +569,26 @@ fn reverse_conflict(
             .unwrap_or_else(|e| e.into_inner())
             .is_some()
     {
-        return Some("正在执行资源下载任务，请等待完成后再克隆实例".to_string());
+        return Some(format!("正在执行资源下载任务，请等待完成后再{action}"));
     }
     // 6. 启动器自更新下载或安装中（完成后会替换 exe 并重启进程）
     if crate::ui::update::is_installing(u) {
-        return Some("正在下载或安装启动器更新，请等待完成后再克隆实例".to_string());
-    }
-    // 7. G09 存档管理（列表/预览/备份/恢复进行中）
-    if let Some(msg) = super::saves::busy_message_if_busy(u) {
-        return Some(msg);
+        return Some(format!("正在下载或安装启动器更新，请等待完成后再{action}"));
     }
     None
+}
+
+/// 反向冲突检查：共享基础冲突 + G09 存档管理 + G10 整合包升级。
+fn reverse_conflict(
+    u: &AppWindow,
+    game_root: &Path,
+    source: &str,
+    target: Option<&str>,
+    isolated: bool,
+) -> Option<String> {
+    reverse_conflict_base(u, game_root, source, target, isolated, "克隆实例")
+        .or_else(|| super::saves::busy_message_if_busy(u))
+        .or_else(|| super::upgrade::busy_message_if_busy(u))
 }
 
 fn game_conflict(
@@ -586,6 +597,7 @@ fn game_conflict(
     source: &str,
     target: Option<&str>,
     isolated: bool,
+    action: &str,
 ) -> Option<String> {
     let cur_isolated = settings::Settings::load().version_isolation;
     let shared_mode = !isolated || !cur_isolated;
@@ -600,7 +612,7 @@ fn game_conflict(
             || target.is_some_and(|t| name_eq(gv.as_str(), t) || name_eq(sel.as_str(), t))
             || (shared_mode && same_active_root);
         if hit {
-            return Some("游戏正在启动中，请等待或结束后再克隆实例".to_string());
+            return Some(format!("游戏正在启动中，请等待或结束后再{action}"));
         }
     }
     match mc::launch::game_info() {
@@ -620,7 +632,7 @@ fn game_conflict(
             };
             if dir_conflict {
                 return Some(format!(
-                    "游戏「{}」正在运行，请先结束游戏后再克隆实例",
+                    "游戏「{}」正在运行，请先结束游戏后再{action}",
                     info.version
                 ));
             }
@@ -633,7 +645,7 @@ fn game_conflict(
                     || target.is_some_and(|t| name_eq(gv.as_str(), t))
                     || (shared_mode && same_active_root);
                 if hit {
-                    return Some("游戏正在运行中，请先结束游戏后再克隆实例".to_string());
+                    return Some(format!("游戏正在运行中，请先结束游戏后再{action}"));
                 }
             }
         }

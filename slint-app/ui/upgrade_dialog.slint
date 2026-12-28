@@ -1,0 +1,623 @@
+//! 升级整合包弹窗（G10）：本地选包 → 独立暂存预览 → 逐项配置冲突选择 → 确认发布并切换。
+
+import { UpgradeConfigItem } from "types.slint";
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { GhostButton, PrimaryButton, InsInput, Switch } from "components.slint";
+
+export component UpgradeDialog inherits Rectangle {
+    in property <bool> open: false;
+    in property <string> source: "";
+    in-out property <string> target: "";
+    in-out property <string> package-path: "";
+    in property <bool> isolated: true;
+    // idle | preparing | ready | applying
+    in property <string> phase: "";
+    in property <bool> busy: false;
+    in property <bool> cancelling: false;
+    in property <string> old-pack: "";
+    in property <string> old-version: "";
+    in property <string> old-origin: "";
+    in property <string> old-mc: "";
+    in property <string> old-loader: "";
+    in property <string> new-pack: "";
+    in property <string> new-version: "";
+    in property <string> origin: "";
+    in property <string> mc: "";
+    in property <string> loader: "";
+    in property <string> required-size: "";
+    in property <[string]> worlds;
+    in property <[UpgradeConfigItem]> config-conflicts;
+    in property <[string]> old-only-configs;
+    in property <[string]> changes;
+    in property <[string]> missing;
+    in property <[string]> warnings;
+    in property <bool> can-confirm: false;
+    in property <string> status: "";
+    in property <string> error: "";
+    in property <float> progress: 0.0;
+    in property <bool> indeterminate: true;
+    in property <string> progress-text: "";
+
+    callback pick-package();
+    callback target-edited(string);
+    callback package-edited(string);
+    callback preview();
+    callback toggle-config(string);
+    callback confirm();
+    callback cancel();
+
+    visible: root.open;
+    opacity: root.open ? 1 : 0;
+    animate opacity { duration: Theme.motion-base; easing: ease-out; }
+    width: 100%;
+    height: 100%;
+    background: Theme.overlay;
+
+    TouchArea {
+        enabled: !root.busy;
+        clicked => { root.cancel(); }
+    }
+
+    VerticalLayout {
+        Rectangle { vertical-stretch: 1; }
+        HorizontalLayout {
+            Rectangle { horizontal-stretch: 1; }
+            Rectangle {
+                width: 780px;
+                border-radius: Theme.radius-modal;
+                background: Theme.modal;
+                border-width: 1px;
+                border-color: Theme.border-strong;
+                drop-shadow-blur: 24px;
+                drop-shadow-offset-y: 8px;
+                drop-shadow-color: Theme.shadow;
+                TouchArea { }
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 12px;
+
+                    // 标题栏
+                    HorizontalLayout {
+                        height: 30px;
+                        width: 100%;
+                        spacing: 8px;
+                        Text {
+                            text: "升级整合包";
+                            color: Theme.text-primary;
+                            font-size: 17px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                height: 22px;
+                                border-radius: 11px;
+                                background: root.isolated ? Theme.accent-soft : Theme.warning-soft;
+                                border-width: 1px;
+                                border-color: root.isolated ? Theme.accent-border : Theme.warning-border;
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    Text {
+                                        text: root.isolated ? "版本隔离" : "共享目录（已阻断）";
+                                        color: root.isolated ? Theme.accent-text : Theme.warning-text;
+                                        font-size: Theme.font-micro;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Rectangle {
+                            width: 28px;
+                            height: 28px;
+                            border-radius: Theme.radius-control;
+                            background: (!root.busy && close-ta.has-hover) ? Theme.surface-4 : transparent;
+                            opacity: root.busy ? 0.4 : 1.0;
+                            Path {
+                                width: 10px;
+                                height: 10px;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                viewbox-width: 10;
+                                viewbox-height: 10;
+                                commands: "M 1 1 L 9 9 M 9 1 L 1 9";
+                                stroke: (!root.busy && close-ta.has-hover) ? Theme.text-primary : Theme.text-secondary;
+                                stroke-width: 1.3px;
+                            }
+                            close-ta := TouchArea {
+                                enabled: !root.busy;
+                                mouse-cursor: root.busy ? default : pointer;
+                                clicked => { root.cancel(); }
+                            }
+                        }
+                    }
+
+                    // 原实例概览
+                    Rectangle {
+                        border-radius: Theme.radius-control;
+                        background: Theme.surface-2;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 4px;
+                            HorizontalLayout {
+                                spacing: 12px;
+                                Text {
+                                    text: "原实例：" + (root.source == "" ? "—" : root.source);
+                                    color: Theme.text-primary;
+                                    font-size: Theme.font-body;
+                                    font-weight: 600;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: "旧来源：" + (root.old-origin == "" ? "未知" : root.old-origin);
+                                    color: Theme.text-secondary;
+                                    font-size: Theme.font-caption;
+                                    overflow: elide;
+                                }
+                            }
+                            Text {
+                                text: "当前整合包："
+                                    + (root.old-pack == "" ? "未知" : root.old-pack)
+                                    + (root.old-version == "" ? "" : (" · " + root.old-version))
+                                    + (root.old-mc == "" ? "" : ("   |   Minecraft " + root.old-mc))
+                                    + (root.old-loader == "" ? "" : (" · " + root.old-loader));
+                                color: Theme.text-secondary;
+                                font-size: Theme.font-caption;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    // 选包与新实例名输入
+                    VerticalLayout {
+                        spacing: 8px;
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 8px;
+                            if !root.busy && root.isolated : InsInput {
+                                value <=> root.package-path;
+                                placeholder: "选择本地新版整合包（.mrpack / .zip）";
+                                height: 34px;
+                                edited(p) => { root.package-edited(p); }
+                            }
+                            if root.busy || !root.isolated : Rectangle {
+                                horizontal-stretch: 1;
+                                height: 34px;
+                                border-radius: Theme.radius-control;
+                                background: Theme.inset;
+                                border-width: 1px;
+                                border-color: Theme.border-subtle;
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    Text {
+                                        text: root.package-path == "" ? "未选择本地整合包" : root.package-path;
+                                        color: Theme.text-secondary;
+                                        font-size: 12.5px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                            GhostButton {
+                                text: "选择整合包";
+                                height: 34px;
+                                width: 100px;
+                                clickable: !root.busy && root.isolated;
+                                clicked => { root.pick-package(); }
+                            }
+                        }
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 8px;
+                            if !root.busy && root.isolated : InsInput {
+                                value <=> root.target;
+                                placeholder: "输入独立新实例名称（精确绑定，不会自动改名）";
+                                height: 34px;
+                                edited(t) => { root.target-edited(t); }
+                                accepted => { root.preview(); }
+                            }
+                            if root.busy || !root.isolated : Rectangle {
+                                horizontal-stretch: 1;
+                                height: 34px;
+                                border-radius: Theme.radius-control;
+                                background: Theme.inset;
+                                border-width: 1px;
+                                border-color: Theme.border-subtle;
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    Text {
+                                        text: root.target == "" ? "未指定新实例名称" : root.target;
+                                        color: Theme.text-secondary;
+                                        font-size: 12.5px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                            GhostButton {
+                                text: root.phase == "preparing" ? "预览中…" : "生成预览";
+                                accent: root.phase == "idle" && !root.busy && root.isolated;
+                                clickable: !root.busy && root.isolated && root.target != "" && root.package-path != "";
+                                height: 34px;
+                                width: 100px;
+                                clicked => { root.preview(); }
+                            }
+                        }
+                    }
+
+                    // 错误提示（保留完整路径与原因，不截断）
+                    if root.error != "" : Rectangle {
+                        border-radius: Theme.radius-control;
+                        background: Theme.danger-soft;
+                        border-width: 1px;
+                        border-color: Theme.danger-border;
+                        VerticalLayout {
+                            padding: 10px;
+                            Text {
+                                text: root.error;
+                                color: Theme.danger-text;
+                                font-size: Theme.font-caption;
+                                wrap: char-wrap;
+                            }
+                        }
+                    }
+
+                    // 后台进度条与取消
+                    if root.phase == "preparing" || root.phase == "applying" : Rectangle {
+                        border-radius: Theme.radius-control;
+                        background: Theme.surface-2;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 6px;
+                            Text {
+                                text: root.status != "" ? root.status : "正在处理…";
+                                color: Theme.text-primary;
+                                font-size: Theme.font-small;
+                                wrap: word-wrap;
+                            }
+                            Rectangle {
+                                height: 6px;
+                                border-radius: 3px;
+                                background: Theme.control-bg;
+                                clip: true;
+                                Rectangle {
+                                    x: 0px;
+                                    height: parent.height;
+                                    width: root.indeterminate
+                                        ? parent.width * 0.35
+                                        : parent.width * max(0, min(1, root.progress));
+                                    border-radius: 3px;
+                                    background: Theme.accent;
+                                    animate width { duration: 120ms; easing: ease-out; }
+                                }
+                            }
+                            if root.progress-text != "" : Text {
+                                text: root.progress-text;
+                                color: Theme.text-muted;
+                                font-size: Theme.font-caption;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    // 状态说明（空闲或就绪）
+                    if root.status != "" && root.phase != "preparing" && root.phase != "applying" : Text {
+                        text: root.status;
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-caption;
+                        wrap: word-wrap;
+                    }
+
+                    // 差异预览与配置选择区
+                    if root.open && (root.phase == "ready" || root.phase == "applying") : Rectangle {
+                        height: 300px;
+                        border-radius: Theme.radius-control;
+                        background: Theme.inset;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        clip: true;
+                        ScrollView {
+                            width: 100%;
+                            height: 100%;
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 10px;
+                                alignment: start;
+
+                                // 1. 新旧版本与空间摘要
+                                Rectangle {
+                                    border-radius: Theme.radius-sm;
+                                    background: Theme.surface-2;
+                                    border-width: 1px;
+                                    border-color: Theme.border-subtle;
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 4px;
+                                        HorizontalLayout {
+                                            spacing: 12px;
+                                            Text {
+                                                text: "新包："
+                                                    + (root.new-pack == "" ? "未知" : root.new-pack)
+                                                    + (root.new-version == "" ? "" : (" " + root.new-version));
+                                                color: Theme.text-primary;
+                                                font-size: Theme.font-small;
+                                                font-weight: 600;
+                                                horizontal-stretch: 1;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: "预计空间：" + (root.required-size == "" ? "—" : root.required-size);
+                                                color: Theme.accent-text;
+                                                font-size: Theme.font-caption;
+                                                font-weight: 600;
+                                            }
+                                        }
+                                        Text {
+                                            text: "目标底座：Minecraft "
+                                                + (root.mc == "" ? "未知" : root.mc)
+                                                + (root.loader == "" ? "" : (" · " + root.loader))
+                                                + "   |   新包来源："
+                                                + (root.origin == "" ? "未知" : root.origin);
+                                            color: Theme.text-secondary;
+                                            font-size: Theme.font-caption;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                // 2. 缺失文件（非空则阻断确认）
+                                if root.missing.length > 0 : VerticalLayout {
+                                    spacing: 4px;
+                                    Text {
+                                        text: "缺失文件（" + root.missing.length + " 项，存在缺件时禁止确认升级）";
+                                        color: Theme.danger-text;
+                                        font-size: Theme.font-small;
+                                        font-weight: 600;
+                                    }
+                                    Rectangle {
+                                        border-radius: Theme.radius-sm;
+                                        background: Theme.danger-soft;
+                                        border-width: 1px;
+                                        border-color: Theme.danger-border;
+                                        VerticalLayout {
+                                            padding: 8px;
+                                            spacing: 4px;
+                                            for item in root.missing : Text {
+                                                text: "• " + item;
+                                                color: Theme.danger-text;
+                                                font-size: Theme.font-caption;
+                                                wrap: char-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // 3. 警告
+                                if root.warnings.length > 0 : VerticalLayout {
+                                    spacing: 4px;
+                                    Text {
+                                        text: "注意事项（" + root.warnings.length + " 项）";
+                                        color: Theme.warning-text;
+                                        font-size: Theme.font-small;
+                                        font-weight: 600;
+                                    }
+                                    Rectangle {
+                                        border-radius: Theme.radius-sm;
+                                        background: Theme.warning-soft;
+                                        border-width: 1px;
+                                        border-color: Theme.warning-border;
+                                        VerticalLayout {
+                                            padding: 8px;
+                                            spacing: 4px;
+                                            for warn in root.warnings : Text {
+                                                text: "• " + warn;
+                                                color: Theme.warning-text;
+                                                font-size: Theme.font-caption;
+                                                wrap: char-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // 4. 存档迁移预览
+                                if root.worlds.length > 0 : VerticalLayout {
+                                    spacing: 4px;
+                                    Text {
+                                        text: "存档独立复制（" + root.worlds.length + " 项，旧世界保留不动）";
+                                        color: Theme.text-primary;
+                                        font-size: Theme.font-small;
+                                        font-weight: 600;
+                                    }
+                                    Rectangle {
+                                        border-radius: Theme.radius-sm;
+                                        background: Theme.surface-2;
+                                        border-width: 1px;
+                                        border-color: Theme.border-subtle;
+                                        VerticalLayout {
+                                            padding: 8px;
+                                            spacing: 4px;
+                                            for w in root.worlds : Text {
+                                                text: "• " + w;
+                                                color: Theme.text-secondary;
+                                                font-size: Theme.font-caption;
+                                                wrap: char-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // 5. 可逐项选择的配置冲突
+                                if root.config-conflicts.length > 0 : VerticalLayout {
+                                    spacing: 4px;
+                                    Text {
+                                        text: "同名配置冲突（" + root.config-conflicts.length + " 项，默认采用新版；打开开关表示保留旧版）";
+                                        color: Theme.text-primary;
+                                        font-size: Theme.font-small;
+                                        font-weight: 600;
+                                    }
+                                    for cfg in root.config-conflicts : Rectangle {
+                                        border-radius: Theme.radius-sm;
+                                        background: Theme.surface-2;
+                                        border-width: 1px;
+                                        border-color: cfg.keep-old ? Theme.accent-border : Theme.border-subtle;
+                                        opacity: root.busy ? 0.65 : 1.0;
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            padding-top: 7px;
+                                            padding-bottom: 7px;
+                                            spacing: 10px;
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                alignment: center;
+                                                spacing: 2px;
+                                                Text {
+                                                    text: cfg.path;
+                                                    color: Theme.text-primary;
+                                                    font-size: Theme.font-caption;
+                                                    font-weight: 500;
+                                                    wrap: char-wrap;
+                                                }
+                                                Text {
+                                                    text: cfg.keep-old ? "当前选择：保留旧实例配置" : "当前选择：采用新版整合包配置";
+                                                    color: cfg.keep-old ? Theme.accent-text : Theme.text-muted;
+                                                    font-size: Theme.font-micro;
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Switch {
+                                                    checked: cfg.keep-old;
+                                                    passive: true;
+                                                    opacity: root.busy ? 0.55 : 1.0;
+                                                    tip: cfg.keep-old ? "改为采用新版配置" : "改为保留旧实例配置";
+                                                    toggled(v) => {
+                                                        if (!root.busy) {
+                                                            root.toggle-config(cfg.path);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // 6. 旧独有配置（默认独立复制）
+                                if root.old-only-configs.length > 0 : VerticalLayout {
+                                    spacing: 4px;
+                                    Text {
+                                        text: "旧实例独有配置（" + root.old-only-configs.length + " 项，默认独立复制）";
+                                        color: Theme.text-primary;
+                                        font-size: Theme.font-small;
+                                        font-weight: 600;
+                                    }
+                                    Rectangle {
+                                        border-radius: Theme.radius-sm;
+                                        background: Theme.surface-2;
+                                        border-width: 1px;
+                                        border-color: Theme.border-subtle;
+                                        VerticalLayout {
+                                            padding: 8px;
+                                            spacing: 4px;
+                                            for item in root.old-only-configs : Text {
+                                                text: "• " + item;
+                                                color: Theme.text-secondary;
+                                                font-size: Theme.font-caption;
+                                                wrap: char-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // 7. 两份实例差异（仅展示，不默认混入旧 Mods）
+                                if root.changes.length > 0 : VerticalLayout {
+                                    spacing: 4px;
+                                    Text {
+                                        text: "两份实例差异（" + root.changes.length + " 项，旧 Mods 与资源差异仅展示，不默认混入新版）";
+                                        color: Theme.text-primary;
+                                        font-size: Theme.font-small;
+                                        font-weight: 600;
+                                    }
+                                    Rectangle {
+                                        border-radius: Theme.radius-sm;
+                                        background: Theme.surface-2;
+                                        border-width: 1px;
+                                        border-color: Theme.border-subtle;
+                                        VerticalLayout {
+                                            padding: 8px;
+                                            spacing: 4px;
+                                            for ch in root.changes : Text {
+                                                text: "• " + ch;
+                                                color: Theme.text-secondary;
+                                                font-size: Theme.font-caption;
+                                                wrap: char-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 底部操作栏
+                    HorizontalLayout {
+                        height: 32px;
+                        width: 100%;
+                        spacing: 8px;
+                        Text {
+                            text: "旧实例全程只读并保留；确认后发布独立新实例并自动切换";
+                            color: Theme.text-muted;
+                            font-size: Theme.font-micro;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                        GhostButton {
+                            text: root.busy ? (root.cancelling ? "正在取消…" : "取消") : "取消";
+                            width: 96px;
+                            clickable: !root.busy || !root.cancelling;
+                            clicked => { root.cancel(); }
+                        }
+                        if root.phase == "ready" && !root.busy && root.can-confirm && root.missing.length == 0 && root.isolated : PrimaryButton {
+                            text: "确认升级并切换";
+                            width: 132px;
+                            clicked => { root.confirm(); }
+                        }
+                        if root.phase == "ready" && !root.busy && (!root.can-confirm || root.missing.length > 0) : GhostButton {
+                            text: "存在缺件，无法提交";
+                            danger: true;
+                            clickable: false;
+                            width: 148px;
+                        }
+                        if root.phase == "preparing" : GhostButton {
+                            text: root.cancelling ? "正在取消…" : "预览中…";
+                            accent: true;
+                            clickable: false;
+                            width: 132px;
+                        }
+                        if root.phase == "applying" : GhostButton {
+                            text: root.cancelling ? "正在取消…" : "发布中…";
+                            accent: true;
+                            clickable: false;
+                            width: 132px;
+                        }
+                    }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        Rectangle { vertical-stretch: 1; }
+    }
+}

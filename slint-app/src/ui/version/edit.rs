@@ -189,6 +189,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 if let Some(msg) = super::cloning::busy_conflict_for_instance(&u, &game_root, &name)
                     .or_else(|| super::cloning::busy_conflict_for_instance(&u, &game_root, &val))
                     .or_else(|| super::saves::busy_message_if_busy(&u))
+                    .or_else(|| super::upgrade::busy_message_if_busy(&u))
                 {
                     u.set_show_edit(false);
                     u.set_toast_text(SharedString::from(msg));
@@ -250,6 +251,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 if let Some(msg) =
                     super::cloning::busy_conflict_for_instance(&u, &paths::game_dir(), &name)
                         .or_else(|| super::saves::busy_message_if_busy(&u))
+                        .or_else(|| super::upgrade::busy_message_if_busy(&u))
                 {
                     u.set_show_edit(false);
                     u.set_toast_text(SharedString::from(msg));
@@ -339,6 +341,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let game_root = paths::game_dir();
             if let Some(msg) = super::cloning::busy_conflict_for_instance(&u, &game_root, &name)
                 .or_else(|| super::saves::busy_message_if_busy(&u))
+                .or_else(|| super::upgrade::busy_message_if_busy(&u))
             {
                 cancel_pending_plan(&u);
                 u.set_show_del(false);
@@ -504,6 +507,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let game_root = paths::game_dir();
             if let Some(msg) = super::cloning::busy_conflict_for_instance(&u, &game_root, &name)
                 .or_else(|| super::saves::busy_message_if_busy(&u))
+                .or_else(|| super::upgrade::busy_message_if_busy(&u))
             {
                 cancel_pending_plan(&u);
                 u.set_show_del(false);
@@ -674,6 +678,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let Some(u) = u.upgrade() else { return };
             if let Some(msg) = super::cloning::busy_message_if_busy(&u)
                 .or_else(|| super::saves::busy_message_if_busy(&u))
+                .or_else(|| super::upgrade::busy_message_if_busy(&u))
             {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);
@@ -757,6 +762,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let Some(u) = u.upgrade() else { return };
             if let Some(msg) = super::cloning::busy_message_if_busy(&u)
                 .or_else(|| super::saves::busy_message_if_busy(&u))
+                .or_else(|| super::upgrade::busy_message_if_busy(&u))
             {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);
@@ -769,10 +775,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             }
             let weak = u.as_weak();
             std::thread::spawn(move || {
-                let picked = rfd::FileDialog::new()
-                    .add_filter("整合包", &["mrpack", "zip"])
-                    .pick_file();
-                let Some(path) = picked else { return };
+                let Some(path) = crate::ui::pack::pick_pack_file("选择整合包") else { return };
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(u) = weak.upgrade() {
                         crate::ui::pack::start(&u, path);

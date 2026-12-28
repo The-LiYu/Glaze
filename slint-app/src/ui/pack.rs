@@ -12,10 +12,19 @@ use std::time::Duration;
 use crate::prelude::*;
 
 
+/// 弹出本地整合包文件选择框（.mrpack / .zip），供普通导入与整合包升级共用。
+pub(crate) fn pick_pack_file(title: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("整合包", &["mrpack", "zip"])
+        .pick_file()
+}
+
 /// 真正开始导入：UI 线程调用，内部再开线程跑网络/解压
 pub(crate) fn start(u: &AppWindow, path: PathBuf) {
     if let Some(msg) = crate::ui::version::cloning::busy_message_if_busy(u)
         .or_else(|| crate::ui::version::saves::busy_message_if_busy(u))
+        .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(u))
     {
         u.set_toast_text(SharedString::from(msg));
         u.set_show_toast(true);

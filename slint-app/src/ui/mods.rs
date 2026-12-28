@@ -470,6 +470,7 @@ fn current_mods_busy_msg(u: &AppWindow) -> Option<String> {
             &mods_dir,
         )
         .or_else(|| crate::ui::version::saves::busy_message_if_busy(u))
+        .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(u))
         {
             return Some(msg);
         }
@@ -544,6 +545,7 @@ fn cross_module_conflict(
     if let Some(msg) =
         crate::ui::version::cloning::busy_conflict_for_mods(u, game_root, version_name, mods_dir)
             .or_else(|| crate::ui::version::saves::busy_message_if_busy(u))
+            .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(u))
     {
         return Some(msg);
     }
@@ -2040,6 +2042,7 @@ pub(crate) fn bind(ui: &AppWindow) {
                     crate::ui::version::cloning::busy_conflict_for_mods(&u, &game_root, &name, &dir)
                 })
                 .or_else(|| crate::ui::version::saves::busy_message_if_busy(&u))
+                .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(&u))
                 .or_else(|| current_mods_busy_msg(&u))
             {
                 toast(&u, &msg);
@@ -2061,6 +2064,7 @@ pub(crate) fn bind(ui: &AppWindow) {
                             )
                         })
                         .or_else(|| crate::ui::version::saves::busy_message_if_busy(&u))
+                        .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(&u))
                     {
                         toast(&u, &msg);
                         return;

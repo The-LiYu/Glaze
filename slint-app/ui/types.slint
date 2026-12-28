@@ -173,3 +173,9 @@ export struct SaveBackupItem {
     modified: string,
     can-overwrite: bool,
 }
+
+// 升级整合包弹窗：可逐项选择保留旧版或采用新版的配置冲突条目
+export struct UpgradeConfigItem {
+    path: string,
+    keep-old: bool,
+}

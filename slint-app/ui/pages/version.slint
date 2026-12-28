@@ -87,6 +87,7 @@ export component VersionPage inherits Rectangle {
     callback open-pack-missing();
     callback open-ins();
     callback open-clone();
+    callback open-upgrade();
     callback export-pack();
 
     version-fade := VersionFade { version-name: root.sel-name; }
@@ -341,7 +342,12 @@ export component VersionPage inherits Rectangle {
                             GhostButton { text: "实例设置"; accent: root.pack-missing-count == 0; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.open-ins(); } }
                             GhostButton { text: "导出整合包"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.export-pack(); } }
                         }
-                        GhostButton { text: "删除版本"; danger: true; width: 100%; clickable: root.has-sel; clicked => { root.show-del = true; } }
+                        HorizontalLayout {
+                            width: 100%;
+                            spacing: 8px;
+                            GhostButton { text: "升级整合包"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.open-upgrade(); } }
+                            GhostButton { text: "删除版本"; danger: true; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.show-del = true; } }
+                        }
                     }
                 }
             }

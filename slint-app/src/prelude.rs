@@ -12,7 +12,7 @@ pub(crate) use crate::util::*;
 pub(crate) use crate::{
     AccountItem, AppWindow, CapeItem, CloneOptionItem, DlItem, DownloadTask, ExportItem, JavaItem,
     ModItem, PackMissingItem, ResDepItem, ResItem, ResVerItem, RootItem, SaveBackupItem,
-    SaveWorldItem, VersionItem,
+    SaveWorldItem, UpgradeConfigItem, VersionItem,
 };
 
 // 同级业务模块：各页里直接写 settings:: / paths:: / mc:: 等

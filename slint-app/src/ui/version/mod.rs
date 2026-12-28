@@ -9,6 +9,7 @@ mod instance;
 pub(crate) mod missing;
 pub(crate) mod saves;
 mod skin;
+pub(crate) mod upgrade;
 
 pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
     cloning::bind(ui, state.clone());
@@ -18,5 +19,6 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
     export::bind(ui, state.clone());
     missing::bind(ui, state.clone());
     saves::bind(ui, state.clone());
+    upgrade::bind(ui, state.clone());
     skin::bind(ui, state);
 }

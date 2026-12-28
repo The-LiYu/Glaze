@@ -35,6 +35,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let Some(u) = u.upgrade() else { return };
             if let Some(msg) = crate::ui::version::cloning::busy_message_if_busy(&u)
                 .or_else(|| crate::ui::version::saves::busy_message_if_busy(&u))
+                .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(&u))
             {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);
@@ -87,6 +88,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let Some(u) = u.upgrade() else { return };
             if let Some(msg) = crate::ui::version::cloning::busy_message_if_busy(&u)
                 .or_else(|| crate::ui::version::saves::busy_message_if_busy(&u))
+                .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(&u))
             {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);
@@ -126,6 +128,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     }
                     crate::ui::version::cloning::on_context_changed(&u);
                     crate::ui::version::saves::on_context_changed(&u);
+                    crate::ui::version::upgrade::on_context_changed(&u);
                     push_log(&u, &format!("[Glaze] 已移除游戏目录 {removed}"));
                     u.set_toast_text(SharedString::from(format!("已移除目录 {removed}")));
                     u.set_show_toast(true);
@@ -269,6 +272,9 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 } else if crate::ui::version::saves::busy() || u.get_saves_busy() {
                     u.set_cfg_isolation(prev_isolation);
                     blocked_isolation = Some("正在执行存档操作，暂不可切换版本隔离");
+                } else if crate::ui::version::upgrade::busy() || u.get_upgrade_busy() {
+                    u.set_cfg_isolation(prev_isolation);
+                    blocked_isolation = Some("正在升级整合包，暂不可切换版本隔离");
                 } else {
                     cfg.version_isolation = want_isolation;
                 }
@@ -302,6 +308,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     if cfg.version_isolation != prev_isolation {
                         crate::ui::version::cloning::on_context_changed(&u);
                         crate::ui::version::saves::on_context_changed(&u);
+                        crate::ui::version::upgrade::on_context_changed(&u);
                     }
                     if let Some(msg) = blocked_isolation {
                         u.set_toast_text(SharedString::from(msg));

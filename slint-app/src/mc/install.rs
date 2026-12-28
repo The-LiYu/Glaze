@@ -11,6 +11,7 @@ use crate::paths;
 mod delete;
 pub(crate) use delete::{delete_version, plan_delete_version, DeletePlan};
 pub(crate) mod cloning;
+pub(crate) use cloning::upgrade;
 pub(crate) mod saves;
 
 const MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";

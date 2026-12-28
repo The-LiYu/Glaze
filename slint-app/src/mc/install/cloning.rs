@@ -17,6 +17,8 @@ use std::sync::{Mutex, OnceLock};
 use super::validate_name;
 use crate::net::Progress;
 
+pub(crate) mod upgrade;
+
 const GROUP_KEYS: [&str; 6] = [
     "mods",
     "config",
@@ -122,6 +124,7 @@ struct DirRef {
     handle: fs::File,
 }
 
+#[derive(Debug)]
 pub(super) enum DirErr {
     Link(String),
     Gone(String),
@@ -402,6 +405,7 @@ fn open_plain_dir_mode(
     Ok((file, id, canonical))
 }
 
+#[derive(Debug)]
 pub(super) enum FsErr {
     Link(String),
     Missing(String),
@@ -2573,12 +2577,22 @@ fn create_staging_dir(
     versions_canon: &Path,
     prog: &Progress,
 ) -> Result<(PathBuf, PathBuf, (u64, u64)), CloneError> {
+    create_staging_dir_with_prefix(root, root_canon, versions_canon, STAGE_PREFIX, prog)
+}
+
+fn create_staging_dir_with_prefix(
+    root: &Path,
+    root_canon: &Path,
+    versions_canon: &Path,
+    prefix: &str,
+    prog: &Progress,
+) -> Result<(PathBuf, PathBuf, (u64, u64)), CloneError> {
     for _ in 0..32 {
         if prog.cancelled() {
             return Err(CloneError::Cancelled);
         }
         let path = root.join(format!(
-            "{STAGE_PREFIX}{}",
+            "{prefix}{}",
             uuid::Uuid::new_v4().simple()
         ));
         match fs::create_dir(&path) {
@@ -2678,6 +2692,21 @@ fn copy_outputs_to_stage(
         }
         verify_locked_parent(stage_path, stage_canonical, &guard.owned, &locked_dirs, rel)?;
         let dir_path = rel_to_path(stage_path, rel);
+        if let Some(&existing_id) = guard.owned.dirs.get(rel) {
+            let (handle, id, canonical) = open_plain_dir_locked(&dir_path, "暂存目录")
+                .map_err(|e| match e {
+                    DirErr::Link(m) | DirErr::Gone(m) | DirErr::Other(m) => {
+                        failed(format!("检查暂存目录失败（{rel}）：{m}"))
+                    }
+                })?;
+            if id != existing_id || canonical != canonical_child(stage_canonical, rel) {
+                return Err(failed(format!(
+                    "暂存目录已被替换（{rel}），已停止发布"
+                )));
+            }
+            locked_dirs.insert(rel.clone(), handle);
+            continue;
+        }
         match fs::create_dir(&dir_path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {

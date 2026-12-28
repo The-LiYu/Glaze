@@ -3,11 +3,12 @@
 
 import { ListView, ScrollView } from "std-widgets.slint";
 
-import { ChangelogBlock, CloneOptionItem, SaveWorldItem, SaveBackupItem, VersionItem, DlItem, DownloadTask, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ResDepItem, ModItem, ExportItem, PackMissingItem, ResDeliveryRow } from "types.slint";
+import { ChangelogBlock, CloneOptionItem, SaveWorldItem, SaveBackupItem, UpgradeConfigItem, VersionItem, DlItem, DownloadTask, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ResDepItem, ModItem, ExportItem, PackMissingItem, ResDeliveryRow } from "types.slint";
 
 import { CapeItem } from "types.slint";
 import { PackMissingDialog } from "pack_missing.slint";
 import { SavesDialog } from "saves_dialog.slint";
+import { UpgradeDialog } from "upgrade_dialog.slint";
 import { SkinPage } from "pages/skin.slint";
 import { ModsPage } from "pages/mods.slint";
 import { SettingsPage } from "pages/settings.slint";
@@ -363,6 +364,45 @@ export component AppWindow inherits Window {
     in-out property <string> saves-preview-preserve-note: "";
     in-out property <string> saves-preview-confirm-label: "确认";
     in-out property <bool> saves-preview-overwrite: false;
+    // 升级整合包弹窗（G10）
+    in-out property <bool> show-upgrade: false;
+    in-out property <string> upgrade-source: "";
+    in-out property <string> upgrade-target: "";
+    in-out property <string> upgrade-package: "";
+    in-out property <bool> upgrade-isolated: true;
+    // idle | preparing | ready | applying
+    in-out property <string> upgrade-phase: "";
+    in-out property <bool> upgrade-busy: false;
+    in-out property <bool> upgrade-cancelling: false;
+    in-out property <string> upgrade-old-pack: "";
+    in-out property <string> upgrade-old-version: "";
+    in-out property <string> upgrade-old-origin: "";
+    in-out property <string> upgrade-old-mc: "";
+    in-out property <string> upgrade-old-loader: "";
+    in-out property <string> upgrade-new-pack: "";
+    in-out property <string> upgrade-new-version: "";
+    in-out property <string> upgrade-origin: "";
+    in-out property <string> upgrade-mc: "";
+    in-out property <string> upgrade-loader: "";
+    in-out property <string> upgrade-required-size: "";
+    in-out property <[string]> upgrade-worlds;
+    in-out property <[UpgradeConfigItem]> upgrade-config-conflicts;
+    in-out property <[string]> upgrade-old-only-configs;
+    in-out property <[string]> upgrade-changes;
+    in-out property <[string]> upgrade-missing;
+    in-out property <[string]> upgrade-warnings;
+    in-out property <bool> upgrade-can-confirm: false;
+    in-out property <string> upgrade-status: "";
+    in-out property <string> upgrade-error: "";
+    in-out property <float> upgrade-progress: 0.0;
+    in-out property <bool> upgrade-indeterminate: true;
+    in-out property <string> upgrade-progress-text: "";
+    changed upgrade-target => {
+        root.upgrade-target-edited(root.upgrade-target);
+    }
+    changed upgrade-package => {
+        root.upgrade-package-edited(root.upgrade-package);
+    }
     // 删除账号确认
     in-out property <bool> show-acc-del: false;
     in-out property <string> acc-del-name: "";
@@ -674,6 +714,14 @@ export component AppWindow inherits Window {
     callback confirm-save();
     callback cancel-save();
     callback close-saves();
+    callback open-upgrade();
+    callback upgrade-pick-package();
+    callback upgrade-target-edited(string);
+    callback upgrade-package-edited(string);
+    callback upgrade-preview();
+    callback upgrade-toggle-config(string);
+    callback upgrade-confirm();
+    callback upgrade-cancel();
     callback ms-login();
     /// 关闭账号弹窗：同时清掉设备码等待状态，下次打开回到初始界面
     callback close-account();
@@ -1141,6 +1189,7 @@ export component AppWindow inherits Window {
                     open-pack-missing() => { root.open-pack-missing(); }
                     open-ins() => { root.open-ins(); }
                     open-clone() => { root.open-clone(); }
+                    open-upgrade() => { root.open-upgrade(); }
                     export-pack() => { root.open-export(); }
                 }
 
@@ -2909,6 +2958,48 @@ export component AppWindow inherits Window {
         confirm => { root.confirm-save(); }
         cancel => { root.cancel-save(); }
         close => { root.close-saves(); }
+    }
+
+    // ---------- 升级整合包 ----------
+    UpgradeDialog {
+        open: root.show-upgrade;
+        source: root.upgrade-source;
+        target <=> root.upgrade-target;
+        package-path <=> root.upgrade-package;
+        isolated: root.upgrade-isolated;
+        phase: root.upgrade-phase;
+        busy: root.upgrade-busy;
+        cancelling: root.upgrade-cancelling;
+        old-pack: root.upgrade-old-pack;
+        old-version: root.upgrade-old-version;
+        old-origin: root.upgrade-old-origin;
+        old-mc: root.upgrade-old-mc;
+        old-loader: root.upgrade-old-loader;
+        new-pack: root.upgrade-new-pack;
+        new-version: root.upgrade-new-version;
+        origin: root.upgrade-origin;
+        mc: root.upgrade-mc;
+        loader: root.upgrade-loader;
+        required-size: root.upgrade-required-size;
+        worlds: root.upgrade-worlds;
+        config-conflicts: root.upgrade-config-conflicts;
+        old-only-configs: root.upgrade-old-only-configs;
+        changes: root.upgrade-changes;
+        missing: root.upgrade-missing;
+        warnings: root.upgrade-warnings;
+        can-confirm: root.upgrade-can-confirm;
+        status: root.upgrade-status;
+        error: root.upgrade-error;
+        progress: root.upgrade-progress;
+        indeterminate: root.upgrade-indeterminate;
+        progress-text: root.upgrade-progress-text;
+        pick-package => { root.upgrade-pick-package(); }
+        target-edited(t) => { root.upgrade-target-edited(t); }
+        package-edited(p) => { root.upgrade-package-edited(p); }
+        preview => { root.upgrade-preview(); }
+        toggle-config(path) => { root.upgrade-toggle-config(path); }
+        confirm => { root.upgrade-confirm(); }
+        cancel => { root.upgrade-cancel(); }
     }
 
     // ---------- 错误弹窗 ----------

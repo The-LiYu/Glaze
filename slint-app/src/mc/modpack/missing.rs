@@ -7,12 +7,12 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::future::Future;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::PackMeta;
+use super::{PackMeta, UpgradeFileSink};
 use crate::curseforge::{self, FileMeta};
 use crate::net::{self, DlTask, Mirror, Progress};
 use crate::report::Emitter;
@@ -602,6 +602,89 @@ impl Spec {
         }
         true
     }
+
+    fn matches_file(&self, file: &mut fs::File) -> bool {
+        if !self.has_info() {
+            return false;
+        }
+        let Ok(meta) = file.metadata() else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        if self.size > 0 && meta.len() != self.size {
+            return false;
+        }
+        if let Some(expected) = &self.sha1 {
+            if file.seek(SeekFrom::Start(0)).is_err() {
+                return false;
+            }
+            use sha1::Digest as _;
+            let mut hasher = sha1::Sha1::new();
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                match file.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => hasher.update(&buf[..n]),
+                    Err(_) => return false,
+                }
+            }
+            if !format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(expected) {
+                return false;
+            }
+        }
+        if let Some(expected) = &self.sha512 {
+            if file.seek(SeekFrom::Start(0)).is_err() {
+                return false;
+            }
+            use sha2::Digest as _;
+            let mut hasher = sha2::Sha512::new();
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                match file.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => hasher.update(&buf[..n]),
+                    Err(_) => return false,
+                }
+            }
+            if !format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(expected) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn open_staged_file(path: &Path) -> Result<fs::File, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("检查下载暂存文件失败：{e}"))?;
+    if is_link(&meta) || !meta.is_file() {
+        return Err("下载暂存文件不安全".into());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        };
+        // Keep the same verified handle immutable through the subsequent copy.
+        // Permit deletion sharing only so identity-checked cleanup can run.
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("打开下载暂存文件失败：{e}"))?;
+    let meta2 = file
+        .metadata()
+        .map_err(|e| format!("检查下载暂存文件失败：{e}"))?;
+    if is_link(&meta2) || !meta2.is_file() {
+        return Err("下载暂存文件不安全".into());
+    }
+    Ok(file)
 }
 
 fn sha512_hex(path: &Path) -> Option<String> {
@@ -939,11 +1022,13 @@ fn write_atomic(instance: &Instance<'_>, path: &Path, bytes: &[u8]) -> std::io::
         .and_then(|s| s.to_str())
         .unwrap_or("record");
     let tmp = parent.join(format!(".{name}.tmp-{}", uuid::Uuid::new_v4()));
+    let mut created = false;
     let result = (|| {
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp)?;
+        created = true;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -951,7 +1036,11 @@ fn write_atomic(instance: &Instance<'_>, path: &Path, bytes: &[u8]) -> std::io::
         metadata_paths(instance.target).map_err(std::io::Error::other)?;
         fs::rename(&tmp, path)
     })();
-    if result.is_err() && instance.check().is_ok() && metadata_paths(instance.target).is_ok() {
+    if created
+        && result.is_err()
+        && instance.check().is_ok()
+        && metadata_paths(instance.target).is_ok()
+    {
         let _ = fs::remove_file(&tmp);
     }
     result
@@ -963,6 +1052,15 @@ fn save_record(target: &Target, record: &mut Record) -> Result<(), String> {
 }
 
 fn persist(instance: &Instance<'_>, record: &mut Record) -> Result<(), String> {
+    persist_with_sink(instance, record, None, &Progress::default())
+}
+
+fn persist_with_sink(
+    instance: &Instance<'_>,
+    record: &mut Record,
+    sink: Option<&mut (dyn UpgradeFileSink + 'static)>,
+    prog: &Progress,
+) -> Result<(), String> {
     instance.check()?;
     let target = instance.target;
     let (dir, json, txt) = metadata_paths(target).map_err(|e| format!("写入缺件记录失败：{e}"))?;
@@ -974,6 +1072,28 @@ fn persist(instance: &Instance<'_>, record: &mut Record) -> Result<(), String> {
     normalize_items(record);
     let text =
         serde_json::to_string_pretty(record).map_err(|e| format!("序列化缺件记录失败：{e}"))?;
+    let mut txt_body: Option<String> = None;
+    if !record.items.is_empty() {
+        let mut body = String::from(TXT_HEADER);
+        body.push_str("\n\n");
+        for (i, item) in record.items.iter().enumerate() {
+            if i > 0 {
+                body.push('\n');
+            }
+            body.push_str(&display_line(item));
+        }
+        body.push('\n');
+        txt_body = Some(body);
+    }
+    if let Some(sink) = sink {
+        sink.ensure_dir("glaze", prog)?;
+        sink.create_file_bytes("glaze/missing-files.json", text.as_bytes(), prog)?;
+        if let Some(body) = &txt_body {
+            sink.create_file_bytes("glaze/missing-files.txt", body.as_bytes(), prog)?;
+        }
+        instance.check()?;
+        return Ok(());
+    }
     match fs::create_dir(&dir) {
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
             return Err(format!("创建实例记录目录失败：{e}"))
@@ -984,22 +1104,13 @@ fn persist(instance: &Instance<'_>, record: &mut Record) -> Result<(), String> {
     write_atomic(instance, &json, text.as_bytes()).map_err(|e| format!("写入缺件记录失败：{e}"))?;
     instance.check()?;
     metadata_paths(target)?;
-    if record.items.is_empty() {
+    if txt_body.is_none() {
         match fs::remove_file(&txt) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("更新缺件文件清单失败：{e}")),
         }
-    } else {
-        let mut body = String::from(TXT_HEADER);
-        body.push_str("\n\n");
-        for (i, item) in record.items.iter().enumerate() {
-            if i > 0 {
-                body.push('\n');
-            }
-            body.push_str(&display_line(item));
-        }
-        body.push('\n');
+    } else if let Some(body) = &txt_body {
         write_atomic(instance, &txt, body.as_bytes())
             .map_err(|e| format!("写入缺件文件清单失败：{e}"))?;
     }
@@ -1336,6 +1447,7 @@ fn publish_file(
     spec: &Spec,
     staged: &Path,
     prog: &Progress,
+    mut sink: Option<&mut (dyn UpgradeFileSink + 'static)>,
 ) -> PublishResult {
     if prog.cancelled() {
         return PublishResult::Cancelled;
@@ -1356,6 +1468,32 @@ fn publish_file(
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return PublishResult::Failed("无法检查目标文件".into(), "io", true),
+    }
+    if let Some(sink) = sink.as_mut() {
+        let sink: &mut (dyn UpgradeFileSink + 'static) = &mut **sink;
+        let mut src = match open_staged_file(staged) {
+            Ok(f) => f,
+            Err(e) => return PublishResult::Failed(e, "io", true),
+        };
+        if !spec.matches_file(&mut src) {
+            return PublishResult::Failed("文件校验失败，可稍后重试".into(), "verify", true);
+        }
+        if src.seek(SeekFrom::Start(0)).is_err() {
+            return PublishResult::Failed("读取下载暂存文件失败".into(), "io", true);
+        }
+        match sink.create_file_from_reader(rel, &mut src, prog) {
+            Ok(_) => {}
+            Err(e) if e.contains("取消") => return PublishResult::Cancelled,
+            Err(e) => return PublishResult::Failed(e, "io", true),
+        }
+        if let Err(e) = sink.cleanup_temp_stage(staged, Some(&mut src), prog) {
+            return PublishResult::Failed(e, "io", true);
+        }
+        drop(src);
+        if let Err(e) = sink.cleanup_temp_stage(staged, None, prog) {
+            return PublishResult::Failed(e, "io", true);
+        }
+        return PublishResult::Resolved;
     }
     let Ok(dest) = ensure_dest_parent(target, iso, rel) else {
         return PublishResult::Failed("无法创建目标目录".into(), "io", true);
@@ -1388,6 +1526,13 @@ fn publish_file(
     }
 }
 
+fn reborrow_sink<'a, 'b>(
+    sink: &'a mut Option<&'b mut (dyn UpgradeFileSink + 'static)>,
+) -> Option<&'a mut (dyn UpgradeFileSink + 'static)> {
+    sink.as_mut().map(|s| &mut **s)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_plan(
     instance: &Instance<'_>,
     iso: bool,
@@ -1396,6 +1541,7 @@ async fn run_plan(
     app: &Emitter,
     cfg: &Settings,
     prog: &Progress,
+    sink: &mut Option<&mut (dyn UpgradeFileSink + 'static)>,
 ) -> Result<(), String> {
     let target = instance.target;
     instance.check()?;
@@ -1509,9 +1655,8 @@ async fn run_plan(
             continue;
         };
         // 暂存与实例解耦。删除或改名实例后，下载器不能重建其目录。
-        let stage_dir_path = target
-            .game_root
-            .join(format!(".glaze-missing-{}", uuid::Uuid::new_v4()));
+        let stage_dir_name = format!(".glaze-missing-{}", uuid::Uuid::new_v4());
+        let stage_dir_path = target.game_root.join(&stage_dir_name);
         let stage_file = stage_dir_path.join(&file_name);
         let task = match std::mem::replace(
             &mut job.source,
@@ -1584,7 +1729,7 @@ async fn run_plan(
             }
         };
         instance.check()?;
-        if ensure_dest_parent(target, iso, &job.rel).is_err() {
+        if sink.is_none() && ensure_dest_parent(target, iso, &job.rel).is_err() {
             mark_failure(items, &job.indices, "无法创建目标目录", "io", cap, cap);
             continue;
         }
@@ -1596,11 +1741,33 @@ async fn run_plan(
             }
             continue;
         }
-        if fs::create_dir(&stage_dir_path).is_err() {
-            mark_failure(items, &job.indices, "无法创建暂存文件", "io", cap, cap);
-            continue;
-        }
-        cleanup.push(stage_dir_path.clone());
+        let stage_dir_path = if sink.is_some() {
+            let Some(s) = sink.as_mut() else {
+                mark_failure(items, &job.indices, "无法创建暂存文件", "io", cap, cap);
+                continue;
+            };
+            let s: &mut (dyn UpgradeFileSink + 'static) = &mut **s;
+            match s.create_temp_stage(&stage_dir_name, prog) {
+                Ok(p) if p == stage_dir_path => p,
+                Ok(p) => {
+                    return Err(format!(
+                        "下载暂存目录路径不一致，残留：{}",
+                        p.display()
+                    ));
+                }
+                Err(e) => {
+                    mark_failure(items, &job.indices, &e, "io", cap, cap);
+                    continue;
+                }
+            }
+        } else {
+            if fs::create_dir(&stage_dir_path).is_err() {
+                mark_failure(items, &job.indices, "无法创建暂存文件", "io", cap, cap);
+                continue;
+            }
+            cleanup.push(stage_dir_path.clone());
+            stage_dir_path
+        };
         active.push(Active {
             indices: job.indices,
             rel: job.rel,
@@ -1652,7 +1819,9 @@ async fn run_plan(
         if let Some(err) = fail_map.remove(&a.stage_file) {
             let (reason, kind) = classify_download_error(&err);
             mark_failure(items, &a.indices, &reason, kind, cap, cap);
-            cleanup.remove(&a.stage_dir);
+            if let Err(e) = cleanup_active_stage(sink, &mut cleanup, a, prog) {
+                return Err(format!("{reason}；{e}"));
+            }
             continue;
         }
         if !a.spec.matches(&a.stage_file) {
@@ -1664,11 +1833,21 @@ async fn run_plan(
                 cap,
                 cap,
             );
-            cleanup.remove(&a.stage_dir);
+            if let Err(e) = cleanup_active_stage(sink, &mut cleanup, a, prog) {
+                return Err(format!("文件校验失败；{e}"));
+            }
             continue;
         }
         instance.check()?;
-        match publish_file(target, iso, &a.rel, &a.spec, &a.stage_file, prog) {
+        match publish_file(
+            target,
+            iso,
+            &a.rel,
+            &a.spec,
+            &a.stage_file,
+            prog,
+            reborrow_sink(&mut *sink),
+        ) {
             PublishResult::Resolved => mark_resolved(items, &a.indices),
             PublishResult::Conflict => mark_conflict(items, &a.indices),
             PublishResult::Cancelled => return Err("已取消".into()),
@@ -1676,9 +1855,26 @@ async fn run_plan(
                 mark_failure(items, &a.indices, &reason, kind, retryable && cap, cap)
             }
         }
-        cleanup.remove(&a.stage_dir);
+        if sink.is_none() {
+            cleanup.remove(&a.stage_dir);
+        }
     }
     prog.ensure_not_cancelled()
+}
+
+fn cleanup_active_stage(
+    sink: &mut Option<&mut (dyn UpgradeFileSink + 'static)>,
+    cleanup: &mut StageCleanup,
+    a: &Active,
+    prog: &Progress,
+) -> Result<(), String> {
+    if let Some(s) = sink.as_mut() {
+        let s: &mut (dyn UpgradeFileSink + 'static) = &mut **s;
+        s.cleanup_temp_stage(&a.stage_file, None, prog)?;
+    } else {
+        cleanup.remove(&a.stage_dir);
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- 导入与重试入口
@@ -1756,6 +1952,35 @@ pub(super) async fn process_import(
     cfg: &Settings,
     prog: &Progress,
 ) -> Result<ImportOutcome, String> {
+    process_import_inner(target, meta, source, entries, app, cfg, prog, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn process_import_owned(
+    target: &Target,
+    meta: &PackMeta,
+    source: &str,
+    entries: Vec<ImportEntry>,
+    app: &Emitter,
+    cfg: &Settings,
+    prog: &Progress,
+    sink: &mut (dyn UpgradeFileSink + 'static),
+) -> Result<ImportOutcome, String> {
+    process_import_inner(target, meta, source, entries, app, cfg, prog, Some(sink)).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_import_inner(
+    target: &Target,
+    meta: &PackMeta,
+    source: &str,
+    entries: Vec<ImportEntry>,
+    app: &Emitter,
+    cfg: &Settings,
+    prog: &Progress,
+    sink: Option<&mut (dyn UpgradeFileSink + 'static)>,
+) -> Result<ImportOutcome, String> {
+    let mut sink = sink;
     let instance = Instance::open(target)?;
     prog.ensure_not_cancelled()?;
     let iso = target.isolated;
@@ -1923,7 +2148,17 @@ pub(super) async fn process_import(
     }
     let total = items.len();
     prog.set_label("下载整合包文件");
-    let result = run_plan(&instance, iso, &mut items, seed_jobs, app, cfg, prog).await;
+    let result = run_plan(
+        &instance,
+        iso,
+        &mut items,
+        seed_jobs,
+        app,
+        cfg,
+        prog,
+        &mut sink,
+    )
+    .await;
     prog.ensure_not_cancelled()?;
     let remaining: Vec<RecordItem> = items.into_iter().flatten().collect();
     let mut rec = Record {
@@ -1939,7 +2174,7 @@ pub(super) async fn process_import(
         updated_at: String::new(),
         items: remaining,
     };
-    let save_res = persist(&instance, &mut rec);
+    let save_res = persist_with_sink(&instance, &mut rec, reborrow_sink(&mut sink), prog);
     match (result, save_res) {
         (Ok(()), Ok(())) => {
             let missing: Vec<Item> = rec.items.iter().map(item_from_record).collect();
@@ -2105,7 +2340,8 @@ where
         };
     }
     prog.set_label("重试缺失文件");
-    let result = run_plan(&instance, iso, &mut items, seed_jobs, app, cfg, prog).await;
+    let mut no_sink: Option<&mut (dyn UpgradeFileSink + 'static)> = None;
+    let result = run_plan(&instance, iso, &mut items, seed_jobs, app, cfg, prog, &mut no_sink).await;
     let remaining: Vec<RecordItem> = items.into_iter().flatten().collect();
     let mut out_rec = make_record(target, iso, &header, remaining);
     let save_res = persist(&instance, &mut out_rec);
@@ -2230,6 +2466,22 @@ fn apply_cf_meta(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn staged_handle_denies_in_place_writes() {
+        let dir = std::env::temp_dir().join(format!("glaze-g10-share-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("file.jar");
+        fs::write(&path, b"verified").unwrap();
+        let handle = open_staged_file(&path).unwrap();
+        assert!(fs::write(&path, b"tampered").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"verified");
+        drop(handle);
+        fs::write(&path, b"changed!").unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
     use sha1::{Digest, Sha1};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};

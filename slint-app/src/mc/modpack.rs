@@ -126,6 +126,63 @@ pub struct PackReport {
     pub overrides: usize,
 }
 
+/// G10 升级用：本地包解析结果（不写任何文件）
+#[derive(Clone, Debug)]
+pub(crate) struct UpgradePackInfo {
+    pub pack_name: String,
+    pub pack_version: String,
+    pub mc: String,
+    pub loader: Option<(loader::Kind, String)>,
+    pub origin: String,
+}
+
+/// G10 升级用：把包内容导入显式暂存根的返回结果
+#[derive(Debug)]
+pub(crate) struct UpgradeStageOutcome {
+    pub missing_lines: Vec<String>,
+}
+
+/// G10 升级导入：所有文件/目录必须在真正创建时由实现方记录身份，拒绝已有路径。
+pub(crate) trait UpgradeFileSink: Send + 'static {
+    fn ensure_dir(&mut self, rel: &str, prog: &Progress) -> Result<(), String>;
+    fn create_file_from_reader(
+        &mut self,
+        rel: &str,
+        reader: &mut dyn Read,
+        prog: &Progress,
+    ) -> Result<u64, String>;
+    fn create_file_bytes(
+        &mut self,
+        rel: &str,
+        bytes: &[u8],
+        prog: &Progress,
+    ) -> Result<u64, String>;
+    /// G10 下载专用：在锁定的暂存根下创建受保护临时目录。
+    fn create_temp_stage(&mut self, dir_name: &str, prog: &Progress) -> Result<PathBuf, String>;
+    /// G10 下载专用：仅清理已登记临时目录中可确认身份的条目；未知条目保留并报错。
+    fn cleanup_temp_stage(
+        &mut self,
+        staged: &Path,
+        staged_handle: Option<&mut std::fs::File>,
+        prog: &Progress,
+    ) -> Result<(), String>;
+}
+
+/// G10 嵌套 mrpack 临时文件：读取句柄与仅删除本次创建身份的守卫。
+pub(crate) struct NestedPackage {
+    pub file: std::fs::File,
+    pub guard: Box<dyn Send + 'static>,
+}
+
+/// G10 嵌套包临时文件创建接口：锁根、创建即绑定身份。
+pub(crate) trait UpgradeNestedScratch: Send + 'static {
+    fn create_nested_package(
+        &mut self,
+        src: &mut dyn Read,
+        prog: &Progress,
+    ) -> Result<NestedPackage, String>;
+}
+
 /// 认出来的包类型
 #[derive(Debug, PartialEq)]
 pub enum PackKind {
@@ -337,6 +394,176 @@ pub fn sniff<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<PackKind, String
     Err("认不出这个压缩包：不是 mrpack / CurseForge 包，也没找到游戏本体（版本 json + jar）".into())
 }
 
+fn parse_mrpack_index<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<(PackIndex, String), String> {
+    let text = read_entry_text(zip, "modrinth.index.json", 16 * 1024 * 1024)
+        .ok_or_else(|| "读 modrinth.index.json 失败".to_string())?;
+    let index: PackIndex =
+        serde_json::from_str(&text).map_err(|e| format!("解析 modrinth.index.json 失败：{e}"))?;
+    let mc = index
+        .dependencies
+        .get("minecraft")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "整合包没写 minecraft 依赖，不知道该装哪个原版".to_string())?;
+    Ok((index, mc))
+}
+
+type CfManifestParsed = (CfManifest, String, Option<(loader::Kind, String)>);
+
+fn read_cf_manifest<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<CfManifest, String> {
+    let text = read_entry_text(zip, "manifest.json", 8 * 1024 * 1024)
+        .ok_or_else(|| "读 manifest.json 失败".to_string())?;
+    serde_json::from_str(&text).map_err(|e| format!("解析 manifest.json 失败：{e}"))
+}
+
+fn cf_manifest_mc(m: &CfManifest) -> Result<String, String> {
+    let mc = m.minecraft.version.trim().to_string();
+    if mc.is_empty() {
+        return Err("manifest.json 里没写 minecraft.version，不知道该装哪个原版".into());
+    }
+    Ok(mc)
+}
+
+fn parse_cf_manifest<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<CfManifestParsed, String> {
+    let m = read_cf_manifest(zip)?;
+    let mc = cf_manifest_mc(&m)?;
+    // 普通导入保持原行为：primary 优先，否则第一个能认出来的。
+    let picked = m
+        .minecraft
+        .mod_loaders
+        .iter()
+        .find(|l| l.primary)
+        .or_else(|| m.minecraft.mod_loaders.first());
+    let loader_parsed = picked.and_then(|l| parse_cf_loader(&l.id));
+    Ok((m, mc, loader_parsed))
+}
+
+fn mr_loader_strict(
+    deps: &HashMap<String, String>,
+) -> Result<Option<(loader::Kind, String)>, String> {
+    let mut found: Option<(loader::Kind, String)> = None;
+    let mut seen: HashSet<String> = HashSet::new();
+    for (key, raw) in deps {
+        let lower = key.to_ascii_lowercase();
+        if !seen.insert(lower.clone()) {
+            return Err(format!("整合包依赖存在规范化后重复声明：{key}"));
+        }
+        let kind = match lower.as_str() {
+            "minecraft" => continue,
+            "neoforge" => loader::Kind::NeoForge,
+            "forge" => loader::Kind::Forge,
+            "fabric-loader" => loader::Kind::Fabric,
+            "quilt-loader" => loader::Kind::Quilt,
+            _ => {
+                if lower.contains("loader")
+                    || lower.contains("forge")
+                    || lower.contains("quilt")
+                    || lower.contains("optifine")
+                {
+                    return Err(format!("无法识别的加载器依赖：{key}"));
+                }
+                continue;
+            }
+        };
+        if found.is_some() {
+            return Err("整合包声明了多个加载器或规范化后重复的加载器，存在歧义，已拒绝".into());
+        }
+        let ver = raw.trim();
+        if ver.is_empty() {
+            return Err(format!("整合包加载器 {key} 版本为空"));
+        }
+        found = Some((kind, ver.to_string()));
+    }
+    Ok(found)
+}
+
+fn cf_loader_strict(m: &CfManifest) -> Result<Option<(loader::Kind, String)>, String> {
+    let list = &m.minecraft.mod_loaders;
+    if list.is_empty() {
+        return Ok(None);
+    }
+    if list.len() > 1 {
+        return Err("manifest.json 声明了多个加载器，存在歧义，已拒绝".into());
+    }
+    let id = list[0].id.trim();
+    if id.is_empty() {
+        return Err("manifest.json 的加载器 id 为空".into());
+    }
+    let Some((kind, ver)) = parse_cf_loader(id) else {
+        return Err(format!("无法识别的 CurseForge 加载器：{id}"));
+    };
+    if ver.trim().is_empty() {
+        return Err(format!("加载器 {id} 版本为空"));
+    }
+    Ok(Some((kind, ver)))
+}
+
+fn parse_cf_manifest_upgrade<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+) -> Result<CfManifestParsed, String> {
+    let m = read_cf_manifest(zip)?;
+    let mc = cf_manifest_mc(&m)?;
+    let loader = cf_loader_strict(&m)?;
+    Ok((m, mc, loader))
+}
+
+fn mrpack_entries(index: &PackIndex) -> Vec<missing::ImportEntry> {
+    let mut entries = Vec::new();
+    for f in &index.files {
+        if let Some(env) = &f.env {
+            if env.client.as_deref() == Some("unsupported") {
+                continue;
+            }
+        }
+        entries.push(missing::ImportEntry::Modrinth {
+            path: f.path.clone(),
+            downloads: f.downloads.clone(),
+            size: f.file_size,
+            sha1: f.hashes.get("sha1").cloned(),
+            sha512: f.hashes.get("sha512").cloned(),
+        });
+    }
+    entries
+}
+
+async fn cfpack_entries(
+    m: &CfManifest,
+    settings: &Settings,
+    prog: &Progress,
+) -> Result<Vec<missing::ImportEntry>, String> {
+    prog.set_label(&format!("查询整合包文件（0/{}）", m.files.len()));
+    prog.clear_percent();
+    let mut seen = HashSet::new();
+    let files: Vec<_> = m
+        .files
+        .iter()
+        .filter(|f| seen.insert((f.project_id, f.file_id)))
+        .cloned()
+        .collect();
+    let ids: Vec<_> = files.iter().map(|f| (f.project_id, f.file_id)).collect();
+    let results = missing::cancellable(
+        prog,
+        missing::lookup_cf_meta(ids, settings.download_threads as usize),
+    )
+    .await?;
+    let mut result_map: HashMap<(u64, u64), Result<crate::curseforge::FileMeta, String>> =
+        results.into_iter().collect();
+    Ok(files
+        .into_iter()
+        .map(|f| {
+            let key = (f.project_id, f.file_id);
+            let meta = result_map
+                .remove(&key)
+                .unwrap_or_else(|| Err("CurseForge 查询无结果".into()));
+            missing::ImportEntry::CurseForge {
+                project_id: f.project_id,
+                file_id: f.file_id,
+                meta,
+            }
+        })
+        .collect())
+}
+
 // ---------------------------------------------------------------- 入口
 
 pub async fn import(
@@ -407,11 +634,435 @@ fn unwrap_mrpack<R: Read + Seek>(
         .map(|c| if "\\/:*?\"<>|".contains(c) || (c as u32) < 0x20 { '_' } else { c })
         .collect();
     let out = dir.join(format!("{}-{}.mrpack", clean, uuid::Uuid::new_v4()));
-    let mut src = zip.by_name(entry).map_err(|e| format!("读 {entry} 失败：{e}"))?;
-    let mut dst = std::fs::File::create_new(&out).map_err(|e| format!("写临时文件失败：{e}"))?;
-    let mut buf = vec![0; COPY_BUFFER_SIZE];
-    copy_with_buffer(&mut src, &mut dst, &mut buf).map_err(|e| format!("解出 {entry} 失败：{e}"))?;
+    unwrap_mrpack_to(zip, entry, &out)?;
     Ok(out)
+}
+
+fn unwrap_mrpack_to<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    entry: &str,
+    out: &Path,
+) -> Result<(), String> {
+    let mut src = zip.by_name(entry).map_err(|e| format!("读 {entry} 失败：{e}"))?;
+    let mut dst = std::fs::File::create_new(out).map_err(|e| format!("写临时文件失败：{e}"))?;
+    let mut buf = vec![0; COPY_BUFFER_SIZE];
+    let result = copy_with_buffer(&mut src, &mut dst, &mut buf)
+        .and_then(|_| dst.flush())
+        .map_err(|e| format!("解出 {entry} 失败：{e}"));
+    drop(dst);
+    if result.is_err() {
+        // 只有本次 create_new 成功创建的文件才允许清理。
+        let _ = std::fs::remove_file(out);
+    }
+    result
+}
+
+// ---------------------------------------------------------------- G10 显式根导入辅助
+
+fn is_plain_dir(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                return false;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if meta.file_attributes() & 0x400 != 0 {
+                    return false;
+                }
+            }
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// 升级包路径只能落在目标实例的普通游戏内容里，不能注入启动器管理文件。
+pub(crate) fn validate_upgrade_pack_rel(_target: &str, rel: &str) -> Result<String, String> {
+    let norm = missing::validate_relative(rel)?;
+    let lower = norm.to_ascii_lowercase();
+    let first = lower.split('/').next().unwrap_or("");
+    if matches!(
+        first,
+        "glaze" | "versions" | "natives" | "pcl" | "mod-batches"
+    ) || first.starts_with("versio~")
+    {
+        return Err(format!("整合包不能写入启动器管理路径：{norm}"));
+    }
+    for seg in norm.split('/') {
+        let seg_lower = seg.to_ascii_lowercase();
+        if seg_lower.starts_with(".glaze-") {
+            return Err(format!("整合包包含启动器暂存/事务保留路径：{norm}"));
+        }
+    }
+    if !norm.contains('/') && (lower.ends_with(".json") || lower.ends_with(".jar")) {
+        return Err(format!("整合包不能写入实例版本 JSON/JAR：{norm}"));
+    }
+    Ok(norm)
+}
+
+fn validate_upgrade_overrides<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    prefixes: &[&str],
+    target: &str,
+) -> Result<Vec<String>, String> {
+    let mut paths = Vec::new();
+    let mut lower = HashSet::new();
+    for i in 0..zip.len() {
+        let entry = zip
+            .by_index_raw(i)
+            .map_err(|e| format!("读取整合包条目失败：{e}"))?;
+        let raw = entry.name().replace('\\', "/");
+        if raw.ends_with('/') {
+            continue;
+        }
+        let rel = prefixes
+            .iter()
+            .find_map(|p| raw.strip_prefix(*p).map(|s| s.to_string()));
+        if let Some(rel) = rel.filter(|r| !r.is_empty()) {
+            let norm = validate_upgrade_pack_rel(target, &rel)?;
+            if !lower.insert(norm.to_lowercase()) {
+                return Err(format!("整合包包含大小写碰撞路径：{norm}"));
+            }
+            paths.push(norm);
+        }
+    }
+    Ok(paths)
+}
+
+fn validate_upgrade_mr_files(index: &PackIndex, target: &str) -> Result<Vec<String>, String> {
+    let mut paths = Vec::new();
+    for f in &index.files {
+        if f.env.as_ref().and_then(|e| e.client.as_deref()) == Some("unsupported") {
+            continue;
+        }
+        paths.push(validate_upgrade_pack_rel(target, &f.path)?);
+    }
+    Ok(paths)
+}
+
+fn validate_upgrade_cf_files(
+    entries: &[missing::ImportEntry],
+    target: &str,
+) -> Result<Vec<String>, String> {
+    let mut paths = Vec::new();
+    for entry in entries {
+        if let missing::ImportEntry::CurseForge { meta: Ok(m), .. } = entry {
+            let name = sanitize_file_name(&m.file_name);
+            if !name.is_empty() {
+                let rel = format!("{}/{}", cf_subdir(m.class_id), name);
+                paths.push(validate_upgrade_pack_rel(target, &rel)?);
+            }
+        }
+    }
+    Ok(paths)
+}
+
+fn validate_no_case_collisions(groups: &[Vec<String>]) -> Result<(), String> {
+    let mut lower = HashSet::new();
+    for group in groups {
+        for path in group {
+            if !lower.insert(path.to_lowercase()) {
+                return Err(format!("整合包包含大小写碰撞或重复路径：{path}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn upgrade_exact_loader(
+    loaded: Option<(loader::Kind, String)>,
+) -> Result<Option<(loader::Kind, String)>, String> {
+    match loaded {
+        Some((kind, ver)) => {
+            let ver = ver.trim();
+            if ver.is_empty() || ver.eq_ignore_ascii_case("latest") {
+                return Err(format!(
+                    "整合包没有指定确切的 {} 版本，无法安全匹配现有底座",
+                    kind.label()
+                ));
+            }
+            Ok(Some((kind, ver.to_string())))
+        }
+        None => Ok(None),
+    }
+}
+
+fn upgrade_pack_name(raw: &str, package_name: &str) -> String {
+    let name = raw.trim();
+    if !name.is_empty() {
+        return name.to_string();
+    }
+    let stem = package_name
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(package_name)
+        .trim();
+    if stem.is_empty() {
+        "整合包".into()
+    } else {
+        stem.to_string()
+    }
+}
+
+fn inspect_upgrade_zip<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    package_name: &str,
+    nested: bool,
+    scratch: &mut dyn UpgradeNestedScratch,
+    prog: &Progress,
+    depth: u8,
+) -> Result<UpgradePackInfo, String> {
+    if depth > 4 {
+        return Err("整合包嵌套层数过多，已拒绝".into());
+    }
+    let kind = sniff(zip)?;
+    match kind {
+        PackKind::Mrpack => {
+            let (index, mc) = parse_mrpack_index(zip)?;
+            let loader = upgrade_exact_loader(mr_loader_strict(&index.dependencies)?)?;
+            let format = if nested {
+                "嵌套 Modrinth 整合包 (.mrpack)"
+            } else {
+                "Modrinth 整合包 (.mrpack)"
+            };
+            Ok(UpgradePackInfo {
+                pack_name: upgrade_pack_name(&index.name, package_name),
+                pack_version: index.version_id.trim().to_string(),
+                mc,
+                loader,
+                origin: format!("{format} · {package_name}"),
+            })
+        }
+        PackKind::NestedMrpack(entry) => {
+            let mut src = zip
+                .by_name(&entry)
+                .map_err(|e| format!("读 {entry} 失败：{e}"))?;
+            let NestedPackage { file, guard } = scratch.create_nested_package(&mut src, prog)?;
+            let res = (|| {
+                let mut inner = ZipArchive::new(file)
+                    .map_err(|e| format!("嵌套整合包不是有效的 zip：{e}"))?;
+                inspect_upgrade_zip(&mut inner, package_name, true, scratch, prog, depth + 1)
+            })();
+            drop(guard);
+            res
+        }
+        PackKind::CurseForge => {
+            let (m, mc, loader) = parse_cf_manifest_upgrade(zip)?;
+            let loader = upgrade_exact_loader(loader)?;
+            let format = if nested {
+                "嵌套 CurseForge 整合包 (.zip)"
+            } else {
+                "CurseForge 整合包 (.zip)"
+            };
+            Ok(UpgradePackInfo {
+                pack_name: upgrade_pack_name(&m.name, package_name),
+                pack_version: m.version.trim().to_string(),
+                mc,
+                loader,
+                origin: format!("{format} · {package_name}"),
+            })
+        }
+        PackKind::GameBody => Err(
+            "暂不支持带游戏本体的整合包升级：请使用 .mrpack 或 CurseForge 包，以便复用已校验底座并避免包内版本文件覆盖实例元数据"
+                .into(),
+        ),
+    }
+}
+
+/// 只读解析本地升级包（不写游戏根、不改全局游戏目录状态）。
+pub(crate) fn inspect_upgrade_pack(
+    package: &Path,
+    package_file: &std::fs::File,
+    scratch: &mut dyn UpgradeNestedScratch,
+    prog: &Progress,
+) -> Result<UpgradePackInfo, String> {
+    let package_name = package
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("pack")
+        .to_string();
+    let file = package_file.try_clone().map_err(|e| format!("无法读取已锁定整合包：{e}"))?;
+    let mut zip = ZipArchive::new(file).map_err(|e| format!("不是有效的 zip：{e}"))?;
+    inspect_upgrade_zip(&mut zip, &package_name, false, scratch, prog, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn import_upgrade_zip<R: Read + Seek>(
+    app: &Emitter,
+    settings: &Settings,
+    stage_root: &Path,
+    target: &str,
+    zip: &mut ZipArchive<R>,
+    scratch: &mut dyn UpgradeNestedScratch,
+    prog: &Progress,
+    depth: u8,
+    sink: &mut (dyn UpgradeFileSink + 'static),
+) -> Result<UpgradeStageOutcome, String> {
+    if depth > 4 {
+        return Err("整合包嵌套层数过多，已拒绝".into());
+    }
+    prog.ensure_not_cancelled()?;
+    let kind = sniff(zip)?;
+    match kind {
+        PackKind::Mrpack => {
+            let (index, mc) = parse_mrpack_index(zip)?;
+            let loader = upgrade_exact_loader(mr_loader_strict(&index.dependencies)?)?;
+            let index_paths = validate_upgrade_mr_files(&index, target)?;
+            let override_paths =
+                validate_upgrade_overrides(zip, &["client-overrides/", "overrides/"], target)?;
+            validate_no_case_collisions(&[override_paths, index_paths])?;
+            let target_dir = stage_root.join("versions").join(target);
+            if !is_plain_dir(&target_dir) {
+                return Err("暂存目标实例目录不存在或包含链接".into());
+            }
+            let (loader_label, loader_ver) = match &loader {
+                Some((k, v)) => (k.label().to_string(), v.clone()),
+                None => ("无".to_string(), String::new()),
+            };
+            prog.begin_batch();
+            prog.set_label("解压整合包配置");
+            extract_dirs_upgrade(zip, &["client-overrides/", "overrides/"], prog, &mut *sink)?;
+            let entries = mrpack_entries(&index);
+            let target_spec = missing::Target {
+                game_root: stage_root.to_path_buf(),
+                name: target.to_string(),
+                isolated: true,
+            };
+            let pack_meta = PackMeta {
+                pack: index.name.clone(),
+                pack_version: index.version_id.clone(),
+                mc,
+                loader: loader_label,
+                loader_version: loader_ver,
+            };
+            prog.set_label("下载整合包文件");
+            let outcome = missing::process_import_owned(
+                &target_spec,
+                &pack_meta,
+                "modrinth",
+                entries,
+                app,
+                settings,
+                prog,
+                &mut *sink,
+            )
+            .await?;
+            Ok(UpgradeStageOutcome {
+                missing_lines: outcome.missing_lines,
+            })
+        }
+        PackKind::NestedMrpack(entry) => {
+            let mut src = zip
+                .by_name(&entry)
+                .map_err(|e| format!("读 {entry} 失败：{e}"))?;
+            let NestedPackage { file, guard } = scratch.create_nested_package(&mut src, prog)?;
+            let mut inner = match ZipArchive::new(file) {
+                Ok(z) => z,
+                Err(e) => {
+                    drop(guard);
+                    return Err(format!("嵌套整合包不是有效的 zip：{e}"));
+                }
+            };
+            let res = Box::pin(import_upgrade_zip(
+                app,
+                settings,
+                stage_root,
+                target,
+                &mut inner,
+                &mut *scratch,
+                prog,
+                depth + 1,
+                &mut *sink,
+            ))
+            .await;
+            drop(inner);
+            drop(guard);
+            res
+        }
+        PackKind::CurseForge => {
+            let (m, mc, loader) = parse_cf_manifest_upgrade(zip)?;
+            let loader = upgrade_exact_loader(loader)?;
+            let ov = m.overrides.trim().trim_matches('/').to_string();
+            let prefix = if ov.is_empty() {
+                String::new()
+            } else {
+                format!("{ov}/")
+            };
+            let override_paths = if prefix.is_empty() {
+                Vec::new()
+            } else {
+                validate_upgrade_overrides(zip, &[prefix.as_str()], target)?
+            };
+            let target_dir = stage_root.join("versions").join(target);
+            if !is_plain_dir(&target_dir) {
+                return Err("暂存目标实例目录不存在或包含链接".into());
+            }
+            let (loader_label, loader_ver) = match &loader {
+                Some((k, v)) => (k.label().to_string(), v.clone()),
+                None => ("无".to_string(), String::new()),
+            };
+            if !prefix.is_empty() {
+                prog.begin_batch();
+                prog.set_label("解压整合包配置");
+                extract_dirs_upgrade(zip, &[prefix.as_str()], prog, &mut *sink)?;
+            }
+            let entries = cfpack_entries(&m, settings, prog).await?;
+            let entry_paths = validate_upgrade_cf_files(&entries, target)?;
+            validate_no_case_collisions(&[override_paths, entry_paths])?;
+            let target_spec = missing::Target {
+                game_root: stage_root.to_path_buf(),
+                name: target.to_string(),
+                isolated: true,
+            };
+            let pack_meta = PackMeta {
+                pack: m.name.clone(),
+                pack_version: m.version.clone(),
+                mc,
+                loader: loader_label,
+                loader_version: loader_ver,
+            };
+            prog.set_label("查询并下载整合包文件");
+            let outcome = missing::process_import_owned(
+                &target_spec,
+                &pack_meta,
+                "curseforge",
+                entries,
+                app,
+                settings,
+                prog,
+                &mut *sink,
+            )
+            .await?;
+            Ok(UpgradeStageOutcome {
+                missing_lines: outcome.missing_lines,
+            })
+        }
+        PackKind::GameBody => Err(
+            "暂不支持带游戏本体的整合包升级：不能用包内版本文件覆盖实例元数据".into(),
+        ),
+    }
+}
+
+/// G10：把本地包内容导入显式暂存根 `stage_root/versions/<target>`，绝不触碰全局 game_dir。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn import_upgrade_pack_into_stage(
+    app: &Emitter,
+    settings: &Settings,
+    stage_root: &Path,
+    target: &str,
+    package_file: &std::fs::File,
+    scratch: &mut dyn UpgradeNestedScratch,
+    prog: &Progress,
+    sink: &mut (dyn UpgradeFileSink + 'static),
+) -> Result<UpgradeStageOutcome, String> {
+    let file = package_file.try_clone().map_err(|e| format!("无法读取已锁定整合包：{e}"))?;
+    let mut zip = ZipArchive::new(file).map_err(|e| format!("不是有效的 zip：{e}"))?;
+    import_upgrade_zip(
+        app, settings, stage_root, target, &mut zip, scratch, prog, 0, sink,
+    )
+    .await
 }
 
 /// 导入各阶段耗时：既打到 stderr，也追加到 `cache/import-timing.log`，
@@ -439,17 +1090,7 @@ async fn import_mrpack<R: Read + Seek>(
 ) -> Result<PackReport, String> {
     let t_start = Instant::now();
     prog.set_label("读取整合包");
-    let text = read_entry_text(zip, "modrinth.index.json", 16 * 1024 * 1024)
-        .ok_or_else(|| "读 modrinth.index.json 失败".to_string())?;
-    let index: PackIndex =
-        serde_json::from_str(&text).map_err(|e| format!("解析 modrinth.index.json 失败：{e}"))?;
-
-    let mc = index
-        .dependencies
-        .get("minecraft")
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| "整合包没写 minecraft 依赖，不知道该装哪个原版".to_string())?;
+    let (index, mc) = parse_mrpack_index(zip)?;
 
     let name = pick_name(name_hint, &index.name);
     install::validate_name(&name)?;
@@ -506,21 +1147,7 @@ async fn import_mrpack<R: Read + Seek>(
     ));
 
     // 3. 资源文件：统一走暂存、校验、二次检查与无覆盖提交
-    let mut entries = Vec::new();
-    for f in &index.files {
-        if let Some(env) = &f.env {
-            if env.client.as_deref() == Some("unsupported") {
-                continue;
-            }
-        }
-        entries.push(missing::ImportEntry::Modrinth {
-            path: f.path.clone(),
-            downloads: f.downloads.clone(),
-            size: f.file_size,
-            sha1: f.hashes.get("sha1").cloned(),
-            sha512: f.hashes.get("sha512").cloned(),
-        });
-    }
+    let entries = mrpack_entries(&index);
 
     let target = missing::Target {
         game_root: paths::game_dir(),
@@ -569,23 +1196,7 @@ async fn import_curseforge<R: Read + Seek>(
     prog: &Progress,
 ) -> Result<PackReport, String> {
     prog.set_label("读取 manifest.json");
-    let text = read_entry_text(zip, "manifest.json", 8 * 1024 * 1024)
-        .ok_or_else(|| "读 manifest.json 失败".to_string())?;
-    let m: CfManifest =
-        serde_json::from_str(&text).map_err(|e| format!("解析 manifest.json 失败：{e}"))?;
-    let mc = m.minecraft.version.trim().to_string();
-    if mc.is_empty() {
-        return Err("manifest.json 里没写 minecraft.version，不知道该装哪个原版".into());
-    }
-
-    // 加载器：primary 优先，没有 primary 就取第一个能认出来的
-    let picked = m
-        .minecraft
-        .mod_loaders
-        .iter()
-        .find(|l| l.primary)
-        .or_else(|| m.minecraft.mod_loaders.first());
-    let loader_parsed = picked.and_then(|l| parse_cf_loader(&l.id));
+    let (m, mc, loader_parsed) = parse_cf_manifest(zip)?;
 
     let name = pick_name(name_hint, &m.name);
     install::validate_name(&name)?;
@@ -621,31 +1232,7 @@ async fn import_curseforge<R: Read + Seek>(
     }
 
     // 逐文件问 CF 要元数据（保留批量查询 + 单文件回退），再统一走缺件与暂存管线
-    prog.set_label(&format!("查询整合包文件（0/{}）", m.files.len()));
-    prog.clear_percent();
-    let mut seen = HashSet::new();
-    let files: Vec<_> = m.files.iter().filter(|f| seen.insert((f.project_id, f.file_id))).cloned().collect();
-    let ids: Vec<_> = files.iter().map(|f| (f.project_id, f.file_id)).collect();
-    let results = missing::cancellable(
-        prog,
-        missing::lookup_cf_meta(ids, settings.download_threads as usize),
-    ).await?;
-    let mut result_map: HashMap<(u64, u64), Result<crate::curseforge::FileMeta, String>> =
-        results.into_iter().collect();
-    let entries = files
-        .into_iter()
-        .map(|f| {
-            let key = (f.project_id, f.file_id);
-            let meta = result_map
-                .remove(&key)
-                .unwrap_or_else(|| Err("CurseForge 查询无结果".into()));
-            missing::ImportEntry::CurseForge {
-                project_id: f.project_id,
-                file_id: f.file_id,
-                meta,
-            }
-        })
-        .collect::<Vec<_>>();
+    let entries = cfpack_entries(&m, settings, prog).await?;
     let target = missing::Target {
         game_root: paths::game_dir(),
         name: name.clone(),
@@ -1001,6 +1588,50 @@ fn extract_dirs<R: Read + Seek>(
         }
         done += 1;
         // 按字节推进度：小文件多、大文件少时，文件数几乎不动，字节数更接近真实进度
+        let pct = (written_bytes as f64 / total_bytes as f64 * 100.0).min(99.0) as i32;
+        if pct > last_pct || done == total {
+            last_pct = pct;
+            prog.set_label(&format!("解压整合包配置 {done}/{total}"));
+            prog.raise_percent(if done == total { 100.0 } else { pct as f64 });
+        }
+    }
+    Ok(count)
+}
+
+fn extract_dirs_upgrade<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    prefixes: &[&str],
+    prog: &Progress,
+    sink: &mut (dyn UpgradeFileSink + 'static),
+) -> Result<usize, String> {
+    let (total, total_bytes) = count_entries(zip, prefixes);
+    let total = total.max(1);
+    let total_bytes = total_bytes.max(1);
+    prog.set_label(&format!("解压整合包配置 0/{total}"));
+    let mut done = 0usize;
+    let mut count = 0usize;
+    let mut written_bytes = 0u64;
+    let mut last_pct = 0i32;
+    for i in 0..zip.len() {
+        if prog.cancelled() {
+            return Err("已取消".into());
+        }
+        let mut entry = zip.by_index(i).map_err(|e| format!("读取整合包条目失败：{e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let raw = entry.name().replace('\\', "/");
+        let rel = prefixes
+            .iter()
+            .find_map(|p| raw.strip_prefix(*p).map(|s| s.to_string()));
+        let Some(rel) = rel else { continue };
+        if rel.is_empty() {
+            continue;
+        }
+        let n = sink.create_file_from_reader(&rel, &mut entry, prog)?;
+        count += 1;
+        written_bytes += n;
+        done += 1;
         let pct = (written_bytes as f64 / total_bytes as f64 * 100.0).min(99.0) as i32;
         if pct > last_pct || done == total {
             last_pct = pct;

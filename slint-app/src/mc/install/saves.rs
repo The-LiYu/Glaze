@@ -2219,12 +2219,12 @@ fn open_plain_lock_file(_path: &Path, _what: &str) -> Result<fs::File, SaveError
     ))
 }
 
-struct SessionLockGuard {
+pub(super) struct SessionLockGuard {
     file: Option<fs::File>,
 }
 
 impl SessionLockGuard {
-    fn acquire(world: &Path, what: &str) -> Result<Self, SaveError> {
+    pub(super) fn acquire(world: &Path, what: &str) -> Result<Self, SaveError> {
         let path = world.join("session.lock");
         let meta = match fs::symlink_metadata(&path) {
             Ok(m) => m,

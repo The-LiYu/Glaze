@@ -55,6 +55,13 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                     u.set_show_toast(true);
                     return;
                 }
+                if u.get_upgrade_busy() || crate::ui::version::upgrade::busy() {
+                    u.set_toast_text(SharedString::from(
+                        "正在升级整合包，请等待完成或取消后再关闭启动器",
+                    ));
+                    u.set_show_toast(true);
+                    return;
+                }
                 // 自绘关闭按钮不会触发系统的 close_requested，尺寸得自己记
                 crate::window_state::capture(u.window());
                 let _ = u.hide();
@@ -100,6 +107,7 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
             if let Some(msg) =
                 crate::ui::version::cloning::busy_conflict_for_launch(&u, &paths::game_dir(), &name)
                     .or_else(|| crate::ui::version::saves::busy_message_if_busy(&u))
+                    .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(&u))
             {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);
