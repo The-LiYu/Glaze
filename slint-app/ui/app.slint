@@ -781,6 +781,7 @@ export component AppWindow inherits Window {
     callback prepare-delete();
     callback cancel-delete();
     callback delete-version();
+    callback create-instance-shortcut();
     callback open-clone();
     callback clone-target-edited(string);
     callback clone-preview();
@@ -1304,6 +1305,7 @@ export component AppWindow inherits Window {
                     open-upgrade() => { root.open-upgrade(); }
                     open-health() => { root.open-health(); }
                     export-pack() => { root.open-export(); }
+                    create-instance-shortcut() => { root.create-instance-shortcut(); }
                 }
 
                 // ===== 设置 =====

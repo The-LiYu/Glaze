@@ -14,6 +14,7 @@ use crate::settings::{Account, Settings};
 
 use super::install;
 use super::install::servers::{DirectMode, ServerAddress, SupportProof};
+use super::install::shortcut::ShortcutTarget;
 use super::model::*;
 
 const LAUNCHER_NAME: &str = "Glaze";
@@ -566,6 +567,40 @@ fn verify_direct_before_spawn(
     )
 }
 
+fn check_launch_modes(direct: bool, shortcut: bool) -> Result<(), String> {
+    if direct && shortcut {
+        return Err("不能同时使用服务器直连与实例快捷启动，已取消启动".into());
+    }
+    Ok(())
+}
+
+fn current_game_root_matches(game_root: &Path) -> bool {
+    std::fs::canonicalize(game_root)
+        .map(|canonical| active_root_matches(&canonical))
+        .unwrap_or(false)
+}
+
+/// 快捷启动必须在入口与 spawn 前核对当前配置选择、根目录与实例目录身份；
+/// 普通启动（None）直接通过，不改变原有行为。
+fn check_shortcut_before_spawn(
+    settings: &Settings,
+    game_root: &Path,
+    version: &str,
+    shortcut: Option<&ShortcutTarget>,
+    root_matches: bool,
+) -> Result<(), String> {
+    let Some(target) = shortcut else {
+        return Ok(());
+    };
+    if !root_matches {
+        return Err("当前游戏目录已切换，已取消快捷启动".into());
+    }
+    target
+        .verify_selected(settings, game_root, version)
+        .map_err(|e| format!("快捷启动目标复核失败，已取消启动：{e}"))?;
+    Ok(())
+}
+
 /// quickPlayMultiplayer 参数只允许由版本元数据生成一次，值必须已替换为规范化地址。
 fn apply_quick_play_args(game: &mut [String], canonical: &str) -> Result<(), String> {
     let mut flag_indices = Vec::new();
@@ -644,7 +679,18 @@ pub async fn launch(
     version: &str,
     game_root: &Path,
     direct: Option<(&ServerAddress, &SupportProof)>,
+    shortcut: Option<&ShortcutTarget>,
 ) -> Result<LaunchResult, String> {
+    check_launch_modes(direct.is_some(), shortcut.is_some())?;
+    if shortcut.is_some() {
+        check_shortcut_before_spawn(
+            settings,
+            game_root,
+            version,
+            shortcut,
+            current_game_root_matches(game_root),
+        )?;
+    }
     // 直连启动只接受调用方确认阶段固定并传入的证明，绝不在此重新解析并采用新身份；
     // 入口、生成参数前与 spawn 前三处复核任一失败都直接报错，不回退普通启动。
     let direct_addr: Option<ServerAddress> = direct.map(|(addr, _)| addr.clone());
@@ -979,7 +1025,8 @@ pub async fn launch(
     );
 
     // 参数生成与 authlib 准备之后、真正 spawn 之前做最终复核：
-    // 游戏根、版本身份/元数据摘要与直连模式任一变化都取消启动；普通启动直接通过。
+    // 游戏根、版本身份/元数据摘要、直连模式与快捷方式目标任一变化都取消启动；
+    // 普通启动直接通过。
     let _final_direct_mode = verify_direct_before_spawn(
         game_root,
         version,
@@ -987,6 +1034,15 @@ pub async fn launch(
         direct_proof,
         direct_mode,
     )?;
+    if shortcut.is_some() {
+        check_shortcut_before_spawn(
+            settings,
+            game_root,
+            version,
+            shortcut,
+            current_game_root_matches(game_root),
+        )?;
+    }
 
     let mut child = cmd.spawn().map_err(|e| format!("启动进程失败：{e}"))?;
     let started_at = Instant::now();
@@ -1829,6 +1885,130 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("最终复核失败"), "{err}");
+    }
+
+    struct ShortcutFinalFixture {
+        base: PathBuf,
+        root: PathBuf,
+        settings: Settings,
+        version: String,
+    }
+
+    impl ShortcutFinalFixture {
+        fn new(tag: &str) -> Self {
+            let base = crate::util::temp_test_dir(&format!("launch-shortcut-{tag}"));
+            let root = base.join("game 根目录");
+            let version = "实例 A".to_string();
+            let dir = root.join("versions").join(&version);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{version}.json")), br#"{"id":"x"}"#).unwrap();
+            let mut settings = Settings::default();
+            settings.game_roots = vec![crate::settings::GameRoot {
+                id: "r1".into(),
+                name: "根".into(),
+                path: root.to_string_lossy().to_string(),
+            }];
+            settings.active_root = "r1".into();
+            Self {
+                base,
+                root,
+                settings,
+                version,
+            }
+        }
+
+        fn rename_instance(&self, from: &str, to: &str) {
+            let versions = self.root.join("versions");
+            std::fs::rename(versions.join(from), versions.join(to)).unwrap();
+            let dir = versions.join(to);
+            std::fs::rename(
+                dir.join(format!("{from}.json")),
+                dir.join(format!("{to}.json")),
+            )
+            .unwrap();
+        }
+    }
+
+    impl Drop for ShortcutFinalFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    #[test]
+    fn launch_rejects_simultaneous_direct_and_shortcut_sources() {
+        assert!(check_launch_modes(true, true).is_err());
+        assert!(check_launch_modes(true, false).is_ok());
+        assert!(check_launch_modes(false, true).is_ok());
+        assert!(check_launch_modes(false, false).is_ok());
+    }
+
+    #[test]
+    fn shortcut_target_is_reverified_at_entry_and_immediately_before_spawn() {
+        let fx = ShortcutFinalFixture::new("final");
+        let target =
+            install::shortcut::ShortcutTarget::capture(&fx.settings, &fx.root, &fx.version)
+                .unwrap();
+
+        // 普通启动没有快捷方式目标时不受新增复核影响。
+        check_shortcut_before_spawn(&fx.settings, &fx.root, &fx.version, None, false).unwrap();
+        check_shortcut_before_spawn(&fx.settings, &fx.root, &fx.version, Some(&target), true)
+            .unwrap();
+
+        // 当前生效根目录已切换 / 实例名不匹配 / 配置中的当前根不是目标根。
+        assert!(check_shortcut_before_spawn(
+            &fx.settings,
+            &fx.root,
+            &fx.version,
+            Some(&target),
+            false
+        )
+        .is_err());
+        assert!(check_shortcut_before_spawn(
+            &fx.settings,
+            &fx.root,
+            "另一个实例",
+            Some(&target),
+            true
+        )
+        .is_err());
+        let mut inactive = fx.settings.clone();
+        inactive.active_root = "r2".into();
+        assert!(check_shortcut_before_spawn(
+            &inactive,
+            &fx.root,
+            &fx.version,
+            Some(&target),
+            true
+        )
+        .is_err());
+
+        // 入口复核通过后实例被改名：spawn 前复核必须失败；解析后的新名称可通过。
+        fx.rename_instance(&fx.version, "改名 实例");
+        assert!(check_shortcut_before_spawn(
+            &fx.settings,
+            &fx.root,
+            &fx.version,
+            Some(&target),
+            true
+        )
+        .is_err());
+        check_shortcut_before_spawn(&fx.settings, &fx.root, "改名 实例", Some(&target), true)
+            .unwrap();
+
+        // 目录被同名替换后最终复核必须失败。
+        let replaced = fx.root.join("versions").join("改名 实例");
+        std::fs::remove_dir_all(&replaced).unwrap();
+        std::fs::create_dir_all(&replaced).unwrap();
+        std::fs::write(replaced.join("改名 实例.json"), b"{}").unwrap();
+        assert!(check_shortcut_before_spawn(
+            &fx.settings,
+            &fx.root,
+            "改名 实例",
+            Some(&target),
+            true
+        )
+        .is_err());
     }
 }
 

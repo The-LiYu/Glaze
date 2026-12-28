@@ -93,7 +93,7 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
         let weak = ui.as_weak();
         ui.on_launch(move || {
             let Some(u) = weak.upgrade() else { return };
-            launch_selected(u, None);
+            launch_selected(u, None, None);
         });
     }
     {
@@ -127,7 +127,7 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                 u.set_show_toast(true);
                 return;
             }
-            launch_selected(u, Some((direct, proof)));
+            launch_selected(u, Some((direct, proof)), None);
         });
     }
     // 关闭游戏
@@ -156,8 +156,45 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
     }
 }
 
-/// 普通启动与已确认直连共享入口；直连参数仅本次请求持有，不持久化或复用。
-fn launch_selected(u: AppWindow, direct: Option<(mc::install::servers::ServerAddress, Box<mc::install::servers::SupportProof>)>) {
+/// 冷启动快捷方式只接受原真实身份，任何错误都不调用普通启动。
+pub(crate) fn dispatch_shortcut(ui: &AppWindow, target: mc::install::shortcut::ShortcutTarget) {
+    let cfg = settings::Settings::load();
+    let resolved = match target.resolve(&cfg) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            show_error_brief(ui, format!("快捷启动目标不可用：{err}"));
+            return;
+        }
+    };
+    if cfg.active_root != resolved.root_id {
+        show_error_brief(ui, "快捷启动目录已变化，请重试");
+        return;
+    }
+    // 比较经句柄核实的实际目录身份，不使用原始路径文本判断大小写或规范化路径。
+    if let Err(err) = target.verify_selected(&cfg, &resolved.root, &resolved.version).and_then(|()| target.verify_selected(&cfg, &paths::game_dir(), &resolved.version)) {
+        show_error_brief(ui, format!("快捷启动目标已变化：{err}"));
+        return;
+    }
+    ui.invoke_select_version(SharedString::from(resolved.version.as_str()));
+    if ui.get_sel_name().as_str() != resolved.version.as_str() {
+        show_error_brief(ui, "未能选中快捷方式指定实例，已取消启动");
+        return;
+    }
+    if let Err(err) = target.verify_selected(&cfg, &paths::game_dir(), &resolved.version) {
+        show_error_brief(ui, format!("快捷启动目标已变化：{err}"));
+        return;
+    }
+    if cfg.current_account().is_none() {
+        ui.set_show_account(true);
+        ui.set_toast_text("请先登录或选择账号，再手动启动指定实例".into());
+        ui.set_show_toast(true);
+        return;
+    }
+    launch_selected(ui.clone_strong(), None, Some(target));
+}
+
+/// 普通启动、直连与快捷启动共享已有保护；附加目标仅本次请求持有，不持久化或复用。
+fn launch_selected(u: AppWindow, direct: Option<(mc::install::servers::ServerAddress, Box<mc::install::servers::SupportProof>)>, shortcut: Option<mc::install::shortcut::ShortcutTarget>) {
     let name = u.get_sel_name().to_string();
     if name.is_empty() {
         u.set_toast_text(SharedString::from("先从左侧选一个版本"));
@@ -222,8 +259,12 @@ fn launch_selected(u: AppWindow, direct: Option<(mc::install::servers::ServerAdd
             }
         };
         let settings = instance::effective(&settings::Settings::load(), &name);
-        let account = pick_account(&settings);
-        let res = rt.block_on(mc::launch::launch(Some(emitter), &settings, &account, &name, &game_root, direct.as_ref().map(|(addr, proof)| (addr, proof.as_ref()))));
+        let res = if shortcut.is_some() && settings.current_account().is_none() {
+            Err("快捷启动所需账号不可用，请重新登录".to_string())
+        } else {
+            let account = pick_account(&settings);
+            rt.block_on(mc::launch::launch(Some(emitter), &settings, &account, &name, &game_root, direct.as_ref().map(|(addr, proof)| (addr, proof.as_ref())), shortcut.as_ref()))
+        };
         let _ = slint::invoke_from_event_loop(move || {
             if !launch_request_current(request_generation) { return; }
             if let Some(u) = weak.upgrade() {

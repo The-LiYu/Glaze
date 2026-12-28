@@ -24,6 +24,288 @@ impl DeleteUiState {
 thread_local! {
     static DELETE_STATE: RefCell<DeleteUiState> = const { RefCell::new(DeleteUiState::new()) };
     static EDIT_APP_STATE: RefCell<Option<std::rc::Weak<RefCell<AppState>>>> = const { RefCell::new(None) };
+    static SHORTCUT_BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct ShortcutBusyGuard;
+
+impl ShortcutBusyGuard {
+    fn try_acquire() -> Option<Self> {
+        SHORTCUT_BUSY.with(|flag| {
+            if flag.get() {
+                None
+            } else {
+                flag.set(true);
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for ShortcutBusyGuard {
+    fn drop(&mut self) {
+        SHORTCUT_BUSY.with(|flag| flag.set(false));
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FakeShortcutTarget {
+    token_id: u64,
+    root: PathBuf,
+    version: String,
+}
+
+enum ShortcutTargetHandle {
+    Real(mc::install::shortcut::ShortcutTarget),
+    #[cfg(test)]
+    Fake(FakeShortcutTarget),
+}
+
+#[cfg(test)]
+type ShortcutPlatformHook = Rc<dyn Fn() -> bool>;
+#[cfg(test)]
+type ShortcutCaptureHook =
+    Rc<dyn Fn(&settings::Settings, &Path, &str) -> Result<FakeShortcutTarget, String>>;
+#[cfg(test)]
+type ShortcutSaveDialogHook = Rc<dyn Fn(&str) -> Option<PathBuf>>;
+#[cfg(test)]
+type ShortcutVerifyHook =
+    Rc<dyn Fn(&FakeShortcutTarget, &settings::Settings, &Path, &str) -> Result<(), String>>;
+#[cfg(test)]
+type ShortcutWriteHook = Rc<dyn Fn(&FakeShortcutTarget, &Path) -> Result<(), String>>;
+
+#[cfg(test)]
+#[derive(Clone)]
+struct TestShortcutHooks {
+    platform_supported: ShortcutPlatformHook,
+    capture: ShortcutCaptureHook,
+    pick_save_path: ShortcutSaveDialogHook,
+    verify_selected: ShortcutVerifyHook,
+    write_shortcut: ShortcutWriteHook,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SHORTCUT_HOOK: RefCell<Option<TestShortcutHooks>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn get_test_shortcut_hook() -> Option<TestShortcutHooks> {
+    TEST_SHORTCUT_HOOK.with_borrow(Clone::clone)
+}
+
+fn shortcut_platform_supported() -> bool {
+    #[cfg(test)]
+    if let Some(hook) = get_test_shortcut_hook() {
+        return (hook.platform_supported)();
+    }
+    cfg!(windows)
+}
+
+fn run_shortcut_capture(
+    cfg: &settings::Settings,
+    root: &Path,
+    version: &str,
+) -> Result<ShortcutTargetHandle, String> {
+    #[cfg(test)]
+    if let Some(hook) = get_test_shortcut_hook() {
+        return (hook.capture)(cfg, root, version).map(ShortcutTargetHandle::Fake);
+    }
+    mc::install::shortcut::ShortcutTarget::capture(cfg, root, version)
+        .map(ShortcutTargetHandle::Real)
+}
+
+fn run_pick_shortcut_save_path(default_file_name: &str) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(hook) = get_test_shortcut_hook() {
+        return (hook.pick_save_path)(default_file_name);
+    }
+    rfd::FileDialog::new()
+        .set_title("保存实例快捷方式")
+        .set_file_name(default_file_name)
+        .add_filter("Windows 快捷方式", &["lnk"])
+        .save_file()
+}
+
+fn run_shortcut_verify_selected(
+    target: &ShortcutTargetHandle,
+    cfg: &settings::Settings,
+    root: &Path,
+    version: &str,
+) -> Result<(), String> {
+    match target {
+        ShortcutTargetHandle::Real(real) => real.verify_selected(cfg, root, version),
+        #[cfg(test)]
+        ShortcutTargetHandle::Fake(fake) => get_test_shortcut_hook()
+            .ok_or_else(|| "测试快捷方式钩子未注册".to_string())
+            .and_then(|hook| (hook.verify_selected)(fake, cfg, root, version)),
+    }
+}
+
+fn run_shortcut_write(target: &ShortcutTargetHandle, destination: &Path) -> Result<(), String> {
+    match target {
+        ShortcutTargetHandle::Real(real) => {
+            mc::install::shortcut::write_shortcut(real, destination)
+        }
+        #[cfg(test)]
+        ShortcutTargetHandle::Fake(fake) => get_test_shortcut_hook()
+            .ok_or_else(|| "测试快捷方式钩子未注册".to_string())
+            .and_then(|hook| (hook.write_shortcut)(fake, destination)),
+    }
+}
+
+fn shortcut_toast(u: &AppWindow, msg: impl Into<SharedString>) {
+    u.set_toast_text(msg.into());
+    u.set_show_toast(true);
+}
+
+fn current_shortcut_selection(
+    u: &AppWindow,
+    st: &Rc<RefCell<AppState>>,
+) -> Result<String, String> {
+    let ui_sel = u.get_sel_name().to_string();
+    let (has_loaded_versions, state_sel) = {
+        let s = st.borrow();
+        (
+            !s.versions.is_empty(),
+            s.sel.and_then(|i| s.versions.get(i).map(|v| v.name.clone())),
+        )
+    };
+    if ui_sel.trim().is_empty() {
+        return Err("先在左边选一个版本".to_string());
+    }
+    match state_sel {
+        Some(name) if name == ui_sel => Ok(ui_sel),
+        Some(_) => Err("当前选中的版本状态不一致，请重新选择后再试".to_string()),
+        None if has_loaded_versions => Err("先在左边选一个版本".to_string()),
+        None => Ok(ui_sel),
+    }
+}
+
+fn shortcut_busy_reason(u: &AppWindow, game_root: &Path, name: &str) -> Option<String> {
+    if u.get_launching() {
+        return Some("游戏正在启动，请等待完成后再创建快捷方式".to_string());
+    }
+    if delete_is_busy(u) {
+        return Some("正在备份并删除版本，请等待完成后再创建快捷方式".to_string());
+    }
+    if let Some(msg) = super::cloning::busy_conflict_for_instance(u, game_root, name)
+        .or_else(|| super::saves::busy_message_if_busy(u))
+        .or_else(|| super::upgrade::busy_message_if_busy(u))
+        .or_else(|| super::health::busy_message_if_busy(u))
+        .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(u))
+        .or_else(|| crate::ui::mods::busy_conflict_for_instance(u, game_root, name))
+    {
+        return Some(msg);
+    }
+    if let Some(reason) = super::missing::busy_reason(game_root, name) {
+        return Some(match reason {
+            BusyReason::Delete => format!("「{name}」正在删除，无法创建快捷方式"),
+            BusyReason::Missing => {
+                format!("「{name}」正在补全或检测缺失文件，请等待完成或取消后再创建快捷方式")
+            }
+        });
+    }
+    if u.get_install_busy()
+        || install_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    {
+        return Some("正在执行安装或修复任务，请等待完成后再创建快捷方式".to_string());
+    }
+    if u.get_exp_busy() {
+        return Some("正在导出整合包，请等待完成后再创建快捷方式".to_string());
+    }
+    if crate::ui::update::is_installing(u) {
+        return Some("正在下载或安装启动器更新，请等待完成后再创建快捷方式".to_string());
+    }
+    None
+}
+
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem);
+    matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn default_shortcut_filename(version: &str) -> String {
+    let mut cleaned = String::with_capacity(version.len());
+    for ch in version.chars() {
+        if ch.is_control()
+            || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        {
+            cleaned.push('_');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    let stem = cleaned.trim().trim_end_matches(['.', ' ']).trim();
+    let stem = if stem.is_empty() || is_windows_reserved_stem(stem) {
+        "Glaze-Instance"
+    } else {
+        stem
+    };
+    format!("{stem}.lnk")
+}
+
+fn validate_shortcut_destination(dest: &Path) -> Result<(), String> {
+    if dest.as_os_str().is_empty() {
+        return Err("未指定有效的快捷方式保存路径".to_string());
+    }
+    if !dest.is_absolute() {
+        return Err("快捷方式保存路径必须为完整路径".to_string());
+    }
+    let Some(stem) = dest.file_stem() else {
+        return Err("快捷方式文件名无效".to_string());
+    };
+    if stem.to_string_lossy().trim().is_empty() {
+        return Err("快捷方式文件名不能为空".to_string());
+    }
+    let is_lnk = dest
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+    if !is_lnk {
+        return Err("快捷方式保存路径必须以 .lnk 结尾".to_string());
+    }
+    if dest
+        .parent()
+        .is_some_and(|parent| !parent.as_os_str().is_empty() && !parent.is_dir())
+    {
+        return Err("快捷方式目标目录不存在".to_string());
+    }
+    match std::fs::symlink_metadata(dest) {
+        Ok(_) => Err(
+            "目标快捷方式文件已存在，不会覆盖已有文件，请更换文件名或保存位置".to_string(),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("无法检查目标路径：{e}")),
+    }
 }
 
 fn selected_version(st: &Rc<RefCell<AppState>>) -> Option<String> {
@@ -809,6 +1091,124 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             });
         });
     }
+    // 版本管理：创建指定实例的 Windows 快捷方式（.lnk，仅显式保存对话框，不启动游戏，不含账号令牌）
+    {
+        let u = ui.as_weak();
+        let st = state;
+        ui.on_create_instance_shortcut(move || {
+            let Some(u) = u.upgrade() else { return };
+            if !shortcut_platform_supported() {
+                shortcut_toast(&u, "仅支持在 Windows 上创建实例快捷方式");
+                return;
+            }
+            let Some(_shortcut_guard) = ShortcutBusyGuard::try_acquire() else {
+                shortcut_toast(&u, "正在创建实例快捷方式，请先完成当前操作");
+                return;
+            };
+            let frozen_root = paths::game_dir();
+            let ui_game_path = u.get_game_path().to_string();
+            if !ui_game_path.trim().is_empty()
+                && !super::cloning::path_eq(Path::new(ui_game_path.trim()), &frozen_root)
+            {
+                shortcut_toast(&u, "当前游戏目录状态不一致，请刷新后再试");
+                return;
+            }
+            let frozen_name = match current_shortcut_selection(&u, &st) {
+                Ok(name) => name,
+                Err(msg) => {
+                    shortcut_toast(&u, msg);
+                    return;
+                }
+            };
+            let frozen_sel_dir = u.get_sel_dir().to_string();
+            if let Some(msg) = shortcut_busy_reason(&u, &frozen_root, &frozen_name) {
+                shortcut_toast(&u, msg);
+                return;
+            }
+            let cfg_before = settings::Settings::load();
+            if let Some(err) = cfg_before.load_error.as_deref() {
+                show_error_brief(&u, format!("无法创建快捷方式：{err}"));
+                return;
+            }
+            let target = match run_shortcut_capture(&cfg_before, &frozen_root, &frozen_name) {
+                Ok(target) => target,
+                Err(err) => {
+                    push_log(
+                        &u,
+                        &format!("[Glaze] 无法为实例「{frozen_name}」创建快捷方式：{err}"),
+                    );
+                    show_error_brief(&u, format!("无法创建快捷方式：{err}"));
+                    return;
+                }
+            };
+
+            let default_name = default_shortcut_filename(&frozen_name);
+            let Some(destination) = run_pick_shortcut_save_path(&default_name) else {
+                shortcut_toast(&u, "已取消创建快捷方式");
+                return;
+            };
+
+            if !shortcut_platform_supported() {
+                shortcut_toast(&u, "仅支持在 Windows 上创建实例快捷方式");
+                return;
+            }
+            let cur_root = paths::game_dir();
+            let cur_game_path = u.get_game_path().to_string();
+            let cur_sel = current_shortcut_selection(&u, &st);
+            let context_ok = super::cloning::path_eq(&cur_root, &frozen_root)
+                && (cur_game_path.trim().is_empty()
+                    || super::cloning::path_eq(Path::new(cur_game_path.trim()), &frozen_root))
+                && cur_sel.as_deref() == Ok(frozen_name.as_str())
+                && u.get_sel_dir().as_str() == frozen_sel_dir.as_str();
+            if !context_ok {
+                shortcut_toast(
+                    &u,
+                    "当前选中的实例或游戏目录已变更，已取消创建快捷方式，请重新操作",
+                );
+                return;
+            }
+            if let Some(msg) = shortcut_busy_reason(&u, &cur_root, &frozen_name) {
+                shortcut_toast(&u, msg);
+                return;
+            }
+            if let Err(msg) = validate_shortcut_destination(&destination) {
+                shortcut_toast(&u, msg);
+                return;
+            }
+            let cfg_after = settings::Settings::load();
+            if let Some(err) = cfg_after.load_error.as_deref() {
+                show_error_brief(&u, format!("创建快捷方式已中止：{err}"));
+                return;
+            }
+            if let Err(err) =
+                run_shortcut_verify_selected(&target, &cfg_after, &cur_root, &frozen_name)
+            {
+                push_log(
+                    &u,
+                    &format!("[Glaze] 复核实例「{frozen_name}」快捷方式目标失败：{err}"),
+                );
+                show_error_brief(&u, format!("创建快捷方式已中止：{err}"));
+                return;
+            }
+            match run_shortcut_write(&target, &destination) {
+                Ok(()) => {
+                    let dest_text = destination.display().to_string();
+                    push_log(
+                        &u,
+                        &format!("[Glaze] 已为实例「{frozen_name}」创建快捷方式：{dest_text}"),
+                    );
+                    shortcut_toast(&u, format!("已创建快捷方式：{dest_text}"));
+                }
+                Err(err) => {
+                    push_log(
+                        &u,
+                        &format!("[Glaze] 创建实例「{frozen_name}」快捷方式失败：{err}"),
+                    );
+                    show_error_brief(&u, format!("创建快捷方式失败：{err}"));
+                }
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -1344,6 +1744,601 @@ mod tests {
         ui.invoke_edit_confirm();
         assert!(!ui.get_show_edit());
         assert!(game_root_a.join("versions").join("InstFailRenamed").is_dir());
+
+        reset_delete_test_state();
+        paths::set_game_root("");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    struct TestShortcutHookGuard;
+
+    impl Drop for TestShortcutHookGuard {
+        fn drop(&mut self) {
+            TEST_SHORTCUT_HOOK.with_borrow_mut(|slot| *slot = None);
+            SHORTCUT_BUSY.with(|flag| flag.set(false));
+        }
+    }
+
+    fn set_test_shortcut_hook(hook: Option<TestShortcutHooks>) {
+        TEST_SHORTCUT_HOOK.with_borrow_mut(|slot| *slot = hook);
+    }
+
+    #[test]
+    fn shortcut_default_filename_preserves_unicode_and_sanitizes_invalid_chars() {
+        assert_eq!(default_shortcut_filename("1.20.1"), "1.20.1.lnk");
+        assert_eq!(
+            default_shortcut_filename("我的 整合包 1.20.1"),
+            "我的 整合包 1.20.1.lnk"
+        );
+        assert_eq!(
+            default_shortcut_filename("a:b/c*d?\"<>|"),
+            "a_b_c_d_____.lnk"
+        );
+        assert_eq!(default_shortcut_filename("CON"), "Glaze-Instance.lnk");
+        assert_eq!(default_shortcut_filename("lpt1.foo"), "Glaze-Instance.lnk");
+        assert_eq!(default_shortcut_filename("  1.20.1...  "), "1.20.1.lnk");
+        assert_eq!(default_shortcut_filename("   "), "Glaze-Instance.lnk");
+    }
+
+    #[test]
+    fn shortcut_destination_validation_rejects_non_lnk_relative_and_existing_file() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("Temp")
+            .join(format!("test-shortcut-dest-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(validate_shortcut_destination(Path::new("")).is_err());
+        assert!(validate_shortcut_destination(Path::new("relative.lnk")).is_err());
+        assert!(validate_shortcut_destination(&dir.join(".lnk")).is_err());
+        assert!(validate_shortcut_destination(&dir.join("   .lnk")).is_err());
+        assert!(validate_shortcut_destination(&dir.join("bad.exe")).is_err());
+        assert!(validate_shortcut_destination(&dir.join("missing-parent").join("x.lnk")).is_err());
+
+        let existing = dir.join("existing.lnk");
+        std::fs::write(&existing, b"keep-existing-bytes").unwrap();
+        assert!(validate_shortcut_destination(&existing).is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep-existing-bytes");
+
+        assert!(validate_shortcut_destination(&dir.join("我的 整合包 1.20.1.lnk")).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "G15 isolated Slint shortcut callback integration"]
+    fn shortcut_callbacks() {
+        let _guard = TestShortcutHookGuard;
+        reset_delete_test_state();
+
+        let temp_base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("project directory")
+            .join("Temp");
+        let root = temp_base.join(format!("test-shortcut-ui-{}", uuid::Uuid::new_v4()));
+        let launcher_dir = root.join("launcher");
+        let game_root_a = root.join("root-a");
+        let game_root_b = root.join("root-b");
+        let out_dir = root.join("out");
+        std::fs::create_dir_all(&launcher_dir).unwrap();
+        std::fs::create_dir_all(&game_root_a).unwrap();
+        std::fs::create_dir_all(&game_root_b).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        std::env::set_var("GLAZE_ROOT", &launcher_dir);
+        let _ = paths::init();
+        assert!(
+            paths::root().starts_with(&temp_base),
+            "测试不得读写真实启动器根目录：{:?}",
+            paths::root()
+        );
+        let root_a_str = game_root_a.to_string_lossy().into_owned();
+        let root_b_str = game_root_b.to_string_lossy().into_owned();
+        paths::set_game_root(&root_a_str);
+        paths::ensure_dirs().unwrap();
+
+        let mut cfg = settings::Settings::load();
+        cfg.game_roots = vec![
+            settings::GameRoot {
+                id: "root-a".into(),
+                name: "RootA".into(),
+                path: root_a_str.clone(),
+            },
+            settings::GameRoot {
+                id: "root-b".into(),
+                name: "RootB".into(),
+                path: root_b_str.clone(),
+            },
+        ];
+        cfg.active_root = "root-a".into();
+        cfg.accounts = vec![settings::Account {
+            access_token: "SECRET-TOKEN-MUST-NOT-LEAK".into(),
+            ..settings::Account::offline("SyntheticPlayer")
+        }];
+        cfg.selected_account = 0;
+        cfg.save().unwrap();
+
+        create_test_instance(&game_root_a, "InstValid", &[]);
+        create_test_instance(&game_root_a, "InstOther", &[]);
+        create_test_instance(&game_root_a, "InstMissing", &[]);
+        create_test_instance(&game_root_a, "InstSame", &[]);
+        create_test_instance(&game_root_a, "我的 整合包 1.20.1", &[]);
+        create_test_instance(&game_root_b, "InstSame", &[]);
+
+        struct HookCounters {
+            platform_ok: bool,
+            next_token_id: u64,
+            capture_calls: Vec<(PathBuf, String)>,
+            dialog_calls: Vec<String>,
+            verify_calls: Vec<(FakeShortcutTarget, PathBuf, String)>,
+            write_calls: Vec<(FakeShortcutTarget, PathBuf)>,
+            capture_err: Option<String>,
+            verify_err: Option<String>,
+            write_err: Option<String>,
+        }
+
+        let counters = Rc::new(RefCell::new(HookCounters {
+            platform_ok: true,
+            next_token_id: 1,
+            capture_calls: Vec::new(),
+            dialog_calls: Vec::new(),
+            verify_calls: Vec::new(),
+            write_calls: Vec::new(),
+            capture_err: None,
+            verify_err: None,
+            write_err: None,
+        }));
+        type DialogAction = Box<dyn FnMut(&str) -> Option<PathBuf>>;
+        let dialog_action: Rc<RefCell<Option<DialogAction>>> = Rc::new(RefCell::new(None));
+
+        let c_plat = Rc::clone(&counters);
+        let c_cap = Rc::clone(&counters);
+        let c_dlg = Rc::clone(&counters);
+        let c_ver = Rc::clone(&counters);
+        let c_wrt = Rc::clone(&counters);
+        let dlg_act = Rc::clone(&dialog_action);
+
+        set_test_shortcut_hook(Some(TestShortcutHooks {
+            platform_supported: Rc::new(move || c_plat.borrow().platform_ok),
+            capture: Rc::new(move |_cfg, gr, ver| {
+                let mut c = c_cap.borrow_mut();
+                c.capture_calls.push((gr.to_path_buf(), ver.to_string()));
+                if let Some(err) = c.capture_err.clone() {
+                    return Err(err);
+                }
+                let id = c.next_token_id;
+                c.next_token_id += 1;
+                Ok(FakeShortcutTarget {
+                    token_id: id,
+                    root: gr.to_path_buf(),
+                    version: ver.to_string(),
+                })
+            }),
+            pick_save_path: Rc::new(move |default_name| {
+                c_dlg.borrow_mut().dialog_calls.push(default_name.to_string());
+                let action = dlg_act.borrow_mut().take();
+                action.and_then(|mut f| f(default_name))
+            }),
+            verify_selected: Rc::new(move |target, _cfg, gr, ver| {
+                let mut c = c_ver.borrow_mut();
+                c.verify_calls
+                    .push((target.clone(), gr.to_path_buf(), ver.to_string()));
+                if let Some(err) = c.verify_err.clone() {
+                    return Err(err);
+                }
+                if !super::cloning::path_eq(&target.root, gr) || target.version != ver {
+                    return Err("目标与当前选择不匹配".to_string());
+                }
+                Ok(())
+            }),
+            write_shortcut: Rc::new(move |target, dest| {
+                let mut c = c_wrt.borrow_mut();
+                c.write_calls.push((target.clone(), dest.to_path_buf()));
+                if let Some(err) = c.write_err.clone() {
+                    return Err(err);
+                }
+                std::fs::write(
+                    dest,
+                    format!(
+                        "synthetic-lnk:id={}:version={}",
+                        target.token_id, target.version
+                    ),
+                )
+                .map_err(|e| format!("写入测试快捷方式失败：{e}"))
+            }),
+        }));
+
+        let ui = AppWindow::new().unwrap();
+        let state = Rc::new(RefCell::new(AppState {
+            root: launcher_dir,
+            versions: Vec::new(),
+            manifest: Vec::new(),
+            accounts: Vec::new(),
+            sel: None,
+            dl_filter: String::new(),
+            dl_search: String::new(),
+            ip_edited: false,
+            res_cat: 0,
+            res_q: String::new(),
+            res_all_mc: false,
+            res_loader: "auto".into(),
+            res_sort: 0,
+            res_src: 0,
+            res_page: 1,
+        }));
+
+        let launch_calls = Rc::new(std::cell::Cell::new(0usize));
+        {
+            let lc = Rc::clone(&launch_calls);
+            ui.on_launch(move || {
+                lc.set(lc.get() + 1);
+            });
+        }
+        {
+            let weak = ui.as_weak();
+            let st = state.clone();
+            ui.on_rescan(move || {
+                if let Some(u) = weak.upgrade() {
+                    let mut s = st.borrow_mut();
+                    rescan_into(&u, &mut s);
+                }
+            });
+        }
+        {
+            let weak = ui.as_weak();
+            let st = state.clone();
+            ui.on_select_version(move |name| {
+                let Some(u) = weak.upgrade() else { return };
+                {
+                    let mut s = st.borrow_mut();
+                    s.sel = s.versions.iter().position(|v| v.name == name.as_str());
+                    let items = version_items(&s.versions, s.sel);
+                    u.set_versions(ModelRc::new(VecModel::from(items)));
+                }
+                fill_sel(&u, &st.borrow());
+            });
+        }
+        super::super::missing::bind(&ui, state.clone());
+        bind(&ui, state.clone());
+
+        ui.set_game_path(SharedString::from(root_a_str.as_str()));
+        ui.invoke_rescan();
+
+        let reset_case = |u: &AppWindow, c: &Rc<RefCell<HookCounters>>| {
+            let mut g = c.borrow_mut();
+            g.platform_ok = true;
+            g.capture_calls.clear();
+            g.dialog_calls.clear();
+            g.verify_calls.clear();
+            g.write_calls.clear();
+            g.capture_err = None;
+            g.verify_err = None;
+            g.write_err = None;
+            u.set_show_toast(false);
+            u.set_toast_text(SharedString::default());
+            u.set_show_error(false);
+            u.set_error_brief(SharedString::default());
+        };
+
+        // 1. 非 Windows 平台明确拒绝，不触发 capture/dialog/write/launch
+        ui.invoke_select_version("InstValid".into());
+        reset_case(&ui, &counters);
+        counters.borrow_mut().platform_ok = false;
+        ui.invoke_create_instance_shortcut();
+        assert!(ui.get_show_toast());
+        assert!(ui.get_toast_text().contains("Windows"));
+        assert!(!ui.get_show_error());
+        assert!(counters.borrow().capture_calls.is_empty());
+        assert!(counters.borrow().dialog_calls.is_empty());
+        assert!(counters.borrow().verify_calls.is_empty());
+        assert!(counters.borrow().write_calls.is_empty());
+        assert_eq!(launch_calls.get(), 0);
+
+        // 2. 未选择实例拒绝
+        reset_case(&ui, &counters);
+        state.borrow_mut().sel = None;
+        clear_sel(&ui);
+        ui.invoke_create_instance_shortcut();
+        assert!(ui.get_show_toast());
+        assert!(counters.borrow().capture_calls.is_empty());
+        assert!(counters.borrow().dialog_calls.is_empty());
+        assert!(counters.borrow().write_calls.is_empty());
+        assert_eq!(launch_calls.get(), 0);
+
+        // 3. 各种忙态在弹窗前直接拒绝，不写文件不启动
+        ui.invoke_select_version("InstValid".into());
+
+        reset_case(&ui, &counters);
+        ui.set_del_busy(true);
+        ui.invoke_create_instance_shortcut();
+        assert!(ui.get_show_toast());
+        assert!(counters.borrow().capture_calls.is_empty());
+        assert!(counters.borrow().dialog_calls.is_empty());
+        assert!(counters.borrow().write_calls.is_empty());
+        ui.set_del_busy(false);
+
+        reset_case(&ui, &counters);
+        ui.set_launching(true);
+        ui.invoke_create_instance_shortcut();
+        assert!(ui.get_show_toast());
+        assert!(counters.borrow().capture_calls.is_empty());
+        assert!(counters.borrow().dialog_calls.is_empty());
+        assert!(counters.borrow().write_calls.is_empty());
+        ui.set_launching(false);
+
+        reset_case(&ui, &counters);
+        ui.set_clone_busy(true);
+        ui.invoke_create_instance_shortcut();
+        assert!(ui.get_show_toast());
+        assert!(counters.borrow().capture_calls.is_empty());
+        assert!(counters.borrow().dialog_calls.is_empty());
+        ui.set_clone_busy(false);
+
+        reset_case(&ui, &counters);
+        ui.set_install_task(DownloadTask {
+            name: "1.20.1".into(),
+            ..Default::default()
+        });
+        assert!(ui.get_install_busy());
+        ui.invoke_create_instance_shortcut();
+        assert!(ui.get_show_toast());
+        assert!(counters.borrow().capture_calls.is_empty());
+        assert!(counters.borrow().dialog_calls.is_empty());
+        ui.set_install_task(DownloadTask::default());
+
+        reset_case(&ui, &counters);
+        let held_gen = super::super::missing::try_begin_delete(&game_root_a, "InstValid").unwrap();
+        ui.invoke_create_instance_shortcut();
+        assert!(ui.get_show_toast());
+        assert!(counters.borrow().capture_calls.is_empty());
+        assert!(counters.borrow().dialog_calls.is_empty());
+        super::super::missing::end_delete(Some(&ui), &game_root_a, "InstValid", held_gen);
+        assert_eq!(launch_calls.get(), 0);
+
+        // 4. 无效/缺失实例（capture 报错）：不弹保存框、不写文件
+        ui.invoke_select_version("InstMissing".into());
+        reset_case(&ui, &counters);
+        counters.borrow_mut().capture_err = Some("实例目录不存在".to_string());
+        ui.invoke_create_instance_shortcut();
+        assert_eq!(counters.borrow().capture_calls.len(), 1);
+        assert!(counters.borrow().dialog_calls.is_empty());
+        assert!(counters.borrow().verify_calls.is_empty());
+        assert!(counters.borrow().write_calls.is_empty());
+        assert!(ui.get_show_error());
+        assert!(ui.get_error_brief().contains("实例目录不存在"));
+        assert_eq!(launch_calls.get(), 0);
+
+        // 5. 保存对话框取消：不复核、不写文件、不启动
+        ui.invoke_select_version("InstValid".into());
+        reset_case(&ui, &counters);
+        *dialog_action.borrow_mut() = Some(Box::new(|_| None));
+        ui.invoke_create_instance_shortcut();
+        assert_eq!(counters.borrow().capture_calls.len(), 1);
+        assert_eq!(counters.borrow().dialog_calls, ["InstValid.lnk"]);
+        assert!(counters.borrow().verify_calls.is_empty());
+        assert!(counters.borrow().write_calls.is_empty());
+        assert!(ui.get_show_toast());
+        assert!(ui.get_toast_text().contains("取消"));
+        assert!(!ui.get_show_error());
+        assert_eq!(launch_calls.get(), 0);
+
+        // 6. 非 .lnk 目标路径明确拒绝
+        reset_case(&ui, &counters);
+        let bad_ext = out_dir.join("InstValid.exe");
+        let bad_ext_ret = bad_ext.clone();
+        *dialog_action.borrow_mut() = Some(Box::new(move |_| Some(bad_ext_ret.clone())));
+        ui.invoke_create_instance_shortcut();
+        assert_eq!(counters.borrow().capture_calls.len(), 1);
+        assert_eq!(counters.borrow().dialog_calls.len(), 1);
+        assert!(counters.borrow().verify_calls.is_empty());
+        assert!(counters.borrow().write_calls.is_empty());
+        assert!(ui.get_show_toast());
+        assert!(ui.get_toast_text().contains(".lnk"));
+        assert!(!bad_ext.exists());
+        assert_eq!(launch_calls.get(), 0);
+
+        // 7. 已存在的 .lnk 目标拒绝覆盖，不调用 write_shortcut
+        reset_case(&ui, &counters);
+        let existing_lnk = out_dir.join("existing.lnk");
+        std::fs::write(&existing_lnk, b"existing-shortcut-sentinel").unwrap();
+        let existing_ret = existing_lnk.clone();
+        *dialog_action.borrow_mut() = Some(Box::new(move |_| Some(existing_ret.clone())));
+        ui.invoke_create_instance_shortcut();
+        assert_eq!(counters.borrow().capture_calls.len(), 1);
+        assert_eq!(counters.borrow().dialog_calls.len(), 1);
+        assert!(counters.borrow().verify_calls.is_empty());
+        assert!(counters.borrow().write_calls.is_empty());
+        assert!(ui.get_show_toast());
+        assert!(ui.get_toast_text().contains("已存在"));
+        assert_eq!(
+            std::fs::read(&existing_lnk).unwrap(),
+            b"existing-shortcut-sentinel"
+        );
+        assert_eq!(launch_calls.get(), 0);
+
+        // 8a. 保存对话框期间切换选中版本：过期上下文拒绝写入
+        reset_case(&ui, &counters);
+        let stale_ver_out = out_dir.join("stale-ver.lnk");
+        let stale_ver_ret = stale_ver_out.clone();
+        let weak_switch = ui.as_weak();
+        *dialog_action.borrow_mut() = Some(Box::new(move |_| {
+            if let Some(u) = weak_switch.upgrade() {
+                u.invoke_select_version("InstOther".into());
+            }
+            Some(stale_ver_ret.clone())
+        }));
+        ui.invoke_create_instance_shortcut();
+        assert!(counters.borrow().verify_calls.is_empty());
+        assert!(counters.borrow().write_calls.is_empty());
+        assert!(!stale_ver_out.exists());
+        assert!(ui.get_show_toast());
+        assert!(ui.get_toast_text().contains("已变更"));
+        assert_eq!(launch_calls.get(), 0);
+
+        // 8b. 保存对话框期间切换游戏目录（两根下均有同名 InstSame）：拒绝写入
+        ui.invoke_select_version("InstSame".into());
+        reset_case(&ui, &counters);
+        let stale_root_out = out_dir.join("stale-root.lnk");
+        let stale_root_ret = stale_root_out.clone();
+        let root_b_for_hook = root_b_str.clone();
+        let weak_root = ui.as_weak();
+        *dialog_action.borrow_mut() = Some(Box::new(move |_| {
+            paths::set_game_root(&root_b_for_hook);
+            if let Some(u) = weak_root.upgrade() {
+                u.set_game_path(SharedString::from(root_b_for_hook.as_str()));
+            }
+            Some(stale_root_ret.clone())
+        }));
+        ui.invoke_create_instance_shortcut();
+        assert!(counters.borrow().verify_calls.is_empty());
+        assert!(counters.borrow().write_calls.is_empty());
+        assert!(!stale_root_out.exists());
+        assert!(ui.get_show_toast());
+        assert!(ui.get_toast_text().contains("已变更"));
+        assert_eq!(launch_calls.get(), 0);
+        paths::set_game_root(&root_a_str);
+        ui.set_game_path(SharedString::from(root_a_str.as_str()));
+        ui.invoke_rescan();
+
+        // 8c. 保存对话框期间进入忙态：拒绝写入
+        ui.invoke_select_version("InstValid".into());
+        reset_case(&ui, &counters);
+        let mid_busy_out = out_dir.join("mid-busy.lnk");
+        let mid_busy_ret = mid_busy_out.clone();
+        let weak_busy = ui.as_weak();
+        *dialog_action.borrow_mut() = Some(Box::new(move |_| {
+            if let Some(u) = weak_busy.upgrade() {
+                u.set_del_busy(true);
+            }
+            Some(mid_busy_ret.clone())
+        }));
+        ui.invoke_create_instance_shortcut();
+        assert!(counters.borrow().verify_calls.is_empty());
+        assert!(counters.borrow().write_calls.is_empty());
+        assert!(!mid_busy_out.exists());
+        assert!(ui.get_show_toast());
+        assert!(ui.get_toast_text().contains("删除"));
+        ui.set_del_busy(false);
+        assert_eq!(launch_calls.get(), 0);
+
+        // 8d. 保存对话框打开期间重入触发：内层立即被拒，不二次弹窗不写文件
+        reset_case(&ui, &counters);
+        let weak_reenter = ui.as_weak();
+        let inner_rejected = Rc::new(std::cell::Cell::new(false));
+        let inner_rejected_hook = Rc::clone(&inner_rejected);
+        *dialog_action.borrow_mut() = Some(Box::new(move |_| {
+            if let Some(u) = weak_reenter.upgrade() {
+                u.invoke_create_instance_shortcut();
+                inner_rejected_hook.set(u.get_toast_text().contains("正在创建"));
+            }
+            None
+        }));
+        ui.invoke_create_instance_shortcut();
+        assert!(inner_rejected.get(), "保存对话框期间重入必须被互斥守卫拦截");
+        assert_eq!(counters.borrow().capture_calls.len(), 1);
+        assert_eq!(counters.borrow().dialog_calls.len(), 1);
+        assert!(counters.borrow().verify_calls.is_empty());
+        assert!(counters.borrow().write_calls.is_empty());
+        assert_eq!(launch_calls.get(), 0);
+
+        // 9. 选择后再次 verify_selected 失败（例如目录身份变化）：拒绝写入
+        reset_case(&ui, &counters);
+        counters.borrow_mut().verify_err = Some("目标实例目录身份已变化".to_string());
+        let reverify_out = out_dir.join("reverify-fail.lnk");
+        let reverify_ret = reverify_out.clone();
+        *dialog_action.borrow_mut() = Some(Box::new(move |_| Some(reverify_ret.clone())));
+        ui.invoke_create_instance_shortcut();
+        assert_eq!(counters.borrow().capture_calls.len(), 1);
+        assert_eq!(counters.borrow().dialog_calls.len(), 1);
+        assert_eq!(counters.borrow().verify_calls.len(), 1);
+        assert_eq!(counters.borrow().verify_calls[0].0.version, "InstValid");
+        assert!(super::cloning::path_eq(
+            &counters.borrow().verify_calls[0].1,
+            &game_root_a
+        ));
+        assert_eq!(counters.borrow().verify_calls[0].2, "InstValid");
+        assert!(counters.borrow().write_calls.is_empty());
+        assert!(!reverify_out.exists());
+        assert!(ui.get_show_error());
+        assert!(ui.get_error_brief().contains("目标实例目录身份已变化"));
+        assert_eq!(launch_calls.get(), 0);
+
+        // 10. write_shortcut 报错：提示错误、不留产物、不启动
+        reset_case(&ui, &counters);
+        counters.borrow_mut().write_err = Some("写入快捷方式失败（模拟 COM 错误）".to_string());
+        let write_fail_out = out_dir.join("write-fail.lnk");
+        let write_fail_ret = write_fail_out.clone();
+        *dialog_action.borrow_mut() = Some(Box::new(move |_| Some(write_fail_ret.clone())));
+        ui.invoke_create_instance_shortcut();
+        assert_eq!(counters.borrow().capture_calls.len(), 1);
+        assert_eq!(counters.borrow().dialog_calls.len(), 1);
+        assert_eq!(counters.borrow().verify_calls.len(), 1);
+        assert_eq!(counters.borrow().write_calls.len(), 1);
+        assert!(!write_fail_out.exists());
+        assert!(ui.get_show_error());
+        assert!(ui.get_error_brief().contains("模拟 COM 错误"));
+        assert_eq!(launch_calls.get(), 0);
+
+        // 11. 正常成功一次（含中文与空格实例名）：capture -> 显式保存框 -> verify_selected -> write_shortcut，不含令牌、不启动
+        ui.invoke_select_version("我的 整合包 1.20.1".into());
+        reset_case(&ui, &counters);
+        let ok_out = out_dir.join("我的 整合包 1.20.1.lnk");
+        let ok_ret = ok_out.clone();
+        *dialog_action.borrow_mut() = Some(Box::new(move |_| Some(ok_ret.clone())));
+        ui.invoke_create_instance_shortcut();
+        {
+            let c = counters.borrow();
+            assert_eq!(c.capture_calls.len(), 1);
+            assert!(super::cloning::path_eq(&c.capture_calls[0].0, &game_root_a));
+            assert_eq!(c.capture_calls[0].1, "我的 整合包 1.20.1");
+            assert_eq!(c.dialog_calls, ["我的 整合包 1.20.1.lnk"]);
+            assert_eq!(c.verify_calls.len(), 1);
+            assert_eq!(c.write_calls.len(), 1);
+            assert_eq!(c.verify_calls[0].0, c.write_calls[0].0);
+            assert!(super::cloning::path_eq(&c.verify_calls[0].1, &game_root_a));
+            assert_eq!(c.verify_calls[0].2, "我的 整合包 1.20.1");
+            assert_eq!(c.write_calls[0].1, ok_out);
+        }
+        assert!(ok_out.is_file());
+        let written = std::fs::read_to_string(&ok_out).unwrap();
+        assert!(!written.contains("SECRET-TOKEN-MUST-NOT-LEAK"));
+        assert!(!ui.get_show_error());
+        assert!(ui.get_show_toast());
+        assert!(ui.get_toast_text().contains("已创建快捷方式"));
+        assert!(!ui.get_launching());
+        assert!(!ui.get_game_running());
+        assert_eq!(launch_calls.get(), 0);
+
+        // 实际冷启动分发路径：凭证对应确切实例，缺账号只选择/提示登录，不启动游戏。
+        // 不复用上面创建快捷方式的 fake capture / write hook。
+        let mut cfg = settings::Settings::load();
+        cfg.accounts.clear();
+        cfg.active_root = "root-a".into();
+        cfg.save().unwrap();
+        paths::set_game_root(&root_a_str);
+        let target = crate::mc::install::shortcut::ShortcutTarget::capture(
+            &cfg, &game_root_a, "InstValid",
+        ).unwrap();
+        ui.invoke_select_version("InstOther".into());
+        ui.set_show_account(false);
+        ui.set_show_error(false);
+        crate::ui::shell::dispatch_shortcut(&ui, target.clone());
+        assert_eq!(ui.get_sel_name().as_str(), "InstValid");
+        assert!(ui.get_show_account());
+        assert!(!ui.get_launching() && !ui.get_game_running());
+        assert_eq!(launch_calls.get(), 0);
+
+        // 已注册另一根（即使存在同名实例）不能把旧快捷方式分发过去。
+        cfg.active_root = "root-b".into();
+        cfg.save().unwrap();
+        paths::set_game_root(&root_b_str);
+        ui.set_show_account(false);
+        ui.set_show_error(false);
+        crate::ui::shell::dispatch_shortcut(&ui, target);
+        assert!(ui.get_show_error());
+        assert!(!ui.get_show_account());
+        assert!(!ui.get_launching() && !ui.get_game_running());
+        assert_eq!(launch_calls.get(), 0);
 
         reset_delete_test_state();
         paths::set_game_root("");

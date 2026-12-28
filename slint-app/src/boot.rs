@@ -49,7 +49,7 @@ static INSTANCE_MUTEX: std::sync::atomic::AtomicIsize = std::sync::atomic::Atomi
 /// 只允许一个实例：两个窗口同时改 config.json 会互相覆盖（保存是整体重写）。
 /// 已有实例时把它的窗口拉到前台，然后直接退出。
 #[cfg(windows)]
-pub(crate) fn ensure_single_instance() -> bool {
+pub(crate) fn ensure_single_instance(shortcut_requested: bool) -> bool {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE};
@@ -57,7 +57,11 @@ pub(crate) fn ensure_single_instance() -> bool {
     let name: Vec<u16> = "Local\\GlazeLauncher\0".encode_utf16().collect();
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     if handle.is_null() {
-        // 互斥体都建不出来（权限异常等）就别拦着用户，正常运行
+        // 普通启动保留原行为；快捷启动不能绕过单实例保护。
+        if shortcut_requested {
+            shortcut_notice("无法安全确认启动器是否已运行，已取消快捷启动。");
+            return false;
+        }
         return true;
     }
     if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
@@ -72,7 +76,24 @@ pub(crate) fn ensure_single_instance() -> bool {
             SetForegroundWindow(hwnd);
         }
     }
+    if shortcut_requested {
+        shortcut_notice("Glaze 已经运行。本次快捷启动未启动任何游戏；请关闭启动器后重试，或在当前窗口手动选择实例。");
+    }
+    unsafe { windows_sys::Win32::Foundation::CloseHandle(handle); }
     false
+}
+
+#[cfg(windows)]
+pub(crate) fn shortcut_notice(message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_OK, MB_ICONINFORMATION};
+    let text: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+    let title: Vec<u16> = "Glaze 快捷启动".encode_utf16().chain(Some(0)).collect();
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION); }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn shortcut_notice(message: &str) {
+    eprintln!("{message}");
 }
 
 /// 更新重启前先放掉单实例互斥体，否则新进程会以为旧实例还在而直接退出。
@@ -249,7 +270,11 @@ pub(crate) fn apply_rounded_corners() {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn ensure_single_instance() -> bool {
+pub(crate) fn ensure_single_instance(shortcut_requested: bool) -> bool {
+    if shortcut_requested {
+        shortcut_notice("快捷启动仅支持 Windows。");
+        return false;
+    }
     true
 }
 

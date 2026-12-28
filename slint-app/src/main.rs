@@ -77,7 +77,18 @@ fn run_bisect_recovery(settings: &settings::Settings) -> Result<(), slint::Platf
 }
 
 fn main() -> Result<(), slint::PlatformError> {
-    if !ensure_single_instance() {
+    let shortcut = match mc::install::shortcut::parse_args(std::env::args_os()) {
+        Ok(target) => target,
+        Err(err) => {
+            boot::shortcut_notice(&format!("快捷方式无效：{err}"));
+            return Ok(());
+        }
+    };
+    if shortcut.is_some() && std::env::vars_os().any(|(key, _)| key.to_string_lossy().to_ascii_uppercase().starts_with("GLAZE_")) {
+        boot::shortcut_notice("快捷启动不允许与 GLAZE 调试环境变量混用，已取消。");
+        return Ok(());
+    }
+    if !ensure_single_instance(shortcut.is_some()) {
         return Ok(());
     }
     let root = paths::init();
@@ -87,6 +98,23 @@ fn main() -> Result<(), slint::PlatformError> {
     // downloads or updates, run debug auto-actions, or write the active game root.
     if !matches!(mc::install::bisect::discover(), Ok(records) if records.is_empty()) {
         return run_bisect_recovery(&settings);
+    }
+    if let Some(target) = shortcut.as_ref() {
+        let resolved = match target.resolve(&settings) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                boot::shortcut_notice(&format!("无法定位快捷方式中的实例：{err}"));
+                return Ok(());
+            }
+        };
+        // 用户主动点击的快捷方式已指定注册的游戏根；只允许这个根，不回退到默认根。
+        if settings.active_root != resolved.root_id {
+            settings.active_root = resolved.root_id;
+            if let Err(err) = settings.save() {
+                boot::shortcut_notice(&format!("无法切换到快捷方式指定目录：{err}"));
+                return Ok(());
+            }
+        }
     }
     // 调试用：GLAZE_ACC=<序号> 指定当前账号，方便截图不同账号的皮肤页
     if let Ok(i) = std::env::var("GLAZE_ACC") {
@@ -739,6 +767,10 @@ fn main() -> Result<(), slint::PlatformError> {
 
     ui.show()?;
     crate::ui::pack::bind(&ui);
+    if let Some(target) = shortcut {
+        // 在窗口与所有普通启动回调就绪后，再核验原证明并启动精确实例。
+        ui::shell::dispatch_shortcut(&ui, target);
+    }
     // 启动后静默检查更新（调试钩子指定假更新时不覆盖）
     if !matches!(
         std::env::var("GLAZE_UI").as_deref(),
