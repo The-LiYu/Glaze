@@ -1119,7 +1119,9 @@ mod tests {
         Waited { pid, status }
     }
 
-    fn collect_events() -> (Emitter, Arc<Mutex<Vec<(String, serde_json::Value)>>>) {
+    type RecordedEvents = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
+
+    fn collect_events() -> (Emitter, RecordedEvents) {
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
         let emitter = Emitter::new(move |name, value| {
