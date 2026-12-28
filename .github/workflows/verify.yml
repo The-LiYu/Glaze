@@ -33,7 +33,7 @@ jobs:
         with:
           workspaces: slint-app
           shared-key: glaze-windows-regression
-          cache-on-failure: false
+          cache-on-failure: true
       - name: Strict Clippy
         shell: pwsh
         working-directory: slint-app

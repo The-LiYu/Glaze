@@ -3870,7 +3870,7 @@ mod tests {
         let hash = format!("{:x}", Sha1::digest(&data));
         let dir = crate::util::temp_test_dir("v2-cancel-resume");
         let target = dir.join("big.jar");
-        let (slow_port, _) = spawn_rate_range_server(data.clone(), 32 * 1024, Duration::from_millis(5)).await;
+        let (slow_port, _) = spawn_rate_range_server(data.clone(), 16 * 1024, Duration::from_millis(15)).await;
         let task = DlTask::new(
             &super::super::Mirror::new("official", ""),
             &format!("http://127.0.0.1:{slow_port}/big.jar"),
@@ -3911,8 +3911,10 @@ mod tests {
             "断点应包含已确认进度：{:?}",
             saved.ranges
         );
+        assert!(saved.ranges.iter().map(|(start, _, confirmed)| confirmed - start).sum::<u64>() < size,
+            "cancel fixture must leave some bytes missing");
         // 断点可用于续传：换快源从头以外已确认偏移继续，最终内容一致
-        let (fast_port, seen) = spawn_rate_range_server(data.clone(), 1024 * 1024, Duration::from_millis(0)).await;
+        let (fast_port, seen) = spawn_rate_range_server_tracked(data.clone(), 1024 * 1024, Duration::from_millis(0)).await;
         let resume_task = DlTask::new(
             &super::super::Mirror::new("official", ""),
             &format!("http://127.0.0.1:{fast_port}/big.jar"),
@@ -3924,7 +3926,8 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), data);
         assert!(!v2_part_path(&target).exists());
         assert!(!resume_path(&target).exists());
-        let seen = seen.lock().unwrap().clone();
+        // Record requests synchronously at accept/read, not via the 20 ms polling adapter.
+        let seen: Vec<u64> = seen.lock().unwrap().iter().map(|(_, offset)| *offset).collect();
         assert!(!seen.is_empty() && seen.iter().all(|offset| *offset > 0), "续传应只请求缺失字节：{seen:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
