@@ -43,6 +43,7 @@ struct Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         super::fs::set_test_journal_root(None);
+        super::journal::reset_test_limits();
         super::test_take_cancel_after_first_applied();
         let _ = stdfs::remove_dir_all(&self.base);
     }
@@ -707,8 +708,10 @@ fn tamper_and_preemption_fail_closed() {
     {
         let f = Fixture::new("replace-same-sha");
         let p = f.add_fabric("a.jar", "a", "1.0", json!({}));
+        f.add_fabric("b.jar", "b", "1.0", json!({}));
         let bytes = stdfs::read(&p).unwrap();
         let plan = preview(f.target(), &Progress::default()).unwrap();
+        assert!(plan.view().can_execute, "{:?}", plan.view().warnings);
         let other = f.mods().join("replacement.tmp");
         stdfs::write(&other, &bytes).unwrap();
         stdfs::remove_file(&p).unwrap();
@@ -723,8 +726,10 @@ fn tamper_and_preemption_fail_closed() {
     {
         let f = Fixture::new("replace-content");
         let p = f.add_fabric("a.jar", "a", "1.0", json!({}));
+        f.add_fabric("b.jar", "b", "1.0", json!({}));
         let mut bytes = stdfs::read(&p).unwrap();
         let plan = preview(f.target(), &Progress::default()).unwrap();
+        assert!(plan.view().can_execute, "{:?}", plan.view().warnings);
         bytes[0] ^= 0xff;
         stdfs::write(&p, &bytes).unwrap();
         assert!(begin(plan, &Progress::default()).is_err());
@@ -733,7 +738,9 @@ fn tamper_and_preemption_fail_closed() {
     {
         let f = Fixture::new("same-name-different-id");
         let p = f.add_fabric("a.jar", "a", "1.0", json!({}));
+        f.add_fabric("b.jar", "b", "1.0", json!({}));
         let plan = preview(f.target(), &Progress::default()).unwrap();
+        assert!(plan.view().can_execute, "{:?}", plan.view().warnings);
         let replacement = make_jar(&[(
             "fabric.mod.json",
             fabric_json("other-id", "2.0", json!({})),
@@ -753,6 +760,7 @@ fn tamper_and_preemption_fail_closed() {
         stdfs::create_dir_all(&glaze).unwrap();
         stdfs::write(glaze.join("config.json"), br#"{"schema":1,"width":900}"#).unwrap();
         let plan = preview(f.target(), &Progress::default()).unwrap();
+        assert!(plan.view().can_execute, "{:?}", plan.view().warnings);
         stdfs::write(glaze.join("config.json"), br#"{"schema":1,"width":901}"#).unwrap();
         assert!(matches!(
             begin(plan, &Progress::default()),
@@ -767,6 +775,7 @@ fn tamper_and_preemption_fail_closed() {
         }
         let before = f.state_snapshot();
         let plan = preview(f.target(), &Progress::default()).unwrap();
+        assert!(plan.view().can_execute, "{:?}", plan.view().warnings);
         let mut session = begin(plan, &Progress::default()).unwrap();
         let round = next_round(&session).unwrap();
         let victim = round.view().disable[0].clone();
@@ -784,6 +793,7 @@ fn tamper_and_preemption_fail_closed() {
             f.add_fabric(file, id, "1.0", json!({}));
         }
         let plan = preview(f.target(), &Progress::default()).unwrap();
+        assert!(plan.view().can_execute, "{:?}", plan.view().warnings);
         let mut session = begin(plan, &Progress::default()).unwrap();
         let round = next_round(&session).unwrap();
         let rv = round.view();
@@ -808,6 +818,7 @@ fn tamper_and_preemption_fail_closed() {
             f.add_fabric(file, id, "1.0", json!({}));
         }
         let plan = preview(f.target(), &Progress::default()).unwrap();
+        assert!(plan.view().can_execute, "{:?}", plan.view().warnings);
         let mut session = begin(plan, &Progress::default()).unwrap();
         let round = next_round(&session).unwrap();
         let rv = round.view();
@@ -1281,6 +1292,123 @@ fn stale_recovery_id_is_rejected_after_log_changes() {
     let view = recover(&id).unwrap();
     assert_eq!(view.phase, Phase::Finished);
     assert!(matches!(recover(&id), Err(Error::PlanStale(_))));
+}
+
+#[test]
+fn tmp_file_name_rejected_by_preview_and_first_record_validation() {
+    let f = Fixture::new("tmp-name");
+    f.add_fabric("a.jar", "a", "1.0", json!({}));
+    f.add_fabric("b.jar", "b", "1.0", json!({}));
+    let tmp = f.add_bytes(".tmp", b"other");
+    let err = preview(f.target(), &Progress::default()).unwrap_err();
+    assert!(matches!(err, Error::UnsafePath(_)), "{err:?}");
+    assert!(tmp.exists());
+    stdfs::remove_file(&tmp).unwrap();
+
+    // 合成：绕过预览直接尝试发布含 .tmp 的首条正式记录，必须被完整首条记录校验拒绝，
+    // 不发布任何记录也不修改 Mod 文件。
+    let plan = preview(f.target(), &Progress::default()).unwrap();
+    let before = f.state_snapshot();
+    let base = super::fs::ensure_journal_base().unwrap();
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let txn = super::fs::create_txn_dir(&base, &id).unwrap();
+    let mut chain = super::journal::JournalChain {
+        txn,
+        last_seq: 0,
+        last_hash: super::journal::GENESIS_HASH.to_string(),
+        total_bytes: 0,
+        held: Vec::new(),
+    };
+    let mut record = plan.record.clone();
+    record.id = id;
+    record.phase = "Ready".into();
+    let mut extra = record.files[0].clone();
+    extra.original_name = ".tmp".into();
+    extra.original_enabled = false;
+    extra.modifiable = false;
+    extra.current_name = ".tmp".into();
+    record.files.push(extra);
+    record.plan_digest = super::journal::compute_plan_digest(&record).unwrap();
+    let err = super::journal::write_new(&mut chain, &mut record, &Progress::default())
+        .unwrap_err();
+    assert!(matches!(err, Error::UnsafePath(_)), "{err:?}");
+    assert!(journal_files(&chain.txn.path).is_empty());
+    assert_eq!(f.state_snapshot(), before);
+}
+
+#[test]
+fn repeated_restore_failures_do_not_consume_budget_and_same_intent_resumes() {
+    let f = Fixture::new("retry-budget");
+    for (file, id) in [("a.jar", "a"), ("b.jar", "b")] {
+        f.add_fabric(file, id, "1.0", json!({}));
+    }
+    let before = f.state_snapshot();
+    let plan = preview(f.target(), &Progress::default()).unwrap();
+    let mut session = begin(plan, &Progress::default()).unwrap();
+    let round = next_round(&session).unwrap();
+    let _ = apply_round(&mut session, round, &Progress::default()).unwrap();
+    assert_eq!(session.record.pending_restore.len(), 1);
+    let orig = session.record.pending_restore.last().unwrap().clone();
+    let file = session
+        .record
+        .files
+        .iter()
+        .find(|f| f.original_name == orig)
+        .unwrap()
+        .clone();
+    assert_eq!(file.current_name, file.disabled_name());
+    let op = super::journal::JournalOp {
+        from: file.disabled_name(),
+        to: orig.clone(),
+        volume: file.volume,
+        index: file.index,
+        size: file.size,
+        sha256: file.sha256.clone(),
+        kind: "restore".into(),
+    };
+    let mut with_intent = session.record.clone();
+    with_intent.phase = "Restoring".into();
+    with_intent.pending_intent = Some(op);
+    with_intent.status = "正在恢复原始状态".into();
+    super::journal::write_new(
+        &mut session.chain,
+        &mut with_intent,
+        &Progress::default(),
+    )
+    .unwrap();
+    session.record = with_intent;
+    let txn_path = session.chain.txn.path.clone();
+    let records_before = journal_files(&txn_path).len();
+    drop(session);
+
+    // 原位置被外来文件占用：反复恢复失败，不追加无进展的 Restoring/RecoveryRequired 记录。
+    let foreign = f.mods().join(&orig);
+    stdfs::write(&foreign, b"foreign").unwrap();
+    let infos = discover().unwrap();
+    assert_eq!(infos.len(), 1);
+    let id = infos[0].id.clone();
+    for _ in 0..5 {
+        let err = recover(&id).unwrap_err();
+        assert!(matches!(err, Error::RecoveryRequired(_)), "{err:?}");
+    }
+    assert_eq!(journal_files(&txn_path).len(), records_before);
+    let again = discover().unwrap();
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].id, id);
+
+    // 仅剩当前状态已预留的恢复额度（restore intent n=1 -> 3 条）时解除占用，
+    // 仍能在同一意图下完成无覆盖改名并写入实际结果与终态。
+    super::journal::set_test_limits(
+        records_before as u64 + 3,
+        super::fs::MAX_JOURNAL_TOTAL_BYTES,
+    );
+    stdfs::remove_file(&foreign).unwrap();
+    let view = recover(&id).unwrap();
+    assert_eq!(view.phase, Phase::Finished);
+    assert_eq!(f.state_snapshot(), before);
+    assert_eq!(journal_files(&txn_path).len(), records_before + 2);
+    assert!(discover().unwrap().is_empty());
+    super::journal::reset_test_limits();
 }
 
 #[test]

@@ -219,7 +219,7 @@ fn valid_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-fn valid_file_name(name: &str) -> bool {
+pub(crate) fn valid_file_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."
@@ -886,16 +886,122 @@ fn validate_record(
 }
 
 /// 当前状态完整恢复所需的最大追加记录数（用于写前预留）。
+///
+/// 预算按“每一步消耗一条记录后剩余需求恰好减一”闭合：
+/// - 每个待恢复文件需要意图 + 结果两条记录；
+/// - 已落盘的 restore 意图就是当前文件恢复操作本身，只差结果一条，
+///   不额外重复计入 2 条；
+/// - disable 意图最坏在改名已发生后留下 n+1 个待恢复文件；
+/// - 最终还需要 Commit/Finished 终态记录。
 fn recovery_reserve_records(record: &JournalRecord) -> u64 {
+    if record.phase == "Finished" {
+        return 0;
+    }
     let restore_files = record.pending_restore.len() as u64;
-    let intent_extra = if record.pending_intent.is_some() {
-        2u64
-    } else {
-        0u64
-    };
-    2u64.saturating_mul(restore_files)
-        .saturating_add(intent_extra)
-        .saturating_add(6)
+    if let Some(op) = &record.pending_intent {
+        return match op.kind.as_str() {
+            // 结果 1 条 + 其余 (n-1) * 2 条 + 终态 2 条。
+            "restore" => 2u64.saturating_mul(restore_files).saturating_add(1),
+            // 核对结果 1 条 + 最坏 (n+1) * 2 条 + 终态 2 条。
+            _ => 2u64.saturating_mul(restore_files).saturating_add(5),
+        };
+    }
+    match record.phase.as_str() {
+        "Ready" => 1,
+        "Restoring" => 2u64.saturating_mul(restore_files).saturating_add(2),
+        "AwaitingFeedback" => {
+            let extra = if record.pending_feedback.is_some() { 1 } else { 2 };
+            2u64.saturating_mul(restore_files).saturating_add(extra + 2)
+        }
+        _ => 2u64.saturating_mul(restore_files).saturating_add(3),
+    }
+}
+
+/// 单条恢复记录的安全字节上界。只覆盖恢复期间会变化的字段，其余不可变字段取当前值，
+/// 因此在同一轮恢复过程中该上界保持稳定，恢复步骤消耗已预留字节预算。
+fn recovery_reserve_record_bytes(record: &JournalRecord) -> Result<u64, Error> {
+    let mut worst = record.clone();
+    worst.phase = "Restoring".into();
+    let long_status = "恢复失败或发现异常，已停止自动操作并保留事务及文件";
+    if worst.status.len() < long_status.len() {
+        worst.status = long_status.to_string();
+    }
+    // 本轮已禁用集合是恢复期间可能出现在 pending_restore/disabled 名称中的最大集合，
+    // 在整轮应用与恢复过程中保持不变，使字节上界不随单步变化而抬升。
+    let max_pending: Vec<String> = record
+        .current_round
+        .as_ref()
+        .map(|round| round.disable.clone())
+        .unwrap_or_else(|| record.pending_restore.clone());
+    worst.pending_restore = max_pending.clone();
+    for f in &mut worst.files {
+        if f.original_enabled
+            && f.modifiable
+            && max_pending.contains(&f.original_name)
+        {
+            f.current_name = f.disabled_name();
+        }
+    }
+    worst.pending_intent = record
+        .files
+        .iter()
+        .filter(|f| f.original_enabled && f.modifiable)
+        .max_by_key(|f| f.original_name.len())
+        .map(|file| JournalOp {
+            from: file.disabled_name(),
+            to: file.original_name.clone(),
+            volume: file.volume,
+            index: file.index,
+            size: file.size,
+            sha256: file.sha256.clone(),
+            kind: "restore".into(),
+        });
+    let bytes = serde_json::to_vec(&worst)
+        .map_err(|e| Error::Failed(format!("估算恢复日志容量失败：{e}")))?
+        .len() as u64;
+    Ok(bytes.saturating_add(4096))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MAX_RECORDS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(fs::MAX_JOURNAL_RECORDS as u64) };
+    static TEST_MAX_TOTAL_BYTES: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(fs::MAX_JOURNAL_TOTAL_BYTES) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_limits(max_records: u64, max_total_bytes: u64) {
+    TEST_MAX_RECORDS.with(|c| c.set(max_records));
+    TEST_MAX_TOTAL_BYTES.with(|c| c.set(max_total_bytes));
+}
+
+#[cfg(test)]
+pub(crate) fn reset_test_limits() {
+    set_test_limits(
+        fs::MAX_JOURNAL_RECORDS as u64,
+        fs::MAX_JOURNAL_TOTAL_BYTES,
+    );
+}
+
+#[cfg(test)]
+fn max_records() -> u64 {
+    TEST_MAX_RECORDS.with(|c| c.get())
+}
+
+#[cfg(not(test))]
+fn max_records() -> u64 {
+    fs::MAX_JOURNAL_RECORDS as u64
+}
+
+#[cfg(test)]
+fn max_total_bytes() -> u64 {
+    TEST_MAX_TOTAL_BYTES.with(|c| c.get())
+}
+
+#[cfg(not(test))]
+fn max_total_bytes() -> u64 {
+    fs::MAX_JOURNAL_TOTAL_BYTES
 }
 
 fn worst_history_line(record: &JournalRecord, line_count: u64) -> String {
@@ -1240,10 +1346,34 @@ fn verify_chain_head(chain: &mut JournalChain) -> Result<(), Error> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AppendKind {
+    Normal,
+    Recovery,
+}
+
 pub(crate) fn write_new(
     chain: &mut JournalChain,
     record: &mut JournalRecord,
     progress: &Progress,
+) -> Result<(), Error> {
+    write_new_with(chain, record, progress, AppendKind::Normal)
+}
+
+/// 恢复步骤追加：消耗此前普通追加已预留的恢复预算。
+pub(crate) fn write_recovery(
+    chain: &mut JournalChain,
+    record: &mut JournalRecord,
+    progress: &Progress,
+) -> Result<(), Error> {
+    write_new_with(chain, record, progress, AppendKind::Recovery)
+}
+
+fn write_new_with(
+    chain: &mut JournalChain,
+    record: &mut JournalRecord,
+    progress: &Progress,
+    kind: AppendKind,
 ) -> Result<(), Error> {
     if progress.cancelled() {
         return Err(Error::Cancelled);
@@ -1255,6 +1385,25 @@ pub(crate) fn write_new(
     let mut candidate = record.clone();
     candidate.seq = next_seq;
     candidate.prev_hash = chain.last_hash.clone();
+    if chain.last_seq == 0 {
+        // 首次正式发布前执行与读取端完全一致的首条记录校验（含候选序号、链头、
+        // 不可变计划与全部状态形状），失败时绝不发布或改名。
+        let txn_name = chain
+            .txn
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        validate_record(
+            &candidate,
+            txn_name,
+            1,
+            GENESIS_HASH,
+            None,
+            None,
+            None,
+        )?;
+    }
     let bytes = serde_json::to_vec(&candidate)
         .map_err(|e| Error::Failed(format!("序列化事务日志失败：{e}")))?;
     let bytes_len = bytes.len() as u64;
@@ -1263,26 +1412,31 @@ pub(crate) fn write_new(
             "事务日志单条记录超过安全字节上限，已拒绝追加".into(),
         ));
     }
+    let max_records = max_records();
+    let max_total_bytes = max_total_bytes();
     let new_total = chain.total_bytes.saturating_add(bytes_len);
-    if next_seq > fs::MAX_JOURNAL_RECORDS as u64 || new_total > fs::MAX_JOURNAL_TOTAL_BYTES {
+    if next_seq > max_records || new_total > max_total_bytes {
         return Err(Error::Failed(
             "事务日志总容量不足，已拒绝追加并保留恢复空间".into(),
         ));
     }
-    let reserve_records = if candidate.phase == "Finished" {
+    let reserve_records = recovery_reserve_records(&candidate);
+    let reserve_bytes = if reserve_records == 0 {
         0
     } else {
-        recovery_reserve_records(&candidate)
+        recovery_reserve_record_bytes(&candidate)?.saturating_mul(reserve_records)
     };
-    let reserve_bytes = bytes_len
-        .saturating_add(4096)
-        .saturating_mul(reserve_records);
-    if next_seq.saturating_add(reserve_records) > fs::MAX_JOURNAL_RECORDS as u64
-        || new_total.saturating_add(reserve_bytes) > fs::MAX_JOURNAL_TOTAL_BYTES
-    {
-        return Err(Error::Failed(
-            "事务日志剩余容量不足以完整恢复当前状态，已拒绝追加".into(),
-        ));
+    let required_records = next_seq.saturating_add(reserve_records);
+    let required_bytes = new_total.saturating_add(reserve_bytes);
+    if required_records > max_records || required_bytes > max_total_bytes {
+        return Err(match kind {
+            AppendKind::Normal => Error::Failed(
+                "事务日志剩余容量不足以完整恢复当前状态，已拒绝追加".into(),
+            ),
+            AppendKind::Recovery => Error::Failed(
+                "恢复步骤超出已预留事务日志容量，已拒绝追加".into(),
+            ),
+        });
     }
     verify_chain_head(chain)?;
     let name = format!("{next_seq:08}.json");

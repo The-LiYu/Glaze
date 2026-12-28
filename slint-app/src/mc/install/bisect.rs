@@ -171,6 +171,14 @@ impl Session {
         if self.record.phase == "Finished" {
             return;
         }
+        // 已经在恢复/待恢复阶段时错误只保存在内存与 UI，磁盘保持未完成可恢复状态，
+        // 不追加无进展的 Restoring/RecoveryRequired 往返记录侵占恢复预算。
+        if matches!(self.record.phase.as_str(), "Restoring" | "RecoveryRequired") {
+            self.record.phase = "RecoveryRequired".into();
+            self.record.status = "恢复前校验失败或操作中断，需要人工核对并恢复原始状态".into();
+            self.record.recovery_detail = detail;
+            return;
+        }
         let mut next = self.record.clone();
         next.phase = "RecoveryRequired".into();
         next.status = "恢复前校验失败或操作中断，需要人工核对并恢复原始状态".into();
@@ -459,13 +467,8 @@ fn base_view(record: &JournalRecord) -> View {
 }
 
 fn safe_mod_file_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains(['/', '\\', ':', '\0'])
-        && !name.chars().any(|c| c.is_control())
-        && !name.ends_with(' ')
-        && !name.ends_with('.')
+    // 与事务日志读取端共用同一套文件名规则，避免预览接受而日志读取拒绝（如 .tmp）。
+    journal::valid_file_name(name)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1409,6 +1412,13 @@ fn persist_recovery_required(
     if record.phase == "Finished" {
         return;
     }
+    // 错误始终保留在内存中；磁盘若已处于 Restoring/RecoveryRequired 就明确未完成且可恢复，
+    // 不追加无进展的往返记录，避免重复失败耗尽预留恢复预算。
+    record.recovery_detail = detail.to_string();
+    if matches!(record.phase.as_str(), "Restoring" | "RecoveryRequired") {
+        record.status = "恢复失败或发现异常，已停止自动操作并保留事务及文件".into();
+        return;
+    }
     let mut next = record.clone();
     next.phase = "RecoveryRequired".into();
     next.status = "恢复失败或发现异常，已停止自动操作并保留事务及文件".into();
@@ -1509,12 +1519,61 @@ fn resolve_pending_intent(
             "文件 {} 的原位置与目标位置同时存在，已停止并保留双方",
             sanitize_short(&op.from, 80)
         ))),
+        (PathCheck::Match, PathCheck::Missing) if op.kind == "restore" => {
+            // 已落盘的恢复意图就是当前恢复操作本身：不清理意图再重写新意图，
+            // 在同一已验证意图与固定目录句柄下完成无覆盖改名，随后写入实际结果。
+            if op.to != record.files[file_idx].original_name
+                || op.from != record.files[file_idx].disabled_name()
+                || record.files[file_idx].current_name != op.from
+                || record.pending_restore.last() != Some(&op.to)
+            {
+                return Err(Error::RecoveryRequired(
+                    "恢复意图与事务记录状态不一致".into(),
+                ));
+            }
+            pinned
+                .verify(record)
+                .map_err(|e| Error::RecoveryRequired(format!("恢复改名目录复核失败：{e}")))?;
+            fs::rename_verified(
+                &from_abs,
+                &to_abs,
+                op.volume,
+                op.index,
+                op.size,
+                &op.sha256,
+                "恢复 Mod 文件",
+                Some(progress),
+            )
+            .map_err(|e| match e {
+                Error::Cancelled => Error::Cancelled,
+                other => Error::RecoveryRequired(format!(
+                    "恢复文件 {} 失败：{other}",
+                    sanitize_short(&op.to, 80)
+                )),
+            })?;
+            crash_point("after_restore_rename_before_applied");
+            next.files[file_idx].current_name = op.to.clone();
+            if next.pending_restore.last() != Some(&op.to) {
+                return Err(Error::RecoveryRequired(
+                    "恢复顺序记录不一致，已停止".into(),
+                ));
+            }
+            next.pending_restore.pop();
+            next.pending_intent = None;
+            next.phase = "Restoring".into();
+            next.status = "正在恢复原始状态".into();
+            journal::write_recovery(chain, &mut next, progress).map_err(|e| {
+                Error::RecoveryRequired(format!("无法写入恢复结果：{e}"))
+            })?;
+            *record = next;
+            pinned
+                .verify(record)
+                .map_err(|e| Error::RecoveryRequired(format!("恢复结果落盘后复核目录失败：{e}")))?;
+            Ok(())
+        }
         (PathCheck::Match, PathCheck::Missing) => {
             // 改名尚未发生（或已回到原位置）；保留 current_name = from。
             next.files[file_idx].current_name = op.from.clone();
-            if op.kind == "restore" && !next.pending_restore.contains(&op.to) {
-                next.pending_restore.push(op.to.clone());
-            }
             if op.kind == "disable" && next.pending_restore.contains(&op.from) {
                 return Err(Error::RecoveryRequired(
                     "事务记录中禁用意图与已应用列表矛盾".into(),
@@ -1523,7 +1582,7 @@ fn resolve_pending_intent(
             next.pending_intent = None;
             next.phase = "Restoring".into();
             next.status = "已核对未完成的改名意图，正在恢复原始状态".into();
-            journal::write_new(chain, &mut next, progress).map_err(|e| {
+            journal::write_recovery(chain, &mut next, progress).map_err(|e| {
                 Error::RecoveryRequired(format!("无法记录改名意图核对结果：{e}"))
             })?;
             *record = next;
@@ -1545,7 +1604,7 @@ fn resolve_pending_intent(
             next.pending_intent = None;
             next.phase = "Restoring".into();
             next.status = "已核对已完成的改名意图，正在恢复原始状态".into();
-            journal::write_new(chain, &mut next, progress).map_err(|e| {
+            journal::write_recovery(chain, &mut next, progress).map_err(|e| {
                 Error::RecoveryRequired(format!("无法记录改名意图核对结果：{e}"))
             })?;
             *record = next;
@@ -1568,18 +1627,6 @@ fn restore_original(
         .map_err(|e| Error::RecoveryRequired(format!("恢复前复核目录失败：{e}")))?;
     if record.pending_intent.is_some() {
         resolve_pending_intent(chain, record, progress, pinned)?;
-    }
-    if record.phase != "Restoring" {
-        let mut next = record.clone();
-        next.phase = "Restoring".into();
-        next.status = "正在恢复原始状态".into();
-        journal::write_new(chain, &mut next, progress).map_err(|e| {
-            Error::RecoveryRequired(format!("无法进入恢复阶段：{e}"))
-        })?;
-        *record = next;
-        pinned
-            .verify(record)
-            .map_err(|e| Error::RecoveryRequired(format!("进入恢复阶段后目录复核失败：{e}")))?;
     }
     while let Some(orig) = record.pending_restore.last().cloned() {
         if progress.cancelled() {
@@ -1645,7 +1692,7 @@ fn restore_original(
         pinned
             .verify(record)
             .map_err(|e| Error::RecoveryRequired(format!("写入恢复意图前复核目录失败：{e}")))?;
-        journal::write_new(chain, &mut next, progress).map_err(|e| {
+        journal::write_recovery(chain, &mut next, progress).map_err(|e| {
             Error::RecoveryRequired(format!("写入恢复意图失败：{e}"))
         })?;
         *record = next;
@@ -1691,7 +1738,7 @@ fn restore_original(
         }
         next.pending_restore.pop();
         next.status = "正在恢复原始状态".into();
-        journal::write_new(chain, &mut next, progress).map_err(|e| {
+        journal::write_recovery(chain, &mut next, progress).map_err(|e| {
             Error::RecoveryRequired(format!("写入恢复结果失败：{e}"))
         })?;
         *record = next;
@@ -1699,6 +1746,19 @@ fn restore_original(
             .verify(record)
             .map_err(|e| Error::RecoveryRequired(format!("恢复结果落盘后复核目录失败：{e}")))?;
         crash_point("after_restore_applied_journal");
+    }
+    if record.phase != "Restoring" {
+        // 无待恢复文件时仍需合法迁移到 Restoring，才能写入 Commit/Finished 终态。
+        let mut next = record.clone();
+        next.phase = "Restoring".into();
+        next.status = "正在恢复原始状态".into();
+        journal::write_recovery(chain, &mut next, progress).map_err(|e| {
+            Error::RecoveryRequired(format!("无法进入恢复阶段：{e}"))
+        })?;
+        *record = next;
+        pinned
+            .verify(record)
+            .map_err(|e| Error::RecoveryRequired(format!("进入恢复阶段后目录复核失败：{e}")))?;
     }
     verify_state(record, true, progress, pinned).map_err(|e| match e {
         Error::Cancelled => Error::Cancelled,
@@ -1985,7 +2045,7 @@ pub(crate) fn feedback(
     let mut restoring = session.record.clone();
     restoring.phase = "Restoring".into();
     restoring.status = "正在恢复原始状态".into();
-    if let Err(e) = journal::write_new(&mut session.chain, &mut restoring, &progress) {
+    if let Err(e) = journal::write_recovery(&mut session.chain, &mut restoring, &progress) {
         let detail = format!("反馈已落盘但无法进入恢复阶段：{e}");
         session.mark_recovery(detail.clone());
         return Err(Error::RecoveryRequired(detail));
@@ -2115,7 +2175,7 @@ pub(crate) fn finish(session: &mut Session) -> Result<View, Error> {
             restoring.pending_feedback = None;
             restoring.pending_intent = None;
             restoring.status = "用户结束排错，正在恢复原始状态".into();
-            if let Err(e) = journal::write_new(&mut session.chain, &mut restoring, &progress) {
+            if let Err(e) = journal::write_recovery(&mut session.chain, &mut restoring, &progress) {
                 match e {
                     Error::RecoveryRequired(detail) => {
                         session.mark_recovery(format!("结束恢复日志发布后校验失败：{detail}"));
@@ -2247,7 +2307,7 @@ fn recover_record_to_finished(
         next.history
             .push("重启恢复：未修改任何文件，原始状态已核验".into());
         next.status = "重启恢复完成：已核验原始状态，不继续未完成轮次".into();
-        if let Err(e) = journal::write_new(chain, &mut next, &progress) {
+        if let Err(e) = journal::write_recovery(chain, &mut next, &progress) {
             let detail = recovery_detail_with_log(
                 chain,
                 record,
@@ -2257,22 +2317,6 @@ fn recover_record_to_finished(
         }
         *record = next;
         return Ok(());
-    }
-    if record.phase != "Restoring" {
-        let mut next = record.clone();
-        next.phase = "Restoring".into();
-        next.status = "正在恢复原始状态（重启恢复）".into();
-        next.recovery_detail.clear();
-        if let Err(e) = journal::write_new(chain, &mut next, &progress) {
-            let detail = recovery_detail_with_log(
-                chain,
-                record,
-                &format!("无法进入恢复阶段：{e}"),
-            );
-            persist_recovery_required(chain, record, &detail);
-            return Err(Error::RecoveryRequired(detail));
-        }
-        *record = next;
     }
     match restore_original(chain, record, &progress, &pinned) {
         Ok(()) => {
@@ -2288,7 +2332,7 @@ fn recover_record_to_finished(
                 next.files.len()
             ));
             next.status = "重启恢复完成：已恢复并核验原始状态，不继续未完成轮次".into();
-            if let Err(e) = journal::write_new(chain, &mut next, &progress) {
+            if let Err(e) = journal::write_recovery(chain, &mut next, &progress) {
                 let detail = recovery_detail_with_log(
                     chain,
                     record,
