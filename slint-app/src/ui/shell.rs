@@ -125,8 +125,8 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                 u.set_show_toast(true);
                 return;
             }
-            if u.get_game_running() {
-                u.set_toast_text(SharedString::from("游戏已经在运行了"));
+            if u.get_launching() || u.get_game_running() {
+                u.set_toast_text(SharedString::from("游戏正在启动或已经运行"));
                 u.set_show_toast(true);
                 return;
             }
@@ -137,14 +137,17 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                 *g = None;
             }
 
+            let game_root = paths::game_dir();
+            let request_generation = next_launch_request();
             let weak = u.as_weak();
-            let emitter = make_emitter(weak.clone());
+            let emitter = make_emitter(weak.clone(), request_generation);
             let ver = SharedString::from(name.as_str());
             std::thread::spawn(move || {
                 let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
                     Ok(rt) => rt,
                     Err(e) => {
                         let _ = slint::invoke_from_event_loop(move || {
+                            if !launch_request_current(request_generation) { return; }
                             if let Some(u) = weak.upgrade() {
                                 u.set_launching(false);
                                 show_error_brief(&u, format!("无法创建运行时：{e}"));
@@ -155,8 +158,9 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                 };
                 let settings = instance::effective(&settings::Settings::load(), &name);
                 let account = pick_account(&settings);
-                let res = rt.block_on(mc::launch::launch(Some(emitter), &settings, &account, &name));
+                let res = rt.block_on(mc::launch::launch(Some(emitter), &settings, &account, &name, &game_root));
                 let _ = slint::invoke_from_event_loop(move || {
+                    if !launch_request_current(request_generation) { return; }
                     if let Some(u) = weak.upgrade() {
                         u.set_launching(false);
                         match res {

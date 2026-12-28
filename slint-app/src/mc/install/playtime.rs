@@ -6,9 +6,11 @@
 //! 因此同一实例共享/隔离启动统计一致，改名继承，克隆与同名重建独立。
 //! 所有读写失败都只返回错误并保护已有账本，不影响游戏进程与退出事件。
 
+use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -23,10 +25,101 @@ const MAX_LEDGER_BYTES: usize = 1024 * 1024;
 const MAX_ENTRIES: usize = 4096;
 const MAX_KEY_BYTES: usize = 128;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 struct Ledger {
     schema: u32,
     totals_ms: BTreeMap<String, u64>,
+}
+
+/// 条目表：拒绝重复键，避免 `BTreeMap` 静默合并同名条目。
+struct TotalsMap(BTreeMap<String, u64>);
+
+impl<'de> Deserialize<'de> for TotalsMap {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct TotalsVisitor;
+
+        impl<'de> Visitor<'de> for TotalsVisitor {
+            type Value = TotalsMap;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("游玩时长账本条目对象")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut totals = BTreeMap::new();
+                while let Some((key, value)) = map.next_entry::<String, u64>()? {
+                    if !valid_key(&key) {
+                        return Err(de::Error::custom("游玩时长账本包含无效条目标识"));
+                    }
+                    if totals.insert(key, value).is_some() {
+                        return Err(de::Error::custom("游玩时长账本包含重复条目标识"));
+                    }
+                }
+                Ok(TotalsMap(totals))
+            }
+        }
+
+        deserializer.deserialize_map(TotalsVisitor)
+    }
+}
+
+/// 账本对象：严格解析，拒绝重复字段与未知字段。
+impl<'de> Deserialize<'de> for Ledger {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct LedgerVisitor;
+
+        impl<'de> Visitor<'de> for LedgerVisitor {
+            type Value = Ledger;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("游玩时长账本对象")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut schema: Option<u32> = None;
+                let mut totals_ms: Option<BTreeMap<String, u64>> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "schema" => {
+                            if schema.is_some() {
+                                return Err(de::Error::duplicate_field("schema"));
+                            }
+                            schema = Some(map.next_value()?);
+                        }
+                        "totals_ms" => {
+                            if totals_ms.is_some() {
+                                return Err(de::Error::duplicate_field("totals_ms"));
+                            }
+                            totals_ms = Some(map.next_value::<TotalsMap>()?.0);
+                        }
+                        other => {
+                            return Err(de::Error::unknown_field(
+                                other,
+                                &["schema", "totals_ms"],
+                            ));
+                        }
+                    }
+                }
+                let schema = schema.ok_or_else(|| de::Error::missing_field("schema"))?;
+                let totals_ms = totals_ms.ok_or_else(|| de::Error::missing_field("totals_ms"))?;
+                Ok(Ledger { schema, totals_ms })
+            }
+        }
+
+        deserializer.deserialize_struct("Ledger", &["schema", "totals_ms"], LedgerVisitor)
+    }
 }
 
 static LEDGER_LOCK: Mutex<()> = Mutex::new(());
@@ -51,6 +144,37 @@ fn format_key(root_id: (u64, u64), version_id: (u64, u64), creation_ns: u128) ->
     format!("{root_volume:x}-{root_index:x}/{version_volume:x}-{version_index:x}/{creation_ns}")
 }
 
+fn parse_hex_u64(part: &str) -> Option<u64> {
+    if part.is_empty()
+        || part.len() > 16
+        || (part.len() > 1 && part.starts_with('0'))
+        || !part
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return None;
+    }
+    let value = u64::from_str_radix(part, 16).ok()?;
+    (format!("{value:x}") == part).then_some(value)
+}
+
+fn parse_dir_id(part: &str) -> Option<(u64, u64)> {
+    let (volume, index) = part.split_once('-')?;
+    Some((parse_hex_u64(volume)?, parse_hex_u64(index)?))
+}
+
+fn parse_creation_ns(part: &str) -> Option<u128> {
+    if part.is_empty()
+        || (part.len() > 1 && part.starts_with('0'))
+        || !part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let value = part.parse::<u128>().ok()?;
+    (value.to_string() == part).then_some(value)
+}
+
+/// 只接受 `format_key` 能生成的规范身份字符串：小写无前导零十六进制与十进制创建时间。
 fn valid_key(key: &str) -> bool {
     if key.is_empty() || key.len() > MAX_KEY_BYTES {
         return false;
@@ -61,12 +185,9 @@ fn valid_key(key: &str) -> bool {
     else {
         return false;
     };
-    [root, version, created].iter().all(|part| {
-        !part.is_empty()
-            && part
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || b == b'-')
-    })
+    parse_dir_id(root).is_some()
+        && parse_dir_id(version).is_some()
+        && parse_creation_ns(created).is_some()
 }
 
 fn creation_time_ns(handle: &File) -> Result<u128, String> {
@@ -121,6 +242,25 @@ fn ensure_plain_parent_dir(ledger: &Path) -> Result<PathBuf, DirErr> {
     Ok(parent.to_path_buf())
 }
 
+/// 在已打开的同一句柄上确认是普通单链接文件，拒绝 reparse 与硬链接。
+fn verify_ledger_handle(file: &File, what: &str) -> Result<(u64, u64), String> {
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("读取{what}信息失败：{e}"))?;
+    if cloning::is_reparse(&meta) || meta.file_type().is_symlink() {
+        return Err(format!("{what}是符号链接或联接点，已拒绝"));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!("{what}路径不是普通文件，已拒绝"));
+    }
+    let (id, links) =
+        cloning::file_identity_links(file).map_err(|e| format!("读取{what}身份失败：{e}"))?;
+    if links != 1 {
+        return Err(format!("{what}存在硬链接（链接数 {links}），已拒绝"));
+    }
+    Ok((id.volume, id.index))
+}
+
 fn read_ledger_at(ledger: &Path) -> Result<BTreeMap<String, u64>, String> {
     match ensure_plain_parent_dir(ledger) {
         Ok(_) => {}
@@ -134,6 +274,7 @@ fn read_ledger_at(ledger: &Path) -> Result<BTreeMap<String, u64>, String> {
         Err(FsErr::Link(m)) | Err(FsErr::Other(m)) => return Err(m),
         Err(FsErr::Cancelled) => return Err("读取游玩时长账本已取消".into()),
     };
+    verify_ledger_handle(&file, "游玩时长账本")?;
     if len > MAX_LEDGER_BYTES as u64 {
         return Err(format!("游玩时长账本过大：{len} 字节"));
     }
@@ -161,24 +302,26 @@ fn read_ledger_at(ledger: &Path) -> Result<BTreeMap<String, u64>, String> {
     Ok(ledger.totals_ms)
 }
 
-fn check_ledger_destination(ledger: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(ledger) {
-        Ok(meta) => {
-            if cloning::is_reparse(&meta) || meta.file_type().is_symlink() {
-                return Err("游玩时长账本是符号链接或联接点，已拒绝".into());
-            }
-            if !meta.file_type().is_file() {
-                return Err("游玩时长账本路径不是普通文件，已拒绝".into());
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("检查游玩时长账本失败：{e}")),
+/// 替换前在目标句柄上核对 reparse / 单链接，返回目标身份（不存在为 None）。
+fn check_ledger_destination(ledger: &Path) -> Result<Option<(u64, u64)>, String> {
+    match cloning::open_plain_file(ledger, "游玩时长账本") {
+        Ok((file, _)) => verify_ledger_handle(&file, "游玩时长账本").map(Some),
+        Err(FsErr::Missing(_)) => Ok(None),
+        Err(FsErr::Link(m)) | Err(FsErr::Other(m)) => Err(m),
+        Err(FsErr::Cancelled) => Err("检查游玩时长账本已取消".into()),
     }
 }
 
 fn default_rename(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::rename(from, to)
+}
+
+fn write_and_sync_ledger_temp(file: &mut File, bytes: &[u8]) -> Result<(), String> {
+    file.write_all(bytes)
+        .map_err(|e| format!("写入游玩时长账本临时文件失败：{e}"))?;
+    file.sync_all()
+        .map_err(|e| format!("同步游玩时长账本临时文件失败：{e}"))?;
+    verify_ledger_handle(file, "游玩时长账本临时文件").map(|_| ())
 }
 
 fn write_ledger_at(
@@ -187,7 +330,7 @@ fn write_ledger_at(
     rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<(), String> {
     let parent = ensure_plain_parent_dir(ledger).map_err(map_dir_err)?;
-    check_ledger_destination(ledger)?;
+    let dest_id = check_ledger_destination(ledger)?;
     let body = Ledger {
         schema: LEDGER_SCHEMA,
         totals_ms: totals.clone(),
@@ -208,24 +351,24 @@ fn write_ledger_at(
         .create_new(true)
         .open(&tmp)
         .map_err(|e| format!("创建游玩时长账本临时文件失败：{e}"))?;
-    let write_result = match file.write_all(&bytes) {
-        Ok(()) => file.sync_all(),
-        Err(e) => Err(e),
-    };
+    let write_result = write_and_sync_ledger_temp(&mut file, &bytes);
     drop(file);
-    let check = if write_result.is_ok() {
-        check_ledger_destination(ledger)
-    } else {
-        Ok(())
-    };
-    let result = match (write_result, check) {
-        (Err(e), _) => Err(e),
-        (Ok(()), Err(msg)) => {
-            let _ = fs::remove_file(&tmp);
-            return Err(msg);
+    if let Err(msg) = write_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(msg);
+    }
+    let check = check_ledger_destination(ledger).and_then(|id| {
+        if id != dest_id {
+            Err("游玩时长账本在写入期间被替换，已拒绝覆盖".to_string())
+        } else {
+            Ok(())
         }
-        (Ok(()), Ok(())) => rename(&tmp, ledger),
-    };
+    });
+    if let Err(msg) = check {
+        let _ = fs::remove_file(&tmp);
+        return Err(msg);
+    }
+    let result = rename(&tmp, ledger);
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -516,6 +659,160 @@ mod tests {
                 .collect();
             assert_eq!(leftovers.len(), 1, "不应残留临时文件");
         }
+    }
+
+    #[test]
+    fn strict_identity_format_rejects_non_canonical_keys() {
+        assert!(valid_key("a-0/1-0/10"));
+        assert!(valid_key("0-0/0-0/0"));
+        assert!(valid_key("ffffffffffffffff-1/2-3/340282366920938463463374607431768211455"));
+
+        for key in [
+            "",
+            "a/b/c",
+            "1-2/3-4",
+            "1-2/3-4/5/6",
+            "1-2/3/5",
+            "-2/3-4/5",
+            "1-/3-4/5",
+            "1--2/3-4/5",
+            "01-2/3-4/5",
+            "A-2/3-4/5",
+            "1-2/3-4/05",
+            "1-2/3-4/-5",
+            "1-2/3-4/+5",
+            "1-2/3-4/5.0",
+            "1-2/3-4/abc",
+            "g-2/3-4/5",
+            "1-2/3-4/340282366920938463463374607431768211456",
+        ] {
+            assert!(!valid_key(key), "非法身份不应通过：{key}");
+        }
+    }
+
+    #[test]
+    fn malformed_or_duplicate_ledger_is_rejected_and_old_file_kept() {
+        let fx = Fixture::new("strict-json");
+        let version = fx.instance("demo");
+        let bodies = [
+            "broken json".to_string(),
+            r#"{"schema":2,"totals_ms":{}}"#.to_string(),
+            r#"{"schema":1,"totals_ms":{"bad key":1}}"#.to_string(),
+            r#"{"schema":1,"totals_ms":{"a/b/c":1}}"#.to_string(),
+            r#"{"schema":1,"totals_ms":{"1-2/3-4/05":1}}"#.to_string(),
+            r#"{"schema":1,"totals_ms":{"A-2/3-4/5":1}}"#.to_string(),
+            r#"{"schema":1,"schema":1,"totals_ms":{}}"#.to_string(),
+            r#"{"schema":1,"totals_ms":{},"totals_ms":{}}"#.to_string(),
+            r#"{"schema":1,"totals_ms":{"1-2/3-4/5":1,"1-2/3-4/5":2}}"#.to_string(),
+            "{\"schema\":1,\"totals_ms\":{\"1-2/3-4/5\":1,\"\\u0031-2/3-4/5\":2}}".to_string(),
+            r#"{"schema":1,"totals_ms":{"1-2/3-4/5":-1}}"#.to_string(),
+            r#"{"schema":1,"totals_ms":{"1-2/3-4/5":1.5}}"#.to_string(),
+            r#"{"schema":1,"totals_ms":{"1-2/3-4/5":"1"}}"#.to_string(),
+            r#"{"schema":1,"totals_ms":{"1-2/3-4/5":null}}"#.to_string(),
+            r#"{"schema":1,"totals_ms":{"1-2/3-4/5":18446744073709551616}}"#.to_string(),
+            r#"{"schema":1,"totals_ms":[]}"#.to_string(),
+            r#"{"schema":1,"totals_ms":null}"#.to_string(),
+            r#"{"schema":1}"#.to_string(),
+            r#"{"schema":1,"totals_ms":{},"extra":1}"#.to_string(),
+            r#"{"schema":1,"totals_ms":{}} {}"#.to_string(),
+            r#"{"schema":"1","totals_ms":{}}"#.to_string(),
+        ];
+        for body in bodies {
+            fs::write(&fx.ledger, body.as_bytes()).unwrap();
+            assert!(total_ms_at(&fx.ledger, &version).is_err(), "应拒绝：{body}");
+            let t0 = Instant::now();
+            let session = begin_at(&fx.ledger, &version, t0).unwrap();
+            assert!(
+                session.finish(t0 + Duration::from_millis(100)).is_err(),
+                "应拒绝写入：{body}"
+            );
+            assert_eq!(fs::read(&fx.ledger).unwrap(), body.as_bytes());
+            let leftovers: Vec<_> = fs::read_dir(fx.ledger.parent().unwrap())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(leftovers.len(), 1, "不应残留临时文件：{body}");
+        }
+    }
+
+    #[test]
+    fn hardlinked_ledger_is_rejected_for_read_and_replacement() {
+        let fx = Fixture::new("hardlink");
+        let version = fx.instance("demo");
+        settle(&fx.ledger, &version, 500);
+        let before = fs::read(&fx.ledger).unwrap();
+        let alias = fx.base.join("alias.json");
+        fs::hard_link(&fx.ledger, &alias).unwrap();
+
+        assert!(total_ms_at(&fx.ledger, &version).is_err());
+        let t0 = Instant::now();
+        let session = begin_at(&fx.ledger, &version, t0).unwrap();
+        assert!(session.finish(t0 + Duration::from_millis(100)).is_err());
+        let mut rename = default_rename;
+        assert!(write_ledger_at(&fx.ledger, &BTreeMap::new(), &mut rename).is_err());
+        assert_eq!(fs::read(&fx.ledger).unwrap(), before);
+        assert_eq!(fs::read(&alias).unwrap(), before);
+        let leftovers: Vec<_> = fs::read_dir(fx.ledger.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers.len(), 1, "不应残留临时文件");
+
+        fs::remove_file(&alias).unwrap();
+        settle(&fx.ledger, &version, 100);
+        assert_eq!(total_ms_at(&fx.ledger, &version).unwrap(), 600);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reparse_ledger_is_rejected_without_touching_outside_target() {
+        let fx = Fixture::new("reparse");
+        let version = fx.instance("demo");
+        let outside = fx.base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&fx.ledger)
+            .arg(&outside)
+            .output()
+            .expect("创建目录联接");
+        assert!(
+            output.status.success(),
+            "创建目录联接失败：{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let read_rejected = total_ms_at(&fx.ledger, &version).is_err();
+        let t0 = Instant::now();
+        let session = begin_at(&fx.ledger, &version, t0).unwrap();
+        let write_rejected = session.finish(t0 + Duration::from_millis(10)).is_err();
+        let mut rename = default_rename;
+        let direct_rejected = write_ledger_at(&fx.ledger, &BTreeMap::new(), &mut rename).is_err();
+        let outside_empty = fs::read_dir(&outside).unwrap().next().is_none();
+        let _ = fs::remove_dir(&fx.ledger);
+
+        assert!(read_rejected);
+        assert!(write_rejected);
+        assert!(direct_rejected);
+        assert!(outside_empty, "外部目录不应被写入");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn symlink_ledger_is_rejected_without_touching_target() {
+        let fx = Fixture::new("symlink");
+        let version = fx.instance("demo");
+        let target = fx.base.join("target.json");
+        fs::write(&target, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&target, &fx.ledger).unwrap();
+
+        assert!(total_ms_at(&fx.ledger, &version).is_err());
+        let t0 = Instant::now();
+        let session = begin_at(&fx.ledger, &version, t0).unwrap();
+        assert!(session.finish(t0 + Duration::from_millis(10)).is_err());
+        let mut rename = default_rename;
+        assert!(write_ledger_at(&fx.ledger, &BTreeMap::new(), &mut rename).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"untouched");
     }
 
     #[test]

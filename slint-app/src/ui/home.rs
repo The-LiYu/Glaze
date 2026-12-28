@@ -244,6 +244,11 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let st = state.clone();
         ui.on_switch_root(move |id| {
             let Some(u) = u.upgrade() else { return };
+            if u.get_launching() {
+                u.set_toast_text(SharedString::from("游戏正在准备启动，请稍候再调整游戏目录"));
+                u.set_show_toast(true);
+                return;
+            }
             if let Some(msg) = crate::ui::version::cloning::busy_message_if_busy(&u)
                 .or_else(|| crate::ui::version::saves::busy_message_if_busy(&u))
                 .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(&u))

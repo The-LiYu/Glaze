@@ -55,13 +55,13 @@ impl GameExit {
     }
 }
 
-fn apply_finish(
+fn apply_finish_checked(
     game: &mut Option<GameRunInfo>,
     token: &mut Option<RunToken>,
     pid: u32,
     generation: Option<u64>,
     code: i64,
-) -> GameExit {
+) -> (bool, GameExit) {
     let matched = match generation {
         Some(gen) => {
             token
@@ -84,7 +84,17 @@ fn apply_finish(
     } else {
         false
     };
-    GameExit { code, stopped }
+    (matched, GameExit { code, stopped })
+}
+
+fn apply_finish(
+    game: &mut Option<GameRunInfo>,
+    token: &mut Option<RunToken>,
+    pid: u32,
+    generation: Option<u64>,
+    code: i64,
+) -> GameExit {
+    apply_finish_checked(game, token, pid, generation, code).1
 }
 
 fn register_game_run(pid: u32, version: &str) -> u64 {
@@ -107,10 +117,36 @@ fn finish_game(pid: u32, code: i64) -> GameExit {
     apply_finish(&mut game, &mut token, pid, None, code)
 }
 
-fn finish_game_generation(pid: u32, generation: u64, code: i64) -> GameExit {
+fn finish_game_generation(pid: u32, generation: u64, code: i64) -> Option<GameExit> {
     let mut game = GAME.lock().unwrap_or_else(|e| e.into_inner());
     let mut token = RUN_TOKEN.lock().unwrap_or_else(|e| e.into_inner());
-    apply_finish(&mut game, &mut token, pid, Some(generation), code)
+    let (matched, exit) = apply_finish_checked(&mut game, &mut token, pid, Some(generation), code);
+    matched.then_some(exit)
+}
+
+/// 实际 wait 结束后只在代次匹配时记录并投递退出事件；旧代次不污染新会话。
+fn publish_game_exit(
+    app: Option<&Emitter>,
+    pid: u32,
+    generation: u64,
+    status: &std::io::Result<std::process::ExitStatus>,
+) -> Option<GameExit> {
+    let code = match status {
+        Ok(s) => s.code().unwrap_or(-1),
+        Err(_) => -1,
+    };
+    let exit = finish_game_generation(pid, generation, code)?;
+    if exit.stopped {
+        crate::log_info!("游戏已主动结束：pid={pid} code={code}");
+    } else if exit.is_crash() {
+        crate::log_warn!("游戏异常退出：pid={pid} code={code}");
+    } else {
+        crate::log_info!("游戏退出：pid={pid} code={code}");
+    }
+    if let Some(a) = app {
+        a.emit("game-exit", &exit);
+    }
+    Some(exit)
 }
 
 /// 最近一次启动实际用的游戏目录（版本隔离时是 versions/<版本名>），崩溃定位得找这里
@@ -469,7 +505,25 @@ fn redact_game_args(args: &[String]) -> Vec<String> {
         .collect()
 }
 
-pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account, version: &str) -> Result<LaunchResult, String> {
+pub async fn launch(
+    app: Option<Emitter>,
+    settings: &Settings,
+    account: &Account,
+    version: &str,
+    game_root: &Path,
+) -> Result<LaunchResult, String> {
+    // 在任何异步准备前固定本次游戏根与版本身份（始终取非隔离的 versions/<版本名>），
+    // 之后不再读取可变的全局游戏根来决定账本。
+    let isolated = settings.version_isolation;
+    let (game_dir, version_dir) = launch_paths(game_root, version, isolated);
+    let playtime_pin = match install::playtime::pin(&version_dir) {
+        Ok(pin) => Some(pin),
+        Err(e) => {
+            crate::log_warn!("本次游玩时长不统计：{e}");
+            None
+        }
+    };
+
     let merged = install::load_merged(version)?;
     let required = merged.required_java();
     let component = merged.java_version.as_ref().map(|j| j.component.clone()).unwrap_or_default();
@@ -490,17 +544,7 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
 
     prog.set_label("整理启动参数");
 
-    // 目录准备：固定本次游戏根与版本目录，启动前锁定版本目录身份
-    let isolated = settings.version_isolation;
-    let game_root = paths::game_dir();
-    let (game_dir, version_dir) = launch_paths(&game_root, version, isolated);
-    let playtime_pin = match install::playtime::pin(&version_dir) {
-        Ok(pin) => Some(pin),
-        Err(e) => {
-            crate::log_warn!("本次游玩时长不统计：{e}");
-            None
-        }
-    };
+    // 目录准备（游戏根与版本目录已在入口固定）
     for sub in ["mods", "saves", "resourcepacks", "shaderpacks", "config", "logs", "screenshots"] {
         let _ = std::fs::create_dir_all(game_dir.join(sub));
     }
@@ -826,10 +870,6 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
         if let Err(e) = settlement {
             crate::log_warn!("游玩时长保存失败（pid={pid}）：{e}");
         }
-        let code = match status {
-            Ok(s) => s.code().unwrap_or(-1),
-            Err(_) => -1,
-        };
         // 输出转发线程可能还在把最后的堆栈写进文件，等一小会儿再让 UI 去读
         std::thread::sleep(std::time::Duration::from_millis(250));
         // 先把跟日志的线程收掉，不然它会在「游戏已退出 / 崩溃定位」之后再把尾巴贴上来，
@@ -841,15 +881,7 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let exit = finish_game_generation(pid, generation, i64::from(code));
-        if exit.stopped {
-            crate::log_info!("游戏已主动结束：pid={pid} code={code}");
-        } else if exit.is_crash() {
-            crate::log_warn!("游戏异常退出：pid={pid} code={code}");
-        } else {
-            crate::log_info!("游戏退出：pid={pid} code={code}");
-        }
-        if let Some(a) = &app3 { a.emit("game-exit", exit); }
+        let _ = publish_game_exit(app3.as_ref(), pid, generation, &status);
     });
 
     Ok(LaunchResult { pid, command: display.join(" ") })
@@ -1068,8 +1100,43 @@ mod tests {
         root.0.take();
     }
 
+    static TEST_GAME_LOCK: Mutex<()> = Mutex::new(());
+
+    struct Waited {
+        pid: u32,
+        status: std::io::Result<std::process::ExitStatus>,
+    }
+
+    fn spawn_and_wait(code: i32) -> Waited {
+        let script = format!("exit {code}");
+        let mut child = Command::new("cmd")
+            .args(["/C", script.as_str()])
+            .spawn()
+            .expect("启动等待测试进程");
+        let pid = child.id();
+        let status = child.wait();
+        Waited { pid, status }
+    }
+
+    fn collect_events() -> (Emitter, Arc<Mutex<Vec<(String, serde_json::Value)>>>) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let emitter = Emitter::new(move |name, value| {
+            sink.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((name.to_string(), value));
+        });
+        (emitter, events)
+    }
+
+    fn reset_global_run() {
+        *GAME.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *RUN_TOKEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     #[test]
     fn stop_game_kills_tracked_process() {
+        let _test_guard = TEST_GAME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut child = Command::new("cmd")
             .args(["/C", "ping -n 30 127.0.0.1 > nul"])
             .spawn()
@@ -1092,6 +1159,80 @@ mod tests {
         let status = child.wait().unwrap();
         let exit = finish_game(pid, i64::from(status.code().unwrap_or(-1)));
         assert!(exit.is_crash());
+        assert!(game_info().is_none());
+    }
+
+    #[test]
+    fn actual_wait_emits_game_exit_only_for_matching_runs() {
+        let _test_guard = TEST_GAME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_global_run();
+        let (emitter, events) = collect_events();
+
+        // 正常退出
+        let waited = spawn_and_wait(0);
+        let generation = register_game_run(waited.pid, "normal");
+        let exit = publish_game_exit(Some(&emitter), waited.pid, generation, &waited.status)
+            .expect("匹配代次的正常退出应发出事件");
+        assert_eq!(exit.code, 0);
+        assert!(!exit.stopped);
+        assert!(!exit.is_crash());
+        assert!(game_info().is_none());
+
+        // 主动结束
+        let waited = spawn_and_wait(1);
+        let generation = register_game_run(waited.pid, "stopped");
+        if let Some(info) = GAME.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            info.stopped = true;
+        }
+        let exit = publish_game_exit(Some(&emitter), waited.pid, generation, &waited.status)
+            .expect("匹配代次的主动结束应发出事件");
+        assert!(exit.stopped);
+        assert!(!exit.is_crash());
+        assert!(game_info().is_none());
+
+        // 崩溃退出
+        let waited = spawn_and_wait(3);
+        let generation = register_game_run(waited.pid, "crash");
+        let exit = publish_game_exit(Some(&emitter), waited.pid, generation, &waited.status)
+            .expect("匹配代次的崩溃退出应发出事件");
+        assert_eq!(exit.code, 3);
+        assert!(exit.is_crash());
+        assert!(game_info().is_none());
+
+        let recorded = events.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(recorded.len(), 3);
+        assert!(recorded.iter().all(|(name, _)| name == "game-exit"));
+        assert_eq!(recorded[0].1["code"], 0);
+        assert_eq!(recorded[1].1["stopped"].as_bool(), Some(true));
+        assert_eq!(recorded[2].1["code"], 3);
+        drop(recorded);
+        reset_global_run();
+    }
+
+    #[test]
+    fn stale_waited_process_cannot_emit_exit_or_clear_new_run() {
+        let _test_guard = TEST_GAME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_global_run();
+        let (emitter, events) = collect_events();
+        let waited = spawn_and_wait(2);
+        let stale_generation = register_game_run(waited.pid, "old");
+        // 模拟 PID 复用：新会话占用同一 PID 与新代次
+        let current_generation = register_game_run(waited.pid, "new");
+        assert_ne!(stale_generation, current_generation);
+
+        let stale = publish_game_exit(Some(&emitter), waited.pid, stale_generation, &waited.status);
+        assert!(stale.is_none(), "代次失配不能发 game-exit");
+        assert!(events.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        let info = game_info().expect("新会话必须保留");
+        assert_eq!(info.pid, waited.pid);
+        assert_eq!(info.version, "new");
+
+        let exit = publish_game_exit(Some(&emitter), waited.pid, current_generation, &waited.status)
+            .expect("匹配代次才发出事件");
+        assert_eq!(exit.code, 2);
+        assert!(game_info().is_none());
+        assert_eq!(events.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+        reset_global_run();
     }
 
     #[test]

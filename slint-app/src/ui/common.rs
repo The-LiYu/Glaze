@@ -51,12 +51,26 @@ pub(crate) fn push_log(u: &AppWindow, line: &str) {
     u.set_log_text(SharedString::from(cur));
 }
 
+// UI 请求代次先于后台 spawn 分配；在事件循环执行时复核，避免旧会话的延迟事件污染新会话。
+static LAUNCH_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn next_launch_request() -> u64 {
+    LAUNCH_REQUEST.fetch_add(1, std::sync::atomic::Ordering::SeqCst).wrapping_add(1)
+}
+
+pub(crate) fn launch_request_current(generation: u64) -> bool {
+    LAUNCH_REQUEST.load(std::sync::atomic::Ordering::SeqCst) == generation
+}
+
 /// 把后端模块的事件（launch-progress / game-log / game-exit）搬到 UI 线程。
-pub(crate) fn make_emitter(weak: slint::Weak<AppWindow>) -> report::Emitter {
+pub(crate) fn make_emitter(weak: slint::Weak<AppWindow>, generation: u64) -> report::Emitter {
     report::Emitter::new(move |event, v| {
         let ev = event.to_string();
         let w = weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
+            if !launch_request_current(generation) {
+                return;
+            }
             let Some(u) = w.upgrade() else { return };
             match ev.as_str() {
                 "launch-progress" => {
@@ -947,6 +961,7 @@ mod tests {
             res_page: 1,
         }));
         crate::ui::home::bind(&ui, state.clone());
+        crate::ui::settings::bind(&ui, state.clone());
 
         {
             let mut s = state.borrow_mut();
@@ -958,7 +973,7 @@ mod tests {
         queried.lock().unwrap().clear();
         ui.invoke_select_version("InstA".into());
         assert_eq!(ui.get_sel_playtime().as_str(), "累计游玩 0分钟");
-        assert_eq!(queried.lock().unwrap().as_slice(), &[dir_a_inst_a.clone()]);
+        assert_eq!(queried.lock().unwrap().as_slice(), std::slice::from_ref(&dir_a_inst_a));
         assert_eq!(ui.get_game_time().as_str(), "04:19", "切换选择不得改写本次运行计时");
 
         ui.invoke_select_version("InstB".into());
@@ -997,7 +1012,7 @@ mod tests {
         assert_eq!(ui.get_sel_playtime().as_str(), "累计游玩 0分钟");
         assert_eq!(
             queried.lock().unwrap().as_slice(),
-            &[dir_a_inst_a.clone()],
+            std::slice::from_ref(&dir_a_inst_a),
             "共享游戏目录模式下仍须查询 versions/<版本名>，不得查询隔离/共享根目录"
         );
         cfg.version_isolation = true;
@@ -1008,7 +1023,7 @@ mod tests {
         ui.invoke_switch_root("r_b".into());
         assert_eq!(ui.get_sel_name().as_str(), "InstA");
         assert_eq!(ui.get_sel_playtime().as_str(), "累计游玩 2小时5分钟");
-        assert_eq!(queried.lock().unwrap().as_slice(), &[dir_b_inst_a.clone()]);
+        assert_eq!(queried.lock().unwrap().as_slice(), std::slice::from_ref(&dir_b_inst_a));
 
         queried.lock().unwrap().clear();
         ui.invoke_switch_root("r_empty".into());
@@ -1021,7 +1036,7 @@ mod tests {
         assert_eq!(ui.get_sel_playtime().as_str(), "累计游玩 0分钟");
 
         // ===== 5. game-exit 在核心结算后刷新当前选择 =====
-        let emitter = make_emitter(ui.as_weak());
+        let emitter = make_emitter(ui.as_weak(), next_launch_request());
 
         // 5a. 正常退出：刷新当前选中的 InstA
         ui.set_game_running(true);
@@ -1042,7 +1057,7 @@ mod tests {
         );
         assert_eq!(ui.get_game_time().as_str(), "00:00");
         assert_eq!(ui.get_sel_playtime().as_str(), "累计游玩 1分钟");
-        assert_eq!(queried.lock().unwrap().as_slice(), &[dir_a_inst_a.clone()]);
+        assert_eq!(queried.lock().unwrap().as_slice(), std::slice::from_ref(&dir_a_inst_a));
 
         // 5b. 运行中切换实例：旧事件 InstA 退出不得把值串到当前选中的 InstB
         ui.set_game_running(true);
@@ -1069,7 +1084,7 @@ mod tests {
             "累计游玩 <1分钟",
             "运行中切换实例后，退出事件不得串显示旧会话实例时长"
         );
-        assert_eq!(queried.lock().unwrap().as_slice(), &[dir_a_inst_b.clone()]);
+        assert_eq!(queried.lock().unwrap().as_slice(), std::slice::from_ref(&dir_a_inst_b));
         ui.invoke_select_version("InstA".into());
         assert_eq!(ui.get_sel_playtime().as_str(), "累计游玩 1小时1分钟");
 
@@ -1092,7 +1107,7 @@ mod tests {
             "切换 root 后的退出事件未完成处理",
         );
         assert_eq!(ui.get_sel_playtime().as_str(), "累计游玩 2小时5分钟");
-        assert_eq!(queried.lock().unwrap().as_slice(), &[dir_b_inst_a.clone()]);
+        assert_eq!(queried.lock().unwrap().as_slice(), std::slice::from_ref(&dir_b_inst_a));
 
         // 5d. 早退事件（launching 尚未转 running）与未选择时退出不串值
         ui.invoke_switch_root("r_a".into());
@@ -1100,6 +1115,11 @@ mod tests {
         assert_eq!(ui.get_sel_playtime().as_str(), "累计游玩 3小时");
         ui.set_launching(true);
         ui.set_game_running(false);
+        ui.invoke_switch_root("r_b".into());
+        assert_eq!(paths::game_dir(), root_a, "启动准备时禁止切根");
+        ui.invoke_remove_root("r_a".into());
+        assert_eq!(paths::game_dir(), root_a, "启动准备时禁止移除当前根");
+        assert!(settings::Settings::load().root_by_id("r_a").is_some());
         if let Ok(mut g) = LAST_EXIT.lock() {
             *g = None;
         }
@@ -1119,7 +1139,7 @@ mod tests {
         assert_eq!(*LAST_EXIT.lock().unwrap(), Some(0));
         assert!(!ui.get_game_running());
         assert_eq!(ui.get_sel_playtime().as_str(), "累计游玩 3小时3分钟");
-        assert_eq!(queried.lock().unwrap().as_slice(), &[dir_a_inst_a.clone()]);
+        assert_eq!(queried.lock().unwrap().as_slice(), std::slice::from_ref(&dir_a_inst_a));
         ui.set_launching(false);
 
         clear_sel(&ui);
@@ -1134,6 +1154,28 @@ mod tests {
         );
         assert_eq!(ui.get_sel_playtime().as_str(), "");
         assert!(queried.lock().unwrap().is_empty());
+
+        // 5e. 旧退出事件已排队但新启动请求先到：不得清除新会话或写入 LAST_EXIT。
+        ui.invoke_select_version("InstA".into());
+        ui.set_game_running(true);
+        ui.set_game_time("02:34".into());
+        ui.set_log_text(SharedString::default());
+        *LAST_EXIT.lock().unwrap() = None;
+        queried.lock().unwrap().clear();
+        emitter.emit("game-exit", mc::launch::GameExit { code: 1, stopped: false });
+        let next = next_launch_request();
+        let new_emitter = make_emitter(ui.as_weak(), next);
+        new_emitter.emit("game-log", mc::launch::GameLog { line: "new-generation-marker".into() });
+        wait_until(&ui, |u| u.get_log_text().as_str().contains("new-generation-marker"),
+            Duration::from_secs(5), "新代次事件未完成处理");
+        assert!(ui.get_game_running());
+        assert_eq!(ui.get_game_time().as_str(), "02:34");
+        assert_eq!(*LAST_EXIT.lock().unwrap(), None);
+        assert!(queried.lock().unwrap().is_empty(), "迟到退出事件不得刷新新会话");
+        // 当前代次的退出仍完整执行。
+        new_emitter.emit("game-exit", mc::launch::GameExit { code: 0, stopped: true });
+        wait_until(&ui, |u| !u.get_game_running(), Duration::from_secs(5), "当前代次退出未完成");
+        assert_eq!(*LAST_EXIT.lock().unwrap(), Some(0));
 
         // ===== 6. 改名后重扫并选中，按新目录路径自动刷新 =====
         mc::install::rename_version("InstA", "InstARenamed").unwrap();
