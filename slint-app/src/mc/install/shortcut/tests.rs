@@ -482,7 +482,9 @@ fn parse_args_is_strict_and_never_falls_back() {
 #[cfg(windows)]
 const READ_SHORTCUT_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
 $shell = New-Object -ComObject WScript.Shell
-$shortcut = $shell.CreateShortcut($env:GLAZE_G15_TEST_LNK)
+$path = [System.IO.Path]::GetFullPath($env:GLAZE_G15_TEST_LNK)
+if (-not [System.IO.File]::Exists($path)) { throw 'Shortcut file is missing' }
+$shortcut = $shell.CreateShortcut($path)
 $data = @{
   target = $shortcut.TargetPath
   arguments = $shortcut.Arguments
@@ -520,7 +522,11 @@ fn write_shortcut_creates_unicode_lnk_reads_back_and_never_overwrites() {
     assert_eq!(bytes.get(4..20), Some(&LNK_CLSID[..]));
     assert!(!String::from_utf8_lossy(&bytes).contains("SECRET"));
 
-    let out = fx.base.join("readback.json");
+    // The fixture intentionally contains a parent path component. Pass an
+    // unambiguous absolute path to Shell COM, independent of its working directory.
+    let dest = normalize_abs_lexical(&dest).unwrap();
+    assert!(dest.is_file());
+    let out = normalize_abs_lexical(&fx.base.join("readback.json")).unwrap();
     let script = READ_SHORTCUT_SCRIPT;
     let envs = [
         ("GLAZE_G15_TEST_LNK", dest.as_os_str()),

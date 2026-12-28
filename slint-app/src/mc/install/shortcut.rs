@@ -652,7 +652,10 @@ $shortcut.Save()
 #[cfg(windows)]
 const READ_SHORTCUT_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
 $shell = New-Object -ComObject WScript.Shell
-$shortcut = $shell.CreateShortcut($env:GLAZE_G15_SHORTCUT_READ_LNK)
+# Shell COM can return an empty shortcut object for an unresolved path.
+$path = [System.IO.Path]::GetFullPath($env:GLAZE_G15_SHORTCUT_READ_LNK)
+if (-not [System.IO.File]::Exists($path)) { throw 'Shortcut file is missing' }
+$shortcut = $shell.CreateShortcut($path)
 $data = @{
   target = $shortcut.TargetPath
   arguments = $shortcut.Arguments
@@ -823,10 +826,26 @@ fn open_owned_plain_file(
     what: &str,
     delete_access: bool,
 ) -> Result<(File, DirIdentity, u64), String> {
-    use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
+    open_owned_plain_file_with_share(
+        path,
+        what,
+        delete_access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    )
+}
+
+#[cfg(windows)]
+fn open_owned_plain_file_with_share(
+    path: &Path,
+    what: &str,
+    delete_access: bool,
+    share: u32,
+) -> Result<(File, DirIdentity, u64), String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -847,7 +866,7 @@ fn open_owned_plain_file(
         access |= ACCESS_DELETE;
     }
     options.access_mode(access);
-    options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    options.share_mode(share);
     options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     let file = options
         .open(path)
@@ -1126,6 +1145,42 @@ fn write_shortcut_windows(target: &ShortcutTarget, destination: &Path) -> Result
             }
         })?;
         drop(file);
+
+        // Verify Shell semantics at the final location, not only the bytes in the
+        // staging directory: the Shell can resolve a link relative to its location.
+        let final_readback_path = temp_dir_pin.path.join("published-readback.json");
+        let final_read_envs = [
+            ("GLAZE_G15_SHORTCUT_READ_LNK", dest.as_os_str()),
+            ("GLAZE_G15_SHORTCUT_READ_OUT", final_readback_path.as_os_str()),
+        ];
+        let published_check = (|| {
+            ensure_dest_absent(&final_readback_path)?;
+            parent_pin.verify("快捷方式保存目录")?;
+            temp_dir_pin.verify("临时快捷方式目录")?;
+            run_powershell_script(READ_SHORTCUT_SCRIPT, &final_read_envs, "已保存快捷方式回读组件")?;
+            read_shortcut_back(&final_readback_path, &exe, &arguments, &workdir)
+        })();
+        if let Err(error) = published_check {
+            // Never delete a replaced or modified destination on a failed publication.
+            if parent_pin.verify("快捷方式保存目录").is_ok() {
+                // Deny write/delete sharing while comparing bytes and deleting.
+                // If somebody else has the file open incompatibly, leave it alone.
+                if let Ok((mut owned, identity, length)) = open_owned_plain_file_with_share(
+                    &dest, "快捷方式", true,
+                    windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ,
+                ) {
+                    let mut bytes = Vec::new();
+                    if identity == staged_identity
+                        && length == len
+                        && (&mut owned).take(len + 1).read_to_end(&mut bytes).is_ok()
+                        && bytes == staged_bytes
+                    {
+                        let _ = mark_delete_handle(&owned);
+                    }
+                }
+            }
+            return Err(error);
+        }
 
         parent_pin.verify("快捷方式保存目录")?;
         temp_dir_pin.verify("临时快捷方式目录")?;
