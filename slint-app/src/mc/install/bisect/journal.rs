@@ -772,6 +772,8 @@ fn validate_transition(
             "disable" => {
                 if old.current_name != old.original_name
                     || new.current_name != old.disabled_name()
+                    || old.original_name != op.from
+                    || new.current_name != op.to
                     || !matches!(cur.phase.as_str(), "Applying" | "Restoring")
                 {
                     return Err(Error::UnsafePath("事务日志禁用结果非法".into()));
@@ -789,6 +791,9 @@ fn validate_transition(
             "restore" => {
                 if old.current_name != old.disabled_name()
                     || new.current_name != old.original_name
+                    || old.original_name != op.to
+                    || old.disabled_name() != op.from
+                    || new.current_name != op.to
                     || cur.phase != "Restoring"
                 {
                     return Err(Error::UnsafePath("事务日志恢复结果非法".into()));
