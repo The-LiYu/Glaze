@@ -75,7 +75,7 @@ pub(crate) fn open_dir_locked(
 ) -> Result<(fs::File, DirId, PathBuf), Error> {
     let (handle, id, canonical) =
         cloning::open_plain_dir_locked(path, what).map_err(|e| map_dir_err(e, what))?;
-    Ok((handle, DirId::from(id), canonical))
+    Ok((handle, DirId { volume: id.0, index: id.1 }, canonical))
 }
 
 pub(crate) fn canonical_child(root: &Path, rel: &str) -> PathBuf {

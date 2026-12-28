@@ -405,7 +405,7 @@ fn grouping_shared_dir_is_preview_only_and_multi_id_same_jar() {
         let view = plan.view();
         assert!(!view.can_execute);
         assert!(view.warnings.iter().any(|w| w.contains("共享目录")));
-        let mut prog = Progress::default();
+        let prog = Progress::default();
         assert!(matches!(
             begin(plan, &prog),
             Err(Error::InvalidState(_))
@@ -608,7 +608,7 @@ fn search_multiple_faults_inconclusive_contradiction_and_cancel() {
             f.add_fabric(file, id, "1.0", json!({}));
         }
         let before = f.state_snapshot();
-        let mut cancelled = Progress::default();
+        let cancelled = Progress::default();
         cancelled
             .cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -740,7 +740,7 @@ fn tamper_and_preemption_fail_closed() {
         assert!(apply_round(&mut session, round, &Progress::default()).is_err());
         assert_eq!(session.view().phase, Phase::Ready);
         assert_eq!(stdfs::read(&foreign).unwrap(), b"foreign");
-        assert_eq!(stdfs::read(f.mods().join(&victim)).unwrap(), before[&victim]);
+        assert_eq!(f.state_snapshot()[&victim], before[&victim]);
     }
     // 等待反馈期间篡改已禁用文件：反馈/结束均 fail-closed，保留异常文件。
     {

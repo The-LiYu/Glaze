@@ -160,7 +160,7 @@ impl RoundPreviewHandle {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum RecoveryIdHandle {
     Real(RecoveryId),
     #[cfg(test)]
@@ -212,14 +212,9 @@ impl BisectUiState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct RecoveryIdentity {
-    /// 完整不透明 ID 的非脱敏标识（用于确认同一记录未变更）。
-    exact_opaque: Option<String>,
-    /// 同一事务日志在追加 RecoveryRequired 后仍稳定的明确标识（UUID / 显式 tx_id / 目录等）；
-    /// 严禁使用 target_label 参与匹配。
-    stable_journal_id: Option<String>,
-}
+// Preserve the opaque core identity itself. Any changed digest or ID requires a new
+// explicit confirmation; a debug string, display label or path is never authority.
+type RecoveryIdentity = RecoveryIdHandle;
 
 static ACTIVE_BISECT: Mutex<Option<ActiveBisect>> = Mutex::new(None);
 static BISECT_OP_GEN: AtomicU64 = AtomicU64::new(1);
@@ -3124,263 +3119,17 @@ pub(super) fn bind(ui: &AppWindow) {
     }
 }
 
-fn is_concrete_debug_repr(dbg: &str) -> bool {
-    let trimmed = dbg.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let rest = trimmed
-        .strip_prefix("RecoveryId")
-        .unwrap_or(trimmed)
-        .trim();
-    if rest.is_empty()
-        || matches!(rest, "()" | "(..)" | "{}" | "{ .. }" | "{..}" | "..")
-    {
-        return false;
-    }
-    let lower = rest.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "(redacted)" | "(\"redacted\")" | "(opaque)" | "(\"opaque\")"
-    ) {
-        return false;
-    }
-    rest.chars().any(|c| c.is_ascii_alphanumeric())
-}
-
-fn extract_canonical_uuid(text: &str) -> Option<String> {
-    let b = text.as_bytes();
-    if b.len() < 36 {
-        return None;
-    }
-    for i in 0..=(b.len() - 36) {
-        if i > 0 && b[i - 1].is_ascii_hexdigit() {
-            continue;
-        }
-        if i + 36 < b.len() && b[i + 36].is_ascii_hexdigit() {
-            continue;
-        }
-        let s = &b[i..i + 36];
-        if s[8] != b'-' || s[13] != b'-' || s[18] != b'-' || s[23] != b'-' {
-            continue;
-        }
-        let ok = s
-            .iter()
-            .enumerate()
-            .all(|(j, &ch)| matches!(j, 8 | 13 | 18 | 23) || ch.is_ascii_hexdigit());
-        if ok {
-            if let Ok(uuid) = std::str::from_utf8(s) {
-                return Some(uuid.to_ascii_lowercase());
-            }
-        }
-    }
-    None
-}
-
-fn parse_debug_quoted_str(quoted: &str) -> Option<String> {
-    let mut out = String::new();
-    let mut chars = quoted.chars();
-    let mut closed = false;
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            if let Some(esc) = chars.next() {
-                out.push(esc);
-            }
-        } else if ch == '"' {
-            closed = true;
-            break;
-        } else {
-            out.push(ch);
-        }
-    }
-    if !closed {
-        return None;
-    }
-    let val = out.trim();
-    if val.is_empty() || val == ".." {
-        None
-    } else {
-        Some(val.to_ascii_lowercase())
-    }
-}
-
-fn extract_debug_field_value(dbg: &str, key: &str) -> Option<String> {
-    let bytes = dbg.as_bytes();
-    for (pos, _) in dbg.match_indices(key) {
-        if pos > 0 && !matches!(bytes[pos - 1], b'{' | b',' | b' ' | b'\t' | b'\n') {
-            continue;
-        }
-        let after = dbg[pos + key.len()..].trim_start();
-        let Some(after) = after.strip_prefix(':') else {
-            continue;
-        };
-        let after = after.trim_start();
-        if let Some(quoted) = after.strip_prefix('"') {
-            if let Some(val) = parse_debug_quoted_str(quoted) {
-                return Some(val);
-            }
-            continue;
-        }
-        if let Some(quoted) = after.strip_prefix("Some(\"") {
-            if let Some(val) = parse_debug_quoted_str(quoted) {
-                return Some(val);
-            }
-            continue;
-        }
-        let end = after
-            .find(|c: char| matches!(c, ',' | '}' | ')' | ' ' | '\t' | '\n'))
-            .unwrap_or(after.len());
-        let val = after[..end].trim();
-        if !val.is_empty() && !matches!(val, ".." | "None") {
-            return Some(val.to_ascii_lowercase());
-        }
-    }
-    None
-}
-
-fn parse_debug_identity_field(dbg: &str) -> Option<String> {
-    const STABLE_KEYS: &[&str] = &[
-        "tx_id",
-        "transaction_id",
-        "journal_id",
-        "journal_dir",
-        "tx_dir",
-        "journal_path",
-        "dir",
-        "path",
-        "uuid",
-        "id",
-    ];
-    for &key in STABLE_KEYS {
-        if let Some(val) = extract_debug_field_value(dbg, key) {
-            if let Some(uuid) = extract_canonical_uuid(&val) {
-                return Some(format!("uuid:{uuid}"));
-            }
-            return Some(format!("dbg:{key}:{val}"));
-        }
-    }
-    extract_canonical_uuid(dbg).map(|uuid| format!("uuid:{uuid}"))
-}
-
-fn extract_detail_identity(detail: &str) -> Option<String> {
-    const LABELS: &[&str] = &[
-        "事务 id",
-        "事务id",
-        "事务标识",
-        "事务编号",
-        "事务目录",
-        "日志目录",
-        "记录目录",
-        "日志文件",
-        "记录文件",
-        "tx_id",
-        "tx id",
-        "transaction_id",
-        "transaction id",
-        "journal_id",
-        "journal_dir",
-        "journal_path",
-        "tx_dir",
-    ];
-    for raw_line in detail.lines() {
-        let trimmed = raw_line
-            .trim()
-            .trim_start_matches(['•', '-', '*', '·'])
-            .trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        for &label in LABELS {
-            if lower.starts_with(label) {
-                let rest = trimmed[label.len()..].trim_start();
-                let val_raw = rest
-                    .strip_prefix(':')
-                    .or_else(|| rest.strip_prefix('：'))
-                    .or_else(|| rest.strip_prefix('='))
-                    .map(str::trim);
-                if let Some(val_raw) = val_raw.filter(|s| !s.is_empty()) {
-                    if let Some(uuid) = extract_canonical_uuid(val_raw) {
-                        return Some(format!("uuid:{uuid}"));
-                    }
-                    let base = val_raw
-                        .split(['（', '(', '|'])
-                        .next()
-                        .unwrap_or(val_raw)
-                        .trim()
-                        .trim_end_matches(['.', '。', ',', '，', ';', '；']);
-                    if !base.is_empty() {
-                        return Some(format!("detail:{}", base.to_ascii_lowercase()));
-                    }
-                }
-            }
-        }
-    }
-    extract_canonical_uuid(detail).map(|uuid| format!("uuid:{uuid}"))
-}
-
 fn extract_recovery_identity(entry: &RecoveryEntry) -> RecoveryIdentity {
-    let (exact_opaque, debug_stable) = match &entry.id {
-        RecoveryIdHandle::Real(real) => {
-            let dbg = format!("{real:?}");
-            let exact = is_concrete_debug_repr(&dbg).then(|| format!("real:{dbg}"));
-            let stable = parse_debug_identity_field(&dbg);
-            (exact, stable)
-        }
-        #[cfg(test)]
-        RecoveryIdHandle::Fake(fake) => {
-            let trimmed = fake.trim();
-            let exact = (!trimmed.is_empty()).then(|| format!("fake:{trimmed}"));
-            let stable = extract_canonical_uuid(trimmed).map(|uuid| format!("uuid:{uuid}"));
-            (exact, stable)
-        }
-    };
-    let stable_journal_id = debug_stable.or_else(|| extract_detail_identity(&entry.view.recovery_detail));
-    RecoveryIdentity {
-        exact_opaque,
-        stable_journal_id,
-    }
+    entry.id.clone()
 }
 
 fn find_matching_recovery_index(
     expected: &RecoveryIdentity,
     candidates: &[RecoveryEntry],
 ) -> Option<usize> {
-    // 1. 优先按完整不透明 ID 精确唯一匹配
-    if let Some(exp_exact) = expected.exact_opaque.as_deref() {
-        let mut matched = None;
-        let mut count = 0usize;
-        for (i, c) in candidates.iter().enumerate() {
-            if extract_recovery_identity(c).exact_opaque.as_deref() == Some(exp_exact) {
-                matched = Some(i);
-                count += 1;
-            }
-        }
-        if count == 1 {
-            return matched;
-        }
-        if count > 1 {
-            return None;
-        }
-    }
-
-    // 2. 同一日志追加记录导致最新不透明 ID 变化时，仅按明确事务/日志标识唯一核对；
-    //    严禁按 target_label 匹配或默认回退到其他事务。
-    if let Some(exp_stable) = expected.stable_journal_id.as_deref() {
-        let mut matched = None;
-        let mut count = 0usize;
-        for (i, c) in candidates.iter().enumerate() {
-            if extract_recovery_identity(c).stable_journal_id.as_deref() == Some(exp_stable) {
-                matched = Some(i);
-                count += 1;
-            }
-        }
-        if count == 1 {
-            return matched;
-        }
-    }
-
-    None
+    let mut matches = candidates.iter().enumerate().filter(|(_, entry)| &entry.id == expected);
+    let (index, _) = matches.next()?;
+    if matches.next().is_some() { None } else { Some(index) }
 }
 
 fn refresh_after_recover_failure(
@@ -3765,7 +3514,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_identity_matches_exact_and_stable_journal_without_target_label_fallback() {
+    fn recovery_identity_requires_exact_opaque_id_and_never_parses_display_text() {
         let mk = |id: &str, label: &str, detail: &str| {
             let mut v = sample_view(Phase::RecoveryRequired, false, 1);
             v.target_label = label.to_string();
@@ -3797,13 +3546,13 @@ mod tests {
         ];
         assert_eq!(find_matching_recovery_index(&id1, &list_same), Some(1));
 
-        // 2. 同一日志追加记录后不透明 ID 变化：按明确 UUID 唯一核对到最新条目
+        // 2. 即使 UUID 文案相同，只要不透明 ID 变化就拒绝旧确认
         let list_rotated = vec![mk(
             "rec-1-seq2",
             "InstA (1.21.1 · Fabric)",
             "事务 ID：11111111-1111-4111-8111-111111111111（序号 2）",
         )];
-        assert_eq!(find_matching_recovery_index(&id1, &list_rotated), Some(0));
+        assert_eq!(find_matching_recovery_index(&id1, &list_rotated), None);
 
         // 3. 不同事务即便 target_label 完全一致，也绝不允许匹配或回退到 index 0
         let list_diff_same_label = vec![mk(
@@ -3831,23 +3580,9 @@ mod tests {
         ];
         assert_eq!(find_matching_recovery_index(&id1, &list_ambiguous), None);
 
-        // 5. Debug 稳定字段解析忽略 head_hash/seq，并拒绝脱敏占位输出
-        assert!(!is_concrete_debug_repr("RecoveryId(..)"));
-        assert!(!is_concrete_debug_repr("RecoveryId { .. }"));
-        assert!(is_concrete_debug_repr(
-            r#"RecoveryId { tx_id: "11111111-1111-4111-8111-111111111111", head_hash: "abcd" }"#
-        ));
-        let stable_a = parse_debug_identity_field(
-            r#"RecoveryId { tx_id: "11111111-1111-4111-8111-111111111111", head_hash: "aaaa", seq: 2 }"#,
-        );
-        let stable_b = parse_debug_identity_field(
-            r#"RecoveryId { tx_id: "11111111-1111-4111-8111-111111111111", head_hash: "bbbb", seq: 3 }"#,
-        );
-        assert_eq!(stable_a, stable_b);
-        assert_eq!(
-            stable_a.as_deref(),
-            Some("uuid:11111111-1111-4111-8111-111111111111")
-        );
+        // 5. 重复的精确 ID 也必须拒绝，避免歧义恢复。
+        let duplicate_exact = vec![mk("rec-1", "A", "unknown"), mk("rec-1", "B", "different")];
+        assert_eq!(find_matching_recovery_index(&id1, &duplicate_exact), None);
     }
 
     #[test]
@@ -4580,7 +4315,7 @@ mod tests {
         ui.invoke_bisect_close();
         assert!(!ui.get_show_bisect());
 
-        // 5F. 同一日志（明确 UUID 相同）外部刷新了不透明 ID -> 每次从 discover 取最新 ID 并直接恢复
+        // 5F. 外部刷新不透明ID，即使显示同一个UUID也要重新确认
         let ext_rot_state = Arc::new(AtomicUsize::new(1)); // 1=tx-c-v1, 2=tx-c-v2, 0=cleared
         let ext_rot_ids = Arc::new(Mutex::new(Vec::<String>::new()));
         {
@@ -4629,6 +4364,15 @@ mod tests {
             "5F startup_recovery 超时",
         );
         ext_rot_state.store(2, Ordering::SeqCst);
+        ui.invoke_bisect_recover();
+        wait_until(
+            &ui,
+            |u| !u.get_bisect_working() && u.get_bisect_phase().as_str() == "recovery",
+            Duration::from_secs(10),
+            "5F 变化后的记录应要求重新确认",
+        );
+        assert!(busy());
+        assert!(ext_rot_ids.lock().unwrap().is_empty(), "旧确认不得调用任何新版ID");
         ui.invoke_bisect_recover();
         wait_until(
             &ui,
