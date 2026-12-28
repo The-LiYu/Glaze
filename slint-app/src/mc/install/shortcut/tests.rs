@@ -23,13 +23,15 @@ impl Fixture {
             br#"{"id":"fixture"}"#,
         )
         .unwrap();
-        let mut cfg = Settings::default();
-        cfg.game_roots = vec![GameRoot {
-            id: "r1".into(),
-            name: "测试根".into(),
-            path: root.to_string_lossy().to_string(),
-        }];
-        cfg.active_root = "r1".into();
+        let cfg = Settings {
+            game_roots: vec![GameRoot {
+                id: "r1".into(),
+                name: "测试根".into(),
+                path: root.to_string_lossy().to_string(),
+            }],
+            active_root: "r1".into(),
+            ..Settings::default()
+        };
         Self { base, root, cfg }
     }
 

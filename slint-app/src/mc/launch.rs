@@ -601,6 +601,22 @@ fn check_shortcut_before_spawn(
     Ok(())
 }
 
+fn verify_shortcut_current_account(current: &Settings, account: &Account) -> Result<(), String> {
+    if current.load_error.is_some() {
+        return Err("启动准备期间配置无法读取，已取消快捷启动".into());
+    }
+    let Some(selected) = current.current_account() else {
+        return Err("启动准备期间账号已移除，已取消快捷启动".into());
+    };
+    if selected.uuid != account.uuid || selected.kind != account.kind
+        || selected.name != account.name || selected.auth_server != account.auth_server
+        || selected.access_token != account.access_token
+    {
+        return Err("启动准备期间账号已变化，已取消快捷启动".into());
+    }
+    Ok(())
+}
+
 /// quickPlayMultiplayer 参数只允许由版本元数据生成一次，值必须已替换为规范化地址。
 fn apply_quick_play_args(game: &mut [String], canonical: &str) -> Result<(), String> {
     let mut flag_indices = Vec::new();
@@ -1036,18 +1052,7 @@ pub async fn launch(
     )?;
     if shortcut.is_some() {
         let current = Settings::load();
-        if current.load_error.is_some() {
-            return Err("启动准备期间配置无法读取，已取消快捷启动".into());
-        }
-        let Some(selected) = current.current_account() else {
-            return Err("启动准备期间账号已移除，已取消快捷启动".into());
-        };
-        if selected.uuid != account.uuid || selected.kind != account.kind
-            || selected.name != account.name || selected.auth_server != account.auth_server
-            || selected.access_token != account.access_token
-        {
-            return Err("启动准备期间账号已变化，已取消快捷启动".into());
-        }
+        verify_shortcut_current_account(&current, account)?;
         check_shortcut_before_spawn(
             &current,
             game_root,
@@ -1244,6 +1249,25 @@ fn _unused(_: &Path) {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shortcut_rechecks_current_account_and_configuration() {
+        let account = crate::settings::Account::offline("Synthetic");
+        let mut cfg = crate::settings::Settings {
+            accounts: vec![account.clone()],
+            selected_account: 0,
+            ..crate::settings::Settings::default()
+        };
+        verify_shortcut_current_account(&cfg, &account).unwrap();
+        cfg.accounts[0].access_token = "changed-fixture-token".into();
+        assert!(verify_shortcut_current_account(&cfg, &account).is_err());
+        cfg.accounts[0] = account.clone();
+        cfg.load_error = Some("fixture corrupt".into());
+        assert!(verify_shortcut_current_account(&cfg, &account).is_err());
+        cfg.load_error = None;
+        cfg.accounts.clear();
+        assert!(verify_shortcut_current_account(&cfg, &account).is_err());
+    }
+
     use super::*;
 
     #[test]

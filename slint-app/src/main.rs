@@ -103,6 +103,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let resolved = match target.resolve(&settings) {
             Ok(resolved) => resolved,
             Err(err) => {
+                boot::release_single_instance();
                 boot::shortcut_notice(&format!("无法定位快捷方式中的实例：{err}"));
                 return Ok(());
             }
@@ -111,6 +112,7 @@ fn main() -> Result<(), slint::PlatformError> {
         if settings.active_root != resolved.root_id {
             settings.active_root = resolved.root_id;
             if let Err(err) = settings.save() {
+                boot::release_single_instance();
                 boot::shortcut_notice(&format!("无法切换到快捷方式指定目录：{err}"));
                 return Ok(());
             }
