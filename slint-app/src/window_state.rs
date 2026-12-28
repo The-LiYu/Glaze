@@ -221,6 +221,13 @@ pub(crate) fn handle_close_request(u: &AppWindow) -> slint::CloseRequestResponse
         u.set_show_toast(true);
         return slint::CloseRequestResponse::KeepWindowShown;
     }
+    if u.get_mod_batch_busy() {
+        u.set_toast_text(SharedString::from(
+            "正在执行 Mod 批量更新或回滚，请等待完成后再关闭启动器",
+        ));
+        u.set_show_toast(true);
+        return slint::CloseRequestResponse::KeepWindowShown;
+    }
     capture(u.window());
     slint::CloseRequestResponse::HideWindow
 }

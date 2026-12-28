@@ -109,6 +109,45 @@ pub(crate) fn busy_reason(game_root: &Path, name: &str) -> Option<BusyReason> {
     })
 }
 
+/// 判断目标实例或其共享 mods 目录是否存在冲突中的缺件/删除操作。
+pub(crate) fn busy_reason_sharing_mods(
+    game_root: &Path,
+    name: &str,
+    mods_dir: &Path,
+) -> Option<BusyReason> {
+    if let Some(reason) = busy_reason(game_root, name) {
+        return Some(reason);
+    }
+    let shared_mods = game_root.join("mods");
+    let same_shared = {
+        #[cfg(windows)]
+        {
+            mods_dir
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&shared_mods.to_string_lossy())
+        }
+        #[cfg(not(windows))]
+        {
+            mods_dir == shared_mods
+        }
+    };
+    if !same_shared {
+        return None;
+    }
+    TARGETS.with_borrow(|list| {
+        list.iter().find_map(|rec| {
+            if rec.key.game_root != game_root {
+                return None;
+            }
+            let op = rec.active_op.as_ref()?;
+            match op.kind {
+                OpKind::Recheck | OpKind::Retry { .. } => Some(BusyReason::Missing),
+                OpKind::Delete => None,
+            }
+        })
+    })
+}
+
 /// 在 UI 线程登记 `OpKind::Delete` 占用（复用 `InstanceKey`、`ActiveOp` 与统一代次，不占全局安装槽）。
 pub(crate) fn try_begin_delete(game_root: &Path, name: &str) -> Result<u64, BusyReason> {
     let key = InstanceKey::new(game_root, name);
@@ -805,6 +844,13 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let Some(panel) = current_panel() else { return };
             let target = panel.target;
             let key = InstanceKey::of(&target);
+            if let Some(msg) =
+                crate::ui::mods::busy_conflict_for_mods(&target.game_root, &target.name, target.isolated)
+            {
+                u.set_toast_text(SharedString::from(msg));
+                u.set_show_toast(true);
+                return;
+            }
             if let Some(op) = active_op_for(&key) {
                 let msg = match op.kind {
                     OpKind::Delete => "该版本正在删除，无法重新检测缺失文件",
@@ -949,6 +995,13 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let Some(panel) = current_panel() else { return };
             let target = panel.target;
             let key = InstanceKey::of(&target);
+            if let Some(msg) =
+                crate::ui::mods::busy_conflict_for_mods(&target.game_root, &target.name, target.isolated)
+            {
+                u.set_toast_text(SharedString::from(msg));
+                u.set_show_toast(true);
+                return;
+            }
             if let Some(op) = active_op_for(&key) {
                 let msg = match op.kind {
                     OpKind::Delete => "该版本正在删除，无法重试缺失文件",

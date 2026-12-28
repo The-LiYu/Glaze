@@ -19,7 +19,7 @@ pub(crate) struct ModFile {
     pub size: u64,
     pub url: String,
     pub cf_id: u64,
-    version: String,
+    pub(crate) version: String,
     games: Vec<String>,
     loaders: Vec<String>,
     rank: u32,
@@ -106,7 +106,7 @@ impl ModFile {
         }
     }
 
-    fn supports(&self, mc: &str, loader: &str) -> bool {
+    pub(crate) fn supports(&self, mc: &str, loader: &str) -> bool {
         self.games.iter().any(|g| g == mc)
             && self.loaders.iter().any(|l| l.eq_ignore_ascii_case(loader))
     }
@@ -135,6 +135,16 @@ fn snapshot(dir: &Path) -> Result<Snapshot, String> {
     Ok(found)
 }
 
+pub(crate) struct ResolveOptions<'a> {
+    pub roots: &'a [ModFile],
+    pub mc: &'a str,
+    pub loader: &'a str,
+    pub selected: &'a HashSet<String>,
+    /// 已选但旧文件处于禁用状态的项目；其他根的必需依赖命中时必须阻断。
+    pub disabled_roots: &'a HashSet<String>,
+    pub allow_optional: bool,
+}
+
 pub(crate) struct Plan {
     pub dir: PathBuf,
     before: Snapshot,
@@ -142,6 +152,7 @@ pub(crate) struct Plan {
     pub reused: Vec<String>,
     pub optional: Vec<String>,
     pub old: Option<String>,
+    exclude: HashSet<String>,
 }
 
 impl Plan {
@@ -154,7 +165,13 @@ impl Plan {
             reused: Vec::new(),
             optional: Vec::new(),
             old: None,
+            exclude: HashSet::new(),
         })
+    }
+
+    /// 批量更新时，选中的旧文件会在同一事务里被替换，不参与已安装前置的匹配。
+    pub(crate) fn exclude_installed(&mut self, names: impl IntoIterator<Item = String>) {
+        self.exclude.extend(names);
     }
 
     fn add_optional(
@@ -190,6 +207,9 @@ impl Plan {
     fn installed(&self, candidates: &[ModFile]) -> Result<Option<(usize, String)>, String> {
         let mut hit = None;
         for (name, (size, _)) in &self.before {
+            if self.exclude.contains(name) {
+                continue;
+            }
             let lower = name.to_ascii_lowercase();
             let stem = lower.strip_suffix(".disabled").unwrap_or(&lower);
             let same_name = candidates
@@ -237,57 +257,125 @@ impl Plan {
         mc: &str,
         loader: &str,
         prog: &net::Progress,
-        mut fetch: impl AsyncFnMut(&str) -> Result<Vec<ModFile>, String>,
+        fetch: impl AsyncFnMut(&str) -> Result<Vec<ModFile>, String>,
         selected: &HashSet<String>,
     ) -> Result<(), String> {
+        let disabled_roots = HashSet::new();
+        self.resolve_roots(
+            ResolveOptions {
+                roots: std::slice::from_ref(root),
+                mc,
+                loader,
+                selected,
+                disabled_roots: &disabled_roots,
+                allow_optional: true,
+            },
+            prog,
+            fetch,
+        )
+        .await
+    }
+
+    /// 多根共享解析：先填入所有选定项目的目标版本，再合并必需依赖。
+    /// `allow_optional = false` 时不处理可选前置（批量更新禁止自动可选）。
+    pub(crate) async fn resolve_roots(
+        &mut self,
+        opts: ResolveOptions<'_>,
+        prog: &net::Progress,
+        mut fetch: impl AsyncFnMut(&str) -> Result<Vec<ModFile>, String>,
+    ) -> Result<(), String> {
+        let ResolveOptions {
+            roots,
+            mc,
+            loader,
+            selected,
+            disabled_roots,
+            allow_optional,
+        } = opts;
         self.missing.clear();
         self.reused.clear();
         self.optional.clear();
-        let mut chosen = HashMap::from([(root.project.clone(), root.version.clone())]);
+        if roots.is_empty() {
+            return Ok(());
+        }
+        let mut chosen: HashMap<String, String> = HashMap::new();
+        for root in roots {
+            if chosen.contains_key(&root.project) {
+                return Err(format!("重复选择项目 {}", root.project));
+            }
+            chosen.insert(root.project.clone(), root.version.clone());
+        }
         let mut optional_pins: HashMap<String, Vec<Option<String>>> = HashMap::new();
         let mut required: VecDeque<(Requirement, Option<String>)> = VecDeque::new();
         let mut optional: VecDeque<String> = VecDeque::new();
         let mut queued: HashSet<String> = HashSet::new();
-        for req in &root.requires {
-            if req.optional {
-                self.add_optional(req, &chosen, &mut optional_pins);
-                queue_if_selected(
-                    &req.project,
-                    selected,
-                    &chosen,
-                    &optional_pins,
-                    &mut queued,
-                    &mut optional,
-                );
-            } else {
-                required.push_back((req.clone(), None));
+        for root in roots {
+            for req in &root.requires {
+                if req.optional {
+                    if !allow_optional {
+                        continue;
+                    }
+                    self.add_optional(req, &chosen, &mut optional_pins);
+                    queue_if_selected(
+                        &req.project,
+                        selected,
+                        &chosen,
+                        &optional_pins,
+                        &mut queued,
+                        &mut optional,
+                    );
+                } else {
+                    required.push_back((req.clone(), None));
+                }
             }
         }
-        if required.is_empty() && optional.is_empty() {
-            return Ok(());
-        }
-        if mc.is_empty() || !matches!(loader, "fabric" | "quilt" | "forge" | "neoforge") {
-            return Err("请先选择已安装加载器的游戏实例。".into());
-        }
-        if !root.supports(mc, loader) {
-            return Err(format!(
-                "所选文件未声明支持 Minecraft {mc} / {loader}，无法匹配前置。"
-            ));
+        if allow_optional {
+            if required.is_empty() && optional.is_empty() {
+                return Ok(());
+            }
+            if mc.is_empty() || !matches!(loader, "fabric" | "quilt" | "forge" | "neoforge") {
+                return Err("请先选择已安装加载器的游戏实例。".into());
+            }
+            let root = &roots[0];
+            if !root.supports(mc, loader) {
+                return Err(format!(
+                    "所选文件未声明支持 Minecraft {mc} / {loader}，无法匹配前置。"
+                ));
+            }
+        } else {
+            if mc.is_empty() || !matches!(loader, "fabric" | "quilt" | "forge" | "neoforge") {
+                return Err("请先选择已安装加载器的游戏实例。".into());
+            }
+            for root in roots {
+                if !root.supports(mc, loader) {
+                    return Err(format!(
+                        "所选文件 {} 未声明支持 Minecraft {mc} / {loader}，无法匹配前置。",
+                        root.fname
+                    ));
+                }
+            }
+            if required.is_empty() {
+                return Ok(());
+            }
         }
         loop {
             prog.ensure_not_cancelled()?;
             let (req, is_optional, origin) = if let Some((req, origin)) = required.pop_front() {
                 (req, false, origin)
-            } else if let Some(id) = optional.pop_front() {
-                (
-                    Requirement {
-                        project: id.clone(),
-                        pin: None,
-                        optional: true,
-                    },
-                    true,
-                    Some(id),
-                )
+            } else if allow_optional {
+                if let Some(id) = optional.pop_front() {
+                    (
+                        Requirement {
+                            project: id.clone(),
+                            pin: None,
+                            optional: true,
+                        },
+                        true,
+                        Some(id),
+                    )
+                } else {
+                    break;
+                }
             } else {
                 break;
             };
@@ -330,6 +418,11 @@ impl Plan {
             if let Some(ver) = chosen.get(&id) {
                 if pin.as_ref().is_some_and(|pin| pin != ver) {
                     return Err(format!("前置 {id} 需要不同版本，请手动选择。"));
+                }
+                if !is_optional && disabled_roots.contains(&id) {
+                    return Err(format!(
+                        "必需前置 {id} 对应的已选项目当前已禁用，请先启用或取消选择。"
+                    ));
                 }
                 if !is_optional && origin.as_deref() != Some(id.as_str()) {
                     self.remove_optional(&id, &mut optional_pins);
@@ -382,7 +475,9 @@ impl Plan {
                         }
                     })?;
                 validate(f)?;
-                if root.fname.eq_ignore_ascii_case(&f.fname)
+                if roots
+                    .iter()
+                    .any(|r| r.fname.eq_ignore_ascii_case(&f.fname))
                     || self
                         .missing
                         .iter()
@@ -399,6 +494,9 @@ impl Plan {
             }
             for child in &file.requires {
                 if child.optional {
+                    if !allow_optional {
+                        continue;
+                    }
                     self.add_optional(child, &chosen, &mut optional_pins);
                     queue_if_selected(
                         &child.project,

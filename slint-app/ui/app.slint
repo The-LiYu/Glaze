@@ -472,6 +472,21 @@ export component AppWindow inherits Window {
     in-out property <int> mod-update-count: 0;
     in-out property <int> mod-locked-count: 0;
     in-out property <string> mod-update-summary: "";
+    // Mod 批量更新与回滚（全局忙碌属性，同步保护启动/删除/改名/退出/取消）
+    in-out property <bool> show-mod-batch: false;
+    in-out property <bool> mod-batch-busy: false;
+    in-out property <bool> mod-batch-uncancellable: false;
+    in-out property <string> mod-batch-phase: "";
+    in-out property <bool> mod-batch-can-cancel: false;
+    in-out property <bool> mod-batch-can-confirm: false;
+    in-out property <string> mod-batch-target: "";
+    in-out property <string> mod-batch-status: "";
+    in-out property <[string]> mod-batch-added;
+    in-out property <[string]> mod-batch-replaced;
+    in-out property <[string]> mod-batch-conflicts;
+    in-out property <bool> mod-can-undo: false;
+    in-out property <int> mod-batch-pick-count: 0;
+    in-out property <string> mod-batch-notice: "";
     // 详情弹窗
     in-out property <bool> show-mod-detail: false;
     in-out property <image> mod-d-icon;
@@ -495,6 +510,10 @@ export component AppWindow inherits Window {
     callback mod-open-dir();
     callback mod-pick-file();
     callback mod-check-updates();
+    callback mod-batch-update();
+    callback mod-batch-confirm();
+    callback mod-batch-cancel();
+    callback mod-batch-undo();
     callback mod-select(int);
     callback mod-select-all();
     callback mod-clear-sel();
@@ -949,7 +968,13 @@ export component AppWindow inherits Window {
                     resource: root.resource-task;
                     count: root.task-count;
                     cancel-install => { root.cancel-install(); }
-                    cancel-resource => { root.res-dl-cancel(); }
+                    cancel-resource => {
+                        if (root.mod-batch-uncancellable) {
+                            root.mod-batch-cancel();
+                        } else {
+                            root.res-dl-cancel();
+                        }
+                    }
                     view-log => { root.open-install-log(); }
                     back => { root.page = root.downloads-origin; }
                     nav(p) => { root.nav(p); }
@@ -1147,6 +1172,10 @@ export component AppWindow inherits Window {
                     update-count: root.mod-update-count;
                     locked-count: root.mod-locked-count;
                     update-summary: root.mod-update-summary;
+                    batch-busy: root.mod-batch-busy;
+                    can-undo: root.mod-can-undo;
+                    batch-pick-count: root.mod-batch-pick-count;
+                    batch-notice: root.mod-batch-notice;
                     page <=> root.page;
                     q <=> root.mod-q;
                     back() => { root.nav(0); }
@@ -1154,6 +1183,9 @@ export component AppWindow inherits Window {
                     open-dir() => { root.mod-open-dir(); }
                     pick-file() => { root.mod-pick-file(); }
                     check-updates() => { root.mod-check-updates(); }
+                    batch-update() => { root.mod-batch-update(); }
+                    batch-undo() => { root.mod-batch-undo(); }
+                    refresh() => { root.mod-refresh(); }
                     select-all() => { root.mod-select-all(); }
                     clear-sel() => { root.mod-clear-sel(); }
                     select(a) => { root.mod-select(a); }
@@ -2155,6 +2187,165 @@ export component AppWindow inherits Window {
             Rectangle { horizontal-stretch: 1; }
             GhostButton { text: "取消"; width: 86px; clicked => { root.show-mod-del = false; } }
             DangerButton { text: "卸载"; width: 86px; clicked => { root.mod-del-confirm(); } }
+        }
+    }
+
+    // ---------- Mod 批量更新预览与执行 ----------
+    Dialog {
+        open: root.show-mod-batch;
+        dismissed => {
+            if (!root.mod-batch-uncancellable) {
+                root.mod-batch-cancel();
+            }
+        }
+        card-width: 560px;
+        Text {
+            text: root.mod-batch-phase == "undoing" ? "撤销上次批量更新"
+                : (root.mod-batch-phase == "recovering" ? "恢复未完成的批量更新"
+                : (root.mod-batch-phase == "applying" ? "正在批量更新 Mod"
+                : (root.mod-batch-phase == "preview" ? "正在生成批量更新预览"
+                : "批量更新预览")));
+            color: Theme.text-primary;
+            font-size: 17px;
+            font-weight: 600;
+        }
+        if root.mod-batch-target != "" : Text {
+            text: root.mod-batch-target;
+            color: Theme.text-muted;
+            font-size: Theme.font-caption;
+            wrap: word-wrap;
+        }
+        if root.mod-batch-status != "" : Text {
+            text: root.mod-batch-status;
+            color: root.mod-batch-conflicts.length > 0 ? Theme.danger-text : Theme.text-secondary;
+            font-size: 12.5px;
+            wrap: word-wrap;
+        }
+        if root.show-mod-batch && (root.mod-batch-added.length > 0 || root.mod-batch-replaced.length > 0 || root.mod-batch-conflicts.length > 0) : Rectangle {
+            height: 280px;
+            border-radius: Theme.radius-control;
+            background: Theme.inset;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+            clip: true;
+            ScrollView {
+                width: 100%;
+                height: 100%;
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 10px;
+                    alignment: start;
+                    if root.mod-batch-conflicts.length > 0 : VerticalLayout {
+                        spacing: 4px;
+                        Text {
+                            text: "冲突（" + root.mod-batch-conflicts.length + " 项，存在冲突不可确认）";
+                            color: Theme.danger-text;
+                            font-size: Theme.font-small;
+                            font-weight: 600;
+                        }
+                        for item in root.mod-batch-conflicts : Rectangle {
+                            border-radius: Theme.radius-sm;
+                            background: Theme.danger-soft;
+                            border-width: 1px;
+                            border-color: Theme.danger-border;
+                            VerticalLayout {
+                                padding: 8px;
+                                Text {
+                                    text: item;
+                                    color: Theme.danger-text;
+                                    font-size: Theme.font-caption;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                    if root.mod-batch-replaced.length > 0 : VerticalLayout {
+                        spacing: 4px;
+                        Text {
+                            text: "替换（" + root.mod-batch-replaced.length + " 项）";
+                            color: Theme.accent-text;
+                            font-size: Theme.font-small;
+                            font-weight: 600;
+                        }
+                        for item in root.mod-batch-replaced : Rectangle {
+                            border-radius: Theme.radius-sm;
+                            background: Theme.surface-2;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+                            VerticalLayout {
+                                padding: 8px;
+                                Text {
+                                    text: item;
+                                    color: Theme.text-primary;
+                                    font-size: Theme.font-caption;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                    if root.mod-batch-added.length > 0 : VerticalLayout {
+                        spacing: 4px;
+                        Text {
+                            text: "新增（" + root.mod-batch-added.length + " 项）";
+                            color: Theme.success-text;
+                            font-size: Theme.font-small;
+                            font-weight: 600;
+                        }
+                        for item in root.mod-batch-added : Rectangle {
+                            border-radius: Theme.radius-sm;
+                            background: Theme.surface-2;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+                            VerticalLayout {
+                                padding: 8px;
+                                Text {
+                                    text: item;
+                                    color: Theme.text-primary;
+                                    font-size: Theme.font-caption;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            width: 100%;
+            spacing: 8px;
+            Rectangle { horizontal-stretch: 1; }
+            if !root.mod-batch-uncancellable : GhostButton {
+                text: (root.mod-batch-phase == "preview" || root.mod-batch-phase == "applying")
+                    ? (root.mod-batch-can-cancel ? "取消" : "正在取消…")
+                    : "取消";
+                width: 96px;
+                clickable: (root.mod-batch-phase == "preview" || root.mod-batch-phase == "applying")
+                    ? root.mod-batch-can-cancel
+                    : true;
+                clicked => { root.mod-batch-cancel(); }
+            }
+            if root.mod-batch-uncancellable : GhostButton {
+                text: "回滚中不可取消";
+                width: 124px;
+                clickable: false;
+            }
+            if root.mod-batch-phase == "ready" && root.mod-batch-can-confirm && root.mod-batch-conflicts.length == 0 && !root.mod-batch-busy : PrimaryButton {
+                text: "确认更新";
+                width: 106px;
+                clicked => { root.mod-batch-confirm(); }
+            }
+            if root.mod-batch-phase == "ready" && (!root.mod-batch-can-confirm || root.mod-batch-conflicts.length > 0) : GhostButton {
+                text: root.mod-batch-conflicts.length > 0 ? "存在冲突" : "不可确认";
+                danger: root.mod-batch-conflicts.length > 0;
+                clickable: false;
+                width: 106px;
+            }
+            if root.mod-batch-phase == "preview" || root.mod-batch-phase == "applying" : GhostButton {
+                text: root.mod-batch-phase == "preview" ? "解析中…" : "更新中…";
+                accent: true;
+                clickable: false;
+                width: 106px;
+            }
         }
     }
 

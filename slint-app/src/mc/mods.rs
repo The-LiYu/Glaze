@@ -9,6 +9,7 @@
 //! 文件始终留在原目录，随时能启用回来。
 
 pub(crate) mod updates;
+pub mod batch;
 
 use serde_json::Value;
 use std::fs::File;

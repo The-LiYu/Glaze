@@ -52,12 +52,23 @@ struct DateTime {
 }
 
 #[derive(Clone, Debug)]
-struct Installed {
+pub(super) struct Installed {
     project_id: String,
     version_id: String,
     label: String,
     hash: String,
     date: DateTime,
+}
+
+impl Installed {
+    pub(super) fn project_id(&self) -> &str {
+        &self.project_id
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn version_id(&self) -> &str {
+        &self.version_id
+    }
 }
 
 /// 检查更新：输入输出等长同序，重复哈希与重复项目只请求一次，项目查询限制并发。
@@ -285,12 +296,18 @@ fn file_sha1(file: &modrinth::File) -> Option<String> {
     Some(raw.to_ascii_lowercase())
 }
 
-fn primary_jar_sha1(v: &modrinth::Version) -> Option<String> {
+pub(super) fn primary_jar(v: &modrinth::Version) -> Option<&modrinth::File> {
     let file = v.files.iter().find(|f| f.primary)?;
     let name = file.filename.trim();
     if name.is_empty() || !name.to_ascii_lowercase().ends_with(".jar") {
         return None;
     }
+    file_sha1(file)?;
+    Some(file)
+}
+
+fn primary_jar_sha1(v: &modrinth::Version) -> Option<String> {
+    let file = primary_jar(v)?;
     file_sha1(file)
 }
 
@@ -332,7 +349,7 @@ fn supports(v: &modrinth::Version, mc: &str, loader: &str) -> bool {
             .any(|l| l.trim().eq_ignore_ascii_case(loader))
 }
 
-fn inspect_installed(
+pub(super) fn inspect_installed(
     hash: &str,
     v: &modrinth::Version,
     mc: &str,
@@ -405,7 +422,7 @@ fn inspect_installed(
     })
 }
 
-fn pick_update(
+pub(super) fn pick_update(
     installed: &Installed,
     mc: &str,
     loader: &str,
@@ -716,6 +733,22 @@ fn read_locks_file(path: &Path) -> Result<Option<Locks>, String> {
             .map(Some)
             .map_err(|e| format!("锁定文件损坏：{e}")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("读取锁定文件失败：{e}")),
+    }
+}
+
+/// 读取实例锁及锁定文件原始内容，供批量更新比较锁定状态是否在预览后被改写。
+pub(super) fn lock_snapshot(instance: &Path) -> Result<(Locks, Option<Vec<u8>>), String> {
+    let Some((_, file)) = checked_lock_paths(instance)? else {
+        return Ok((Locks::new(), None));
+    };
+    match fs::read(&file) {
+        Ok(raw) => {
+            let text = std::str::from_utf8(&raw).map_err(|e| format!("读取锁定文件失败：{e}"))?;
+            let locks = parse_locks(text).map_err(|e| format!("锁定文件损坏：{e}"))?;
+            Ok((locks, Some(raw)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((Locks::new(), None)),
         Err(e) => Err(format!("读取锁定文件失败：{e}")),
     }
 }

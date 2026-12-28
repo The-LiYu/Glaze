@@ -131,6 +131,7 @@ component ModRow inherits Rectangle {
     in property <string> source-label: "";
     in property <int> update-kind: 0;
     in property <string> update-text: "";
+    in property <bool> busy: false;
     callback select-toggled();
     callback detail();
     callback toggle();
@@ -322,14 +323,14 @@ component ModRow inherits Rectangle {
             passive: true;
             checked: !root.disabled;
             tip: root.disabled ? "已禁用，点一下启用" : "启用中，点一下禁用";
-            toggled(v) => { root.toggle(); }
+            toggled(v) => { if (!root.busy) { root.toggle(); } }
         }
         lk := ModLockButton {
             locked: root.locked;
-            clicked => { root.toggle-lock(); }
+            clicked => { if (!root.busy) { root.toggle-lock(); } }
         }
         b1 := IconButton { kind: 13; tip: "Mod 详情"; clicked => { root.detail(); } }
-        b2 := IconButton { kind: 15; tip: "卸载这个 Mod"; clicked => { root.remove(); } }
+        b2 := IconButton { kind: 15; tip: "卸载这个 Mod"; clicked => { if (!root.busy) { root.remove(); } } }
     }
 
     ModCheck {
@@ -353,6 +354,10 @@ export component ModsPage inherits Rectangle {
     in property <int> update-count: 0;
     in property <int> locked-count: 0;
     in property <string> update-summary: "";
+    in property <bool> batch-busy: false;
+    in property <bool> can-undo: false;
+    in property <int> batch-pick-count: 0;
+    in property <string> batch-notice: "";
     property <bool> loading: root.state == "正在读取 mods…";
     in-out property <string> q;
     in-out property <int> filter: 0;
@@ -363,6 +368,9 @@ export component ModsPage inherits Rectangle {
     callback open-dir();
     callback pick-file();
     callback check-updates();
+    callback batch-update();
+    callback batch-undo();
+    callback refresh();
     callback select-all();
     callback clear-sel();
     callback select(int);
@@ -441,15 +449,21 @@ export component ModsPage inherits Rectangle {
                     GhostButton {
                         height: 34px;
                         text: root.checking ? "检查中…" : "检查更新";
-                        clickable: root.has-sel && !root.loading && !root.checking && root.count > 0;
+                        clickable: root.has-sel && !root.loading && !root.checking && !root.batch-busy && root.count > 0;
                         clicked => { root.check-updates(); }
                     }
+                    GhostButton {
+                        height: 34px;
+                        text: "撤销上次";
+                        clickable: root.has-sel && !root.loading && !root.checking && !root.batch-busy && root.can-undo;
+                        clicked => { root.batch-undo(); }
+                    }
                     GhostButton { height: 34px; text: "打开文件夹"; clickable: root.has-sel; clicked => { root.open-dir(); } }
-                    GhostButton { height: 34px; text: "从文件安装"; clickable: root.has-sel; accent: true; clicked => { root.pick-file(); } }
+                    GhostButton { height: 34px; text: "从文件安装"; clickable: root.has-sel && !root.batch-busy; accent: true; clicked => { root.pick-file(); } }
                     GhostButton {
                         height: 34px;
                         text: root.sel-count > 0 && root.sel-count == root.vis-count ? "取消全选" : "全选";
-                        clickable: root.vis-count > 0;
+                        clickable: root.vis-count > 0 && !root.batch-busy;
                         clicked => { root.select-all(); }
                     }
                 }
@@ -526,6 +540,38 @@ export component ModsPage inherits Rectangle {
             }
         }
 
+        // 回滚 / 恢复异常提醒（失败与备份位置始终保留提示，不静默隐藏）
+        if root.batch-notice != "" : Panel {
+            border-color: Theme.danger-border;
+            background: Theme.danger-soft;
+            HorizontalLayout {
+                width: 100%;
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 10px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.batch-notice;
+                    color: Theme.danger-text;
+                    font-size: Theme.font-caption;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    GhostButton {
+                        height: 28px;
+                        text: "重新检查";
+                        danger: true;
+                        clickable: root.has-sel && !root.loading && !root.batch-busy;
+                        clicked => { root.refresh(); }
+                    }
+                }
+            }
+        }
+
         // 批量操作条：有勾选才出现，展开/收起用高度缓动 + 淡入淡出
         Panel {
             visible: root.sel-count > 0 || root.bar-closing;
@@ -545,17 +591,27 @@ export component ModsPage inherits Rectangle {
                     padding-right: 12px;
                     spacing: 8px;
                     Text {
-                        text: "已选 " + root.sel-count + " 个";
+                        text: root.batch-pick-count > 0
+                            ? "已选 " + root.sel-count + " 个 · 可批量更新 " + root.batch-pick-count + " 个"
+                            : "已选 " + root.sel-count + " 个";
                         color: Theme.text-primary;
                         font-size: Theme.font-small;
                         font-weight: 500;
                         vertical-alignment: center;
                     }
                     Rectangle { }
-                    GhostButton { height: 30px; text: "启用"; clicked => { root.batch(0); } }
-                    GhostButton { height: 30px; text: "禁用"; clicked => { root.batch(1); } }
-                    DangerButton { height: 30px; text: "卸载"; width: 72px; clicked => { root.batch(2); } }
-                    GhostButton { height: 30px; text: "清除"; clicked => { root.clear-sel(); } }
+                    GhostButton {
+                        height: 30px;
+                        text: "批量更新";
+                        accent: true;
+                        clickable: root.has-sel && !root.loading && !root.checking && !root.batch-busy && root.batch-pick-count > 0;
+                        clicked => { root.batch-update(); }
+                    }
+                    GhostButton { height: 30px; text: "启用"; clickable: !root.batch-busy; clicked => { root.batch(0); } }
+                    GhostButton { height: 30px; text: "禁用"; clickable: !root.batch-busy; clicked => { root.batch(1); } }
+                    if !root.batch-busy : DangerButton { height: 30px; text: "卸载"; width: 72px; clicked => { root.batch(2); } }
+                    if root.batch-busy : GhostButton { height: 30px; text: "卸载"; danger: true; clickable: false; width: 72px; }
+                    GhostButton { height: 30px; text: "清除"; clickable: !root.batch-busy; clicked => { root.clear-sel(); } }
                 }
             }
         }
@@ -613,6 +669,7 @@ export component ModsPage inherits Rectangle {
                         source-label: it.source-label;
                         update-kind: it.update-kind;
                         update-text: it.update-text;
+                        busy: root.batch-busy;
                         select-toggled => { root.select(it.idx); }
                         detail => { root.detail(it.idx); }
                         toggle => { root.toggle(it.idx); }

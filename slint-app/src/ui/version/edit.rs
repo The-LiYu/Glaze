@@ -186,6 +186,14 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     return;
                 }
                 let game_root = paths::game_dir();
+                if let Some(msg) = crate::ui::mods::busy_conflict_for_instance(&u, &game_root, &name)
+                    .or_else(|| crate::ui::mods::busy_conflict_for_instance(&u, &game_root, &val))
+                {
+                    u.set_show_edit(false);
+                    u.set_toast_text(SharedString::from(msg));
+                    u.set_show_toast(true);
+                    return;
+                }
                 if let Some(reason) = super::missing::busy_reason(&game_root, &name)
                     .or_else(|| super::missing::busy_reason(&game_root, &val))
                 {
@@ -311,6 +319,13 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 return;
             };
             let game_root = paths::game_dir();
+            if let Some(msg) = crate::ui::mods::busy_conflict_for_instance(&u, &game_root, &name) {
+                cancel_pending_plan(&u);
+                u.set_show_del(false);
+                u.set_toast_text(SharedString::from(msg));
+                u.set_show_toast(true);
+                return;
+            }
             if let Some(reason) = super::missing::busy_reason(&game_root, &name) {
                 cancel_pending_plan(&u);
                 u.set_show_del(false);
@@ -460,6 +475,13 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 return;
             };
             let game_root = paths::game_dir();
+            if let Some(msg) = crate::ui::mods::busy_conflict_for_instance(&u, &game_root, &name) {
+                cancel_pending_plan(&u);
+                u.set_show_del(false);
+                u.set_toast_text(SharedString::from(msg));
+                u.set_show_toast(true);
+                return;
+            }
             if let Some(reason) = super::missing::busy_reason(&game_root, &name) {
                 cancel_pending_plan(&u);
                 u.set_show_del(false);
