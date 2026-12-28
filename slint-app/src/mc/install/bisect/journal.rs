@@ -1,7 +1,7 @@
 //! G12 持久事务日志：不可变、递增的完整快照与摘要链。
 
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs as std_fs;
 
 use super::fs::{self, DirId};
 use super::Error;
@@ -466,7 +466,7 @@ pub(crate) fn load_txn_optional(
 
 pub(crate) fn list_txn_ids(base: &fs::JournalBase) -> Result<Vec<String>, Error> {
     fs::verify_base_identity(base)?;
-    let rd = fs::read_dir(&base.bisect_path)
+    let rd = std_fs::read_dir(&base.bisect_path)
         .map_err(|e| Error::Failed(format!("读取事务目录失败：{e}")))?;
     let mut ids = Vec::new();
     for entry in rd {
@@ -476,7 +476,7 @@ pub(crate) fn list_txn_ids(base: &fs::JournalBase) -> Result<Vec<String>, Error>
             .to_str()
             .map(str::to_string)
             .ok_or_else(|| Error::UnsafePath("事务目录包含非 UTF-8 名称".into()))?;
-        let meta = fs::symlink_metadata(entry.path())
+        let meta = std_fs::symlink_metadata(entry.path())
             .map_err(|e| Error::Failed(format!("检查事务目录条目失败：{e}")))?;
         if crate::mc::install::cloning::is_reparse(&meta)
             || meta.file_type().is_symlink()

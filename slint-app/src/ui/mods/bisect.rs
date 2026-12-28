@@ -193,6 +193,7 @@ struct BisectUiState {
     pending_plan: Option<PendingPlan>,
     active_session: Option<ActiveSessionState>,
     pending_recoveries: Vec<RecoveryEntry>,
+    startup_recovery_mode: bool,
     poll_timer: Option<slint::Timer>,
 }
 
@@ -205,9 +206,19 @@ impl BisectUiState {
             pending_plan: None,
             active_session: None,
             pending_recoveries: Vec::new(),
+            startup_recovery_mode: false,
             poll_timer: None,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecoveryIdentity {
+    /// 完整不透明 ID 的非脱敏标识（用于确认同一记录未变更）。
+    exact_opaque: Option<String>,
+    /// 同一事务日志在追加 RecoveryRequired 后仍稳定的明确标识（UUID / 显式 tx_id / 目录等）；
+    /// 严禁使用 target_label 参与匹配。
+    stable_journal_id: Option<String>,
 }
 
 static ACTIVE_BISECT: Mutex<Option<ActiveBisect>> = Mutex::new(None);
@@ -333,6 +344,7 @@ pub(crate) fn reset_test_state() {
         bs.pending_plan = None;
         bs.active_session = None;
         bs.pending_recoveries.clear();
+        bs.startup_recovery_mode = false;
         if let Some(t) = bs.poll_timer.take() {
             t.stop();
         }
@@ -1023,6 +1035,7 @@ pub(crate) fn startup_recovery(ui: &AppWindow) {
         bs.pending_plan = None;
         bs.active_session = None;
         bs.pending_recoveries.clear();
+        bs.startup_recovery_mode = true;
         if let Some(t) = bs.poll_timer.take() {
             t.stop();
         }
@@ -1065,6 +1078,9 @@ pub(crate) fn startup_recovery(ui: &AppWindow) {
 
                 match res {
                     Ok(list) if list.is_empty() => {
+                        BISECT_STATE.with_borrow_mut(|bs| {
+                            bs.startup_recovery_mode = false;
+                        });
                         clear_active_if(op_gen);
                         reset_bisect_dialog_ui(&u);
                         u.set_show_bisect(false);
@@ -1177,14 +1193,160 @@ enum RecoverWorkerOutcome {
     AllCleared(Box<View>),
     MoreRemaining {
         recoveries: Vec<RecoveryEntry>,
-        session: Option<SessionHandle>,
+    },
+    NeedsConfirmation {
+        recoveries: Vec<RecoveryEntry>,
+        error: String,
     },
     Failed {
         recoveries: Vec<RecoveryEntry>,
-        session: Option<SessionHandle>,
+        session: Option<ActiveSessionState>,
         view: Option<Box<View>>,
         error: String,
     },
+}
+
+enum NextRoundResolution {
+    Ready {
+        session: SessionHandle,
+        view: Box<View>,
+        round: RoundPreviewHandle,
+    },
+    Finished(Box<View>),
+    Recovery {
+        session: SessionHandle,
+        view: Box<View>,
+        error: String,
+    },
+}
+
+fn is_next_round_finished_hint(err: &str, view: &View) -> bool {
+    if matches!(view.phase, Phase::Finished) || view.groups.len() < 2 {
+        return true;
+    }
+    let lower = err.to_ascii_lowercase();
+    const HINTS: &[&str] = &[
+        "finished",
+        "no more round",
+        "no next round",
+        "cannot split",
+        "single group",
+        "single-group",
+        "converged",
+        "已结束",
+        "已完成",
+        "已收敛",
+        "已终止",
+        "不可拆分",
+        "无法继续拆分",
+        "无法拆分",
+        "无需继续",
+        "无需更多",
+        "没有下一轮",
+        "无下一轮",
+        "没有更多轮",
+        "无更多轮",
+        "无可拆分",
+        "没有可执行轮",
+        "无可测试",
+        "单个依赖组",
+        "仅 1 个",
+        "单组",
+        "最小候选",
+    ];
+    HINTS.iter().any(|h| lower.contains(h) || err.contains(h))
+}
+
+fn ensure_finished_status(view: &mut View, detail_hint: &str) {
+    if view.groups.len() == 1 {
+        let base = sanitize_inline(&view.status, 240);
+        if !base.contains("单") && !base.contains("无法继续拆分") && !base.contains("不可拆分") {
+            view.status = if base.is_empty() {
+                "所有启用 Mod 仅形成 1 个不可拆分的可靠依赖组，无法继续二分拆分；排错会话已正常结束并核验恢复。".to_string()
+            } else {
+                format!("{base}（仅 1 个不可拆分的可靠依赖组，无法继续拆分，排错会话已正常结束）")
+            };
+        }
+    } else if view.status.trim().is_empty() {
+        let hint = sanitize_inline(detail_hint, 200);
+        view.status = if hint.is_empty() {
+            "当前已无可继续拆分的轮次，全部 Mod 已恢复原状并完成核验。".to_string()
+        } else {
+            format!("{hint}；全部 Mod 已恢复原状并完成核验。")
+        };
+    }
+}
+
+fn finish_ready_session(
+    mut session: SessionHandle,
+    reason: &str,
+    err_prefix: &str,
+) -> NextRoundResolution {
+    match run_finish(&mut session) {
+        Ok(mut fv) if matches!(fv.phase, Phase::Finished) => {
+            ensure_finished_status(&mut fv, reason);
+            NextRoundResolution::Finished(Box::new(fv))
+        }
+        Ok(fv) => NextRoundResolution::Recovery {
+            session,
+            view: Box::new(fv),
+            error: format!(
+                "{err_prefix}后自动结束会话未进入完成态（原因：{reason}），已保持锁定，请重试恢复。"
+            ),
+        },
+        Err(f_err) => {
+            let v = session.view();
+            NextRoundResolution::Recovery {
+                session,
+                view: Box::new(v),
+                error: format!(
+                    "{err_prefix}后自动结束会话失败（原提示：{reason}；结束失败：{f_err}），已保持锁定，请重试恢复。"
+                ),
+            }
+        }
+    }
+}
+
+fn resolve_next_round(
+    session: SessionHandle,
+    view: View,
+    err_prefix: &str,
+) -> NextRoundResolution {
+    match run_next_round(&session) {
+        Ok(round) => {
+            if round.view().round_id > 0 {
+                NextRoundResolution::Ready {
+                    session,
+                    view: Box::new(view),
+                    round,
+                }
+            } else {
+                finish_ready_session(
+                    session,
+                    "当前已无可继续执行的轮次，排错会话已正常结束并核验恢复。",
+                    err_prefix,
+                )
+            }
+        }
+        Err(err) => {
+            let v2 = session.view();
+            if matches!(v2.phase, Phase::Finished) {
+                let mut v2 = v2;
+                ensure_finished_status(&mut v2, &err);
+                NextRoundResolution::Finished(Box::new(v2))
+            } else if matches!(v2.phase, Phase::Ready)
+                && is_next_round_finished_hint(&err, &v2)
+            {
+                finish_ready_session(session, &err, err_prefix)
+            } else {
+                NextRoundResolution::Recovery {
+                    session,
+                    view: Box::new(v2),
+                    error: format!("{err_prefix}：{err}"),
+                }
+            }
+        }
+    }
 }
 
 fn spawn_preview(u: &AppWindow, target: Target) {
@@ -1285,11 +1447,19 @@ fn spawn_preview(u: &AppWindow, target: Target) {
                 match res {
                     Ok(plan) => {
                         let view = plan.view();
+                        let single_group = view.groups.len() == 1;
+                        let can_exec =
+                            view.can_execute && target_bg.isolated && view.groups.len() >= 2;
                         fill_view_ui(&u, &view, target_bg.isolated);
+                        u.set_bisect_can_execute(can_exec);
                         u.set_bisect_error(SharedString::default());
                         u.set_bisect_phase(SharedString::from("preview"));
-                        if u.get_bisect_status().is_empty() {
-                            if view.can_execute && target_bg.isolated {
+                        if single_group && target_bg.isolated {
+                            u.set_bisect_status(SharedString::from(
+                                "所有启用 Mod 仅形成 1 个不可拆分的可靠依赖组，无法继续二分拆分，无需创建排错事务。",
+                            ));
+                        } else if u.get_bisect_status().is_empty() {
+                            if can_exec {
                                 u.set_bisect_status(SharedString::from(
                                     "已完成依赖分组预检；请先确认基线问题可复现，再点击「开始排错」。",
                                 ));
@@ -1392,6 +1562,9 @@ pub(super) fn bind(ui: &AppWindow) {
                 toast(&u, &msg);
                 return;
             }
+            BISECT_STATE.with_borrow_mut(|bs| {
+                bs.startup_recovery_mode = false;
+            });
             spawn_preview(&u, target);
         });
     }
@@ -1414,6 +1587,7 @@ pub(super) fn bind(ui: &AppWindow) {
 
             enum BeginPrep {
                 Missing,
+                SingleGroup,
                 NotExecutable,
                 StaleContext,
                 Conflict(String),
@@ -1432,6 +1606,10 @@ pub(super) fn bind(ui: &AppWindow) {
                     bs.pending_plan = Some(pending);
                     return BeginPrep::NotExecutable;
                 }
+                if view.groups.len() < 2 {
+                    bs.pending_plan = Some(pending);
+                    return BeginPrep::SingleGroup;
+                }
                 if !target_matches_current(&u, &pending.target) {
                     bs.plan_gen = bs.plan_gen.wrapping_add(1);
                     return BeginPrep::StaleContext;
@@ -1446,6 +1624,14 @@ pub(super) fn bind(ui: &AppWindow) {
             let pending = match prep {
                 BeginPrep::Missing => {
                     toast(&u, "当前无有效预检方案，请关闭后重新进入");
+                    return;
+                }
+                BeginPrep::SingleGroup => {
+                    u.set_bisect_can_execute(false);
+                    u.set_bisect_status(SharedString::from(
+                        "当前可靠依赖组不足 2 组，无法继续二分拆分，无需创建排错事务。",
+                    ));
+                    toast(&u, "当前可靠依赖组不足 2 组，无法继续二分拆分");
                     return;
                 }
                 BeginPrep::NotExecutable => {
@@ -1537,27 +1723,41 @@ pub(super) fn bind(ui: &AppWindow) {
                             } else {
                                 let view = session.view();
                                 match view.phase {
-                                    Phase::Ready => match run_next_round(&session) {
-                                        Ok(round) => BeginWorkerOutcome::Ready {
+                                    Phase::Ready => {
+                                        match resolve_next_round(
                                             session,
-                                            view: Box::new(view),
-                                            round,
-                                        },
-                                        Err(err) => {
-                                            let v2 = session.view();
-                                            if matches!(v2.phase, Phase::Finished) {
-                                                BeginWorkerOutcome::Finished(Box::new(v2))
-                                            } else {
-                                                BeginWorkerOutcome::Recovery {
-                                                    session: Some(session),
-                                                    view: Some(Box::new(v2)),
-                                                    recoveries: Vec::new(),
-                                                    error: format!("生成首轮预览失败：{err}"),
-                                                }
+                                            view,
+                                            "生成首轮预览失败",
+                                        ) {
+                                            NextRoundResolution::Ready {
+                                                session,
+                                                view,
+                                                round,
+                                            } => BeginWorkerOutcome::Ready {
+                                                session,
+                                                view,
+                                                round,
+                                            },
+                                            NextRoundResolution::Finished(view) => {
+                                                BeginWorkerOutcome::Finished(view)
                                             }
+                                            NextRoundResolution::Recovery {
+                                                session,
+                                                view,
+                                                error,
+                                            } => BeginWorkerOutcome::Recovery {
+                                                session: Some(session),
+                                                view: Some(view),
+                                                recoveries: Vec::new(),
+                                                error,
+                                            },
                                         }
-                                    },
-                                    Phase::Finished => BeginWorkerOutcome::Finished(Box::new(view)),
+                                    }
+                                    Phase::Finished => {
+                                        let mut v = view;
+                                        ensure_finished_status(&mut v, "");
+                                        BeginWorkerOutcome::Finished(Box::new(v))
+                                    }
                                     _ => BeginWorkerOutcome::Recovery {
                                         session: Some(session),
                                         view: Some(Box::new(view)),
@@ -1697,7 +1897,11 @@ pub(super) fn bind(ui: &AppWindow) {
                                 let safe = scrub_for_log(&error);
                                 log_error!("辅助排错 begin 进入恢复模式：{safe}");
                                 push_log(&u, &format!("[Glaze] 辅助排错进入恢复模式：{safe}"));
-                                let count = recoveries.len();
+                                let count = if session.is_some() {
+                                    recoveries.len().max(1)
+                                } else {
+                                    recoveries.len()
+                                };
                                 BISECT_STATE.with_borrow_mut(|bs| {
                                     bs.pending_recoveries = recoveries;
                                     bs.active_session = session.map(|s| ActiveSessionState {
@@ -1825,13 +2029,22 @@ pub(super) fn bind(ui: &AppWindow) {
             let weak = u.as_weak();
             let session_gen = active.session_gen;
             let target_bg = clone_target(&active.target);
+            let target_for_err = clone_target(&active.target);
             let target_label_bg = target_label.clone();
-            let mut session = active.session;
+            let session_slot = Arc::new(Mutex::new(Some(active.session)));
+            let session_slot_bg = Arc::clone(&session_slot);
             let spawned = std::thread::Builder::new()
                 .name("glaze-bisect-apply".into())
                 .spawn(move || {
                     let mut guard =
                         BisectWorkerGuard::new(weak.clone(), op_gen, target_label_bg.clone(), true);
+                    let Some(mut session) = session_slot_bg
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    else {
+                        return;
+                    };
                     let outcome = match run_apply_round(&mut session, round, &prog) {
                         Ok(view) => match view.phase {
                             Phase::AwaitingFeedback => ApplyWorkerOutcome::Awaiting {
@@ -1839,23 +2052,37 @@ pub(super) fn bind(ui: &AppWindow) {
                                 view: Box::new(view),
                                 cancelled_late: prog.cancelled(),
                             },
-                            Phase::Ready => match run_next_round(&session) {
-                                Ok(next_r) => ApplyWorkerOutcome::Ready {
-                                    session,
-                                    view: Box::new(view),
-                                    round: next_r,
-                                    cancelled_clean: prog.cancelled(),
-                                },
-                                Err(err) => {
-                                    let v2 = session.view();
-                                    ApplyWorkerOutcome::Recovery {
+                            Phase::Ready => {
+                                match resolve_next_round(session, view, "刷新下一轮预览失败") {
+                                    NextRoundResolution::Ready {
                                         session,
-                                        view: Box::new(v2),
-                                        error: format!("刷新下一轮预览失败：{err}"),
+                                        view,
+                                        round,
+                                    } => ApplyWorkerOutcome::Ready {
+                                        session,
+                                        view,
+                                        round,
+                                        cancelled_clean: prog.cancelled(),
+                                    },
+                                    NextRoundResolution::Finished(view) => {
+                                        ApplyWorkerOutcome::Finished(view)
                                     }
+                                    NextRoundResolution::Recovery {
+                                        session,
+                                        view,
+                                        error,
+                                    } => ApplyWorkerOutcome::Recovery {
+                                        session,
+                                        view,
+                                        error,
+                                    },
                                 }
-                            },
-                            Phase::Finished => ApplyWorkerOutcome::Finished(Box::new(view)),
+                            }
+                            Phase::Finished => {
+                                let mut v = view;
+                                ensure_finished_status(&mut v, "");
+                                ApplyWorkerOutcome::Finished(Box::new(v))
+                            }
                             _ => ApplyWorkerOutcome::Recovery {
                                 session,
                                 view: Box::new(view),
@@ -1868,23 +2095,33 @@ pub(super) fn bind(ui: &AppWindow) {
                                 && matches!(view.phase, Phase::Ready)
                                 && view.changed_files.is_empty()
                             {
-                                match run_next_round(&session) {
-                                    Ok(next_r) => ApplyWorkerOutcome::Ready {
+                                match resolve_next_round(
+                                    session,
+                                    view,
+                                    "取消本轮改名后重新预览失败",
+                                ) {
+                                    NextRoundResolution::Ready {
                                         session,
-                                        view: Box::new(view),
-                                        round: next_r,
+                                        view,
+                                        round,
+                                    } => ApplyWorkerOutcome::Ready {
+                                        session,
+                                        view,
+                                        round,
                                         cancelled_clean: true,
                                     },
-                                    Err(nr_err) => {
-                                        let v2 = session.view();
-                                        ApplyWorkerOutcome::Recovery {
-                                            session,
-                                            view: Box::new(v2),
-                                            error: format!(
-                                                "取消本轮改名后重新预览失败（{nr_err}），原错误：{err}"
-                                            ),
-                                        }
+                                    NextRoundResolution::Finished(view) => {
+                                        ApplyWorkerOutcome::Finished(view)
                                     }
+                                    NextRoundResolution::Recovery {
+                                        session,
+                                        view,
+                                        error,
+                                    } => ApplyWorkerOutcome::Recovery {
+                                        session,
+                                        view,
+                                        error: format!("{error}，原错误：{err}"),
+                                    },
                                 }
                             } else {
                                 ApplyWorkerOutcome::Recovery {
@@ -2058,12 +2295,26 @@ pub(super) fn bind(ui: &AppWindow) {
                 );
                 log_error!("{msg}");
                 stop_poll_timer();
+                let restored = session_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                let view = restored.as_ref().map(SessionHandle::view);
                 BISECT_STATE.with_borrow_mut(|bs| {
                     if bs.active_op_gen == Some(op_gen) {
                         bs.active_op_gen = None;
                     }
+                    if let Some(session) = restored {
+                        bs.active_session = Some(ActiveSessionState {
+                            session_gen,
+                            target: target_for_err,
+                            session,
+                            pending_round: None,
+                            active_round_id: round_id,
+                        });
+                    }
                 });
-                enter_recovery_ui(&u, op_gen, target_label, None, Some(&msg), 1);
+                enter_recovery_ui(&u, op_gen, target_label, view.as_ref(), Some(&msg), 1);
             }
         });
     }
@@ -2111,7 +2362,9 @@ pub(super) fn bind(ui: &AppWindow) {
             let round_id = active.active_round_id;
             let session_gen = active.session_gen;
             let target_bg = clone_target(&active.target);
-            let mut session = active.session;
+            let target_for_err = clone_target(&active.target);
+            let session_slot = Arc::new(Mutex::new(Some(active.session)));
+            let session_slot_bg = Arc::clone(&session_slot);
 
             set_active(ActiveBisect {
                 op_gen,
@@ -2144,28 +2397,47 @@ pub(super) fn bind(ui: &AppWindow) {
                 .spawn(move || {
                     let mut guard =
                         BisectWorkerGuard::new(weak.clone(), op_gen, target_label_bg.clone(), true);
+                    let Some(mut session) = session_slot_bg
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    else {
+                        return;
+                    };
                     let outcome = match run_feedback(&mut session, round_id, answer) {
                         Ok(view) => match view.phase {
-                            Phase::Ready => match run_next_round(&session) {
-                                Ok(round) => FeedbackWorkerOutcome::Ready {
+                            Phase::Ready => match resolve_next_round(
+                                session,
+                                view,
+                                "恢复完成后获取下一轮预览失败",
+                            ) {
+                                NextRoundResolution::Ready {
                                     session,
-                                    view: Box::new(view),
+                                    view,
+                                    round,
+                                } => FeedbackWorkerOutcome::Ready {
+                                    session,
+                                    view,
                                     round,
                                 },
-                                Err(err) => {
-                                    let v2 = session.view();
-                                    if matches!(v2.phase, Phase::Finished) {
-                                        FeedbackWorkerOutcome::Finished(Box::new(v2))
-                                    } else {
-                                        FeedbackWorkerOutcome::Recovery {
-                                            session,
-                                            view: Box::new(v2),
-                                            error: format!("恢复完成后获取下一轮预览失败：{err}"),
-                                        }
-                                    }
+                                NextRoundResolution::Finished(view) => {
+                                    FeedbackWorkerOutcome::Finished(view)
                                 }
+                                NextRoundResolution::Recovery {
+                                    session,
+                                    view,
+                                    error,
+                                } => FeedbackWorkerOutcome::Recovery {
+                                    session,
+                                    view,
+                                    error,
+                                },
                             },
-                            Phase::Finished => FeedbackWorkerOutcome::Finished(Box::new(view)),
+                            Phase::Finished => {
+                                let mut v = view;
+                                ensure_finished_status(&mut v, "");
+                                FeedbackWorkerOutcome::Finished(Box::new(v))
+                            }
                             _ => FeedbackWorkerOutcome::Recovery {
                                 session,
                                 view: Box::new(view),
@@ -2291,12 +2563,26 @@ pub(super) fn bind(ui: &AppWindow) {
                     scrub_for_log(&e.to_string())
                 );
                 log_error!("{msg}");
+                let restored = session_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                let view = restored.as_ref().map(SessionHandle::view);
                 BISECT_STATE.with_borrow_mut(|bs| {
                     if bs.active_op_gen == Some(op_gen) {
                         bs.active_op_gen = None;
                     }
+                    if let Some(session) = restored {
+                        bs.active_session = Some(ActiveSessionState {
+                            session_gen,
+                            target: target_for_err,
+                            session,
+                            pending_round: None,
+                            active_round_id: round_id,
+                        });
+                    }
                 });
-                enter_recovery_ui(&u, op_gen, target_label, None, Some(&msg), 1);
+                enter_recovery_ui(&u, op_gen, target_label, view.as_ref(), Some(&msg), 1);
             }
         });
     }
@@ -2337,7 +2623,9 @@ pub(super) fn bind(ui: &AppWindow) {
             let session_gen = active.session_gen;
             let round_id = active.active_round_id;
             let target_bg = clone_target(&active.target);
-            let mut session = active.session;
+            let target_for_err = clone_target(&active.target);
+            let session_slot = Arc::new(Mutex::new(Some(active.session)));
+            let session_slot_bg = Arc::clone(&session_slot);
 
             set_active(ActiveBisect {
                 op_gen,
@@ -2370,6 +2658,13 @@ pub(super) fn bind(ui: &AppWindow) {
                 .spawn(move || {
                     let mut guard =
                         BisectWorkerGuard::new(weak.clone(), op_gen, target_label_bg.clone(), true);
+                    let Some(mut session) = session_slot_bg
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    else {
+                        return;
+                    };
                     let outcome = match run_finish(&mut session) {
                         Ok(view) if matches!(view.phase, Phase::Finished) => {
                             FinishWorkerOutcome::Finished(Box::new(view))
@@ -2460,12 +2755,26 @@ pub(super) fn bind(ui: &AppWindow) {
                     scrub_for_log(&e.to_string())
                 );
                 log_error!("{msg}");
+                let restored = session_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                let view = restored.as_ref().map(SessionHandle::view);
                 BISECT_STATE.with_borrow_mut(|bs| {
                     if bs.active_op_gen == Some(op_gen) {
                         bs.active_op_gen = None;
                     }
+                    if let Some(session) = restored {
+                        bs.active_session = Some(ActiveSessionState {
+                            session_gen,
+                            target: target_for_err,
+                            session,
+                            pending_round: None,
+                            active_round_id: round_id,
+                        });
+                    }
                 });
-                enter_recovery_ui(&u, op_gen, target_label, None, Some(&msg), 1);
+                enter_recovery_ui(&u, op_gen, target_label, view.as_ref(), Some(&msg), 1);
             }
         });
     }
@@ -2485,17 +2794,38 @@ pub(super) fn bind(ui: &AppWindow) {
                 return;
             }
 
-            let (recoveries, active_session) = BISECT_STATE.with_borrow_mut(|bs| {
-                let list = std::mem::take(&mut bs.pending_recoveries);
-                let session = bs.active_session.take();
-                (list, session)
-            });
+            let (expected_identity, active_session, display_target_label) =
+                BISECT_STATE.with_borrow_mut(|bs| {
+                    let prev_list = std::mem::take(&mut bs.pending_recoveries);
+                    let expected = prev_list.first().map(extract_recovery_identity);
+                    let prev_label = prev_list
+                        .first()
+                        .map(|r| r.view.target_label.clone())
+                        .unwrap_or_default();
+                    let session = bs.active_session.take();
+                    (expected, session, prev_label)
+                });
 
             let op_gen = next_op_gen();
             let target_label = active_session
                 .as_ref()
                 .map(|s| s.target.version.clone())
-                .or_else(|| recoveries.first().map(|r| r.view.target_label.clone()))
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    if display_target_label.is_empty() {
+                        None
+                    } else {
+                        Some(display_target_label)
+                    }
+                })
+                .or_else(|| {
+                    let lbl = u.get_bisect_target_label().to_string();
+                    if lbl.trim().is_empty() {
+                        None
+                    } else {
+                        Some(lbl)
+                    }
+                })
                 .unwrap_or_default();
 
             // 开始恢复 worker 时立即清除「保留记录退出」许可标志
@@ -2524,12 +2854,18 @@ pub(super) fn bind(ui: &AppWindow) {
 
             let weak = u.as_weak();
             let target_label_bg = target_label.clone();
+            let session_slot = Arc::new(Mutex::new(active_session));
+            let session_slot_bg = Arc::clone(&session_slot);
             let spawned = std::thread::Builder::new()
                 .name("glaze-bisect-recover".into())
                 .spawn(move || {
                     let mut guard =
                         BisectWorkerGuard::new(weak.clone(), op_gen, target_label_bg.clone(), true);
-                    let outcome = perform_recovery_step(recoveries, active_session);
+                    let active_session = session_slot_bg
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    let outcome = perform_recovery_step(expected_identity, active_session);
                     let _ = slint::invoke_from_event_loop(move || {
                         guard.disarm();
                         let is_current = BISECT_STATE.with_borrow_mut(|bs| {
@@ -2559,26 +2895,62 @@ pub(super) fn bind(ui: &AppWindow) {
 
                         match outcome {
                             RecoverWorkerOutcome::AllCleared(view) => {
-                                BISECT_STATE.with_borrow_mut(|bs| {
+                                let from_startup = BISECT_STATE.with_borrow_mut(|bs| {
                                     bs.active_session = None;
                                     bs.pending_recoveries.clear();
+                                    bs.startup_recovery_mode
                                 });
                                 enter_finished_ui(&u, op_gen, &view, true);
-                                toast(&u, "已完成辅助排错事务恢复");
+                                if from_startup {
+                                    let base = sanitize_inline(&view.status, 240);
+                                    let status = if base.is_empty() {
+                                        "全部未完成的辅助排错事务已恢复并核验完毕；当前为启动恢复专用窗口，请退出并重新打开 Glaze 进入正常模式。".to_string()
+                                    } else {
+                                        format!("{base}；当前为启动恢复专用窗口，请退出并重新打开 Glaze 进入正常模式。")
+                                    };
+                                    u.set_bisect_status(SharedString::from(status.as_str()));
+                                    toast(
+                                        &u,
+                                        "全部事务已恢复，请退出并重新打开 Glaze 进入正常模式",
+                                    );
+                                } else {
+                                    toast(&u, "已完成辅助排错事务恢复");
+                                }
                             }
-                            RecoverWorkerOutcome::MoreRemaining {
-                                recoveries,
-                                session,
-                            } => {
+                            RecoverWorkerOutcome::MoreRemaining { recoveries } => {
                                 let count = recoveries.len();
                                 let first = recoveries[0].view.clone();
                                 let label = first.target_label.clone();
                                 BISECT_STATE.with_borrow_mut(|bs| {
                                     bs.pending_recoveries = recoveries;
-                                    bs.active_session = session;
+                                    bs.active_session = None;
                                 });
                                 enter_recovery_ui(&u, op_gen, label, Some(&first), None, count);
-                                toast(&u, &format!("已恢复一条事务，还有 {count} 条待恢复"));
+                                toast(
+                                    &u,
+                                    &format!("已恢复一条事务，还有 {count} 条待恢复，请核对后重新确认"),
+                                );
+                            }
+                            RecoverWorkerOutcome::NeedsConfirmation { recoveries, error } => {
+                                let safe = scrub_for_log(&error);
+                                log_warn!("辅助排错恢复需重新确认：{safe}");
+                                push_log(&u, &format!("[Glaze] 辅助排错恢复需重新确认：{safe}"));
+                                let count = recoveries.len();
+                                let first = recoveries[0].view.clone();
+                                let label = first.target_label.clone();
+                                BISECT_STATE.with_borrow_mut(|bs| {
+                                    bs.pending_recoveries = recoveries;
+                                    bs.active_session = None;
+                                });
+                                enter_recovery_ui(
+                                    &u,
+                                    op_gen,
+                                    label,
+                                    Some(&first),
+                                    Some(&error),
+                                    count,
+                                );
+                                toast(&u, "待恢复事务已变化，请核对新的详情后重新确认");
                             }
                             RecoverWorkerOutcome::Failed {
                                 recoveries,
@@ -2589,7 +2961,22 @@ pub(super) fn bind(ui: &AppWindow) {
                                 let safe = scrub_for_log(&error);
                                 log_error!("辅助排错重试恢复失败：{safe}");
                                 push_log(&u, &format!("[Glaze] 辅助排错恢复失败：{safe}"));
-                                let count = recoveries.len();
+                                let count = if session.is_some() {
+                                    recoveries.len().max(1)
+                                } else {
+                                    recoveries.len()
+                                };
+                                let label = view
+                                    .as_ref()
+                                    .map(|v| v.target_label.clone())
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| {
+                                        recoveries
+                                            .first()
+                                            .map(|r| r.view.target_label.clone())
+                                            .filter(|s| !s.is_empty())
+                                    })
+                                    .unwrap_or_else(|| target_label_bg.clone());
                                 BISECT_STATE.with_borrow_mut(|bs| {
                                     bs.pending_recoveries = recoveries;
                                     bs.active_session = session;
@@ -2597,7 +2984,7 @@ pub(super) fn bind(ui: &AppWindow) {
                                 enter_recovery_ui(
                                     &u,
                                     op_gen,
-                                    target_label_bg,
+                                    label,
                                     view.as_deref(),
                                     Some(&error),
                                     count,
@@ -2613,12 +3000,21 @@ pub(super) fn bind(ui: &AppWindow) {
                     scrub_for_log(&e.to_string())
                 );
                 log_error!("{msg}");
+                let restored = session_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                let count = usize::from(restored.is_some());
+                let view = restored.as_ref().map(|s| s.session.view());
                 BISECT_STATE.with_borrow_mut(|bs| {
                     if bs.active_op_gen == Some(op_gen) {
                         bs.active_op_gen = None;
                     }
+                    if let Some(session) = restored {
+                        bs.active_session = Some(session);
+                    }
                 });
-                enter_recovery_ui(&u, op_gen, target_label, None, Some(&msg), 0);
+                enter_recovery_ui(&u, op_gen, target_label, view.as_ref(), Some(&msg), count);
             }
         });
     }
@@ -2675,15 +3071,20 @@ pub(super) fn bind(ui: &AppWindow) {
                 return;
             }
 
-            BISECT_STATE.with_borrow_mut(|bs| {
+            let exit_startup_window = BISECT_STATE.with_borrow_mut(|bs| {
                 bs.plan_gen = bs.plan_gen.wrapping_add(1);
                 bs.pending_plan = None;
                 if let Some(t) = bs.poll_timer.take() {
                     t.stop();
                 }
+                std::mem::take(&mut bs.startup_recovery_mode)
             });
             reset_bisect_dialog_ui(&u);
             u.set_show_bisect(false);
+            if exit_startup_window {
+                toast(&u, "恢复已完成，请重新打开 Glaze 进入正常模式");
+                u.invoke_quit();
+            }
         });
     }
 
@@ -2723,94 +3124,336 @@ pub(super) fn bind(ui: &AppWindow) {
     }
 }
 
-fn perform_recovery_step(
-    mut recoveries: Vec<RecoveryEntry>,
-    mut active_session: Option<ActiveSessionState>,
-) -> RecoverWorkerOutcome {
-    // 若尚未持有 discover 列表，先尝试实时 discover 获取最新事务 ID
-    if recoveries.is_empty() {
-        match run_discover() {
-            Ok(found) => recoveries = found,
-            Err(err) => {
-                let fallback = active_session.as_ref().map(|s| Box::new(s.session.view()));
-                return RecoverWorkerOutcome::Failed {
-                    recoveries: Vec::new(),
-                    session: active_session,
-                    view: fallback,
-                    error: format!("读取恢复事务记录失败：{err}"),
-                };
+fn is_concrete_debug_repr(dbg: &str) -> bool {
+    let trimmed = dbg.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let rest = trimmed
+        .strip_prefix("RecoveryId")
+        .unwrap_or(trimmed)
+        .trim();
+    if rest.is_empty()
+        || matches!(rest, "()" | "(..)" | "{}" | "{ .. }" | "{..}" | "..")
+    {
+        return false;
+    }
+    let lower = rest.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "(redacted)" | "(\"redacted\")" | "(opaque)" | "(\"opaque\")"
+    ) {
+        return false;
+    }
+    rest.chars().any(|c| c.is_ascii_alphanumeric())
+}
+
+fn extract_canonical_uuid(text: &str) -> Option<String> {
+    let b = text.as_bytes();
+    if b.len() < 36 {
+        return None;
+    }
+    for i in 0..=(b.len() - 36) {
+        if i > 0 && b[i - 1].is_ascii_hexdigit() {
+            continue;
+        }
+        if i + 36 < b.len() && b[i + 36].is_ascii_hexdigit() {
+            continue;
+        }
+        let s = &b[i..i + 36];
+        if s[8] != b'-' || s[13] != b'-' || s[18] != b'-' || s[23] != b'-' {
+            continue;
+        }
+        let ok = s
+            .iter()
+            .enumerate()
+            .all(|(j, &ch)| matches!(j, 8 | 13 | 18 | 23) || ch.is_ascii_hexdigit());
+        if ok {
+            if let Ok(uuid) = std::str::from_utf8(s) {
+                return Some(uuid.to_ascii_lowercase());
             }
         }
     }
+    None
+}
 
-    // 优先使用 discover 得到的权威 RecoveryId 执行 recover
-    if !recoveries.is_empty() {
-        let pick_idx = active_session
-            .as_ref()
-            .and_then(|s| {
-                let wanted = s.session.view().target_label;
-                if wanted.is_empty() {
-                    None
-                } else {
-                    recoveries
-                        .iter()
-                        .position(|r| r.view.target_label == wanted)
-                }
-            })
-            .unwrap_or(0);
-        let chosen_id = recoveries[pick_idx].id.clone();
-        let chosen_fallback = recoveries[pick_idx].view.clone();
+fn parse_debug_quoted_str(quoted: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = quoted.chars();
+    let mut closed = false;
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(esc) = chars.next() {
+                out.push(esc);
+            }
+        } else if ch == '"' {
+            closed = true;
+            break;
+        } else {
+            out.push(ch);
+        }
+    }
+    if !closed {
+        return None;
+    }
+    let val = out.trim();
+    if val.is_empty() || val == ".." {
+        None
+    } else {
+        Some(val.to_ascii_lowercase())
+    }
+}
 
-        return match run_recover(&chosen_id) {
-            Ok(view) => {
-                if matches!(view.phase, Phase::RecoveryRequired) {
-                    RecoverWorkerOutcome::Failed {
-                        recoveries,
-                        session: active_session,
-                        view: Some(Box::new(view)),
-                        error: "恢复未完全通过安全核验，请查看下方异常详情与手动恢复路径。"
-                            .to_string(),
+fn extract_debug_field_value(dbg: &str, key: &str) -> Option<String> {
+    let bytes = dbg.as_bytes();
+    for (pos, _) in dbg.match_indices(key) {
+        if pos > 0 && !matches!(bytes[pos - 1], b'{' | b',' | b' ' | b'\t' | b'\n') {
+            continue;
+        }
+        let after = dbg[pos + key.len()..].trim_start();
+        let Some(after) = after.strip_prefix(':') else {
+            continue;
+        };
+        let after = after.trim_start();
+        if let Some(quoted) = after.strip_prefix('"') {
+            if let Some(val) = parse_debug_quoted_str(quoted) {
+                return Some(val);
+            }
+            continue;
+        }
+        if let Some(quoted) = after.strip_prefix("Some(\"") {
+            if let Some(val) = parse_debug_quoted_str(quoted) {
+                return Some(val);
+            }
+            continue;
+        }
+        let end = after
+            .find(|c: char| matches!(c, ',' | '}' | ')' | ' ' | '\t' | '\n'))
+            .unwrap_or(after.len());
+        let val = after[..end].trim();
+        if !val.is_empty() && !matches!(val, ".." | "None") {
+            return Some(val.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn parse_debug_identity_field(dbg: &str) -> Option<String> {
+    const STABLE_KEYS: &[&str] = &[
+        "tx_id",
+        "transaction_id",
+        "journal_id",
+        "journal_dir",
+        "tx_dir",
+        "journal_path",
+        "dir",
+        "path",
+        "uuid",
+        "id",
+    ];
+    for &key in STABLE_KEYS {
+        if let Some(val) = extract_debug_field_value(dbg, key) {
+            if let Some(uuid) = extract_canonical_uuid(&val) {
+                return Some(format!("uuid:{uuid}"));
+            }
+            return Some(format!("dbg:{key}:{val}"));
+        }
+    }
+    extract_canonical_uuid(dbg).map(|uuid| format!("uuid:{uuid}"))
+}
+
+fn extract_detail_identity(detail: &str) -> Option<String> {
+    const LABELS: &[&str] = &[
+        "事务 id",
+        "事务id",
+        "事务标识",
+        "事务编号",
+        "事务目录",
+        "日志目录",
+        "记录目录",
+        "日志文件",
+        "记录文件",
+        "tx_id",
+        "tx id",
+        "transaction_id",
+        "transaction id",
+        "journal_id",
+        "journal_dir",
+        "journal_path",
+        "tx_dir",
+    ];
+    for raw_line in detail.lines() {
+        let trimmed = raw_line
+            .trim()
+            .trim_start_matches(['•', '-', '*', '·'])
+            .trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        for &label in LABELS {
+            if lower.starts_with(label) {
+                let rest = trimmed[label.len()..].trim_start();
+                let val_raw = rest
+                    .strip_prefix(':')
+                    .or_else(|| rest.strip_prefix('：'))
+                    .or_else(|| rest.strip_prefix('='))
+                    .map(str::trim);
+                if let Some(val_raw) = val_raw.filter(|s| !s.is_empty()) {
+                    if let Some(uuid) = extract_canonical_uuid(val_raw) {
+                        return Some(format!("uuid:{uuid}"));
                     }
-                } else {
-                    match run_discover() {
-                        Ok(remaining) if remaining.is_empty() => {
-                            RecoverWorkerOutcome::AllCleared(Box::new(view))
-                        }
-                        Ok(remaining) => RecoverWorkerOutcome::MoreRemaining {
-                            recoveries: remaining,
-                            session: None,
-                        },
-                        Err(d_err) => RecoverWorkerOutcome::Failed {
-                            recoveries: Vec::new(),
-                            session: None,
-                            view: Some(Box::new(view)),
-                            error: format!(
-                                "单条事务已恢复，但复查剩余恢复记录失败（已保守锁定）：{d_err}"
-                            ),
-                        },
+                    let base = val_raw
+                        .split(['（', '(', '|'])
+                        .next()
+                        .unwrap_or(val_raw)
+                        .trim()
+                        .trim_end_matches(['.', '。', ',', '，', ';', '；']);
+                    if !base.is_empty() {
+                        return Some(format!("detail:{}", base.to_ascii_lowercase()));
                     }
                 }
             }
-            Err(err) => RecoverWorkerOutcome::Failed {
-                recoveries,
-                session: active_session,
-                view: Some(Box::new(chosen_fallback)),
-                error: format!("恢复事务失败：{err}"),
-            },
-        };
+        }
+    }
+    extract_canonical_uuid(detail).map(|uuid| format!("uuid:{uuid}"))
+}
+
+fn extract_recovery_identity(entry: &RecoveryEntry) -> RecoveryIdentity {
+    let (exact_opaque, debug_stable) = match &entry.id {
+        RecoveryIdHandle::Real(real) => {
+            let dbg = format!("{real:?}");
+            let exact = is_concrete_debug_repr(&dbg).then(|| format!("real:{dbg}"));
+            let stable = parse_debug_identity_field(&dbg);
+            (exact, stable)
+        }
+        #[cfg(test)]
+        RecoveryIdHandle::Fake(fake) => {
+            let trimmed = fake.trim();
+            let exact = (!trimmed.is_empty()).then(|| format!("fake:{trimmed}"));
+            let stable = extract_canonical_uuid(trimmed).map(|uuid| format!("uuid:{uuid}"));
+            (exact, stable)
+        }
+    };
+    let stable_journal_id = debug_stable.or_else(|| extract_detail_identity(&entry.view.recovery_detail));
+    RecoveryIdentity {
+        exact_opaque,
+        stable_journal_id,
+    }
+}
+
+fn find_matching_recovery_index(
+    expected: &RecoveryIdentity,
+    candidates: &[RecoveryEntry],
+) -> Option<usize> {
+    // 1. 优先按完整不透明 ID 精确唯一匹配
+    if let Some(exp_exact) = expected.exact_opaque.as_deref() {
+        let mut matched = None;
+        let mut count = 0usize;
+        for (i, c) in candidates.iter().enumerate() {
+            if extract_recovery_identity(c).exact_opaque.as_deref() == Some(exp_exact) {
+                matched = Some(i);
+                count += 1;
+            }
+        }
+        if count == 1 {
+            return matched;
+        }
+        if count > 1 {
+            return None;
+        }
     }
 
-    // discover 返回空列表：若仍持有内存 Session，再尝试通过 finish 结束并校验
-    if let Some(mut active) = active_session.take() {
+    // 2. 同一日志追加记录导致最新不透明 ID 变化时，仅按明确事务/日志标识唯一核对；
+    //    严禁按 target_label 匹配或默认回退到其他事务。
+    if let Some(exp_stable) = expected.stable_journal_id.as_deref() {
+        let mut matched = None;
+        let mut count = 0usize;
+        for (i, c) in candidates.iter().enumerate() {
+            if extract_recovery_identity(c).stable_journal_id.as_deref() == Some(exp_stable) {
+                matched = Some(i);
+                count += 1;
+            }
+        }
+        if count == 1 {
+            return matched;
+        }
+    }
+
+    None
+}
+
+fn refresh_after_recover_failure(
+    expected: &RecoveryIdentity,
+    fallback_view: View,
+    base_error: String,
+) -> RecoverWorkerOutcome {
+    match run_discover() {
+        Ok(mut refreshed) if !refreshed.is_empty() => {
+            if let Some(idx) = find_matching_recovery_index(expected, &refreshed) {
+                if idx != 0 {
+                    let item = refreshed.remove(idx);
+                    refreshed.insert(0, item);
+                }
+                let mut disp = refreshed[0].view.clone();
+                if disp.recovery_detail.trim().is_empty()
+                    && !fallback_view.recovery_detail.trim().is_empty()
+                {
+                    disp.recovery_detail = fallback_view.recovery_detail;
+                }
+                RecoverWorkerOutcome::Failed {
+                    recoveries: refreshed,
+                    session: None,
+                    view: Some(Box::new(disp)),
+                    error: base_error,
+                }
+            } else {
+                let first = refreshed[0].view.clone();
+                RecoverWorkerOutcome::Failed {
+                    recoveries: refreshed,
+                    session: None,
+                    view: Some(Box::new(first)),
+                    error: format!(
+                        "{base_error}；同时检测到待恢复事务列表已变化，请核对更新后的事务详情后重新勾选确认。"
+                    ),
+                }
+            }
+        }
+        Ok(_) => RecoverWorkerOutcome::Failed {
+            recoveries: Vec::new(),
+            session: None,
+            view: Some(Box::new(fallback_view)),
+            error: format!(
+                "{base_error}（刷新恢复列表未发现可重试记录，已保持锁定，请检查恢复记录目录后重试）"
+            ),
+        },
+        Err(d_err) => RecoverWorkerOutcome::Failed {
+            recoveries: Vec::new(),
+            session: None,
+            view: Some(Box::new(fallback_view)),
+            error: format!("{base_error}；且刷新最新恢复列表失败（已保守锁定）：{d_err}"),
+        },
+    }
+}
+
+fn perform_recovery_step(
+    expected_identity: Option<RecoveryIdentity>,
+    active_session: Option<ActiveSessionState>,
+) -> RecoverWorkerOutcome {
+    // 1. 存在活跃 Session 时必须优先通过 finish(&mut session) 恢复并保持 Session 可达；
+    //    绝不调用会触发自身互斥 Busy 的 recover(id)。
+    if let Some(mut active) = active_session {
         return match run_finish(&mut active.session) {
             Ok(view) if matches!(view.phase, Phase::Finished) => {
+                drop(active);
                 RecoverWorkerOutcome::AllCleared(Box::new(view))
             }
             Ok(view) => RecoverWorkerOutcome::Failed {
                 recoveries: Vec::new(),
                 session: Some(active),
                 view: Some(Box::new(view)),
-                error: "会话恢复未进入完成状态，请核对文件后重试。".to_string(),
+                error: "会话恢复未进入完成状态，已保持锁定，请核对文件与占用状态后重试。"
+                    .to_string(),
             },
             Err(err) => {
                 let view = active.session.view();
@@ -2818,26 +3461,92 @@ fn perform_recovery_step(
                     recoveries: Vec::new(),
                     session: Some(active),
                     view: Some(Box::new(view)),
-                    error: format!("恢复会话失败：{err}"),
+                    error: format!("恢复当前排错会话失败：{err}"),
                 }
             }
         };
     }
 
-    // 启动 discover 失败后用户重试恢复，现 discover 确认无任何遗留事务
-    RecoverWorkerOutcome::AllCleared(Box::new(View {
-        phase: Phase::Finished,
-        target_label: String::new(),
-        status: "复查未发现遗留的辅助排错事务，已解除常规操作锁定。".to_string(),
-        groups: Vec::new(),
-        candidates: Vec::new(),
-        history: Vec::new(),
-        changed_files: Vec::new(),
-        warnings: Vec::new(),
-        recovery_detail: String::new(),
-        round_id: 0,
-        can_execute: false,
-    }))
+    // 2. 无活跃 Session 时，每次重试都从 discover() 获取最新真实不透明 RecoveryId，不沿用旧失效 ID。
+    let latest = match run_discover() {
+        Ok(found) => found,
+        Err(err) => {
+            return RecoverWorkerOutcome::Failed {
+                recoveries: Vec::new(),
+                session: None,
+                view: None,
+                error: format!("读取最新恢复事务记录失败，已保持锁定：{err}"),
+            };
+        }
+    };
+
+    if latest.is_empty() {
+        return RecoverWorkerOutcome::AllCleared(Box::new(View {
+            phase: Phase::Finished,
+            target_label: String::new(),
+            status: "复查未发现遗留的辅助排错事务，已解除常规操作锁定。".to_string(),
+            groups: Vec::new(),
+            candidates: Vec::new(),
+            history: Vec::new(),
+            changed_files: Vec::new(),
+            warnings: Vec::new(),
+            recovery_detail: String::new(),
+            round_id: 0,
+            can_execute: false,
+        }));
+    }
+
+    let Some(expected) = expected_identity else {
+        return RecoverWorkerOutcome::NeedsConfirmation {
+            recoveries: latest,
+            error: "已重新发现待恢复事务，请核对下方目标与详情后重新勾选确认并点击「重试恢复」。"
+                .to_string(),
+        };
+    };
+
+    let Some(pick_idx) = find_matching_recovery_index(&expected, &latest) else {
+        return RecoverWorkerOutcome::NeedsConfirmation {
+            recoveries: latest,
+            error: "检测到待恢复事务已变化（原事务已不存在或发现其他事务），已取消自动恢复；请核对新的事务详情后重新勾选确认并点击「重试恢复」。".to_string(),
+        };
+    };
+
+    let chosen_id = latest[pick_idx].id.clone();
+    let chosen_fallback = latest[pick_idx].view.clone();
+
+    match run_recover(&chosen_id) {
+        Ok(view) => {
+            if matches!(view.phase, Phase::RecoveryRequired) {
+                refresh_after_recover_failure(
+                    &expected,
+                    view,
+                    "恢复未完全通过安全核验，请查看下方异常详情与手动恢复路径。".to_string(),
+                )
+            } else {
+                match run_discover() {
+                    Ok(remaining) if remaining.is_empty() => {
+                        RecoverWorkerOutcome::AllCleared(Box::new(view))
+                    }
+                    Ok(remaining) => RecoverWorkerOutcome::MoreRemaining {
+                        recoveries: remaining,
+                    },
+                    Err(d_err) => RecoverWorkerOutcome::Failed {
+                        recoveries: Vec::new(),
+                        session: None,
+                        view: Some(Box::new(view)),
+                        error: format!(
+                            "单条事务已恢复，但复查剩余恢复记录失败（已保守锁定）：{d_err}"
+                        ),
+                    },
+                }
+            }
+        }
+        Err(err) => refresh_after_recover_failure(
+            &expected,
+            chosen_fallback,
+            format!("恢复事务失败：{err}"),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -3053,6 +3762,105 @@ mod tests {
         assert!(exit_with_record_allowed());
 
         reset_test_state();
+    }
+
+    #[test]
+    fn recovery_identity_matches_exact_and_stable_journal_without_target_label_fallback() {
+        let mk = |id: &str, label: &str, detail: &str| {
+            let mut v = sample_view(Phase::RecoveryRequired, false, 1);
+            v.target_label = label.to_string();
+            v.recovery_detail = detail.to_string();
+            RecoveryEntry {
+                id: RecoveryIdHandle::Fake(id.to_string()),
+                view: v,
+            }
+        };
+
+        // 1. 精确不透明 ID 唯一匹配
+        let e1 = mk(
+            "rec-1",
+            "InstA (1.21.1 · Fabric)",
+            "事务 ID：11111111-1111-4111-8111-111111111111",
+        );
+        let id1 = extract_recovery_identity(&e1);
+        let list_same = vec![
+            mk(
+                "rec-other",
+                "InstA (1.21.1 · Fabric)",
+                "事务 ID：22222222-2222-4222-8222-222222222222",
+            ),
+            mk(
+                "rec-1",
+                "InstA (1.21.1 · Fabric)",
+                "事务 ID：11111111-1111-4111-8111-111111111111",
+            ),
+        ];
+        assert_eq!(find_matching_recovery_index(&id1, &list_same), Some(1));
+
+        // 2. 同一日志追加记录后不透明 ID 变化：按明确 UUID 唯一核对到最新条目
+        let list_rotated = vec![mk(
+            "rec-1-seq2",
+            "InstA (1.21.1 · Fabric)",
+            "事务 ID：11111111-1111-4111-8111-111111111111（序号 2）",
+        )];
+        assert_eq!(find_matching_recovery_index(&id1, &list_rotated), Some(0));
+
+        // 3. 不同事务即便 target_label 完全一致，也绝不允许匹配或回退到 index 0
+        let list_diff_same_label = vec![mk(
+            "rec-2",
+            "InstA (1.21.1 · Fabric)",
+            "事务 ID：99999999-9999-4999-8999-999999999999",
+        )];
+        assert_eq!(
+            find_matching_recovery_index(&id1, &list_diff_same_label),
+            None
+        );
+
+        // 4. 重复/歧义标识必须保守拒绝
+        let list_ambiguous = vec![
+            mk(
+                "rec-a",
+                "InstA (1.21.1 · Fabric)",
+                "事务 ID：11111111-1111-4111-8111-111111111111",
+            ),
+            mk(
+                "rec-b",
+                "InstA (1.21.1 · Fabric)",
+                "事务 ID：11111111-1111-4111-8111-111111111111",
+            ),
+        ];
+        assert_eq!(find_matching_recovery_index(&id1, &list_ambiguous), None);
+
+        // 5. Debug 稳定字段解析忽略 head_hash/seq，并拒绝脱敏占位输出
+        assert!(!is_concrete_debug_repr("RecoveryId(..)"));
+        assert!(!is_concrete_debug_repr("RecoveryId { .. }"));
+        assert!(is_concrete_debug_repr(
+            r#"RecoveryId { tx_id: "11111111-1111-4111-8111-111111111111", head_hash: "abcd" }"#
+        ));
+        let stable_a = parse_debug_identity_field(
+            r#"RecoveryId { tx_id: "11111111-1111-4111-8111-111111111111", head_hash: "aaaa", seq: 2 }"#,
+        );
+        let stable_b = parse_debug_identity_field(
+            r#"RecoveryId { tx_id: "11111111-1111-4111-8111-111111111111", head_hash: "bbbb", seq: 3 }"#,
+        );
+        assert_eq!(stable_a, stable_b);
+        assert_eq!(
+            stable_a.as_deref(),
+            Some("uuid:11111111-1111-4111-8111-111111111111")
+        );
+    }
+
+    #[test]
+    fn next_round_finished_hint_detects_single_group_and_converged_only() {
+        let multi = sample_view(Phase::Ready, true, 1);
+        assert!(is_next_round_finished_hint("Finished", &multi));
+        assert!(is_next_round_finished_hint("排错已结束，无可拆分轮次", &multi));
+        assert!(!is_next_round_finished_hint("文件被占用", &multi));
+        assert!(!is_next_round_finished_hint("Busy", &multi));
+
+        let mut single = sample_view(Phase::Ready, true, 1);
+        single.groups.truncate(1);
+        assert!(is_next_round_finished_hint("任意错误", &single));
     }
 
     #[test]
@@ -3291,7 +4099,7 @@ mod tests {
         ui.invoke_bisect_close();
         configure_two_roots(&root_a, &root_b, true);
 
-        // ===== 4. 假钩子：可取消预检、不可取消恢复、异常进 RecoveryRequired、保留记录退出与恢复 =====
+        // ===== 4. 假钩子：可取消预检、不可取消会话恢复（优先 finish 且不调 recover）、保留记录退出 =====
         let (prev_in_tx, prev_in_rx) = mpsc::channel::<()>();
         let (prev_go_tx, prev_go_rx) = mpsc::channel::<()>();
         let prev_in_tx = Mutex::new(Some(prev_in_tx));
@@ -3301,14 +4109,13 @@ mod tests {
         let (rec_go_tx, rec_go_rx) = mpsc::channel::<()>();
         let rec_in_tx = Mutex::new(Some(rec_in_tx));
         let rec_go_rx = Mutex::new(rec_go_rx);
+        let finish_calls = Arc::new(AtomicUsize::new(0));
         let recover_calls = Arc::new(AtomicUsize::new(0));
-        let discover_cleared = Arc::new(AtomicBool::new(false));
         let fail_apply_once = Arc::new(AtomicBool::new(true));
 
         let make_race_hooks = {
+            let finish_calls = Arc::clone(&finish_calls);
             let recover_calls = Arc::clone(&recover_calls);
-            let discover_cleared_d = Arc::clone(&discover_cleared);
-            let discover_cleared_r = Arc::clone(&discover_cleared);
             let fail_apply_once = Arc::clone(&fail_apply_once);
             TestBisectHooks {
                 preview: Arc::new(move |_target, prog| {
@@ -3352,21 +4159,8 @@ mod tests {
                     s.view.phase = Phase::Finished;
                     Ok(s.view.clone())
                 }),
-                finish: Arc::new(|s| {
-                    s.view.phase = Phase::Finished;
-                    Ok(s.view.clone())
-                }),
-                discover: Arc::new(move || {
-                    if discover_cleared_d.load(Ordering::SeqCst) {
-                        Ok(Vec::new())
-                    } else {
-                        let mut v = sample_view(Phase::RecoveryRequired, false, 1);
-                        v.recovery_detail = "发现未完成事务 #1".to_string();
-                        Ok(vec![("rec-1".to_string(), v)])
-                    }
-                }),
-                recover: Arc::new(move |_id| {
-                    let n = recover_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                finish: Arc::new(move |s| {
+                    let n = finish_calls.fetch_add(1, Ordering::SeqCst) + 1;
                     if n == 1 {
                         if let Some(tx) = rec_in_tx.lock().unwrap().take() {
                             let _ = tx.send(());
@@ -3375,10 +4169,19 @@ mod tests {
                             .lock()
                             .unwrap()
                             .recv_timeout(Duration::from_secs(5));
-                        return Err("外部文件仍被占用，恢复失败".into());
+                        return Err("外部文件仍被占用，会话恢复失败".into());
                     }
-                    discover_cleared_r.store(true, Ordering::SeqCst);
-                    Ok(sample_view(Phase::Finished, false, 0))
+                    s.view.phase = Phase::Finished;
+                    Ok(s.view.clone())
+                }),
+                discover: Arc::new(|| {
+                    let mut v = sample_view(Phase::RecoveryRequired, false, 1);
+                    v.recovery_detail = "不应在活跃 Session 期间调用 discover/recover".to_string();
+                    Ok(vec![("rec-1".to_string(), v)])
+                }),
+                recover: Arc::new(move |_id| {
+                    recover_calls.fetch_add(1, Ordering::SeqCst);
+                    Err("Busy: 活跃会话期间禁止调用 recover".into())
                 }),
             }
         };
@@ -3475,7 +4278,7 @@ mod tests {
         assert!(busy(), "保留记录退出仍须保持常规操作阻断");
         assert_eq!(quit_calls.load(Ordering::SeqCst), 1);
 
-        // 再次点击恢复成功 -> 清除退出许可、进入 finished 并释放锁
+        // 再次点击恢复成功（仍通过活跃 Session 的 finish(&mut session)，不调用 recover）
         ui.invoke_bisect_recover();
         assert!(
             !exit_with_record_allowed(),
@@ -3489,6 +4292,16 @@ mod tests {
         );
         assert!(!busy());
         assert!(!exit_with_record_allowed());
+        assert_eq!(
+            finish_calls.load(Ordering::SeqCst),
+            2,
+            "活跃 Session 恢复必须经由 finish(&mut session) 重试并保持 Session 可达"
+        );
+        assert_eq!(
+            recover_calls.load(Ordering::SeqCst),
+            0,
+            "活跃 Session 存在时绝不能调用自身互斥的 recover(id)"
+        );
         ui.invoke_bisect_close();
         assert!(!ui.get_show_bisect());
 
@@ -3587,6 +4400,326 @@ mod tests {
             "startup_recovery 执行恢复超时",
         );
         assert!(!busy());
+        assert!(
+            ui.get_bisect_status().as_str().contains("退出")
+                && ui.get_bisect_status().as_str().contains("重新打开")
+                && ui.get_bisect_status().as_str().contains("正常模式"),
+            "startup_recovery 恢复完成后应提示退出重开 Glaze 进入正常模式，got={:?}",
+            ui.get_bisect_status()
+        );
+        let quit_before_close = quit_calls.load(Ordering::SeqCst);
+        ui.invoke_bisect_close();
+        assert!(!ui.get_show_bisect());
+        assert_eq!(
+            quit_calls.load(Ordering::SeqCst),
+            quit_before_close + 1,
+            "启动恢复专用窗口关闭完成页应触发退出"
+        );
+
+        // 5D. 重启恢复失败后核心追加 RecoveryRequired 导致旧 ID 失效 -> 刷新列表并丢弃旧 ID，重试用新 ID 成功
+        let stale_stage = Arc::new(AtomicUsize::new(1)); // 1=opaque-v1, 2=opaque-v2, 0=cleared
+        let seen_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+        {
+            let stage_d = Arc::clone(&stale_stage);
+            let stage_r = Arc::clone(&stale_stage);
+            let seen_r = Arc::clone(&seen_ids);
+            set_hooks(Some(TestBisectHooks {
+                preview: Arc::new(|_, _| Err("unused".into())),
+                begin: Arc::new(|_, _| Err("unused".into())),
+                next_round: Arc::new(|_| Err("unused".into())),
+                apply_round: Arc::new(|_, _, _| Err("unused".into())),
+                feedback: Arc::new(|_, _, _| Err("unused".into())),
+                finish: Arc::new(|_| Err("unused".into())),
+                discover: Arc::new(move || match stage_d.load(Ordering::SeqCst) {
+                    1 => {
+                        let mut v = sample_view(Phase::RecoveryRequired, false, 1);
+                        v.recovery_detail =
+                            "事务 ID：aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\n状态：首次发现"
+                                .to_string();
+                        Ok(vec![("opaque-v1".to_string(), v)])
+                    }
+                    2 => {
+                        let mut v = sample_view(Phase::RecoveryRequired, false, 1);
+                        v.recovery_detail =
+                            "事务 ID：aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\n状态：已追加 RecoveryRequired"
+                                .to_string();
+                        Ok(vec![("opaque-v2".to_string(), v)])
+                    }
+                    _ => Ok(Vec::new()),
+                }),
+                recover: Arc::new(move |id| {
+                    seen_r.lock().unwrap().push(id.to_string());
+                    let cur = stage_r.load(Ordering::SeqCst);
+                    if cur == 1 && id == "opaque-v1" {
+                        // 模拟文件占用失败并追加 RecoveryRequired，旧 ID 随即失效
+                        stage_r.store(2, Ordering::SeqCst);
+                        return Err("外部文件被占用".into());
+                    }
+                    if cur == 2 && id == "opaque-v2" {
+                        stage_r.store(0, Ordering::SeqCst);
+                        return Ok(sample_view(Phase::Finished, false, 0));
+                    }
+                    Err(format!("PlanStale: 收到失效 ID {id}"))
+                }),
+            }));
+        }
+        startup_recovery(&ui);
+        wait_until(
+            &ui,
+            |u| !u.get_bisect_working() && u.get_bisect_phase().as_str() == "recovery",
+            Duration::from_secs(10),
+            "5D startup_recovery 超时",
+        );
+        // 首次点击：使用 opaque-v1 失败 -> 立即刷新恢复列表为 opaque-v2，保持锁定
+        ui.invoke_bisect_recover();
+        wait_until(
+            &ui,
+            |u| !u.get_bisect_working() && u.get_bisect_phase().as_str() == "recovery",
+            Duration::from_secs(10),
+            "5D 首次恢复失败刷新超时",
+        );
+        assert!(busy(), "recover 失败后必须继续锁定所有业务");
+        assert_eq!(ui.get_bisect_recovery_count(), 1);
+        assert!(
+            ui.get_bisect_recovery_detail()
+                .as_str()
+                .contains("已追加 RecoveryRequired"),
+            "recover 失败后必须刷新为最新恢复记录详情"
+        );
+        // 二次点击：必须使用刷新后的最新 opaque-v2 成功，绝不复用旧失效 opaque-v1
+        ui.invoke_bisect_recover();
+        wait_until(
+            &ui,
+            |u| !u.get_bisect_working() && u.get_bisect_phase().as_str() == "finished",
+            Duration::from_secs(10),
+            "5D 二次恢复超时",
+        );
+        assert!(!busy());
+        assert_eq!(
+            *seen_ids.lock().unwrap(),
+            vec!["opaque-v1".to_string(), "opaque-v2".to_string()]
+        );
+        ui.invoke_bisect_close();
+        assert!(!ui.get_show_bisect());
+
+        // 5E. 重发现不同事务（即使 target_label 完全相同）必须拒绝自动恢复并要求用户重新明确确认
+        let swap_state = Arc::new(AtomicUsize::new(1)); // 1=tx-a, 2=tx-b, 0=cleared
+        let swap_recover_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+        {
+            let st_d = Arc::clone(&swap_state);
+            let st_r = Arc::clone(&swap_state);
+            let rec_ids = Arc::clone(&swap_recover_ids);
+            set_hooks(Some(TestBisectHooks {
+                preview: Arc::new(|_, _| Err("unused".into())),
+                begin: Arc::new(|_, _| Err("unused".into())),
+                next_round: Arc::new(|_| Err("unused".into())),
+                apply_round: Arc::new(|_, _, _| Err("unused".into())),
+                feedback: Arc::new(|_, _, _| Err("unused".into())),
+                finish: Arc::new(|_| Err("unused".into())),
+                discover: Arc::new(move || match st_d.load(Ordering::SeqCst) {
+                    1 => {
+                        let mut v = sample_view(Phase::RecoveryRequired, false, 1);
+                        v.target_label = "InstA (1.21.1 · Fabric)".to_string();
+                        v.recovery_detail =
+                            "事务 ID：11111111-1111-4111-8111-111111111111".to_string();
+                        Ok(vec![("tx-a-v1".to_string(), v)])
+                    }
+                    2 => {
+                        let mut v = sample_view(Phase::RecoveryRequired, false, 1);
+                        // 刻意使用完全相同的 target_label 验证绝不按 target_label 误恢复其他事务
+                        v.target_label = "InstA (1.21.1 · Fabric)".to_string();
+                        v.recovery_detail =
+                            "事务 ID：22222222-2222-4222-8222-222222222222".to_string();
+                        Ok(vec![("tx-b-v1".to_string(), v)])
+                    }
+                    _ => Ok(Vec::new()),
+                }),
+                recover: Arc::new(move |id| {
+                    rec_ids.lock().unwrap().push(id.to_string());
+                    st_r.store(0, Ordering::SeqCst);
+                    Ok(sample_view(Phase::Finished, false, 0))
+                }),
+            }));
+        }
+        startup_recovery(&ui);
+        wait_until(
+            &ui,
+            |u| !u.get_bisect_working() && u.get_bisect_phase().as_str() == "recovery",
+            Duration::from_secs(10),
+            "5E startup_recovery 超时",
+        );
+        // 模拟磁盘上原事务消失并出现不同事务（同 target_label）
+        swap_state.store(2, Ordering::SeqCst);
+        ui.invoke_bisect_recover();
+        wait_until(
+            &ui,
+            |u| !u.get_bisect_working() && u.get_bisect_phase().as_str() == "recovery",
+            Duration::from_secs(10),
+            "5E 事务变化等待重新确认超时",
+        );
+        assert!(busy(), "发现不同事务后必须保持锁定");
+        assert!(
+            swap_recover_ids.lock().unwrap().is_empty(),
+            "重新发现不同事务时绝不能自动调用 recover 恢复其他实例"
+        );
+        assert!(ui
+            .get_bisect_recovery_detail()
+            .as_str()
+            .contains("22222222-2222-4222-8222-222222222222"));
+        assert!(ui.get_bisect_error().as_str().contains("重新勾选确认"));
+        // 用户看到更新后的 tx-b 并再次明确确认后，才允许恢复 tx-b-v1
+        ui.invoke_bisect_recover();
+        wait_until(
+            &ui,
+            |u| !u.get_bisect_working() && u.get_bisect_phase().as_str() == "finished",
+            Duration::from_secs(10),
+            "5E 用户确认新事务后恢复超时",
+        );
+        assert!(!busy());
+        assert_eq!(*swap_recover_ids.lock().unwrap(), vec!["tx-b-v1".to_string()]);
+        ui.invoke_bisect_close();
+        assert!(!ui.get_show_bisect());
+
+        // 5F. 同一日志（明确 UUID 相同）外部刷新了不透明 ID -> 每次从 discover 取最新 ID 并直接恢复
+        let ext_rot_state = Arc::new(AtomicUsize::new(1)); // 1=tx-c-v1, 2=tx-c-v2, 0=cleared
+        let ext_rot_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+        {
+            let st_d = Arc::clone(&ext_rot_state);
+            let st_r = Arc::clone(&ext_rot_state);
+            let ids_r = Arc::clone(&ext_rot_ids);
+            set_hooks(Some(TestBisectHooks {
+                preview: Arc::new(|_, _| Err("unused".into())),
+                begin: Arc::new(|_, _| Err("unused".into())),
+                next_round: Arc::new(|_| Err("unused".into())),
+                apply_round: Arc::new(|_, _, _| Err("unused".into())),
+                feedback: Arc::new(|_, _, _| Err("unused".into())),
+                finish: Arc::new(|_| Err("unused".into())),
+                discover: Arc::new(move || match st_d.load(Ordering::SeqCst) {
+                    1 => {
+                        let mut v = sample_view(Phase::RecoveryRequired, false, 1);
+                        v.recovery_detail =
+                            "事务 ID：33333333-3333-4333-8333-333333333333".to_string();
+                        Ok(vec![("tx-c-v1".to_string(), v)])
+                    }
+                    2 => {
+                        let mut v = sample_view(Phase::RecoveryRequired, false, 1);
+                        v.recovery_detail =
+                            "事务 ID：33333333-3333-4333-8333-333333333333（最新序号）"
+                                .to_string();
+                        Ok(vec![("tx-c-v2".to_string(), v)])
+                    }
+                    _ => Ok(Vec::new()),
+                }),
+                recover: Arc::new(move |id| {
+                    ids_r.lock().unwrap().push(id.to_string());
+                    if id == "tx-c-v2" {
+                        st_r.store(0, Ordering::SeqCst);
+                        Ok(sample_view(Phase::Finished, false, 0))
+                    } else {
+                        Err(format!("PlanStale: {id}"))
+                    }
+                }),
+            }));
+        }
+        startup_recovery(&ui);
+        wait_until(
+            &ui,
+            |u| !u.get_bisect_working() && u.get_bisect_phase().as_str() == "recovery",
+            Duration::from_secs(10),
+            "5F startup_recovery 超时",
+        );
+        ext_rot_state.store(2, Ordering::SeqCst);
+        ui.invoke_bisect_recover();
+        wait_until(
+            &ui,
+            |u| !u.get_bisect_working() && u.get_bisect_phase().as_str() == "finished",
+            Duration::from_secs(10),
+            "5F 使用最新不透明 ID 恢复超时",
+        );
+        assert!(!busy());
+        assert_eq!(*ext_rot_ids.lock().unwrap(), vec!["tx-c-v2".to_string()]);
+        ui.invoke_bisect_close();
+        assert!(!ui.get_show_bisect());
+
+        // 5G. 单组预览阻断 + begin/next_round 返回 Finished 时正常调用 finish 并进入完成页（不卡死、不误进异常恢复）
+        ui.set_sel_name("InstA".into());
+        set_hooks(Some(TestBisectHooks {
+            preview: Arc::new(|_, _| {
+                let mut v = sample_view(Phase::Ready, true, 0);
+                v.groups.truncate(1);
+                Ok(FakePlan { view: v })
+            }),
+            begin: Arc::new(|_, _| Err("单组预览不得进入 begin".into())),
+            next_round: Arc::new(|_| Err("unused".into())),
+            apply_round: Arc::new(|_, _, _| Err("unused".into())),
+            feedback: Arc::new(|_, _, _| Err("unused".into())),
+            finish: Arc::new(|_| Err("unused".into())),
+            discover: Arc::new(|| Ok(Vec::new())),
+            recover: Arc::new(|_| Err("unused".into())),
+        }));
+        ui.invoke_bisect_open();
+        wait_until(
+            &ui,
+            |u| !u.get_bisect_working() && u.get_bisect_phase().as_str() == "preview",
+            Duration::from_secs(10),
+            "5G 单组预检超时",
+        );
+        assert!(!ui.get_bisect_can_execute(), "单组预览必须禁止执行");
+        assert!(ui.get_bisect_status().as_str().contains("1 个"));
+        ui.invoke_bisect_begin();
+        assert!(!busy(), "单组点击 begin 必须被拒绝");
+        ui.invoke_bisect_close();
+        assert!(!ui.get_show_bisect());
+
+        let sg_finish_calls = Arc::new(AtomicUsize::new(0));
+        {
+            let sg_fin = Arc::clone(&sg_finish_calls);
+            set_hooks(Some(TestBisectHooks {
+                preview: Arc::new(|_, _| {
+                    Ok(FakePlan {
+                        view: sample_view(Phase::Ready, true, 0),
+                    })
+                }),
+                begin: Arc::new(|_, _| {
+                    let mut v = sample_view(Phase::Ready, true, 0);
+                    v.groups.truncate(1);
+                    Ok(FakeSession { view: v })
+                }),
+                next_round: Arc::new(|_| Err("Finished: 仅 1 个依赖组，无法继续拆分".into())),
+                apply_round: Arc::new(|_, _, _| Err("unused".into())),
+                feedback: Arc::new(|_, _, _| Err("unused".into())),
+                finish: Arc::new(move |s| {
+                    sg_fin.fetch_add(1, Ordering::SeqCst);
+                    s.view.phase = Phase::Finished;
+                    s.view.status.clear();
+                    Ok(s.view.clone())
+                }),
+                discover: Arc::new(|| Ok(Vec::new())),
+                recover: Arc::new(|_| Err("unused".into())),
+            }));
+        }
+        ui.invoke_bisect_open();
+        wait_until(
+            &ui,
+            |u| !u.get_bisect_working() && u.get_bisect_phase().as_str() == "preview",
+            Duration::from_secs(10),
+            "5G-2 预检超时",
+        );
+        ui.invoke_bisect_begin();
+        wait_until(
+            &ui,
+            |u| !u.get_bisect_working() && u.get_bisect_phase().as_str() == "finished",
+            Duration::from_secs(10),
+            "5G-2 begin/next_round Finished 未正常进入完成页",
+        );
+        assert!(!busy(), "单组 Finished 自动结束后必须释放锁");
+        assert_eq!(sg_finish_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            ui.get_bisect_status().as_str().contains("不可拆分")
+                || ui.get_bisect_status().as_str().contains("无法继续拆分"),
+            "单组 Finished 应给出明确提示，got={:?}",
+            ui.get_bisect_status()
+        );
         ui.invoke_bisect_close();
         assert!(!ui.get_show_bisect());
 
