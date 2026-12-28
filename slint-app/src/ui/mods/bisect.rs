@@ -2806,13 +2806,7 @@ pub(super) fn bind(ui: &AppWindow) {
                 .as_ref()
                 .map(|s| s.target.version.clone())
                 .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    if display_target_label.is_empty() {
-                        None
-                    } else {
-                        Some(display_target_label)
-                    }
-                })
+                .or((!display_target_label.is_empty()).then_some(display_target_label))
                 .or_else(|| {
                     let lbl = u.get_bisect_target_label().to_string();
                     if lbl.trim().is_empty() {

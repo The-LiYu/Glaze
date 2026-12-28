@@ -75,6 +75,18 @@ pub(crate) struct BisectModDecl {
 pub(crate) struct BisectFileMeta {
     pub(crate) decls: Vec<BisectModDecl>,
     pub(crate) cross_format_issue: Option<String>,
+    /// 实际选用的元数据来源格式（例如 Fabric / Forge / mcmod.info）。
+    pub(crate) formats: Vec<String>,
+    /// 仅由旧版 mcmod.info 提供元数据：依赖声明不完整，G12 拒绝执行。
+    pub(crate) legacy_mcmod: bool,
+}
+
+/// 实际启动会使用的有效窗口配置（全局配置严格读取 + 实例覆盖合并）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BisectWindow {
+    pub(crate) window_mode: String,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,21 +105,14 @@ pub(crate) struct BisectLoaderEvidence {
     pub(crate) issues: Vec<String>,
 }
 
-/// 实例覆盖配置的严格只读快照摘要：缺失返回 (false, "")，异常/不安全返回 Err。
-pub(crate) fn bisect_config_snapshot(
+/// G12 环境配置快照：严格读取全局配置与实例覆盖，合并得到实际窗口配置，
+/// 并返回组合快照摘要（均缺失时为 (false, "")）。任何不安全/损坏/未知窗口模式
+/// 都返回 Err，由 G12 拒绝执行。
+pub(crate) fn bisect_environment_snapshot(
     game_root: &Path,
     version: &str,
-) -> Result<(bool, String), String> {
-    match config::read_instance_override_snapshot(game_root, version)? {
-        Some((_settings, snap)) => {
-            let mut out = String::with_capacity(64);
-            for b in &snap.sha {
-                out.push_str(&format!("{b:02x}"));
-            }
-            Ok((true, out))
-        }
-        None => Ok((false, String::new())),
-    }
+) -> Result<(bool, String, BisectWindow), String> {
+    config::read_bisect_environment_snapshot(game_root, version)
 }
 // ---------------------------------------------------------------------------
 // 冻结接口模型

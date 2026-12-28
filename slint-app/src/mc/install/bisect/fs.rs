@@ -14,8 +14,15 @@ use crate::mc::install::cloning::{self, DirErr};
 use crate::net::Progress;
 
 pub(crate) const MAX_MOD_FILES: usize = 4096;
+/// 首版可执行的 Journal 文件总数与候选（已启用可分组的 Mod）数量上限。
+/// 日志每条都是完整快照；限制首版规模以保证最坏情况下的日志与恢复预算有界。
+pub(crate) const MAX_BISECT_FILES: usize = 128;
+pub(crate) const MAX_BISECT_CANDIDATES: usize = 48;
 pub(crate) const MAX_JOURNAL_RECORDS: usize = 8192;
+/// 单条日志文件上限。
 pub(crate) const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
+/// 单个事务日志总字节上限（读取流式校验并受此约束）。
+pub(crate) const MAX_JOURNAL_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct DirId {
@@ -76,6 +83,22 @@ pub(crate) fn open_dir_locked(
     let (handle, id, canonical) =
         cloning::open_plain_dir_locked(path, what).map_err(|e| map_dir_err(e, what))?;
     Ok((handle, DirId { volume: id.0, index: id.1 }, canonical))
+}
+
+/// 读取已持有目录句柄的身份，用于确认句柄仍指向同一目录。
+pub(crate) fn dir_handle_id(handle: &fs::File, what: &str) -> Result<DirId, Error> {
+    let (id, _links) = cloning::file_identity_links(handle)
+        .map_err(|e| Error::Failed(format!("读取{what}句柄身份失败：{e}")))?;
+    Ok(DirId::from(id))
+}
+
+pub(crate) fn file_identity_links_checked(
+    file: &fs::File,
+    what: &str,
+) -> Result<(DirId, u32), Error> {
+    let (id, links) = cloning::file_identity_links(file)
+        .map_err(|e| Error::Failed(format!("读取{what}文件身份失败：{e}")))?;
+    Ok((DirId::from(id), links))
 }
 
 pub(crate) fn canonical_child(root: &Path, rel: &str) -> PathBuf {
@@ -630,6 +653,15 @@ pub(crate) fn open_or_create_child_dir(
 }
 
 pub(crate) struct JournalBase {
+    pub(crate) root_path: PathBuf,
+    pub(crate) root_canonical: PathBuf,
+    pub(crate) root_id: DirId,
+    pub(crate) root_handle: fs::File,
+    pub(crate) glaze_path: PathBuf,
+    pub(crate) glaze_canonical: PathBuf,
+    pub(crate) glaze_id: DirId,
+    pub(crate) glaze_handle: fs::File,
+    pub(crate) pins: Vec<fs::File>,
     pub(crate) bisect_path: PathBuf,
     pub(crate) bisect_canonical: PathBuf,
     pub(crate) bisect_id: DirId,
@@ -678,18 +710,17 @@ pub(crate) fn open_journal_base_readonly() -> Result<Option<JournalBase>, Error>
             }
         }
     }
-    let _pins = pin_local(&root_path)?;
-    let (root_handle, _root_id, root_canonical) = open_dir_locked(&root_path, "启动器根目录")?;
+    let pins = pin_local(&root_path)?;
+    let (root_handle, root_id, root_canonical) = open_dir_locked(&root_path, "启动器根目录")?;
     let glaze_path = root_path.join("glaze");
-    let (glaze_handle, _glaze_id, glaze_canonical) = match open_dir_locked(&glaze_path, "glaze 目录")
-    {
-        Ok(v) => v,
-        Err(_) => match fs::symlink_metadata(&glaze_path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            _ => return Err(Error::UnsafePath("glaze 目录不是安全普通目录".into())),
-        },
-    };
-    drop(root_handle);
+    let (glaze_handle, glaze_id, glaze_canonical) =
+        match open_dir_locked(&glaze_path, "glaze 目录") {
+            Ok(v) => v,
+            Err(_) => match fs::symlink_metadata(&glaze_path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                _ => return Err(Error::UnsafePath("glaze 目录不是安全普通目录".into())),
+            },
+        };
     if !same_path(&glaze_canonical, &canonical_child(&root_canonical, "glaze")) {
         return Err(Error::UnsafePath("glaze 目录解析路径异常".into()));
     }
@@ -705,8 +736,16 @@ pub(crate) fn open_journal_base_readonly() -> Result<Option<JournalBase>, Error>
     if !same_path(&bisect_canonical, &canonical_child(&glaze_canonical, "bisect")) {
         return Err(Error::UnsafePath("bisect 事务目录解析路径异常".into()));
     }
-    drop(glaze_handle);
     Ok(Some(JournalBase {
+        root_path,
+        root_canonical,
+        root_id,
+        root_handle,
+        glaze_path,
+        glaze_canonical,
+        glaze_id,
+        glaze_handle,
+        pins,
         bisect_path,
         bisect_canonical,
         bisect_id,
@@ -716,12 +755,11 @@ pub(crate) fn open_journal_base_readonly() -> Result<Option<JournalBase>, Error>
 
 pub(crate) fn ensure_journal_base() -> Result<JournalBase, Error> {
     let root_path = absolutize(&journal_root())?;
-    let _pins = pin_local(&root_path)?;
-    let (root_handle, _root_id, root_canonical) = open_dir_locked(&root_path, "启动器根目录")?;
+    let pins = pin_local(&root_path)?;
+    let (root_handle, root_id, root_canonical) = open_dir_locked(&root_path, "启动器根目录")?;
     let glaze_path = root_path.join("glaze");
-    let (glaze_handle, _glaze_id, glaze_canonical) =
+    let (glaze_handle, glaze_id, glaze_canonical) =
         open_or_create_child_dir(&root_handle, &root_path, &root_canonical, "glaze")?;
-    drop(root_handle);
     if !same_path(&glaze_canonical, &canonical_child(&root_canonical, "glaze")) {
         return Err(Error::UnsafePath("glaze 目录解析路径异常".into()));
     }
@@ -731,11 +769,19 @@ pub(crate) fn ensure_journal_base() -> Result<JournalBase, Error> {
         &glaze_canonical,
         "bisect",
     )?;
-    drop(glaze_handle);
     if !same_path(&bisect_canonical, &canonical_child(&glaze_canonical, "bisect")) {
         return Err(Error::UnsafePath("bisect 事务目录解析路径异常".into()));
     }
     Ok(JournalBase {
+        root_path,
+        root_canonical,
+        root_id,
+        root_handle,
+        glaze_path,
+        glaze_canonical,
+        glaze_id,
+        glaze_handle,
+        pins,
         bisect_path: glaze_path.join("bisect"),
         bisect_canonical,
         bisect_id,
@@ -744,41 +790,72 @@ pub(crate) fn ensure_journal_base() -> Result<JournalBase, Error> {
 }
 
 pub(crate) fn verify_base_identity(base: &JournalBase) -> Result<(), Error> {
-    let held = {
-        let (id, _) = cloning::file_identity_links(&base.bisect_handle)
-            .map_err(|e| Error::Failed(format!("读取事务目录句柄身份失败：{e}")))?;
-        DirId::from(id)
-    };
-    if held != base.bisect_id {
+    if base.pins.is_empty() {
+        return Err(Error::UnsafePath("启动器根目录祖先保护缺失".into()));
+    }
+    if dir_handle_id(&base.root_handle, "启动器根目录")? != base.root_id {
+        return Err(Error::UnsafePath("启动器根目录句柄身份已变化".into()));
+    }
+    if dir_handle_id(&base.glaze_handle, "glaze 目录")? != base.glaze_id {
+        return Err(Error::UnsafePath("glaze 目录句柄身份已变化".into()));
+    }
+    if dir_handle_id(&base.bisect_handle, "bisect 事务目录")? != base.bisect_id {
         return Err(Error::UnsafePath("事务目录句柄身份已变化".into()));
+    }
+    let (probe, id, canonical) = open_dir_locked(&base.root_path, "启动器根目录")?;
+    drop(probe);
+    if id != base.root_id || !same_path(&canonical, &base.root_canonical) {
+        return Err(Error::UnsafePath("启动器根目录身份或解析路径已变化".into()));
+    }
+    let (probe, id, canonical) = open_dir_locked(&base.glaze_path, "glaze 目录")?;
+    drop(probe);
+    if id != base.glaze_id
+        || !same_path(&canonical, &base.glaze_canonical)
+        || !same_path(
+            &canonical,
+            &canonical_child(&base.root_canonical, "glaze"),
+        )
+    {
+        return Err(Error::UnsafePath("glaze 目录身份或解析路径已变化".into()));
     }
     let (probe, id, canonical) = open_dir_locked(&base.bisect_path, "bisect 事务目录")?;
     drop(probe);
-    if id != base.bisect_id || !same_path(&canonical, &base.bisect_canonical) {
+    if id != base.bisect_id
+        || !same_path(&canonical, &base.bisect_canonical)
+        || !same_path(
+            &canonical,
+            &canonical_child(&base.glaze_canonical, "bisect"),
+        )
+    {
         return Err(Error::UnsafePath("事务目录身份或解析路径已变化".into()));
     }
     Ok(())
 }
 
+/// 持有事务目录的拒绝删除/改名共享句柄；整个会话/恢复期间不得释放后重开。
 pub(crate) struct TxnDir {
     pub(crate) path: PathBuf,
     pub(crate) canonical: PathBuf,
     pub(crate) id: DirId,
+    pub(crate) handle: fs::File,
 }
 
 pub(crate) fn create_txn_dir(base: &JournalBase, id: &str) -> Result<TxnDir, Error> {
     verify_base_identity(base)?;
     let (handle, dir_id, canonical) =
         create_dir_atomic(&base.bisect_handle, &base.bisect_path, &base.bisect_canonical, id)?;
-    drop(handle);
     Ok(TxnDir {
         path: base.bisect_path.join(id),
         canonical,
         id: dir_id,
+        handle,
     })
 }
 
 pub(crate) fn verify_txn_dir(txn: &TxnDir) -> Result<fs::File, Error> {
+    if dir_handle_id(&txn.handle, "事务目录")? != txn.id {
+        return Err(Error::UnsafePath("事务目录句柄身份已变化".into()));
+    }
     let (handle, id, canonical) = open_dir_locked(&txn.path, "事务目录")?;
     if id != txn.id || !same_path(&canonical, &txn.canonical) {
         return Err(Error::UnsafePath("事务目录身份或解析路径已变化".into()));
@@ -786,17 +863,10 @@ pub(crate) fn verify_txn_dir(txn: &TxnDir) -> Result<fs::File, Error> {
     Ok(handle)
 }
 
+/// 安全边界：不在释放句柄后按路径删除空事务目录（外部可在间隙抢占同名
+/// 条目造成误删）；保留空目录现场，discover/begin 会忽略尚无正式记录的目录。
 pub(crate) fn cleanup_empty_txn_dir(txn: &TxnDir) {
-    if let Ok(handle) = verify_txn_dir(txn) {
-        let empty = match fs::read_dir(&txn.path) {
-            Ok(mut rd) => rd.next().is_none(),
-            Err(_) => false,
-        };
-        drop(handle);
-        if empty {
-            let _ = fs::remove_dir(&txn.path);
-        }
-    }
+    let _ = verify_txn_dir(txn);
 }
 
 #[cfg(windows)]
@@ -828,12 +898,13 @@ fn create_new_exclusive(path: &Path) -> Result<fs::File, Error> {
 
 /// 在受保护事务目录内独占创建临时文件、写入并 sync_all，
 /// 再用同句柄无覆盖改名发布，最后重新读取校验正式记录。
+/// 返回已核验并持有拒绝写入/删除共享句柄的正式记录文件。
 pub(crate) fn write_file_atomic(
     txn: &TxnDir,
     final_name: &str,
     bytes: &[u8],
     progress: &Progress,
-) -> Result<(), Error> {
+) -> Result<LockedFile, Error> {
     if progress.cancelled() {
         return Err(Error::Cancelled);
     }
@@ -873,17 +944,19 @@ pub(crate) fn write_file_atomic(
         Ok(())
     })();
     if let Err(e) = write_failed {
+        // 仅通过已验证的自有临时文件句柄标记删除，不按路径删除。
         let _ = mark_delete_handle(&file);
         return Err(e);
     }
     super::crash_point(&format!("before_publish:{final_name}"));
     let rename = rename_handle(&file, &final_abs);
-    drop(file);
     if let Err(e) = rename {
-        let _ = fs::remove_file(&tmp_abs);
+        // 发布失败：仍然只通过自身句柄清理临时文件；路径可能已被外部抢占。
+        let _ = mark_delete_handle(&file);
         return Err(e);
     }
-    // 重新读取并核对正式记录，同时确认目录身份未变。
+    drop(file);
+    // 重新读取并核对正式记录，同时确认目录身份未变，保持句柄存活。
     let dir_handle2 = verify_txn_dir(txn)?;
     let mut check = open_locked_file(&final_abs, "事务日志", false)?;
     if check.links != 1 || check.identity != tmp_id || check.size != bytes.len() as u64 {
@@ -903,24 +976,18 @@ pub(crate) fn write_file_atomic(
             "已发布事务日志读取期间身份变化".into(),
         ));
     }
-    drop(check);
     drop(dir_handle);
     drop(dir_handle2);
     super::crash_point(&format!("after_publish:{final_name}"));
-    Ok(())
+    Ok(check)
 }
 
-pub(crate) fn read_txn_records(
-    txn_path: &Path,
-    expected_id: Option<DirId>,
-) -> Result<(Vec<(u64, Vec<u8>)>, PathBuf), Error> {
-    let (dir_handle, id, canonical) = open_dir_locked(txn_path, "事务目录")?;
-    if expected_id.is_some_and(|expected| id != expected) {
-        return Err(Error::UnsafePath("事务目录身份不匹配".into()));
-    }
-    let rd = fs::read_dir(txn_path)
+/// 列出事务目录内已发布正式日志条目（忽略临时文件），校验命名、连续性与数量上限。
+pub(crate) fn list_txn_record_names(txn: &TxnDir) -> Result<Vec<(u64, String)>, Error> {
+    let _probe = verify_txn_dir(txn)?;
+    let rd = fs::read_dir(&txn.path)
         .map_err(|e| Error::Failed(format!("读取事务目录失败：{e}")))?;
-    let mut entries = Vec::new();
+    let mut entries: Vec<(u64, String)> = Vec::new();
     for entry in rd {
         let entry = entry.map_err(|e| Error::Failed(format!("读取事务目录失败：{e}")))?;
         let name = entry
@@ -948,28 +1015,44 @@ pub(crate) fn read_txn_records(
         let seq: u64 = name[..8]
             .parse()
             .map_err(|_| Error::UnsafePath("事务日志序号无效".into()))?;
-        entries.push((seq, entry.path()));
-    }
-    if entries.len() > MAX_JOURNAL_RECORDS {
-        return Err(Error::UnsafePath("事务日志数量超过上限".into()));
+        entries.push((seq, name));
+        if entries.len() > MAX_JOURNAL_RECORDS {
+            return Err(Error::UnsafePath("事务日志数量超过上限".into()));
+        }
     }
     entries.sort_by_key(|(seq, _)| *seq);
-    let mut records = Vec::with_capacity(entries.len());
-    for (idx, (seq, path)) in entries.into_iter().enumerate() {
-        if seq != idx as u64 + 1 {
-            return Err(Error::UnsafePath("事务日志序号不连续".into()));
+    for (idx, (seq, name)) in entries.iter().enumerate() {
+        if *seq != idx as u64 + 1 || *name != format!("{:08}.json", seq) {
+            return Err(Error::UnsafePath("事务日志序号不连续或名称异常".into()));
         }
-        let mut locked = open_locked_file(&path, "事务日志", false)?;
-        if locked.links != 1 || locked.size > MAX_JOURNAL_BYTES {
-            return Err(Error::UnsafePath("事务日志文件不满足安全条件".into()));
-        }
-        let bytes = read_handle_bounded(&mut locked.file, MAX_JOURNAL_BYTES, "事务日志")?;
-        let (id2, links2) = raw_file_identity_links(&locked.file, "事务日志")?;
-        if id2 != locked.identity || links2 != 1 || bytes.len() as u64 != locked.size {
-            return Err(Error::PlanStale("事务日志读取期间发生变化".into()));
-        }
-        records.push((seq, bytes));
     }
-    drop(dir_handle);
-    Ok((records, canonical))
+    Ok(entries)
+}
+
+/// 以拒绝写入/删除的共享句柄读取单条正式日志，返回字节与保持打开的句柄。
+pub(crate) fn read_txn_record(
+    txn: &TxnDir,
+    name: &str,
+) -> Result<(Vec<u8>, LockedFile), Error> {
+    if name.len() != 13
+        || !name.ends_with(".json")
+        || !name.as_bytes()[..8].iter().all(|b| b.is_ascii_digit())
+    {
+        return Err(Error::UnsafePath("事务日志文件名无效".into()));
+    }
+    let _probe = verify_txn_dir(txn)?;
+    let path = txn.path.join(name);
+    let mut locked = open_locked_file(&path, "事务日志", false)?;
+    if locked.links != 1 || locked.size > MAX_JOURNAL_BYTES {
+        return Err(Error::UnsafePath("事务日志文件不满足安全条件".into()));
+    }
+    let bytes = read_handle_bounded(&mut locked.file, MAX_JOURNAL_BYTES, "事务日志")?;
+    let (id2, links2) = raw_file_identity_links(&locked.file, "事务日志")?;
+    if id2 != locked.identity || links2 != 1 || bytes.len() as u64 != locked.size {
+        return Err(Error::PlanStale("事务日志读取期间发生变化".into()));
+    }
+    if sha256_hex(&bytes) != locked.sha256 {
+        return Err(Error::PlanStale("事务日志内容摘要复核不一致".into()));
+    }
+    Ok((bytes, locked))
 }

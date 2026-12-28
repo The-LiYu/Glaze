@@ -250,8 +250,21 @@ fn active_is_id(id: &str) -> bool {
     active_guard().as_deref() == Some(id)
 }
 
-fn active_is_none() -> bool {
-    active_guard().is_none()
+struct ActiveLease {
+    id: String,
+}
+
+impl ActiveLease {
+    fn acquire(id: &str) -> Result<Self, Error> {
+        acquire_active(id)?;
+        Ok(Self { id: id.to_string() })
+    }
+}
+
+impl Drop for ActiveLease {
+    fn drop(&mut self) {
+        release_active(&self.id);
+    }
 }
 
 #[cfg(test)]
@@ -311,6 +324,7 @@ fn current_loader_evidence(
     game_root: &Path,
     version: &str,
     isolated: bool,
+    window: &health::BisectWindow,
     progress: &Progress,
 ) -> Result<BisectLoaderEvidence, Error> {
     let target = HealthTarget {
@@ -318,11 +332,28 @@ fn current_loader_evidence(
         version: version.to_string(),
         isolated,
         java_path: String::new(),
-        window_mode: "window".into(),
-        width: 1280,
-        height: 720,
+        window_mode: window.window_mode.clone(),
+        width: window.width,
+        height: window.height,
     };
     health::bisect_loader_evidence(&target, progress).map_err(map_health_error)
+}
+
+fn check_unfinished_batch(instance_path: &Path) -> Result<(), String> {
+    match crate::mc::mods::batch::has_unfinished_transaction(instance_path) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err("实例存在未完成的 Mod 批量事务（G07），请先完成或恢复该事务".into()),
+        Err(e) => Err(format!(
+            "无法确认 Mod 批量事务状态：{}",
+            sanitize_short(&e, 180)
+        )),
+    }
+}
+
+fn batch_instance_path(record: &JournalRecord) -> PathBuf {
+    PathBuf::from(&record.origin.root_path)
+        .join("versions")
+        .join(&record.target.version)
 }
 
 fn target_label(record: &JournalRecord) -> String {
@@ -361,10 +392,8 @@ fn current_changed_files(record: &JournalRecord) -> Vec<String> {
 fn round_id_for(record: &JournalRecord) -> u64 {
     if let Some(round) = &record.current_round {
         round.round_id
-    } else if record.algo.next_round_id > 1 {
-        record.algo.next_round_id - 1
     } else {
-        0
+        record.algo.next_round_id.saturating_sub(1)
     }
 }
 
@@ -417,20 +446,6 @@ fn base_view(record: &JournalRecord) -> View {
     }
 }
 
-fn compute_plan_digest(record: &JournalRecord) -> Result<String, Error> {
-    let bytes = serde_json::to_vec(&(
-        &record.target,
-        &record.origin,
-        record.config_present,
-        &record.config_digest,
-        &record.loader,
-        &record.files,
-        &record.groups,
-    ))
-    .map_err(|e| Error::Failed(format!("无法计算计划摘要：{e}")))?;
-    Ok(fs::sha256_hex(&bytes))
-}
-
 fn safe_mod_file_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
@@ -477,103 +492,254 @@ fn classify_mod_file(name: &str) -> Result<ModKind, Error> {
     Ok(ModKind::Other)
 }
 
-fn verify_origin(record: &JournalRecord) -> Result<PathBuf, Error> {
-    let root_path = PathBuf::from(&record.origin.root_path);
-    if !root_path.is_absolute() {
-        return Err(Error::UnsafePath("事务记录的游戏根路径不是绝对路径".into()));
+/// 持有全部祖先、根/版本/实例/游戏/mods 目录句柄的固定 origin。
+/// 意图落盘、同句柄改名及结果复核期间必须保持该对象存活，禁止释放后重开路径。
+struct PinnedOrigin {
+    _pins: Vec<std_fs::File>,
+    root_handle: std_fs::File,
+    versions_handle: std_fs::File,
+    instance_handle: std_fs::File,
+    game_handle: std_fs::File,
+    mods_handle: std_fs::File,
+    root_path: PathBuf,
+    versions_path: PathBuf,
+    instance_path: PathBuf,
+    game_path: PathBuf,
+    mods_path: PathBuf,
+    root_canon: PathBuf,
+    versions_canon: PathBuf,
+    instance_canon: PathBuf,
+    game_canon: PathBuf,
+    mods_canon: PathBuf,
+    root_id: DirId,
+    versions_id: DirId,
+    instance_id: DirId,
+    game_id: DirId,
+    mods_id: DirId,
+}
+
+impl PinnedOrigin {
+    fn open_record(record: &JournalRecord) -> Result<Self, Error> {
+        if !record.target.isolated {
+            return Err(Error::UnsafePath("共享目录禁止执行改名".into()));
+        }
+        let root_path = PathBuf::from(&record.origin.root_path);
+        if !root_path.is_absolute() {
+            return Err(Error::UnsafePath("事务记录的游戏根路径不是绝对路径".into()));
+        }
+        let pins = fs::pin_local(&root_path)?;
+        let (root_handle, root_id, root_canon) =
+            fs::open_dir_locked(&root_path, "游戏根目录")?;
+        if root_id != record.origin.root_id
+            || !fs::same_path(&root_canon, &PathBuf::from(&record.origin.root_canonical))
+        {
+            return Err(Error::UnsafePath("游戏根目录身份或解析路径已变化".into()));
+        }
+        let versions_path = root_path.join("versions");
+        let (versions_handle, versions_id, versions_canon) =
+            fs::open_dir_locked(&versions_path, "版本目录")?;
+        if versions_id != record.origin.versions_id
+            || !fs::same_path(
+                &versions_canon,
+                &PathBuf::from(&record.origin.versions_canonical),
+            )
+            || !fs::same_path(
+                &versions_canon,
+                &fs::canonical_child(&root_canon, "versions"),
+            )
+        {
+            return Err(Error::UnsafePath("版本目录身份或解析路径已变化".into()));
+        }
+        crate::mc::modpack::missing::validate_segment(&record.target.version)
+            .map_err(|e| Error::UnsafePath(format!("记录中的版本名无效：{e}")))?;
+        crate::mc::install::validate_name(&record.target.version)
+            .map_err(|e| Error::UnsafePath(format!("记录中的版本名无效：{e}")))?;
+        let instance_path = versions_path.join(&record.target.version);
+        let (instance_handle, instance_id, instance_canon) =
+            fs::open_dir_locked(&instance_path, "实例目录")?;
+        if instance_id != record.origin.instance_id
+            || !fs::same_path(
+                &instance_canon,
+                &PathBuf::from(&record.origin.instance_canonical),
+            )
+            || !fs::same_path(
+                &instance_canon,
+                &fs::canonical_child(
+                    &root_canon,
+                    &format!("versions/{}", record.target.version),
+                ),
+            )
+        {
+            return Err(Error::UnsafePath("实例目录身份或解析路径已变化".into()));
+        }
+        let game_path =
+            crate::paths::instance_dir_at(&root_path, &record.target.version, true);
+        let (game_handle, game_id, game_canon) =
+            fs::open_dir_locked(&game_path, "实例游戏目录")?;
+        if game_id != record.origin.game_id
+            || !fs::same_path(&game_canon, &PathBuf::from(&record.origin.game_canonical))
+            || !fs::same_path(&game_canon, &instance_canon)
+        {
+            return Err(Error::UnsafePath("实例游戏目录身份或解析路径已变化".into()));
+        }
+        let expected_mods_rel = format!("versions/{}/mods", record.target.version);
+        if record.target.mods_rel != expected_mods_rel {
+            return Err(Error::UnsafePath("记录中的 mods 路径类别不一致".into()));
+        }
+        let mods_path = game_path.join("mods");
+        let (mods_handle, mods_id, mods_canon) =
+            fs::open_dir_locked(&mods_path, "mods 目录")?;
+        if mods_id != record.origin.mods_id
+            || !fs::same_path(&mods_canon, &PathBuf::from(&record.origin.mods_canonical))
+            || !fs::same_path(
+                &mods_canon,
+                &fs::canonical_child(&root_canon, &record.target.mods_rel),
+            )
+        {
+            return Err(Error::UnsafePath("mods 目录身份或解析路径已变化".into()));
+        }
+        if record.origin.root_id.volume != record.origin.versions_id.volume
+            || record.origin.root_id.volume != record.origin.instance_id.volume
+            || record.origin.root_id.volume != record.origin.game_id.volume
+            || record.origin.root_id.volume != record.origin.mods_id.volume
+            || record.origin.mods_id.volume != mods_id.volume
+        {
+            return Err(Error::UnsafePath("目标文件与目录不在同一本地卷".into()));
+        }
+        Ok(Self {
+            _pins: pins,
+            root_handle,
+            versions_handle,
+            instance_handle,
+            game_handle,
+            mods_handle,
+            root_path,
+            versions_path,
+            instance_path,
+            game_path,
+            mods_path,
+            root_canon,
+            versions_canon,
+            instance_canon,
+            game_canon,
+            mods_canon,
+            root_id,
+            versions_id,
+            instance_id,
+            game_id,
+            mods_id,
+        })
     }
-    let _pins = fs::pin_local(&root_path)?;
-    let (root_handle, root_id, root_canon) =
-        fs::open_dir_locked(&root_path, "游戏根目录")?;
-    drop(root_handle);
-    if root_id != record.origin.root_id
-        || !fs::same_path(&root_canon, &PathBuf::from(&record.origin.root_canonical))
-    {
-        return Err(Error::UnsafePath("游戏根目录身份或解析路径已变化".into()));
-    }
-    let versions_path = root_path.join("versions");
-    let (vh, versions_id, versions_canon) =
-        fs::open_dir_locked(&versions_path, "版本目录")?;
-    drop(vh);
-    if versions_id != record.origin.versions_id
-        || !fs::same_path(&versions_canon, &PathBuf::from(&record.origin.versions_canonical))
-        || !fs::same_path(
-            &versions_canon,
-            &fs::canonical_child(&root_canon, "versions"),
-        )
-    {
-        return Err(Error::UnsafePath("版本目录身份或解析路径已变化".into()));
-    }
-    crate::mc::modpack::missing::validate_segment(&record.target.version)
-        .map_err(|e| Error::UnsafePath(format!("记录中的版本名无效：{e}")))?;
-    crate::mc::install::validate_name(&record.target.version)
-        .map_err(|e| Error::UnsafePath(format!("记录中的版本名无效：{e}")))?;
-    let instance_path = versions_path.join(&record.target.version);
-    let (ih, instance_id, instance_canon) =
-        fs::open_dir_locked(&instance_path, "实例目录")?;
-    drop(ih);
-    if instance_id != record.origin.instance_id
-        || !fs::same_path(
-            &instance_canon,
-            &PathBuf::from(&record.origin.instance_canonical),
-        )
-        || !fs::same_path(
-            &instance_canon,
+
+    fn verify(&self, record: &JournalRecord) -> Result<(), Error> {
+        if !record.target.isolated {
+            return Err(Error::UnsafePath("共享目录禁止执行改名".into()));
+        }
+        if self.root_id != record.origin.root_id
+            || self.versions_id != record.origin.versions_id
+            || self.instance_id != record.origin.instance_id
+            || self.game_id != record.origin.game_id
+            || self.mods_id != record.origin.mods_id
+        {
+            return Err(Error::UnsafePath("目录句柄身份与事务记录不一致".into()));
+        }
+        if fs::dir_handle_id(&self.root_handle, "游戏根目录")? != self.root_id
+            || fs::dir_handle_id(&self.versions_handle, "版本目录")? != self.versions_id
+            || fs::dir_handle_id(&self.instance_handle, "实例目录")? != self.instance_id
+            || fs::dir_handle_id(&self.game_handle, "实例游戏目录")? != self.game_id
+            || fs::dir_handle_id(&self.mods_handle, "mods 目录")? != self.mods_id
+        {
+            return Err(Error::UnsafePath("已持有目录句柄身份发生变化".into()));
+        }
+        let checks: [(&Path, &str, DirId, &Path, &str); 5] = [
+            (
+                self.root_path.as_path(),
+                "游戏根目录",
+                self.root_id,
+                self.root_canon.as_path(),
+                record.origin.root_canonical.as_str(),
+            ),
+            (
+                self.versions_path.as_path(),
+                "版本目录",
+                self.versions_id,
+                self.versions_canon.as_path(),
+                record.origin.versions_canonical.as_str(),
+            ),
+            (
+                self.instance_path.as_path(),
+                "实例目录",
+                self.instance_id,
+                self.instance_canon.as_path(),
+                record.origin.instance_canonical.as_str(),
+            ),
+            (
+                self.game_path.as_path(),
+                "实例游戏目录",
+                self.game_id,
+                self.game_canon.as_path(),
+                record.origin.game_canonical.as_str(),
+            ),
+            (
+                self.mods_path.as_path(),
+                "mods 目录",
+                self.mods_id,
+                self.mods_canon.as_path(),
+                record.origin.mods_canonical.as_str(),
+            ),
+        ];
+        for (path, what, expected_id, canonical, recorded_canonical) in checks {
+            let (probe, id, canon) = fs::open_dir_locked(path, what)?;
+            drop(probe);
+            if id != expected_id
+                || !fs::same_path(&canon, canonical)
+                || !fs::same_path(&canon, &PathBuf::from(recorded_canonical))
+            {
+                return Err(Error::UnsafePath(format!(
+                    "{what}身份或解析路径已变化"
+                )));
+            }
+        }
+        if !fs::same_path(
+            &self.versions_canon,
+            &fs::canonical_child(&self.root_canon, "versions"),
+        ) || !fs::same_path(
+            &self.instance_canon,
             &fs::canonical_child(
-                &root_canon,
+                &self.root_canon,
                 &format!("versions/{}", record.target.version),
             ),
-        )
-    {
-        return Err(Error::UnsafePath("实例目录身份或解析路径已变化".into()));
+        ) || !fs::same_path(&self.game_canon, &self.instance_canon)
+            || !fs::same_path(
+                &self.mods_canon,
+                &fs::canonical_child(&self.root_canon, &record.target.mods_rel),
+            )
+        {
+            return Err(Error::UnsafePath(
+                "游戏目录解析路径关系异常或存在别名".into(),
+            ));
+        }
+        if record.origin.root_id.volume != record.origin.versions_id.volume
+            || record.origin.root_id.volume != record.origin.instance_id.volume
+            || record.origin.root_id.volume != record.origin.game_id.volume
+            || record.origin.root_id.volume != record.origin.mods_id.volume
+            || record.origin.mods_id.volume != self.mods_id.volume
+        {
+            return Err(Error::UnsafePath("目标文件与目录不在同一本地卷".into()));
+        }
+        Ok(())
     }
-    let game_path = crate::paths::instance_dir_at(
-        &root_path,
-        &record.target.version,
-        record.target.isolated,
-    );
-    let (gh, game_id, game_canon) = fs::open_dir_locked(&game_path, "实例游戏目录")?;
-    drop(gh);
-    let expected_game_canon = if record.target.isolated {
-        &instance_canon
-    } else {
-        &root_canon
-    };
-    if game_id != record.origin.game_id
-        || !fs::same_path(&game_canon, &PathBuf::from(&record.origin.game_canonical))
-        || !fs::same_path(&game_canon, expected_game_canon)
-    {
-        return Err(Error::UnsafePath("实例游戏目录身份或解析路径已变化".into()));
+
+    fn mods_path(&self) -> &Path {
+        &self.mods_path
     }
-    let expected_mods_rel = if record.target.isolated {
-        format!("versions/{}/mods", record.target.version)
-    } else {
-        "mods".to_string()
-    };
-    if record.target.mods_rel != expected_mods_rel {
-        return Err(Error::UnsafePath("记录中的 mods 路径类别不一致".into()));
+
+    fn mods_join(&self, name: &str) -> Result<PathBuf, Error> {
+        if !safe_mod_file_name(name) {
+            return Err(Error::UnsafePath("Mod 文件名不安全".into()));
+        }
+        Ok(self.mods_path.join(name))
     }
-    let mods_path = game_path.join("mods");
-    let (mh, mods_id, mods_canon) = fs::open_dir_locked(&mods_path, "mods 目录")?;
-    drop(mh);
-    if mods_id != record.origin.mods_id
-        || !fs::same_path(&mods_canon, &PathBuf::from(&record.origin.mods_canonical))
-        || !fs::same_path(
-            &mods_canon,
-            &fs::canonical_child(&root_canon, &record.target.mods_rel),
-        )
-    {
-        return Err(Error::UnsafePath("mods 目录身份或解析路径已变化".into()));
-    }
-    if record.origin.root_id.volume != record.origin.versions_id.volume
-        || record.origin.root_id.volume != record.origin.instance_id.volume
-        || record.origin.root_id.volume != record.origin.game_id.volume
-        || record.origin.root_id.volume != record.origin.mods_id.volume
-        || record.origin.mods_id.volume != mods_id.volume
-    {
-        return Err(Error::UnsafePath("目标文件与目录不在同一本地卷".into()));
-    }
-    Ok(mods_path)
 }
 
 fn read_mods_entries(mods_path: &Path) -> Result<Vec<String>, Error> {
@@ -604,8 +770,11 @@ fn read_mods_entries(mods_path: &Path) -> Result<Vec<String>, Error> {
     Ok(names)
 }
 
-fn verify_names_set(record: &JournalRecord, original: bool) -> Result<PathBuf, Error> {
-    let mods_path = verify_origin(record)?;
+fn verify_names_set(
+    record: &JournalRecord,
+    original: bool,
+    pinned: &PinnedOrigin,
+) -> Result<(), Error> {
     let mut expected = BTreeMap::new();
     for file in &record.files {
         let name = if original {
@@ -623,7 +792,7 @@ fn verify_names_set(record: &JournalRecord, original: bool) -> Result<PathBuf, E
             return Err(Error::UnsafePath("文件当前名称存在冲突".into()));
         }
     }
-    let actual = read_mods_entries(&mods_path)?;
+    let actual = read_mods_entries(pinned.mods_path())?;
     if actual.len() != expected.len() {
         return Err(Error::PlanStale("mods 目录文件集合已变化".into()));
     }
@@ -635,18 +804,20 @@ fn verify_names_set(record: &JournalRecord, original: bool) -> Result<PathBuf, E
             )));
         }
     }
-    Ok(mods_path)
+    Ok(())
 }
 
 fn verify_state(
     record: &JournalRecord,
     original: bool,
     progress: &Progress,
+    pinned: &PinnedOrigin,
 ) -> Result<(), Error> {
     if progress.cancelled() {
         return Err(Error::Cancelled);
     }
-    let mods_path = verify_names_set(record, original)?;
+    pinned.verify(record)?;
+    verify_names_set(record, original, pinned)?;
     for file in &record.files {
         if progress.cancelled() {
             return Err(Error::Cancelled);
@@ -656,28 +827,34 @@ fn verify_state(
         } else {
             &file.current_name
         };
-        fs::verify_file_identity(&mods_path.join(name), file, Some(progress))?;
+        let path = pinned.mods_join(name)?;
+        fs::verify_file_identity(&path, file, Some(progress))?;
     }
-    let _ = verify_origin(record)?;
+    pinned.verify(record)?;
     Ok(())
 }
 
-fn verify_context(record: &JournalRecord, progress: &Progress) -> Result<(), Error> {
+fn verify_context(
+    record: &JournalRecord,
+    pinned: &PinnedOrigin,
+    progress: &Progress,
+) -> Result<(), Error> {
     let root_path = PathBuf::from(&record.origin.root_path);
-    let (present, digest) =
-        health::bisect_config_snapshot(&root_path, &record.target.version).map_err(|e| {
+    let (present, digest, window) =
+        health::bisect_environment_snapshot(&root_path, &record.target.version).map_err(|e| {
             Error::MetadataUnknown(format!(
-                "实例配置无法安全读取：{}",
+                "实例/全局配置无法严格确定：{}",
                 sanitize_short(&e, 180)
             ))
         })?;
     if present != record.config_present || digest != record.config_digest {
-        return Err(Error::PlanStale("实例配置快照已变化".into()));
+        return Err(Error::PlanStale("实例/全局配置快照已变化".into()));
     }
     let evidence = current_loader_evidence(
         &root_path,
         &record.target.version,
         record.target.isolated,
+        &window,
         progress,
     )?;
     if evidence.mc != record.loader.mc
@@ -687,6 +864,7 @@ fn verify_context(record: &JournalRecord, progress: &Progress) -> Result<(), Err
     {
         return Err(Error::PlanStale("实例加载器证据已变化".into()));
     }
+    pinned.verify(record)?;
     Ok(())
 }
 
@@ -703,11 +881,11 @@ pub(crate) fn preview(target: Target, progress: &Progress) -> Result<Plan, Error
         .map_err(|e| Error::InvalidState(format!("版本名无效：{e}")))?;
     let root_path = fs::absolutize(&target.game_root)?;
     let _pins = fs::pin_local(&root_path)?;
-    let (root_handle, root_id, root_canon) = fs::open_dir_locked(&root_path, "游戏根目录")?;
-    drop(root_handle);
+    let (_root_handle, root_id, root_canon) =
+        fs::open_dir_locked(&root_path, "游戏根目录")?;
     let versions_path = root_path.join("versions");
-    let (vh, versions_id, versions_canon) = fs::open_dir_locked(&versions_path, "版本目录")?;
-    drop(vh);
+    let (_versions_handle, versions_id, versions_canon) =
+        fs::open_dir_locked(&versions_path, "版本目录")?;
     if !fs::same_path(
         &versions_canon,
         &fs::canonical_child(&root_canon, "versions"),
@@ -715,8 +893,8 @@ pub(crate) fn preview(target: Target, progress: &Progress) -> Result<Plan, Error
         return Err(Error::UnsafePath("版本目录解析路径异常".into()));
     }
     let instance_path = versions_path.join(&target.version);
-    let (ih, instance_id, instance_canon) = fs::open_dir_locked(&instance_path, "实例目录")?;
-    drop(ih);
+    let (_instance_handle, instance_id, instance_canon) =
+        fs::open_dir_locked(&instance_path, "实例目录")?;
     if !fs::same_path(
         &instance_canon,
         &fs::canonical_child(&root_canon, &format!("versions/{}", target.version)),
@@ -725,8 +903,8 @@ pub(crate) fn preview(target: Target, progress: &Progress) -> Result<Plan, Error
     }
     let game_path =
         crate::paths::instance_dir_at(&root_path, &target.version, target.isolated);
-    let (gh, game_id, game_canon) = fs::open_dir_locked(&game_path, "实例游戏目录")?;
-    drop(gh);
+    let (_game_handle, game_id, game_canon) =
+        fs::open_dir_locked(&game_path, "实例游戏目录")?;
     let expected_game_canon = if target.isolated {
         &instance_canon
     } else {
@@ -760,9 +938,10 @@ pub(crate) fn preview(target: Target, progress: &Progress) -> Result<Plan, Error
             true
         }
     };
-    let (mods_id, mods_canon) = if mods_exists {
+    let mut mods_id = game_id;
+    let mut mods_canon = game_canon.clone();
+    let _mods_handle = if mods_exists {
         let (mh, id, canon) = fs::open_dir_locked(&mods_path, "mods 目录")?;
-        drop(mh);
         if !fs::same_path(
             &canon,
             &fs::canonical_child(&root_canon, &mods_rel),
@@ -772,15 +951,17 @@ pub(crate) fn preview(target: Target, progress: &Progress) -> Result<Plan, Error
         if id.volume != root_id.volume {
             return Err(Error::UnsafePath("mods 目录与游戏根不在同一本地卷".into()));
         }
-        (id, canon)
+        mods_id = id;
+        mods_canon = canon;
+        Some(mh)
     } else {
-        (game_id, game_canon.clone())
+        None
     };
 
-    let (config_present, config_digest) =
-        health::bisect_config_snapshot(&root_path, &target.version).map_err(|e| {
+    let (config_present, config_digest, window) =
+        health::bisect_environment_snapshot(&root_path, &target.version).map_err(|e| {
             Error::MetadataUnknown(format!(
-                "实例配置不可信或损坏：{}",
+                "实例/全局配置不可信或无法严格确定：{}",
                 sanitize_short(&e, 180)
             ))
         })?;
@@ -788,6 +969,7 @@ pub(crate) fn preview(target: Target, progress: &Progress) -> Result<Plan, Error
         &root_path,
         &target.version,
         target.isolated,
+        &window,
         progress,
     )?;
 
@@ -798,6 +980,9 @@ pub(crate) fn preview(target: Target, progress: &Progress) -> Result<Plan, Error
 
     if !target.isolated {
         blockers.push("共享目录仅支持只读预览，禁止执行 Mod 改名".into());
+    }
+    if let Err(reason) = check_unfinished_batch(&instance_path) {
+        blockers.push(reason);
     }
     if !mods_exists {
         blockers.push("mods 目录不存在，没有可测试的已启用 Mod".into());
@@ -925,6 +1110,20 @@ pub(crate) fn preview(target: Target, progress: &Progress) -> Result<Plan, Error
         if enabled_count == 0 {
             blockers.push("没有已启用的 Mod JAR 可供排错".into());
         }
+        if enabled_count > fs::MAX_BISECT_CANDIDATES {
+            blockers.push(format!(
+                "已启用可排错 Mod 数量 {} 超过首版上限 {}，无法保证日志与恢复预算",
+                enabled_count,
+                fs::MAX_BISECT_CANDIDATES
+            ));
+        }
+        if files.len() > fs::MAX_BISECT_FILES {
+            blockers.push(format!(
+                "mods 目录文件数量 {} 超过首版上限 {}，无法保证日志与恢复预算",
+                files.len(),
+                fs::MAX_BISECT_FILES
+            ));
+        }
     }
 
     let outcome = group::build_groups(&loader, &mod_inputs);
@@ -936,7 +1135,12 @@ pub(crate) fn preview(target: Target, progress: &Progress) -> Result<Plan, Error
     );
     let groups = outcome.groups;
     let group_count = groups.len();
-    let can_execute = blockers.is_empty() && target.isolated && !groups.is_empty();
+    if group_count < 2 {
+        blockers.push(
+            "仅有零个或一个依赖分组：单组只读展示，不支持开始排错事务".into(),
+        );
+    }
+    let mut can_execute = blockers.is_empty() && target.isolated && group_count >= 2;
     let mut record = JournalRecord {
         schema: journal::SCHEMA,
         id: String::new(),
@@ -991,8 +1195,12 @@ pub(crate) fn preview(target: Target, progress: &Progress) -> Result<Plan, Error
         status: String::new(),
         recovery_detail: String::new(),
     };
-    let digest = compute_plan_digest(&record)?;
+    let digest = journal::compute_plan_digest(&record)?;
     record.plan_digest = digest.clone();
+    if let Err(reason) = journal::ensure_session_budget(&record) {
+        blockers.push(format!("无法保证事务日志容量：{reason}"));
+        can_execute = false;
+    }
     record.status = if can_execute {
         "已生成只读排错计划；请先确认原始问题可复现，再开始会话".into()
     } else {
@@ -1034,11 +1242,21 @@ pub(crate) fn begin(plan: Plan, progress: &Progress) -> Result<Session, Error> {
         };
         return Err(Error::InvalidState(reason));
     }
-    if compute_plan_digest(&plan.record)? != plan.plan_digest {
+    if plan.record.groups.len() < 2 {
+        return Err(Error::InvalidState(
+            "单组或空分组只读展示，禁止创建事务".into(),
+        ));
+    }
+    if journal::compute_plan_digest(&plan.record)? != plan.plan_digest {
         return Err(Error::PlanStale("计划摘要不一致".into()));
     }
-    verify_state(&plan.record, true, progress)?;
-    verify_context(&plan.record, progress)?;
+    if let Err(reason) = journal::ensure_session_budget(&plan.record) {
+        return Err(Error::InvalidState(reason));
+    }
+    let pinned = PinnedOrigin::open_record(&plan.record)?;
+    verify_state(&plan.record, true, progress, &pinned)?;
+    verify_context(&plan.record, &pinned, progress)?;
+    check_unfinished_batch(&batch_instance_path(&plan.record)).map_err(Error::Busy)?;
     let base = fs::ensure_journal_base()?;
     let existing = journal::list_txn_ids(&base)?;
     for old_id in existing {
@@ -1069,17 +1287,20 @@ pub(crate) fn begin(plan: Plan, progress: &Progress) -> Result<Session, Error> {
     record.pending_feedback = None;
     record.history.clear();
     record.recovery_detail.clear();
-    record.status = if record.algo.candidate_groups.len() <= 1 && !record.groups.is_empty() {
-        "只有一个候选分组，无需继续二分；请查看候选后结束会话".into()
-    } else {
-        "排错会话已创建，原始状态已记录；尚未修改任何文件".into()
-    };
+    record.status = "排错会话已创建，原始状态已记录；尚未修改任何文件".into();
     let mut chain = JournalChain {
         txn,
         last_seq: 0,
         last_hash: journal::GENESIS_HASH.to_string(),
+        total_bytes: 0,
+        held: Vec::new(),
     };
     if let Err(e) = journal::write_new(&mut chain, &mut record, progress) {
+        fs::cleanup_empty_txn_dir(&chain.txn);
+        release_active(&id);
+        return Err(e);
+    }
+    if let Err(e) = pinned.verify(&record) {
         fs::cleanup_empty_txn_dir(&chain.txn);
         release_active(&id);
         return Err(e);
@@ -1127,7 +1348,7 @@ fn recovery_context_text(record: &JournalRecord) -> String {
         record
             .target
             .game_root
-            .trim_end_matches(|c| c == '/' || c == '\\'),
+            .trim_end_matches(['/', '\\']),
         record.target.mods_rel
     );
     if let Some(op) = &record.pending_intent {
@@ -1235,14 +1456,20 @@ fn resolve_pending_intent(
     chain: &mut JournalChain,
     record: &mut JournalRecord,
     progress: &Progress,
+    pinned: &PinnedOrigin,
 ) -> Result<(), Error> {
     let Some(op) = record.pending_intent.clone() else {
         return Ok(());
     };
-    let mods_path = verify_origin(record)
+    pinned
+        .verify(record)
         .map_err(|e| Error::RecoveryRequired(format!("复核游戏目录失败：{e}")))?;
-    let from_abs = mods_path.join(&op.from);
-    let to_abs = mods_path.join(&op.to);
+    let from_abs = pinned
+        .mods_join(&op.from)
+        .map_err(|e| Error::RecoveryRequired(format!("复核原路径失败：{e}")))?;
+    let to_abs = pinned
+        .mods_join(&op.to)
+        .map_err(|e| Error::RecoveryRequired(format!("复核目标路径失败：{e}")))?;
     let from_state = check_op_path(&from_abs, &op, "待改名原位置")?;
     let to_state = check_op_path(&to_abs, &op, "改名目标位置")?;
     let file_idx = record
@@ -1288,6 +1515,9 @@ fn resolve_pending_intent(
                 Error::RecoveryRequired(format!("无法记录改名意图核对结果：{e}"))
             })?;
             *record = next;
+            pinned
+                .verify(record)
+                .map_err(|e| Error::RecoveryRequired(format!("核对后目录复核失败：{e}")))?;
             Ok(())
         }
         (PathCheck::Missing, PathCheck::Match) => {
@@ -1307,6 +1537,9 @@ fn resolve_pending_intent(
                 Error::RecoveryRequired(format!("无法记录改名意图核对结果：{e}"))
             })?;
             *record = next;
+            pinned
+                .verify(record)
+                .map_err(|e| Error::RecoveryRequired(format!("核对后目录复核失败：{e}")))?;
             Ok(())
         }
     }
@@ -1316,9 +1549,13 @@ fn restore_original(
     chain: &mut JournalChain,
     record: &mut JournalRecord,
     progress: &Progress,
+    pinned: &PinnedOrigin,
 ) -> Result<(), Error> {
+    pinned
+        .verify(record)
+        .map_err(|e| Error::RecoveryRequired(format!("恢复前复核目录失败：{e}")))?;
     if record.pending_intent.is_some() {
-        resolve_pending_intent(chain, record, progress)?;
+        resolve_pending_intent(chain, record, progress, pinned)?;
     }
     if record.phase != "Restoring" {
         let mut next = record.clone();
@@ -1328,6 +1565,9 @@ fn restore_original(
             Error::RecoveryRequired(format!("无法进入恢复阶段：{e}"))
         })?;
         *record = next;
+        pinned
+            .verify(record)
+            .map_err(|e| Error::RecoveryRequired(format!("进入恢复阶段后目录复核失败：{e}")))?;
     }
     while let Some(orig) = record.pending_restore.last().cloned() {
         if progress.cancelled() {
@@ -1357,10 +1597,17 @@ fn restore_original(
                 sanitize_short(&file.current_name, 80)
             )));
         }
-        let mods_path = verify_names_set(record, false)
+        pinned
+            .verify(record)
+            .map_err(|e| Error::RecoveryRequired(format!("恢复前复核目录失败：{e}")))?;
+        verify_names_set(record, false, pinned)
             .map_err(|e| Error::RecoveryRequired(format!("恢复前复核文件集合失败：{e}")))?;
-        let from_abs = mods_path.join(&file.current_name);
-        let to_abs = mods_path.join(&file.original_name);
+        let from_abs = pinned
+            .mods_join(&file.current_name)
+            .map_err(|e| Error::RecoveryRequired(format!("恢复原路径无效：{e}")))?;
+        let to_abs = pinned
+            .mods_join(&file.original_name)
+            .map_err(|e| Error::RecoveryRequired(format!("恢复目标路径无效：{e}")))?;
         fs::ensure_target_absent(&to_abs, "原始位置")
             .map_err(|e| Error::RecoveryRequired(format!("无法恢复 {}：{e}", sanitize_short(&orig, 80))))?;
         fs::verify_file_identity(&from_abs, &file, Some(progress)).map_err(|e| match e {
@@ -1383,11 +1630,17 @@ fn restore_original(
         next.phase = "Restoring".into();
         next.pending_intent = Some(op);
         next.status = "正在恢复原始状态".into();
+        pinned
+            .verify(record)
+            .map_err(|e| Error::RecoveryRequired(format!("写入恢复意图前复核目录失败：{e}")))?;
         journal::write_new(chain, &mut next, progress).map_err(|e| {
             Error::RecoveryRequired(format!("写入恢复意图失败：{e}"))
         })?;
         *record = next;
         crash_point("after_restore_intent_persist");
+        pinned
+            .verify(record)
+            .map_err(|e| Error::RecoveryRequired(format!("恢复意图落盘后复核目录失败：{e}")))?;
         if let Err(e) = fs::rename_verified(
             &from_abs,
             &to_abs,
@@ -1407,6 +1660,9 @@ fn restore_original(
             });
         }
         crash_point("after_restore_rename_before_applied");
+        pinned
+            .verify(record)
+            .map_err(|e| Error::RecoveryRequired(format!("恢复改名后复核目录失败：{e}")))?;
         let mut next = record.clone();
         next.pending_intent = None;
         if let Some(slot) = next
@@ -1427,9 +1683,12 @@ fn restore_original(
             Error::RecoveryRequired(format!("写入恢复结果失败：{e}"))
         })?;
         *record = next;
+        pinned
+            .verify(record)
+            .map_err(|e| Error::RecoveryRequired(format!("恢复结果落盘后复核目录失败：{e}")))?;
         crash_point("after_restore_applied_journal");
     }
-    verify_state(record, true, progress).map_err(|e| match e {
+    verify_state(record, true, progress, pinned).map_err(|e| match e {
         Error::Cancelled => Error::Cancelled,
         other => Error::RecoveryRequired(format!("恢复后复核原始状态失败：{other}")),
     })
@@ -1467,8 +1726,11 @@ pub(crate) fn apply_round(
     if round.round.disable.is_empty() {
         return Err(Error::InvalidState("本轮禁用集合为空".into()));
     }
-    verify_state(&session.record, true, progress)?;
-    verify_context(&session.record, progress)?;
+    let pinned = PinnedOrigin::open_record(&session.record)?;
+    verify_state(&session.record, true, progress, &pinned)?;
+    verify_context(&session.record, &pinned, progress)?;
+    check_unfinished_batch(&batch_instance_path(&session.record)).map_err(Error::Busy)?;
+    journal::ensure_round_budget(&session.chain, &session.record, &round.round)?;
 
     let mut file_indices: Vec<usize> = Vec::new();
     for name in &round.round.disable {
@@ -1502,16 +1764,21 @@ pub(crate) fn apply_round(
             return Err(Error::Cancelled);
         }
         if applied_any {
-            if let Err(e) = verify_names_set(&session.record, false) {
+            if let Err(e) = verify_names_set(&session.record, false, &pinned) {
                 let detail = format!("应用下一项前复核文件集合失败：{e}");
                 session.mark_recovery(detail.clone());
                 return Err(Error::RecoveryRequired(detail));
             }
-            if let Err(e) = verify_origin(&session.record) {
+            if let Err(e) = pinned.verify(&session.record) {
                 let detail = format!("应用下一项前复核目录失败：{e}");
                 session.mark_recovery(detail.clone());
                 return Err(Error::RecoveryRequired(detail));
             }
+        }
+        if let Err(e) = pinned.verify(&session.record) {
+            let detail = format!("写入应用意图前复核目录失败：{e}");
+            session.mark_recovery(detail.clone());
+            return Err(Error::RecoveryRequired(detail));
         }
         let file = session.record.files[file_idx].clone();
         let op = JournalOp {
@@ -1559,16 +1826,27 @@ pub(crate) fn apply_round(
             );
             return Err(Error::Cancelled);
         }
-        let mods_path_now = match verify_origin(&session.record) {
+        if let Err(e) = pinned.verify(&session.record) {
+            let detail = format!("改名意图记录后复核目录失败：{e}");
+            session.mark_recovery(detail.clone());
+            return Err(Error::RecoveryRequired(detail));
+        }
+        let from_abs = match pinned.mods_join(&file.original_name) {
             Ok(p) => p,
             Err(e) => {
-                let detail = format!("改名意图记录后复核目录失败：{e}");
+                let detail = format!("改名原路径无效：{e}");
                 session.mark_recovery(detail.clone());
                 return Err(Error::RecoveryRequired(detail));
             }
         };
-        let from_abs = mods_path_now.join(&file.original_name);
-        let to_abs = mods_path_now.join(file.disabled_name());
+        let to_abs = match pinned.mods_join(&file.disabled_name()) {
+            Ok(p) => p,
+            Err(e) => {
+                let detail = format!("改名目标路径无效：{e}");
+                session.mark_recovery(detail.clone());
+                return Err(Error::RecoveryRequired(detail));
+            }
+        };
         if let Err(e) = fs::rename_verified(
             &from_abs,
             &to_abs,
@@ -1590,6 +1868,11 @@ pub(crate) fn apply_round(
             });
         }
         crash_point("after_rename_before_applied");
+        if let Err(e) = pinned.verify(&session.record) {
+            let detail = format!("改名后复核目录失败：{e}");
+            session.mark_recovery(detail.clone());
+            return Err(Error::RecoveryRequired(detail));
+        }
         let mut applied = session.record.clone();
         applied.pending_intent = None;
         if let Some(slot) = applied.files.get_mut(file_idx) {
@@ -1612,7 +1895,7 @@ pub(crate) fn apply_round(
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
-    if let Err(e) = verify_state(&session.record, false, progress) {
+    if let Err(e) = verify_state(&session.record, false, progress, &pinned) {
         let detail = format!("应用本轮后复核文件状态失败：{e}");
         session.mark_recovery(detail.clone());
         return Err(Error::RecoveryRequired(detail));
@@ -1656,7 +1939,15 @@ pub(crate) fn feedback(
         ));
     }
     let progress = Progress::default();
-    if let Err(e) = verify_state(&session.record, false, &progress) {
+    let pinned = match PinnedOrigin::open_record(&session.record) {
+        Ok(p) => p,
+        Err(e) => {
+            let detail = format!("反馈前复核目录失败：{e}");
+            session.mark_recovery(detail.clone());
+            return Err(Error::RecoveryRequired(detail));
+        }
+    };
+    if let Err(e) = verify_state(&session.record, false, &progress, &pinned) {
         let detail = format!("反馈前复核文件状态失败：{e}");
         session.mark_recovery(detail.clone());
         return Err(Error::RecoveryRequired(detail));
@@ -1688,7 +1979,9 @@ pub(crate) fn feedback(
         return Err(Error::RecoveryRequired(detail));
     }
     session.record = restoring;
-    if let Err(e) = restore_original(&mut session.chain, &mut session.record, &progress) {
+    if let Err(e) =
+        restore_original(&mut session.chain, &mut session.record, &progress, &pinned)
+    {
         let detail = match e {
             Error::RecoveryRequired(d) => {
                 recovery_detail_with_log(&session.chain, &session.record, &d)
@@ -1743,11 +2036,23 @@ pub(crate) fn finish(session: &mut Session) -> Result<View, Error> {
     match session.record.phase.as_str() {
         "Finished" => {
             release_active(&session.id);
-            return Ok(session.view());
+            Ok(session.view())
         }
         "Ready" => {
             let progress = Progress::default();
-            if let Err(e) = verify_state(&session.record, true, &progress) {
+            let pinned = match PinnedOrigin::open_record(&session.record) {
+                Ok(p) => p,
+                Err(e) => {
+                    let detail = recovery_detail_with_log(
+                        &session.chain,
+                        &session.record,
+                        &format!("结束前复核目录失败：{e}"),
+                    );
+                    session.mark_recovery(detail.clone());
+                    return Err(Error::RecoveryRequired(detail));
+                }
+            };
+            if let Err(e) = verify_state(&session.record, true, &progress, &pinned) {
                 let detail = recovery_detail_with_log(
                     &session.chain,
                     &session.record,
@@ -1781,6 +2086,18 @@ pub(crate) fn finish(session: &mut Session) -> Result<View, Error> {
         }
         "AwaitingFeedback" => {
             let progress = Progress::default();
+            let pinned = match PinnedOrigin::open_record(&session.record) {
+                Ok(p) => p,
+                Err(e) => {
+                    let detail = recovery_detail_with_log(
+                        &session.chain,
+                        &session.record,
+                        &format!("结束前复核目录失败：{e}"),
+                    );
+                    session.mark_recovery(detail.clone());
+                    return Err(Error::RecoveryRequired(detail));
+                }
+            };
             let mut restoring = session.record.clone();
             restoring.phase = "Restoring".into();
             restoring.pending_feedback = None;
@@ -1796,7 +2113,9 @@ pub(crate) fn finish(session: &mut Session) -> Result<View, Error> {
                 }
             }
             session.record = restoring;
-            if let Err(e) = restore_original(&mut session.chain, &mut session.record, &progress) {
+            if let Err(e) =
+                restore_original(&mut session.chain, &mut session.record, &progress, &pinned)
+            {
                 let detail = match e {
                     Error::RecoveryRequired(d) => {
                         recovery_detail_with_log(&session.chain, &session.record, &d)
@@ -1850,6 +2169,8 @@ pub(crate) fn finish(session: &mut Session) -> Result<View, Error> {
                 txn: loaded.txn,
                 last_seq: loaded.last_seq,
                 last_hash: loaded.last_hash,
+                total_bytes: loaded.total_bytes,
+                held: loaded.held,
             };
             if session.record.phase == "Finished" {
                 release_active(&session.id);
@@ -1882,8 +2203,20 @@ fn recover_record_to_finished(
     if record.phase == "Finished" {
         return Ok(());
     }
+    let pinned = match PinnedOrigin::open_record(record) {
+        Ok(p) => p,
+        Err(e) => {
+            let detail = recovery_detail_with_log(
+                chain,
+                record,
+                &format!("恢复前目录/路径校验失败：{e}"),
+            );
+            persist_recovery_required(chain, record, &detail);
+            return Err(Error::RecoveryRequired(detail));
+        }
+    };
     if record.phase == "Ready" {
-        if let Err(e) = verify_state(record, true, &progress) {
+        if let Err(e) = verify_state(record, true, &progress, &pinned) {
             let detail = recovery_detail_with_log(
                 chain,
                 record,
@@ -1929,7 +2262,7 @@ fn recover_record_to_finished(
         }
         *record = next;
     }
-    match restore_original(chain, record, &progress) {
+    match restore_original(chain, record, &progress, &pinned) {
         Ok(()) => {
             let mut next = record.clone();
             next.phase = "Finished".into();
@@ -1984,7 +2317,7 @@ pub(crate) fn discover() -> Result<Vec<RecoveryInfo>, Error> {
         view.phase = Phase::RecoveryRequired;
         view.can_execute = false;
         view.status = "发现未完成的 G12 事务；重启后不继续测试轮次，只提供恢复原始状态".into();
-        match verify_origin(&loaded.record) {
+        match PinnedOrigin::open_record(&loaded.record) {
             Ok(_) => {
                 view.warnings.push(
                     "发现未完成的 G12 事务；重启后不会继续测试轮次，只提供恢复原始状态。"
@@ -2016,23 +2349,26 @@ pub(crate) fn discover() -> Result<Vec<RecoveryInfo>, Error> {
 }
 
 pub(crate) fn recover(id: &RecoveryId) -> Result<View, Error> {
-    if !active_is_none() {
-        return Err(Error::Busy("有进行中的 G12 排错会话".into()));
-    }
     let Some(base) = fs::open_journal_base_readonly()? else {
         return Err(Error::PlanStale("没有可恢复的 G12 事务目录".into()));
     };
     if !journal::is_valid_id(&id.id) {
         return Err(Error::UnsafePath("恢复记录 ID 无效".into()));
     }
+    // 原子取得独占事务操作权；失败/成功均通过 Drop 释放，防止两个恢复并发。
+    let _lease = ActiveLease::acquire(&id.id)?;
     let loaded = journal::load_txn(&base, &id.id)?;
-    if !loaded.record_hashes.contains(&id.digest) {
-        return Err(Error::PlanStale("恢复记录不属于该已验证事务".into()));
+    if id.digest != loaded.last_hash {
+        return Err(Error::PlanStale(
+            "恢复确认已过期：事务日志已变化，请重新发现最新记录".into(),
+        ));
     }
     let mut chain = JournalChain {
         txn: loaded.txn,
         last_seq: loaded.last_seq,
         last_hash: loaded.last_hash,
+        total_bytes: loaded.total_bytes,
+        held: loaded.held,
     };
     let mut record = loaded.record;
     if record.phase != "Finished" {

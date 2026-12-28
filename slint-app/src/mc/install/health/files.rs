@@ -158,16 +158,27 @@ pub(crate) fn bisect_loader_evidence(
         mc.as_deref(),
         chain_complete,
     );
+    let loader_conflict = state.issues.iter().any(|i| {
+        matches!(i.kind, HealthKind::LoaderConflict)
+            || i.key.starts_with("loader/")
+            || i.key.starts_with("metadata/loader/")
+    });
     let issues = state
         .issues
         .iter()
         .map(|i| format!("{}：{}", i.title, i.evidence))
         .collect();
+    // G12 独立更严格的加载器证据：任何加载器矛盾/版本冲突/未知线索都拒绝执行，
+    // 同时不改变 G11 原本的诊断语义。
+    let reliable = state.loader_reliable
+        && state.summary.loader.is_some()
+        && state.summary.loader_version.is_some()
+        && !loader_conflict;
     Ok(BisectLoaderEvidence {
         mc,
         loader: state.summary.loader,
         loader_version: state.summary.loader_version,
-        reliable: state.loader_reliable,
+        reliable,
         issues,
     })
 }

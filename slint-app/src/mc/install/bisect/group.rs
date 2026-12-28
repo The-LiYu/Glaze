@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::journal::{JournalGroup, JournalRecord, JournalRound, JournalTestResult};
+use super::journal::{
+    JournalGroup, JournalRecord, JournalRound, JournalTestResult, MAX_BISECT_ROUNDS,
+};
 use super::Error;
 use crate::mc::install::health::{
     bisect_eval_range, sanitize_text, BisectFileMeta, BisectLoaderEvidence, BisectRange,
@@ -154,6 +156,17 @@ pub(crate) fn build_groups(loader: &BisectLoaderEvidence, inputs: &[ModInput]) -
                             "Mod {} 元数据格式无法确定：{}",
                             sanitize_text(&input.name, 80),
                             sanitize_text(issue, 180)
+                        ),
+                    );
+                }
+                if meta.legacy_mcmod {
+                    meta_ok = false;
+                    push_blocker(
+                        &mut blockers,
+                        format!(
+                            "Mod {} 仅使用旧版 mcmod.info 元数据（来源：{}），依赖关系不完整，拒绝执行",
+                            sanitize_text(&input.name, 80),
+                            sanitize_text(&meta.formats.join("/"), 80)
                         ),
                     );
                 }
@@ -472,17 +485,25 @@ pub(crate) fn compute_round(record: &JournalRecord) -> Result<JournalRound, Erro
         return Err(Error::Finished("当前分块已全部测试".into()));
     }
     let chunks = partition(candidates, granularity);
-    let disable_groups = chunks
+    let tested_chunk = chunks
         .get(record.algo.chunk_index)
         .cloned()
         .ok_or_else(|| Error::InvalidState("二分分块状态异常".into()))?;
     let keep_groups: Vec<usize> = candidates
         .iter()
         .copied()
-        .filter(|idx| !disable_groups.contains(idx))
+        .filter(|idx| !tested_chunk.contains(idx))
         .collect();
     if keep_groups.is_empty() {
         return Err(Error::InvalidState("二分保留集合为空".into()));
+    }
+    // 每轮从原始启用集合出发：禁用全部原始启用组减去 keep，而不是只禁用
+    // 当前候选中的分块；否则已排除候选会重新参与实际测试并导致错误归因。
+    let disable_groups: Vec<usize> = (0..record.groups.len())
+        .filter(|idx| !keep_groups.contains(idx))
+        .collect();
+    if disable_groups.is_empty() {
+        return Err(Error::InvalidState("本轮禁用集合为空".into()));
     }
     let keep = round_files(record, &keep_groups);
     let disable = round_files(record, &disable_groups);
@@ -572,9 +593,8 @@ pub(crate) fn commit_feedback(
         "第 {} 轮：保留 [{}]，禁用 [{}] → {}",
         round_id, keep_display, disable_display, answer_text
     );
-    const MAX_ROUNDS: u64 = 64;
     record.algo.next_round_id = round_id.saturating_add(1);
-    if round_id >= MAX_ROUNDS {
+    if round_id >= MAX_BISECT_ROUNDS {
         record.algo.halted = Some("达到轮次上限，停止缩小候选".into());
         record.algo.chunk_index = 0;
         return Ok(FeedbackOutcome {

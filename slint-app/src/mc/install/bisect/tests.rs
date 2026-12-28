@@ -142,6 +142,19 @@ impl Fixture {
         out
     }
 
+    fn enabled_jar_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = stdfs::read_dir(self.mods())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| {
+                let l = n.to_ascii_lowercase();
+                l.ends_with(".jar") && !l.ends_with(".disabled")
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
     fn state_snapshot(&self) -> BTreeMap<String, FileState> {
         let mut out = BTreeMap::new();
         let mut names: Vec<String> = stdfs::read_dir(self.mods())
@@ -167,7 +180,11 @@ impl Fixture {
     }
 }
 
-fn drive_feedback(session: &mut Session, reproduces: impl Fn(&[String]) -> bool) -> View {
+fn drive_feedback(
+    f: &Fixture,
+    session: &mut Session,
+    reproduces: impl Fn(&[String]) -> bool,
+) -> View {
     for _ in 0..64 {
         let view = session.view();
         if view.phase == Phase::Finished {
@@ -176,9 +193,17 @@ fn drive_feedback(session: &mut Session, reproduces: impl Fn(&[String]) -> bool)
         assert_eq!(view.phase, Phase::Ready);
         let round = next_round(session).unwrap();
         let rv = round.view();
-        let keep = rv.keep.clone();
         let _ = apply_round(session, round, &Progress::default()).unwrap();
-        let answer = if reproduces(&keep) {
+        // 真实磁盘核对：实际启用的 JAR 集合必须完全等于预览 keep，
+        // 并以此实际集合计算合成反馈，而不是直接信任 rv.keep。
+        let actual = f.enabled_jar_names();
+        let mut expected = rv.keep.clone();
+        expected.sort();
+        assert_eq!(
+            actual, expected,
+            "实际启用集合必须完全等于预览保留集"
+        );
+        let answer = if reproduces(&actual) {
             Feedback::Reproduced
         } else {
             Feedback::NotReproduced
@@ -253,6 +278,9 @@ fn grouping_dependency_components_and_disabled_files_stay_untouched() {
     assert!(!rv.keep.is_empty() && !rv.disable.is_empty());
     let applied = apply_round(&mut session, round, &progress).unwrap();
     assert_eq!(applied.phase, Phase::AwaitingFeedback);
+    let mut expected_keep = rv.keep.clone();
+    expected_keep.sort();
+    assert_eq!(f.enabled_jar_names(), expected_keep);
     // 原先禁用文件与普通文件在整个过程中保持原样。
     assert_eq!(
         stdfs::read(f.mods().join("old.jar.disabled")).unwrap(),
@@ -368,7 +396,8 @@ fn grouping_provides_alias_requires_version_evidence() {
         );
         let plan = preview(f.target(), &Progress::default()).unwrap();
         let view = plan.view();
-        assert!(view.can_execute, "{:?}", view.warnings);
+        assert!(!view.can_execute);
+        assert!(view.warnings.iter().any(|w| w.contains("单组")));
         assert_eq!(view.groups.len(), 1);
         assert_eq!(
             view.groups[0]
@@ -378,6 +407,10 @@ fn grouping_provides_alias_requires_version_evidence() {
                 .collect::<Vec<_>>(),
             vec!["a.jar", "b.jar"]
         );
+        assert!(matches!(
+            begin(plan, &Progress::default()),
+            Err(Error::InvalidState(_))
+        ));
     }
     {
         let f = Fixture::new("alias-no-version");
@@ -434,7 +467,8 @@ version="1.0"
         let before = f.state_snapshot();
         let plan = preview(f.target(), &Progress::default()).unwrap();
         let view = plan.view();
-        assert!(view.can_execute, "{:?}", view.warnings);
+        assert!(!view.can_execute);
+        assert!(view.warnings.iter().any(|w| w.contains("单组")));
         assert_eq!(view.groups.len(), 1);
         assert_eq!(
             view.groups[0]
@@ -445,9 +479,10 @@ version="1.0"
             vec!["multi.jar"]
         );
         assert!(view.groups[0].label.contains("one") && view.groups[0].label.contains("two"));
-        let mut session = begin(plan, &Progress::default()).unwrap();
-        let done = finish(&mut session).unwrap();
-        assert_eq!(done.phase, Phase::Finished);
+        assert!(matches!(
+            begin(plan, &Progress::default()),
+            Err(Error::InvalidState(_))
+        ));
         assert_eq!(f.state_snapshot(), before);
     }
 }
@@ -497,7 +532,7 @@ fn search_single_fault_and_cross_half_conflict() {
         let before = f.state_snapshot();
         let plan = preview(f.target(), &Progress::default()).unwrap();
         let mut session = begin(plan, &Progress::default()).unwrap();
-        let done = drive_feedback(&mut session, |keep| {
+        let done = drive_feedback(&f, &mut session, |keep| {
             keep.iter().any(|x| x.as_str() == "a.jar")
         });
         assert_eq!(done.phase, Phase::Finished);
@@ -514,7 +549,7 @@ fn search_single_fault_and_cross_half_conflict() {
         let before = f.state_snapshot();
         let plan = preview(f.target(), &Progress::default()).unwrap();
         let mut session = begin(plan, &Progress::default()).unwrap();
-        let done = drive_feedback(&mut session, |keep| {
+        let done = drive_feedback(&f, &mut session, |keep| {
             keep.iter().any(|x| x.as_str() == "a.jar")
                 && keep.iter().any(|x| x.as_str() == "b.jar")
         });
@@ -537,7 +572,7 @@ fn search_multiple_faults_inconclusive_contradiction_and_cancel() {
         let before = f.state_snapshot();
         let plan = preview(f.target(), &Progress::default()).unwrap();
         let mut session = begin(plan, &Progress::default()).unwrap();
-        let done = drive_feedback(&mut session, |keep| {
+        let done = drive_feedback(&f, &mut session, |keep| {
             keep.iter().any(|x| x.as_str() == "a.jar")
                 || keep.iter().any(|x| x.as_str() == "c.jar")
         });
@@ -658,7 +693,7 @@ fn chinese_names_mixed_suffixes_and_original_order_restored() {
         .flat_map(|g| g.files.iter())
         .any(|f| f == "中文Mod.jar"));
     let mut session = begin(plan, &Progress::default()).unwrap();
-    let done = drive_feedback(&mut session, |keep| {
+    let done = drive_feedback(&f, &mut session, |keep| {
         keep.iter().any(|x| x.as_str() == "中文Mod.jar")
     });
     assert_eq!(done.phase, Phase::Finished);
@@ -879,6 +914,373 @@ fn crash_interruptions_recover_on_restart() {
         assert_eq!(f.state_snapshot(), before_state, "stage {stage}");
         assert!(discover().unwrap().is_empty(), "stage {stage}");
     }
+}
+
+fn journal_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = stdfs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".json"))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+fn add_forge_mod(f: &Fixture, name: &str, id: &str) {
+    let toml = format!(
+        "modLoader=\"javafml\"\nloaderVersion=\"[47,)\"\nlicense=\"MIT\"\n[[mods]]\nmodId=\"{id}\"\nversion=\"1.0\"\n"
+    );
+    f.add_jar(name, &[("META-INF/mods.toml", toml.into_bytes())]);
+}
+
+#[test]
+fn tampered_last_record_identity_and_forged_finished_fail_closed() {
+    // 篡改末条记录伪造 Finished 并抹掉待恢复状态 -> discover fail-closed。
+    {
+        let f = Fixture::new("tamper-forged-finished");
+        for (file, id) in [("a.jar", "a"), ("b.jar", "b"), ("c.jar", "c"), ("d.jar", "d")] {
+            f.add_fabric(file, id, "1.0", json!({}));
+        }
+        let plan = preview(f.target(), &Progress::default()).unwrap();
+        let mut session = begin(plan, &Progress::default()).unwrap();
+        let round = next_round(&session).unwrap();
+        let _ = apply_round(&mut session, round, &Progress::default()).unwrap();
+        let txn = session.chain.txn.path.clone();
+        drop(session);
+        let last = journal_files(&txn).pop().unwrap();
+        let mut value: Value = serde_json::from_slice(&stdfs::read(&last).unwrap()).unwrap();
+        value["phase"] = json!("Finished");
+        for file in value["files"].as_array_mut().unwrap() {
+            let orig = file["original_name"].clone();
+            file["current_name"] = orig;
+        }
+        value["pending_restore"] = json!([]);
+        value["current_round"] = Value::Null;
+        value["pending_feedback"] = Value::Null;
+        stdfs::write(&last, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(matches!(discover(), Err(Error::UnsafePath(_))));
+    }
+    // 篡改末条记录的 identity/摘要 -> 不可变快照校验失败。
+    {
+        let f = Fixture::new("tamper-identity-last");
+        f.add_fabric("a.jar", "a", "1.0", json!({}));
+        f.add_fabric("b.jar", "b", "1.0", json!({}));
+        f.add_fabric("c.jar", "c", "1.0", json!({}));
+        f.add_fabric("d.jar", "d", "1.0", json!({}));
+        let plan = preview(f.target(), &Progress::default()).unwrap();
+        let session = begin(plan, &Progress::default()).unwrap();
+        let txn = session.chain.txn.path.clone();
+        drop(session);
+        let last = journal_files(&txn).pop().unwrap();
+        let mut value: Value = serde_json::from_slice(&stdfs::read(&last).unwrap()).unwrap();
+        let idx = value["files"][0]["index"].as_u64().unwrap();
+        value["files"][0]["index"] = json!(idx + 1);
+        stdfs::write(&last, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(matches!(discover(), Err(Error::UnsafePath(_))));
+    }
+    // 篡改首条记录的原始身份且不更新计划摘要 -> 原始计划摘要重算失败。
+    {
+        let f = Fixture::new("tamper-first");
+        f.add_fabric("a.jar", "a", "1.0", json!({}));
+        f.add_fabric("b.jar", "b", "1.0", json!({}));
+        f.add_fabric("c.jar", "c", "1.0", json!({}));
+        f.add_fabric("d.jar", "d", "1.0", json!({}));
+        let plan = preview(f.target(), &Progress::default()).unwrap();
+        let session = begin(plan, &Progress::default()).unwrap();
+        let txn = session.chain.txn.path.clone();
+        drop(session);
+        let first = txn.join("00000001.json");
+        let mut value: Value = serde_json::from_slice(&stdfs::read(&first).unwrap()).unwrap();
+        value["files"][0]["sha256"] = json!("0".repeat(64));
+        stdfs::write(&first, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(matches!(discover(), Err(Error::UnsafePath(_))));
+    }
+}
+
+#[test]
+fn journal_chain_interruption_and_active_directory_locks() {
+    let f = Fixture::new("journal-interrupt");
+    for (file, id) in [("a.jar", "a"), ("b.jar", "b"), ("c.jar", "c"), ("d.jar", "d")] {
+        f.add_fabric(file, id, "1.0", json!({}));
+    }
+    let plan = preview(f.target(), &Progress::default()).unwrap();
+    let mut session = begin(plan, &Progress::default()).unwrap();
+    let round = next_round(&session).unwrap();
+    let _ = apply_round(&mut session, round, &Progress::default()).unwrap();
+    let txn = session.chain.txn.path.clone();
+    #[cfg(windows)]
+    {
+        assert!(stdfs::remove_file(txn.join("00000001.json")).is_err());
+        let moved = txn.parent().unwrap().join("moved-txn");
+        assert!(stdfs::rename(&txn, &moved).is_err());
+    }
+    drop(session);
+    stdfs::remove_file(txn.join("00000001.json")).unwrap();
+    assert!(matches!(discover(), Err(Error::UnsafePath(_))));
+}
+
+#[test]
+fn foreign_file_preempts_apply_and_keeps_untouched() {
+    let f = Fixture::new("foreign-file");
+    for (file, id) in [("a.jar", "a"), ("b.jar", "b"), ("c.jar", "c"), ("d.jar", "d")] {
+        f.add_fabric(file, id, "1.0", json!({}));
+    }
+    let before = f.state_snapshot();
+    let plan = preview(f.target(), &Progress::default()).unwrap();
+    let mut session = begin(plan, &Progress::default()).unwrap();
+    let round = next_round(&session).unwrap();
+    let foreign = f.mods().join("foreign.jar");
+    stdfs::write(&foreign, b"foreign").unwrap();
+    assert!(apply_round(&mut session, round, &Progress::default()).is_err());
+    assert_eq!(session.view().phase, Phase::Ready);
+    assert_eq!(stdfs::read(&foreign).unwrap(), b"foreign");
+    stdfs::remove_file(&foreign).unwrap();
+    assert_eq!(f.state_snapshot(), before);
+}
+
+#[test]
+fn capacity_and_first_version_limits_reject_start_safely() {
+    // 40 个启用候选 + 88 个其他文件（总 128 个）配合长文件名，最坏日志预算超限。
+    let f = Fixture::new("capacity");
+    let long = "x".repeat(90);
+    for i in 0..40 {
+        let name = format!("m{i:02}{long}.jar");
+        f.add_fabric(
+            &name,
+            &format!("m{i}"),
+            "1.0",
+            json!({}),
+        );
+    }
+    for i in 0..88 {
+        let name = format!("o{i:02}{long}.txt");
+        f.add_bytes(&name, b"other");
+    }
+    let plan = preview(f.target(), &Progress::default()).unwrap();
+    let view = plan.view();
+    assert!(!view.can_execute);
+    assert!(
+        view.warnings
+            .iter()
+            .any(|w| w.contains("无法保证事务日志容量")),
+        "{:?}",
+        view.warnings
+    );
+    assert!(matches!(
+        begin(plan, &Progress::default()),
+        Err(Error::InvalidState(_))
+    ));
+}
+
+#[test]
+fn strict_lineage_rejects_legacy_loader_conflict_and_window_uncertainty() {
+    // 仅 mcmod.info（legacy）拒绝执行。
+    {
+        let f = Fixture::with_loader("legacy-mcmod", "Forge");
+        let mcmod = |id: &str| {
+            serde_json::to_vec(&json!({"modList": [{"modid": id, "version": "1.0"}]}))
+                .unwrap()
+        };
+        f.add_jar("a.jar", &[("mcmod.info", mcmod("a"))]);
+        f.add_jar("b.jar", &[("mcmod.info", mcmod("b"))]);
+        let plan = preview(f.target(), &Progress::default()).unwrap();
+        let view = plan.view();
+        assert!(!view.can_execute);
+        assert!(
+            view.warnings.iter().any(|w| w.contains("mcmod.info")),
+            "{:?}",
+            view.warnings
+        );
+    }
+    // 加载器版本证据矛盾（同一加载器多个版本库坐标）拒绝执行。
+    {
+        let f = Fixture::with_loader("loader-version-conflict", "Forge");
+        let v = json!({
+            "id": f.version,
+            "mainClass": "net.minecraft.client.main.Main",
+            "clientVersion": "1.20.1",
+            "assets": "5",
+            "javaVersion": {"majorVersion": 21},
+            "libraries": [
+                {"name": "net.minecraftforge:forge:1.20.1-47.2.0"},
+                {"name": "net.minecraftforge:forge:1.20.1-47.1.0"}
+            ]
+        });
+        stdfs::write(
+            f.root
+                .join("versions")
+                .join(&f.version)
+                .join(format!("{}.json", f.version)),
+            serde_json::to_vec_pretty(&v).unwrap(),
+        )
+        .unwrap();
+        add_forge_mod(&f, "a.jar", "a");
+        add_forge_mod(&f, "b.jar", "b");
+        let plan = preview(f.target(), &Progress::default()).unwrap();
+        let view = plan.view();
+        assert!(!view.can_execute);
+        assert!(
+            view.warnings.iter().any(|w| w.contains("加载器无法可靠确认")),
+            "{:?}",
+            view.warnings
+        );
+    }
+    // 窗口条件使用严格配置实际值：fullscreen 覆盖后 has_custom_resolution=false，
+    // 带该条件的加载器库不生效，加载器不可靠并拒绝执行。
+    {
+        let f = Fixture::with_loader("window-cond", "Forge");
+        let v = json!({
+            "id": f.version,
+            "mainClass": "net.minecraft.client.main.Main",
+            "clientVersion": "1.20.1",
+            "assets": "5",
+            "javaVersion": {"majorVersion": 21},
+            "libraries": [{
+                "name": "net.minecraftforge:forge:1.20.1-47.2.0",
+                "rules": [{
+                    "action": "allow",
+                    "features": {"has_custom_resolution": true}
+                }]
+            }]
+        });
+        stdfs::write(
+            f.root
+                .join("versions")
+                .join(&f.version)
+                .join(format!("{}.json", f.version)),
+            serde_json::to_vec_pretty(&v).unwrap(),
+        )
+        .unwrap();
+        add_forge_mod(&f, "a.jar", "a");
+        add_forge_mod(&f, "b.jar", "b");
+        let plan = preview(f.target(), &Progress::default()).unwrap();
+        assert!(plan.view().can_execute, "{:?}", plan.view().warnings);
+        let glaze = f.root.join("versions").join(&f.version).join("glaze");
+        stdfs::create_dir_all(&glaze).unwrap();
+        stdfs::write(
+            glaze.join("config.json"),
+            br#"{"schema":1,"fullscreen":true}"#,
+        )
+        .unwrap();
+        let plan = preview(f.target(), &Progress::default()).unwrap();
+        assert!(!plan.view().can_execute);
+        assert!(
+            plan.view()
+                .warnings
+                .iter()
+                .any(|w| w.contains("加载器无法可靠确认")),
+            "{:?}",
+            plan.view().warnings
+        );
+        // 配置损坏无法严格确定窗口条件 -> 直接拒绝预览。
+        stdfs::write(glaze.join("config.json"), b"{bad json").unwrap();
+        assert!(matches!(
+            preview(f.target(), &Progress::default()),
+            Err(Error::MetadataUnknown(_))
+        ));
+    }
+}
+
+#[test]
+fn unfinished_g07_transaction_blocks_preview_begin_and_apply() {
+    let make_g07 = |f: &Fixture| {
+        let instance = f.root.join("versions").join(&f.version);
+        let instance_key = stdfs::canonicalize(&instance)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mods_key = stdfs::canonicalize(f.mods())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let tx_id = uuid::Uuid::new_v4().to_string();
+        let dir = instance.join("glaze").join("mod-batches").join(&tx_id);
+        stdfs::create_dir_all(&dir).unwrap();
+        let manifest = json!({
+            "schema": 1,
+            "tx_id": tx_id,
+            "instance": instance_key,
+            "mods_dir": mods_key,
+            "mc": "1.20.1",
+            "loader": "Fabric",
+            "status": "applying",
+            "created_at": 1,
+            "locks": [],
+            "items": [],
+            "after": []
+        });
+        stdfs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        dir
+    };
+    // preview 与 begin 拒绝。
+    {
+        let f = Fixture::new("g07-begin");
+        for (file, id) in [("a.jar", "a"), ("b.jar", "b"), ("c.jar", "c"), ("d.jar", "d")] {
+            f.add_fabric(file, id, "1.0", json!({}));
+        }
+        let plan = preview(f.target(), &Progress::default()).unwrap();
+        assert!(plan.view().can_execute);
+        let g07 = make_g07(&f);
+        let plan2 = preview(f.target(), &Progress::default()).unwrap();
+        assert!(!plan2.view().can_execute);
+        assert!(
+            plan2
+                .view()
+                .warnings
+                .iter()
+                .any(|w| w.contains("G07") || w.contains("批量事务")),
+            "{:?}",
+            plan2.view().warnings
+        );
+        assert!(matches!(
+            begin(plan, &Progress::default()),
+            Err(Error::Busy(_))
+        ));
+        stdfs::remove_dir_all(g07).unwrap();
+    }
+    // apply_round 拒绝且不修改文件。
+    {
+        let f = Fixture::new("g07-apply");
+        for (file, id) in [("a.jar", "a"), ("b.jar", "b"), ("c.jar", "c"), ("d.jar", "d")] {
+            f.add_fabric(file, id, "1.0", json!({}));
+        }
+        let before = f.state_snapshot();
+        let plan = preview(f.target(), &Progress::default()).unwrap();
+        let mut session = begin(plan, &Progress::default()).unwrap();
+        let round = next_round(&session).unwrap();
+        let g07 = make_g07(&f);
+        let err = apply_round(&mut session, round, &Progress::default()).unwrap_err();
+        assert!(matches!(err, Error::Busy(_)), "{err:?}");
+        assert_eq!(session.view().phase, Phase::Ready);
+        assert_eq!(f.state_snapshot(), before);
+        stdfs::remove_dir_all(g07).unwrap();
+    }
+}
+
+#[test]
+fn stale_recovery_id_is_rejected_after_log_changes() {
+    let f = Fixture::new("stale-recovery-id");
+    f.add_fabric("a.jar", "a", "1.0", json!({}));
+    f.add_fabric("b.jar", "b", "1.0", json!({}));
+    f.add_fabric("c.jar", "c", "1.0", json!({}));
+    f.add_fabric("d.jar", "d", "1.0", json!({}));
+    let plan = preview(f.target(), &Progress::default()).unwrap();
+    let session = begin(plan, &Progress::default()).unwrap();
+    drop(session);
+    let infos = discover().unwrap();
+    assert_eq!(infos.len(), 1);
+    let id = infos[0].id.clone();
+    let view = recover(&id).unwrap();
+    assert_eq!(view.phase, Phase::Finished);
+    assert!(matches!(recover(&id), Err(Error::PlanStale(_))));
 }
 
 #[test]

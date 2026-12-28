@@ -1011,7 +1011,7 @@ fn scan_metadata_file(
     name_display: &str,
     prog: &Progress,
     loader: Option<&str>,
-) -> Result<(Vec<ModDecl>, Option<String>), MetaReadErr> {
+) -> Result<(Vec<ModDecl>, Option<String>, Vec<ModFmt>), MetaReadErr> {
     let (file, _) = cloning::open_plain_file(path, "Mod 文件").map_err(|e| match e {
         cloning::FsErr::Cancelled => MetaReadErr::Cancelled,
         cloning::FsErr::Link(m) | cloning::FsErr::Missing(m) | cloning::FsErr::Other(m) => {
@@ -1047,6 +1047,7 @@ fn scan_metadata_file(
     }
     let texts = read_metadata(&mut zip, &slots, prog)?;
     let (formats, cross_format_issue) = select_formats(&texts, loader).map_err(MetaReadErr::Unknown)?;
+    let selected_formats = formats.clone();
     let mut merged: BTreeMap<String, ModDecl> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
     for fmt in formats {
@@ -1086,7 +1087,7 @@ fn scan_metadata_file(
             out.push(d);
         }
     }
-    Ok((out, cross_format_issue))
+    Ok((out, cross_format_issue, selected_formats))
 }
 
 pub(crate) fn bisect_metadata_file(
@@ -1095,11 +1096,19 @@ pub(crate) fn bisect_metadata_file(
     prog: &Progress,
     loader: Option<&str>,
 ) -> Result<BisectFileMeta, String> {
-    let (decls, cross_format_issue) = match scan_metadata_file(path, name_display, prog, loader) {
-        Ok(v) => v,
-        Err(MetaReadErr::Unknown(m)) => return Err(m),
-        Err(MetaReadErr::Cancelled) => return Err("已取消".into()),
-    };
+    let (decls, cross_format_issue, selected_formats) =
+        match scan_metadata_file(path, name_display, prog, loader) {
+            Ok(v) => v,
+            Err(MetaReadErr::Unknown(m)) => return Err(m),
+            Err(MetaReadErr::Cancelled) => return Err("已取消".into()),
+        };
+    let formats: Vec<String> = selected_formats
+        .iter()
+        .map(|f| f.label().to_string())
+        .collect();
+    let legacy_mcmod = selected_formats
+        .iter()
+        .any(|f| matches!(*f, ModFmt::Mcmod));
     let decls = decls
         .into_iter()
         .map(|d| BisectModDecl {
@@ -1129,6 +1138,8 @@ pub(crate) fn bisect_metadata_file(
     Ok(BisectFileMeta {
         decls,
         cross_format_issue,
+        formats,
+        legacy_mcmod,
     })
 }
 
@@ -1573,7 +1584,7 @@ pub(super) fn scan(state: &mut ScanState, prog: &Progress) -> Result<(), HealthE
         };
         let loader = loader_owned.as_deref();
         let result = scan_metadata_file(&path, &file_name, prog, loader);
-        let (decls, cross_format_issue) = match result {
+        let (decls, cross_format_issue, _formats) = match result {
             Ok(v) => v,
             Err(MetaReadErr::Cancelled) => return Err(HealthError::Cancelled),
             Err(MetaReadErr::Unknown(reason)) => {
