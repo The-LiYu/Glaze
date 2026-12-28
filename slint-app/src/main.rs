@@ -281,6 +281,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui::error::bind(&ui);
     ui::update::bind(&ui);
     ui::shell::bind(&ui, state.clone());
+    ui::servers::bind(&ui, state.clone());
 
     // 下载页清单是空的（首次运行、挪了启动器目录、清过缓存）就从官方拉一份补上
     if state.borrow().manifest.is_empty() {

@@ -13,6 +13,7 @@ use crate::paths;
 use crate::settings::{Account, Settings};
 
 use super::install;
+use super::install::servers::{DirectMode, ServerAddress};
 use super::model::*;
 
 const LAUNCHER_NAME: &str = "Glaze";
@@ -506,13 +507,117 @@ fn redact_game_args(args: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// 当前生效的全局游戏根是否仍指向本次启动固定的根目录。
+fn active_root_matches(expected_canonical: &Path) -> bool {
+    let active = paths::game_dir();
+    let Ok(canonical) = std::fs::canonicalize(&active) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        canonical
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&expected_canonical.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        canonical.as_path() == expected_canonical
+    }
+}
+
+/// quickPlayMultiplayer 参数只允许由版本元数据生成一次，值必须已替换为规范化地址。
+fn apply_quick_play_args(game: &mut Vec<String>, canonical: &str) -> Result<(), String> {
+    let mut flag_indices = Vec::new();
+    for (i, arg) in game.iter().enumerate() {
+        if arg.as_str() == "--quickPlayMultiplayer" {
+            flag_indices.push(i);
+        } else if arg.starts_with("--quickPlayMultiplayer=") {
+            return Err("版本元数据中的 quickPlayMultiplayer 参数格式不受支持".into());
+        }
+    }
+    if flag_indices.len() != 1 {
+        return Err("版本元数据未生成唯一的 quickPlayMultiplayer 参数".into());
+    }
+    let idx = flag_indices[0];
+    if idx + 1 >= game.len() {
+        return Err("quickPlayMultiplayer 参数缺少服务器地址".into());
+    }
+    if game[idx + 1].as_str() != canonical {
+        return Err("quickPlayMultiplayer 参数值无效".into());
+    }
+    if game.iter().any(|arg| arg.contains("${quickPlayMultiplayer}")) {
+        return Err("存在未解析的 quickPlayMultiplayer 占位符".into());
+    }
+    Ok(())
+}
+
+/// 旧版 --server/--port：兼容元数据已有占位符或参数，但最终保证各只出现一次且独立传递。
+fn apply_legacy_args(game: &mut Vec<String>, host: &str, port: u16) -> Result<(), String> {
+    let mut cleaned = Vec::with_capacity(game.len() + 4);
+    let mut i = 0;
+    while i < game.len() {
+        let arg = game[i].as_str();
+        if arg == "--server" || arg == "--port" {
+            if i + 1 >= game.len() || game[i + 1].starts_with("--") {
+                return Err(format!("版本元数据中的 {arg} 参数不完整"));
+            }
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--server=") || arg.starts_with("--port=") {
+            i += 1;
+            continue;
+        }
+        cleaned.push(game[i].clone());
+        i += 1;
+    }
+    if cleaned
+        .iter()
+        .any(|arg| arg.contains("${server}") || arg.contains("${port}"))
+    {
+        return Err("存在未解析的服务器占位符".into());
+    }
+    cleaned.push("--server".into());
+    cleaned.push(host.to_string());
+    cleaned.push("--port".into());
+    cleaned.push(port.to_string());
+    *game = cleaned;
+    Ok(())
+}
+
+fn apply_direct_game_args(
+    game: &mut Vec<String>,
+    mode: DirectMode,
+    address: &ServerAddress,
+) -> Result<(), String> {
+    match mode {
+        DirectMode::QuickPlay => apply_quick_play_args(game, &address.canonical()),
+        DirectMode::Legacy => apply_legacy_args(game, &address.host(), address.port()),
+    }
+}
+
 pub async fn launch(
     app: Option<Emitter>,
     settings: &Settings,
     account: &Account,
     version: &str,
     game_root: &Path,
+    direct: Option<&ServerAddress>,
 ) -> Result<LaunchResult, String> {
+    // 直连启动在任何异步准备前先核实版本支持并固定目标身份；
+    // 后续任一步复核失败都直接报错，绝不回退到普通启动。
+    let direct_addr: Option<ServerAddress> = direct.cloned();
+    let direct_proof = match &direct_addr {
+        Some(_) => {
+            let proof = install::servers::resolve_support(game_root, version)
+                .map_err(|e| format!("该版本不支持直连服务器：{e}"))?;
+            if !active_root_matches(proof.root_canonical()) {
+                return Err("当前游戏目录与确认的游戏根不一致，已拒绝直连启动".into());
+            }
+            Some(proof)
+        }
+        None => None,
+    };
     // 在任何异步准备前固定本次游戏根与版本身份（始终取非隔离的 versions/<版本名>），
     // 之后不再读取可变的全局游戏根来决定账本。
     let isolated = settings.version_isolation;
@@ -545,6 +650,20 @@ pub async fn launch(
 
     prog.set_label("整理启动参数");
 
+    // 生成参数前重新核实版本/目标：根目录切换、版本目录被替换或元数据变化都拒绝直连。
+    let direct_mode = match (&direct_addr, &direct_proof) {
+        (Some(_), Some(proof)) => {
+            if !active_root_matches(proof.root_canonical()) {
+                return Err("游戏目录已切换，已取消直连启动".into());
+            }
+            Some(
+                install::servers::verify_support_unchanged(game_root, version, proof)
+                    .map_err(|e| format!("直连目标复核失败，已取消启动：{e}"))?,
+            )
+        }
+        _ => None,
+    };
+
     // 目录准备（游戏根与版本目录已在入口固定）
     for sub in ["mods", "saves", "resourcepacks", "shaderpacks", "config", "logs", "screenshots"] {
         let _ = std::fs::create_dir_all(game_dir.join(sub));
@@ -556,7 +675,10 @@ pub async fn launch(
     let windowed = settings.window_mode == "window";
 
     // 依赖与 classpath
-    let features = launch_features(&settings.window_mode, settings.width, settings.height);
+    let mut features = launch_features(&settings.window_mode, settings.width, settings.height);
+    if direct_mode == Some(DirectMode::QuickPlay) {
+        features.insert("is_quick_play_multiplayer".to_string(), true);
+    }
 
     // classpath：同一个 group:artifact[:classifier] 只留最后出现的一份。
     // 版本 json 里经常残留旧依赖（如 asm 9.6 与 9.10.1 并存），
@@ -628,6 +750,17 @@ pub async fn launch(
     map.insert("library_directory", paths::libraries_dir().to_string_lossy().to_string());
     map.insert("resolution_width", settings.width.to_string());
     map.insert("resolution_height", settings.height.to_string());
+    if let (Some(addr), Some(mode)) = (&direct_addr, direct_mode) {
+        match mode {
+            DirectMode::QuickPlay => {
+                map.insert("quickPlayMultiplayer", addr.canonical());
+            }
+            DirectMode::Legacy => {
+                map.insert("server", addr.host());
+                map.insert("port", addr.port().to_string());
+            }
+        }
+    }
 
     // 内存：自动模式按物理内存分档，手动模式用设置值
     let mem = crate::java::resolve_memory(settings);
@@ -727,6 +860,11 @@ pub async fn launch(
         game.push(settings.width.to_string());
         game.push("--height".into());
         game.push(settings.height.to_string());
+    }
+
+    // 直连参数在普通元数据参数展开与分辨率补齐之后落定；失败直接中止，不回退普通启动。
+    if let (Some(addr), Some(mode)) = (&direct_addr, direct_mode) {
+        apply_direct_game_args(&mut game, mode, addr)?;
     }
 
     // 用户自定义 JVM 参数
@@ -1323,6 +1461,139 @@ mod tests {
         let mut token = None;
         let repeated = apply_finish(&mut game, &mut token, 7, Some(9), 0);
         assert!(!repeated.stopped, "重复退出通知不再结算");
+    }
+
+    fn count_arg(args: &[String], needle: &str) -> usize {
+        args.iter().filter(|arg| arg.as_str() == needle).count()
+    }
+
+    #[test]
+    fn direct_quickplay_args_require_unique_substituted_value() {
+        let addr = crate::mc::install::servers::parse_address("Play.Example.COM:25570").unwrap();
+        let canonical = addr.canonical();
+        let mut game = vec![
+            "--username".into(),
+            "player".into(),
+            "--quickPlayMultiplayer".into(),
+            canonical.clone(),
+        ];
+        apply_direct_game_args(&mut game, DirectMode::QuickPlay, &addr).unwrap();
+        assert_eq!(count_arg(&game, "--quickPlayMultiplayer"), 1);
+        let idx = game
+            .iter()
+            .position(|arg| arg == "--quickPlayMultiplayer")
+            .unwrap();
+        assert_eq!(game[idx + 1], canonical);
+        assert!(!game.iter().any(|arg| arg.contains("${quickPlayMultiplayer}")));
+
+        // 元数据展开但占位符未替换：拒绝，不能把占位符传给游戏。
+        let mut unresolved = vec![
+            "--quickPlayMultiplayer".into(),
+            "${quickPlayMultiplayer}".into(),
+        ];
+        assert!(
+            apply_direct_game_args(&mut unresolved, DirectMode::QuickPlay, &addr).is_err()
+        );
+
+        // 重复参数或等号形式：拒绝。
+        let mut duplicate = vec![
+            "--quickPlayMultiplayer".into(),
+            canonical.clone(),
+            "--quickPlayMultiplayer".into(),
+            canonical.clone(),
+        ];
+        assert!(apply_direct_game_args(&mut duplicate, DirectMode::QuickPlay, &addr).is_err());
+
+        let mut equals = vec![format!("--quickPlayMultiplayer={canonical}")];
+        assert!(apply_direct_game_args(&mut equals, DirectMode::QuickPlay, &addr).is_err());
+
+        let mut missing_value = vec!["--quickPlayMultiplayer".into()];
+        assert!(
+            apply_direct_game_args(&mut missing_value, DirectMode::QuickPlay, &addr).is_err()
+        );
+
+        let mut missing_flag = vec!["--username".into(), "player".into()];
+        assert!(apply_direct_game_args(&mut missing_flag, DirectMode::QuickPlay, &addr).is_err());
+    }
+
+    #[test]
+    fn direct_legacy_args_are_unique_and_independent() {
+        let addr = crate::mc::install::servers::parse_address("Play.Example.COM:25570").unwrap();
+
+        // 元数据已有占位符替换后的 --server/--port：保留其它参数但不重复。
+        let mut existing = vec![
+            "--username".into(),
+            "player".into(),
+            "--server".into(),
+            "play.example.com".into(),
+            "--port".into(),
+            "25570".into(),
+            "--gameDir".into(),
+            "game".into(),
+        ];
+        apply_direct_game_args(&mut existing, DirectMode::Legacy, &addr).unwrap();
+        assert_eq!(count_arg(&existing, "--username"), 1);
+        assert_eq!(count_arg(&existing, "--server"), 1);
+        assert_eq!(count_arg(&existing, "--port"), 1);
+        let s = existing.iter().position(|arg| arg == "--server").unwrap();
+        assert_eq!(existing[s + 1].as_str(), "play.example.com");
+        let p = existing.iter().position(|arg| arg == "--port").unwrap();
+        assert_eq!(existing[p + 1].as_str(), "25570");
+
+        // 元数据没有直连参数：以独立参数追加一次。
+        let mut fresh = vec!["--username".into(), "player".into()];
+        apply_direct_game_args(&mut fresh, DirectMode::Legacy, &addr).unwrap();
+        assert_eq!(count_arg(&fresh, "--server"), 1);
+        assert_eq!(count_arg(&fresh, "--port"), 1);
+        assert_eq!(
+            fresh[fresh.len() - 4..].to_vec(),
+            vec![
+                "--server".to_string(),
+                "play.example.com".to_string(),
+                "--port".to_string(),
+                "25570".to_string()
+            ]
+        );
+
+        // 重复或等号形式会被规范成唯一一对。
+        let mut messy = vec![
+            "--server".into(),
+            "old.example.com".into(),
+            "--server=old2.example.com".into(),
+            "--port".into(),
+            "1".into(),
+            "--port=2".into(),
+            "--username".into(),
+            "player".into(),
+        ];
+        apply_direct_game_args(&mut messy, DirectMode::Legacy, &addr).unwrap();
+        assert_eq!(count_arg(&messy, "--server"), 1);
+        assert_eq!(count_arg(&messy, "--port"), 1);
+        assert_eq!(count_arg(&messy, "--username"), 1);
+        assert!(!messy.iter().any(|arg| arg.starts_with("--server=")));
+        assert!(!messy.iter().any(|arg| arg.starts_with("--port=")));
+
+        // 不完整的元数据参数与未解析占位符：拒绝。
+        let mut broken = vec!["--server".into()];
+        assert!(apply_direct_game_args(&mut broken, DirectMode::Legacy, &addr).is_err());
+        let mut broken_port = vec!["--port".into(), "--username".into()];
+        assert!(apply_direct_game_args(&mut broken_port, DirectMode::Legacy, &addr).is_err());
+        let mut unresolved = vec!["--gameDir".into(), "${server}".into()];
+        assert!(apply_direct_game_args(&mut unresolved, DirectMode::Legacy, &addr).is_err());
+
+        // IPv6 旧版参数使用不带方括号的主机文本，独立传递。
+        let v6 = crate::mc::install::servers::parse_address("[::1]").unwrap();
+        let mut v6_args = Vec::new();
+        apply_direct_game_args(&mut v6_args, DirectMode::Legacy, &v6).unwrap();
+        assert_eq!(
+            v6_args,
+            vec![
+                "--server".to_string(),
+                "::1".to_string(),
+                "--port".to_string(),
+                "25565".to_string()
+            ]
+        );
     }
 }
 

@@ -11,6 +11,7 @@ pub mod version;
 pub mod install;
 pub mod downloads;
 pub mod shell;
+pub mod servers;
 pub mod update;
 pub mod pack;
 pub mod mods;

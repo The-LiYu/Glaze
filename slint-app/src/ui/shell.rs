@@ -88,111 +88,41 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
             }
         });
     }
-    // 启动（真实流程）
+    // 普通启动、服务器直连共享同一真实流程与互斥保护。
     {
-        let u = ui.as_weak();
+        let weak = ui.as_weak();
         ui.on_launch(move || {
-            let Some(u) = u.upgrade() else { return };
-            let name = u.get_sel_name().to_string();
-            if name.is_empty() {
-                u.set_toast_text(SharedString::from("先从左侧选一个版本"));
-                u.set_show_toast(true);
-                return;
-            }
-            if u.get_del_busy()
-                || crate::ui::version::missing::busy_reason(&paths::game_dir(), &name)
-                    == Some(crate::ui::version::missing::BusyReason::Delete)
+            let Some(u) = weak.upgrade() else { return };
+            launch_selected(u, None);
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_server_launch(move |address, expected_root, expected_version| {
+            let Some(u) = weak.upgrade() else { return };
+            let root = paths::game_dir();
+            // 只允许用户刚确认的当前上下文，不将旧对话的服务器目标应用于其他实例。
+            if expected_version.is_empty() || u.get_sel_name() != expected_version
+                || root.to_string_lossy().as_ref() != expected_root.as_str()
             {
-                u.set_toast_text(SharedString::from("正在备份并删除版本，请等待完成后再启动"));
+                u.set_toast_text("服务器直连目标已变化，请重新选择实例并确认".into());
                 u.set_show_toast(true);
                 return;
             }
-            if let Some(msg) =
-                crate::ui::mods::busy_conflict_for_launch(&u, &paths::game_dir(), &name)
-            {
-                u.set_toast_text(SharedString::from(msg));
+            let direct = match mc::install::servers::parse_address(address.as_str()) {
+                Ok(v) => v,
+                Err(err) => {
+                    u.set_toast_text(SharedString::from(err));
+                    u.set_show_toast(true);
+                    return;
+                }
+            };
+            if let Err(err) = mc::install::servers::validate_support(&root, expected_version.as_str()) {
+                u.set_toast_text(SharedString::from(err));
                 u.set_show_toast(true);
                 return;
             }
-            if let Some(msg) =
-                crate::ui::version::cloning::busy_conflict_for_launch(&u, &paths::game_dir(), &name)
-                    .or_else(|| crate::ui::version::saves::busy_message_if_busy(&u))
-                    .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(&u))
-                    .or_else(|| crate::ui::version::health::busy_message_if_busy(&u))
-                    .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u))
-            {
-                u.set_toast_text(SharedString::from(msg));
-                u.set_show_toast(true);
-                return;
-            }
-            if u.get_launching() || u.get_game_running() {
-                u.set_toast_text(SharedString::from("游戏正在启动或已经运行"));
-                u.set_show_toast(true);
-                return;
-            }
-            u.set_launching(true);
-            u.set_launch_stage(SharedString::from("正在准备 Java 与启动参数…"));
-            push_log(&u, &format!("[Glaze] 准备启动 {name}"));
-            if let Ok(mut g) = LAST_EXIT.lock() {
-                *g = None;
-            }
-
-            let game_root = paths::game_dir();
-            let request_generation = next_launch_request();
-            let weak = u.as_weak();
-            let emitter = make_emitter(weak.clone(), request_generation);
-            let ver = SharedString::from(name.as_str());
-            std::thread::spawn(move || {
-                let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
-                    Ok(rt) => rt,
-                    Err(e) => {
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if !launch_request_current(request_generation) { return; }
-                            if let Some(u) = weak.upgrade() {
-                                u.set_launching(false);
-                                show_error_brief(&u, format!("无法创建运行时：{e}"));
-                            }
-                        });
-                        return;
-                    }
-                };
-                let settings = instance::effective(&settings::Settings::load(), &name);
-                let account = pick_account(&settings);
-                let res = rt.block_on(mc::launch::launch(Some(emitter), &settings, &account, &name, &game_root));
-                let _ = slint::invoke_from_event_loop(move || {
-                    if !launch_request_current(request_generation) { return; }
-                    if let Some(u) = weak.upgrade() {
-                        u.set_launching(false);
-                        match res {
-                            Ok(r) => {
-                                // 进程可能已经崩了（依赖冲突、缺文件），退出事件先到就别再画"运行中"
-                                let early = LAST_EXIT.lock().ok().and_then(|g| *g);
-                                log_info!("游戏启动成功：pid={} early-exit={early:?}", r.pid);
-                                if let Some(code) = early {
-                                    log_warn!("游戏启动后立刻退出：pid={} code={code}", r.pid);
-                                    push_log(&u, &format!("[Glaze] 游戏进程启动后立刻退出（code={code}），详情见上方日志"));
-                                    u.set_toast_text(SharedString::from(format!("游戏启动后立刻退出（代码 {code}），详情看日志")));
-                                    u.set_show_toast(true);
-                                    return;
-                                }
-                                RUN_T0.store(unix_now(), std::sync::atomic::Ordering::Relaxed);
-                                u.set_game_running(true);
-                                u.set_game_ver(ver.clone());
-                                u.set_game_pid(SharedString::from(r.pid.to_string()));
-                                u.set_game_time(SharedString::from("00:00"));
-                                push_log(&u, &format!("[Glaze] 已拉起游戏，pid={}", r.pid));
-                                u.set_toast_text(SharedString::from("游戏已启动"));
-                                u.set_show_toast(true);
-                            }
-                            Err(e) => {
-                                log_error!("启动游戏失败：{e}");
-                                push_log(&u, &format!("[Glaze] 启动失败：{e}"));
-                                show_error_brief(&u, format!("启动失败：{e}"));
-                            }
-                        }
-                    }
-                });
-            });
+            launch_selected(u, Some(direct));
         });
     }
     // 关闭游戏
@@ -219,4 +149,108 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
             u.set_show_toast(true);
         });
     }
+}
+
+/// 普通启动与已确认直连共享入口；直连参数仅本次请求持有，不持久化或复用。
+fn launch_selected(u: AppWindow, direct: Option<mc::install::servers::ServerAddress>) {
+    let name = u.get_sel_name().to_string();
+    if name.is_empty() {
+        u.set_toast_text(SharedString::from("先从左侧选一个版本"));
+        u.set_show_toast(true);
+        return;
+    }
+    if u.get_del_busy()
+        || crate::ui::version::missing::busy_reason(&paths::game_dir(), &name)
+            == Some(crate::ui::version::missing::BusyReason::Delete)
+    {
+        u.set_toast_text(SharedString::from("正在备份并删除版本，请等待完成后再启动"));
+        u.set_show_toast(true);
+        return;
+    }
+    if let Some(msg) =
+        crate::ui::mods::busy_conflict_for_launch(&u, &paths::game_dir(), &name)
+    {
+        u.set_toast_text(SharedString::from(msg));
+        u.set_show_toast(true);
+        return;
+    }
+    if let Some(msg) =
+        crate::ui::version::cloning::busy_conflict_for_launch(&u, &paths::game_dir(), &name)
+            .or_else(|| crate::ui::version::saves::busy_message_if_busy(&u))
+            .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(&u))
+            .or_else(|| crate::ui::version::health::busy_message_if_busy(&u))
+            .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u))
+    {
+        u.set_toast_text(SharedString::from(msg));
+        u.set_show_toast(true);
+        return;
+    }
+    if u.get_launching() || u.get_game_running() {
+        u.set_toast_text(SharedString::from("游戏正在启动或已经运行"));
+        u.set_show_toast(true);
+        return;
+    }
+    u.set_launching(true);
+    u.set_launch_stage(SharedString::from("正在准备 Java 与启动参数…"));
+    push_log(&u, &format!("[Glaze] 准备启动 {name}"));
+    if let Ok(mut g) = LAST_EXIT.lock() {
+        *g = None;
+    }
+
+    let game_root = paths::game_dir();
+    let request_generation = next_launch_request();
+    let weak = u.as_weak();
+    let emitter = make_emitter(weak.clone(), request_generation);
+    let ver = SharedString::from(name.as_str());
+    std::thread::spawn(move || {
+        let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+            Ok(rt) => rt,
+            Err(e) => {
+                let _ = slint::invoke_from_event_loop(move || {
+                    if !launch_request_current(request_generation) { return; }
+                    if let Some(u) = weak.upgrade() {
+                        u.set_launching(false);
+                        show_error_brief(&u, format!("无法创建运行时：{e}"));
+                    }
+                });
+                return;
+            }
+        };
+        let settings = instance::effective(&settings::Settings::load(), &name);
+        let account = pick_account(&settings);
+        let res = rt.block_on(mc::launch::launch(Some(emitter), &settings, &account, &name, &game_root, direct.as_ref()));
+        let _ = slint::invoke_from_event_loop(move || {
+            if !launch_request_current(request_generation) { return; }
+            if let Some(u) = weak.upgrade() {
+                u.set_launching(false);
+                match res {
+                    Ok(r) => {
+                        // 进程可能已经崩了（依赖冲突、缺文件），退出事件先到就别再画"运行中"
+                        let early = LAST_EXIT.lock().ok().and_then(|g| *g);
+                        log_info!("游戏启动成功：pid={} early-exit={early:?}", r.pid);
+                        if let Some(code) = early {
+                            log_warn!("游戏启动后立刻退出：pid={} code={code}", r.pid);
+                            push_log(&u, &format!("[Glaze] 游戏进程启动后立刻退出（code={code}），详情见上方日志"));
+                            u.set_toast_text(SharedString::from(format!("游戏启动后立刻退出（代码 {code}），详情看日志")));
+                            u.set_show_toast(true);
+                            return;
+                        }
+                        RUN_T0.store(unix_now(), std::sync::atomic::Ordering::Relaxed);
+                        u.set_game_running(true);
+                        u.set_game_ver(ver.clone());
+                        u.set_game_pid(SharedString::from(r.pid.to_string()));
+                        u.set_game_time(SharedString::from("00:00"));
+                        push_log(&u, &format!("[Glaze] 已拉起游戏，pid={}", r.pid));
+                        u.set_toast_text(SharedString::from("游戏已启动"));
+                        u.set_show_toast(true);
+                    }
+                    Err(e) => {
+                        log_error!("启动游戏失败：{e}");
+                        push_log(&u, &format!("[Glaze] 启动失败：{e}"));
+                        show_error_brief(&u, format!("启动失败：{e}"));
+                    }
+                }
+            }
+        });
+    });
 }

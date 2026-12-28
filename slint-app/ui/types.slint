@@ -200,3 +200,15 @@ export struct BisectGroupItem {
     label: string,
     files: [string],
 }
+
+// 服务器收藏弹窗（G14）：启动器级服务器收藏条目
+export struct ServerItem {
+    id: string,
+    name: string,
+    address: string,
+    // idle | testing | online | error
+    status-kind: string,
+    status-text: string,
+    testing: bool,
+    selected: bool,
+}

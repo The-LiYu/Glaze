@@ -3,11 +3,12 @@
 
 import { ListView, ScrollView } from "std-widgets.slint";
 
-import { BisectGroupItem, ChangelogBlock, CloneOptionItem, HealthIssueItem, SaveWorldItem, SaveBackupItem, UpgradeConfigItem, VersionItem, DlItem, DownloadTask, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ResDepItem, ModItem, ExportItem, PackMissingItem, ResDeliveryRow } from "types.slint";
+import { BisectGroupItem, ChangelogBlock, CloneOptionItem, HealthIssueItem, SaveWorldItem, SaveBackupItem, ServerItem, UpgradeConfigItem, VersionItem, DlItem, DownloadTask, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ResDepItem, ModItem, ExportItem, PackMissingItem, ResDeliveryRow } from "types.slint";
 
 import { CapeItem } from "types.slint";
 import { PackMissingDialog } from "pack_missing.slint";
 import { SavesDialog } from "saves_dialog.slint";
+import { ServersDialog } from "servers_dialog.slint";
 import { UpgradeDialog } from "upgrade_dialog.slint";
 import { HealthDialog } from "health_dialog.slint";
 import { BisectDialog } from "bisect_dialog.slint";
@@ -241,6 +242,8 @@ export component AppWindow inherits Window {
     in-out property <string> root-name: ".minecraft";
     in-out property <string> game-path: "";
     in-out property <string> sel-name: "";
+    changed game-path => { root.servers-context-changed(); }
+    changed sel-name => { root.servers-context-changed(); }
     // 有没有真正选中一个版本：依赖选中项的按钮（版本目录 / 重命名 / 删除…）一律看它
     property <bool> has-sel: root.sel-name != "";
     in-out property <string> sel-sub: "";
@@ -466,6 +469,20 @@ export component AppWindow inherits Window {
     in-out property <float> bisect-progress: 0;
     in-out property <bool> bisect-indeterminate: true;
     in-out property <string> bisect-progress-text: "";
+    // 服务器收藏与直连弹窗（G14）
+    in-out property <bool> show-servers: false;
+    in-out property <[ServerItem]> servers-items;
+    in-out property <string> servers-new-name: "";
+    in-out property <string> servers-new-address: "";
+    in-out property <string> servers-error: "";
+    in-out property <string> servers-status: "";
+    in-out property <bool> servers-confirm-open: false;
+    in-out property <string> servers-confirm-name: "";
+    in-out property <string> servers-confirm-address: "";
+    in-out property <string> servers-confirm-root: "";
+    in-out property <string> servers-confirm-version: "";
+    in-out property <string> servers-confirm-error: "";
+    in-out property <bool> servers-confirm-ready: false;
     // 删除账号确认
     in-out property <bool> show-acc-del: false;
     in-out property <string> acc-del-name: "";
@@ -802,6 +819,19 @@ export component AppWindow inherits Window {
     callback bisect-recover();
     callback bisect-close();
     callback bisect-exit-with-record();
+    // 服务器收藏与直连弹窗（G14）
+    callback open-servers();
+    callback servers-close();
+    callback servers-refresh();
+    callback servers-add(string, string);
+    callback servers-remove(string);
+    callback servers-test-status(string);
+    callback servers-prepare-launch(string);
+    callback servers-confirm-launch();
+    callback servers-cancel-confirm();
+    callback servers-context-changed();
+    /// 直连启动回调（G14 冻结：address, root, version），由根模块绑定执行真实启动
+    callback server-launch(string, string, string);
     callback ms-login();
     /// 关闭账号弹窗：同时清掉设备码等待状态，下次打开回到初始界面
     callback close-account();
@@ -1127,6 +1157,7 @@ export component AppWindow inherits Window {
                     ver-reorder(a, b) => { root.ver-reorder(a, b); }
                     open-dir(a) => { root.open-dir(a); }
                     open-saves() => { root.open-saves(); }
+                    open-servers() => { root.open-servers(); }
                     open-account() => { root.open-account(); }
                     launch() => { root.launch(); }
                     stop-game() => { root.stop-game(); }
@@ -3186,6 +3217,32 @@ export component AppWindow inherits Window {
         recover => { root.bisect-recover(); }
         close => { root.bisect-close(); }
         exit-with-record => { root.bisect-exit-with-record(); }
+    }
+
+    // ---------- 服务器收藏与直连（G14） ----------
+    ServersDialog {
+        open: root.show-servers;
+        items: root.servers-items;
+        new-name <=> root.servers-new-name;
+        new-address <=> root.servers-new-address;
+        sel-name: root.sel-name;
+        error: root.servers-error;
+        status: root.servers-status;
+        confirm-open: root.servers-confirm-open;
+        confirm-name: root.servers-confirm-name;
+        confirm-address: root.servers-confirm-address;
+        confirm-root: root.servers-confirm-root;
+        confirm-version: root.servers-confirm-version;
+        confirm-error: root.servers-confirm-error;
+        confirm-ready: root.servers-confirm-ready;
+        refresh => { root.servers-refresh(); }
+        add(name, address) => { root.servers-add(name, address); }
+        remove(id) => { root.servers-remove(id); }
+        test-status(id) => { root.servers-test-status(id); }
+        prepare-launch(id) => { root.servers-prepare-launch(id); }
+        confirm-launch => { root.servers-confirm-launch(); }
+        cancel-confirm => { root.servers-cancel-confirm(); }
+        close => { root.servers-close(); }
     }
 
     // ---------- 错误弹窗 ----------

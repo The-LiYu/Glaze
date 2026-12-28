@@ -54,6 +54,7 @@ export component HomePage inherits Rectangle {
     callback ver-reorder(int, int);
     callback open-dir(int);
     callback open-saves();
+    callback open-servers();
     callback open-account();
     callback launch();
     callback stop-game();
@@ -407,8 +408,9 @@ export component HomePage inherits Rectangle {
                         }
                         Rectangle { vertical-stretch: 1; }
                         // 启动区
-                        if !root.game-running : HorizontalLayout {
-                            Rectangle {
+                        HorizontalLayout {
+                            spacing: 10px;
+                            if !root.game-running : Rectangle {
                                 width: 180px;
                                 height: 46px;
                                 border-radius: Theme.radius-card;
@@ -442,6 +444,47 @@ export component HomePage inherits Rectangle {
                                     clicked => {
                                         if (root.has-sel) { root.launch(); } else { root.nav(1); }
                                     }
+                                }
+                            }
+                            Rectangle {
+                                width: 112px;
+                                height: 46px;
+                                border-radius: Theme.radius-card;
+                                background: srv.pressed ? Theme.scene-shade.transparentize(8%) : (srv.has-hover ? Theme.scene-shade.transparentize(16%) : Theme.scene-shade.transparentize(26%));
+                                border-width: 1px;
+                                border-color: srv.has-hover ? Theme.scene-text.transparentize(45%) : Theme.scene-text.transparentize(72%);
+                                animate background { duration: Theme.motion-fast; }
+                                animate border-color { duration: Theme.motion-fast; }
+                                accessible-role: button;
+                                accessible-label: "服务器收藏";
+                                accessible-action-default => { root.open-servers(); }
+                                HorizontalLayout {
+                                    alignment: center;
+                                    spacing: 7px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Path {
+                                            width: 14px;
+                                            height: 14px;
+                                            viewbox-width: 16;
+                                            viewbox-height: 16;
+                                            commands: "M 2 3 L 14 3 L 14 7 L 2 7 Z M 2 9 L 14 9 L 14 13 L 2 13 Z M 4.5 5 L 5.5 5 M 4.5 11 L 5.5 11";
+                                            fill: transparent;
+                                            stroke: Theme.scene-text;
+                                            stroke-width: 1.3px;
+                                        }
+                                    }
+                                    Text {
+                                        text: "服务器";
+                                        color: Theme.scene-text;
+                                        font-size: Theme.font-body;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                srv := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.open-servers(); }
                                 }
                             }
                             Rectangle { }

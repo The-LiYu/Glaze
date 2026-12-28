@@ -1,0 +1,428 @@
+//! 服务器收藏与直连弹窗（G14）：启动器级服务器收藏管理、手动状态查询与显式确认直连启动。
+
+import { ServerItem } from "types.slint";
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { GhostButton, PrimaryButton, InsInput } from "components.slint";
+
+export component ServersDialog inherits Rectangle {
+    in property <bool> open: false;
+    in property <[ServerItem]> items;
+    in-out property <string> new-name: "";
+    in-out property <string> new-address: "";
+    in property <string> sel-name: "";
+    in property <string> error: "";
+    in property <string> status: "";
+
+    // 显式确认直连区（冻结当前目标服务器 + 实例 + 游戏根目录）
+    in property <bool> confirm-open: false;
+    in property <string> confirm-name: "";
+    in property <string> confirm-address: "";
+    in property <string> confirm-root: "";
+    in property <string> confirm-version: "";
+    in property <string> confirm-error: "";
+    in property <bool> confirm-ready: false;
+
+    callback refresh();
+    callback add(string, string);
+    callback remove(string);
+    callback test-status(string);
+    callback prepare-launch(string);
+    callback confirm-launch();
+    callback cancel-confirm();
+    callback close();
+
+    visible: root.open;
+    opacity: root.open ? 1 : 0;
+    animate opacity { duration: Theme.motion-base; easing: ease-out; }
+    width: 100%;
+    height: 100%;
+    background: Theme.overlay;
+
+    TouchArea {
+        clicked => { root.close(); }
+    }
+
+    VerticalLayout {
+        Rectangle { vertical-stretch: 1; }
+        HorizontalLayout {
+            Rectangle { horizontal-stretch: 1; }
+            Rectangle {
+                width: 660px;
+                border-radius: Theme.radius-modal;
+                background: Theme.modal;
+                border-width: 1px;
+                border-color: Theme.border-strong;
+                drop-shadow-blur: 24px;
+                drop-shadow-offset-y: 8px;
+                drop-shadow-color: Theme.shadow;
+                TouchArea { }
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 12px;
+
+                    // 标题栏
+                    HorizontalLayout {
+                        height: 30px;
+                        width: 100%;
+                        spacing: 8px;
+                        Text {
+                            text: "服务器收藏";
+                            color: Theme.text-primary;
+                            font-size: 17px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                height: 22px;
+                                border-radius: 11px;
+                                background: root.sel-name != "" ? Theme.accent-soft : Theme.warning-soft;
+                                border-width: 1px;
+                                border-color: root.sel-name != "" ? Theme.accent-border : Theme.warning-border;
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    Text {
+                                        text: root.sel-name != "" ? ("实例：" + root.sel-name) : "未选择实例";
+                                        color: root.sel-name != "" ? Theme.accent-text : Theme.warning-text;
+                                        font-size: Theme.font-micro;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        GhostButton {
+                            text: "刷新";
+                            height: 28px;
+                            width: 64px;
+                            clicked => { root.refresh(); }
+                        }
+                        Rectangle {
+                            width: 28px;
+                            height: 28px;
+                            border-radius: Theme.radius-control;
+                            background: close-ta.has-hover ? Theme.surface-4 : transparent;
+                            Path {
+                                width: 10px;
+                                height: 10px;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                viewbox-width: 10;
+                                viewbox-height: 10;
+                                commands: "M 1 1 L 9 9 M 9 1 L 1 9";
+                                stroke: close-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+                                stroke-width: 1.3px;
+                            }
+                            close-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.close(); }
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: "启动器级服务器收藏，不会修改实例内 servers.dat；仅在点击「测状态」时手动发起状态检测。";
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-caption;
+                        wrap: word-wrap;
+                    }
+
+                    // 添加收藏输入栏
+                    HorizontalLayout {
+                        width: 100%;
+                        spacing: 8px;
+                        InsInput {
+                            value <=> root.new-name;
+                            placeholder: "显示名称";
+                            horizontal-stretch: 2;
+                            height: 34px;
+                            accepted => { root.add(root.new-name, root.new-address); }
+                        }
+                        InsInput {
+                            value <=> root.new-address;
+                            placeholder: "服务器地址（如 mc.example.com:25565）";
+                            horizontal-stretch: 3;
+                            height: 34px;
+                            accepted => { root.add(root.new-name, root.new-address); }
+                        }
+                        PrimaryButton {
+                            text: "添加收藏";
+                            width: 92px;
+                            height: 34px;
+                            clicked => { root.add(root.new-name, root.new-address); }
+                        }
+                    }
+
+                    // 全局错误提示
+                    if root.error != "" : Rectangle {
+                        border-radius: Theme.radius-control;
+                        background: Theme.danger-soft;
+                        border-width: 1px;
+                        border-color: Theme.danger-border;
+                        VerticalLayout {
+                            padding: 10px;
+                            Text {
+                                text: root.error;
+                                color: Theme.danger-text;
+                                font-size: Theme.font-caption;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // 操作状态提示
+                    if root.status != "" && root.error == "" : Rectangle {
+                        border-radius: Theme.radius-control;
+                        background: Theme.accent-soft;
+                        border-width: 1px;
+                        border-color: Theme.accent-border;
+                        VerticalLayout {
+                            padding: 9px;
+                            Text {
+                                text: root.status;
+                                color: Theme.text-primary;
+                                font-size: Theme.font-caption;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // 显式直连确认卡片
+                    if root.confirm-open : Rectangle {
+                        border-radius: Theme.radius-control;
+                        background: Theme.surface-2;
+                        border-width: 1px;
+                        border-color: root.confirm-error != "" ? Theme.danger-border : Theme.accent-border;
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 8px;
+                            HorizontalLayout {
+                                width: 100%;
+                                spacing: 8px;
+                                Text {
+                                    text: "确认直连启动";
+                                    color: root.confirm-error != "" ? Theme.danger-text : Theme.text-primary;
+                                    font-size: Theme.font-section;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle {
+                                    height: 20px;
+                                    border-radius: 10px;
+                                    background: root.confirm-error != "" ? Theme.danger-soft : Theme.accent-soft;
+                                    border-width: 1px;
+                                    border-color: root.confirm-error != "" ? Theme.danger-border : Theme.accent-border;
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        Text {
+                                            text: root.confirm-error != "" ? "无法直连" : "请核对目标";
+                                            color: root.confirm-error != "" ? Theme.danger-text : Theme.accent-text;
+                                            font-size: Theme.font-micro;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            VerticalLayout {
+                                spacing: 4px;
+                                Text {
+                                    text: "服务器：" + root.confirm-name + "（" + root.confirm-address + "）";
+                                    color: Theme.text-primary;
+                                    font-size: Theme.font-small;
+                                    wrap: char-wrap;
+                                }
+                                Text {
+                                    text: "实例：" + (root.confirm-version == "" ? "未选择实例" : root.confirm-version);
+                                    color: Theme.text-primary;
+                                    font-size: Theme.font-small;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: "游戏目录：" + root.confirm-root;
+                                    color: Theme.text-secondary;
+                                    font-size: Theme.font-caption;
+                                    wrap: char-wrap;
+                                }
+                            }
+                            if root.confirm-error != "" : Rectangle {
+                                border-radius: Theme.radius-sm;
+                                background: Theme.danger-soft;
+                                border-width: 1px;
+                                border-color: Theme.danger-border;
+                                VerticalLayout {
+                                    padding: 8px;
+                                    Text {
+                                        text: root.confirm-error;
+                                        color: Theme.danger-text;
+                                        font-size: Theme.font-caption;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                            if root.confirm-error == "" && root.confirm-ready : Text {
+                                text: "确认后将直接使用上述实例连接该服务器；不会修改游戏内服务器列表，不支持时不会自动回退为普通启动。";
+                                color: Theme.text-muted;
+                                font-size: Theme.font-micro;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                width: 100%;
+                                spacing: 8px;
+                                Rectangle { horizontal-stretch: 1; }
+                                GhostButton {
+                                    text: "取消";
+                                    width: 82px;
+                                    clicked => { root.cancel-confirm(); }
+                                }
+                                if root.confirm-ready && root.confirm-error == "" : PrimaryButton {
+                                    text: "确认直连启动";
+                                    width: 118px;
+                                    clicked => { root.confirm-launch(); }
+                                }
+                            }
+                        }
+                    }
+
+                    // 收藏列表
+                    Rectangle {
+                        height: root.confirm-open ? 210px : 290px;
+                        border-radius: Theme.radius-control;
+                        background: Theme.inset;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        clip: true;
+
+                        if root.open && root.items.length > 0 : ScrollView {
+                            width: 100%;
+                            height: 100%;
+                            VerticalLayout {
+                                padding: 8px;
+                                spacing: 6px;
+                                alignment: start;
+                                for item in root.items : Rectangle {
+                                    border-radius: Theme.radius-sm;
+                                    background: Theme.surface-2;
+                                    border-width: 1px;
+                                    border-color: item.selected ? Theme.accent-border : Theme.border-subtle;
+                                    HorizontalLayout {
+                                        padding: 10px;
+                                        spacing: 10px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            alignment: center;
+                                            spacing: 3px;
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Text {
+                                                    text: item.name;
+                                                    color: Theme.text-primary;
+                                                    font-size: Theme.font-body;
+                                                    font-weight: 600;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: item.address;
+                                                    color: Theme.text-muted;
+                                                    font-size: Theme.font-caption;
+                                                    vertical-alignment: center;
+                                                    horizontal-stretch: 1;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                            if item.status-text != "" : Text {
+                                                text: item.status-text;
+                                                color: item.status-kind == "online" ? Theme.success-text
+                                                    : (item.status-kind == "error" ? Theme.danger-text
+                                                    : (item.status-kind == "testing" ? Theme.info-text : Theme.text-muted));
+                                                font-size: Theme.font-caption;
+                                                overflow: elide;
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                GhostButton {
+                                                    text: item.testing ? "检测中…" : "测状态";
+                                                    height: 28px;
+                                                    width: 72px;
+                                                    clicked => { root.test-status(item.id); }
+                                                }
+                                                GhostButton {
+                                                    text: "直连启动";
+                                                    accent: true;
+                                                    height: 28px;
+                                                    width: 78px;
+                                                    clicked => { root.prepare-launch(item.id); }
+                                                }
+                                                GhostButton {
+                                                    text: "移除";
+                                                    danger: true;
+                                                    height: 28px;
+                                                    width: 56px;
+                                                    clicked => { root.remove(item.id); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.items.length == 0 : VerticalLayout {
+                            width: 100%;
+                            height: 100%;
+                            alignment: center;
+                            padding: 16px;
+                            spacing: 4px;
+                            Text {
+                                text: "还没有收藏的服务器";
+                                color: Theme.text-secondary;
+                                font-size: Theme.font-small;
+                                horizontal-alignment: center;
+                            }
+                            Text {
+                                text: "在上方填写显示名称与地址即可添加，不会修改游戏内服务器列表";
+                                color: Theme.text-muted;
+                                font-size: Theme.font-micro;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // 底部栏
+                    HorizontalLayout {
+                        height: 30px;
+                        width: 100%;
+                        spacing: 8px;
+                        Text {
+                            text: "直连前会核验地址、当前实例与游戏目录；取消或切换上下文会自动失效";
+                            color: Theme.text-muted;
+                            font-size: Theme.font-micro;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                        GhostButton {
+                            text: "关闭";
+                            width: 76px;
+                            clicked => { root.close(); }
+                        }
+                    }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        Rectangle { vertical-stretch: 1; }
+    }
+}

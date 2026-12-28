@@ -16,6 +16,7 @@ pub(crate) mod health;
 pub(crate) mod bisect;
 pub(crate) mod saves;
 pub(crate) mod playtime;
+pub(crate) mod servers;
 
 const MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 
