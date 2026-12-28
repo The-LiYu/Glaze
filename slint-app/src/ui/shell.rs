@@ -117,12 +117,17 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                     return;
                 }
             };
-            if let Err(err) = mc::install::servers::validate_support(&root, expected_version.as_str()) {
+            let Some(proof) = crate::ui::servers::take_confirmed_support(address.as_str(), expected_root.as_str(), expected_version.as_str()) else {
+                u.set_toast_text("缺少有效直连确认，请重新选择实例和服务器".into());
+                u.set_show_toast(true);
+                return;
+            };
+            if let Err(err) = mc::install::servers::verify_support_unchanged(&root, expected_version.as_str(), &proof) {
                 u.set_toast_text(SharedString::from(err));
                 u.set_show_toast(true);
                 return;
             }
-            launch_selected(u, Some(direct));
+            launch_selected(u, Some((direct, proof)));
         });
     }
     // 关闭游戏
@@ -152,7 +157,7 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
 }
 
 /// 普通启动与已确认直连共享入口；直连参数仅本次请求持有，不持久化或复用。
-fn launch_selected(u: AppWindow, direct: Option<mc::install::servers::ServerAddress>) {
+fn launch_selected(u: AppWindow, direct: Option<(mc::install::servers::ServerAddress, Box<mc::install::servers::SupportProof>)>) {
     let name = u.get_sel_name().to_string();
     if name.is_empty() {
         u.set_toast_text(SharedString::from("先从左侧选一个版本"));
@@ -218,7 +223,7 @@ fn launch_selected(u: AppWindow, direct: Option<mc::install::servers::ServerAddr
         };
         let settings = instance::effective(&settings::Settings::load(), &name);
         let account = pick_account(&settings);
-        let res = rt.block_on(mc::launch::launch(Some(emitter), &settings, &account, &name, &game_root, direct.as_ref()));
+        let res = rt.block_on(mc::launch::launch(Some(emitter), &settings, &account, &name, &game_root, direct.as_ref().map(|(addr, proof)| (addr, proof.as_ref()))));
         let _ = slint::invoke_from_event_loop(move || {
             if !launch_request_current(request_generation) { return; }
             if let Some(u) = weak.upgrade() {

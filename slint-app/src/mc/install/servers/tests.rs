@@ -2,6 +2,8 @@ use super::*;
 use serde_json::json;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 // ---------------------------------------------------------------------------
@@ -680,6 +682,156 @@ fn support_resolves_loader_instance_through_inherits_chain() {
 }
 
 #[test]
+fn support_accepts_single_merged_loader_metadata_with_known_client_version() {
+    let fx = GameFixture::new("merged-loader");
+
+    // Glaze 合并后的 Fabric/Quilt 单层 JSON：id 为实例名，clientVersion 声明底座。
+    let mut fabric = quickplay_json("1.20.1-Fabric_0.20.1", "release");
+    fabric["clientVersion"] = json!("1.20.1");
+    fx.write_version("1.20.1-Fabric_0.20.1", &fabric);
+    let proof = resolve_support(&fx.root, "1.20.1-Fabric_0.20.1").unwrap();
+    assert_eq!(proof.mode(), DirectMode::QuickPlay);
+    assert_eq!(
+        proof.merged().main_class,
+        "net.minecraft.client.main.Main"
+    );
+
+    // 克隆/整合包改名实例：id 不含版本号，采信已知 clientVersion。
+    let mut renamed = modern_legacy_json("副本", "release");
+    renamed["clientVersion"] = json!("1.19.4");
+    fx.write_version("副本", &renamed);
+    assert_eq!(
+        resolve_support(&fx.root, "副本").unwrap().mode(),
+        DirectMode::Legacy
+    );
+
+    // 单层合并 JSON 的 id 本身是另一个已知稳定正式版：仍判矛盾。
+    let mut conflict = quickplay_json("1.19.4", "release");
+    conflict["clientVersion"] = json!("1.20.1");
+    fx.write_version("1.19.4", &conflict);
+    let err = validate_support(&fx.root, "1.19.4").unwrap_err();
+    assert!(err.contains("矛盾"), "{err}");
+
+    // 缺少 clientVersion 且 id 被改名的单层 JSON 无法确定底座，拒绝。
+    fx.write_version(
+        "RenamedNoCV",
+        &modern_legacy_json("RenamedNoCV", "release"),
+    );
+    assert!(validate_support(&fx.root, "RenamedNoCV").is_err());
+}
+
+#[test]
+fn support_legacy_evidence_matches_actual_argument_branch() {
+    let fx = GameFixture::new("legacy-branch");
+
+    // arguments 为 Some 时实际启动只走 modern 分支；
+    // 即使 minecraftArguments 完整也必须按 modern 严格校验并拒绝。
+    fx.write_version(
+        "1.19.4",
+        &json!({
+            "id": "1.19.4",
+            "type": "release",
+            "mainClass": "net.minecraft.client.main.Main",
+            "arguments": {"game": ["--gameDir", "${game_directory}"], "jvm": []},
+            "minecraftArguments": "--username ${auth_player_name} --version ${version_name}"
+        }),
+    );
+    let err = validate_support(&fx.root, "1.19.4").unwrap_err();
+    assert!(err.contains("传统启动参数证据"), "{err}");
+
+    // arguments 为 Some 且 modern 完整：忽略残缺/含 quickPlay 标记的 minecraftArguments。
+    fx.write_version(
+        "1.19.3",
+        &json!({
+            "id": "1.19.3",
+            "type": "release",
+            "mainClass": "net.minecraft.client.main.Main",
+            "arguments": {
+                "game": ["--username", "${auth_player_name}", "--version", "${version_name}"],
+                "jvm": []
+            },
+            "minecraftArguments": "--quickPlayMultiplayer ${quickPlayMultiplayer}"
+        }),
+    );
+    assert_eq!(
+        resolve_support(&fx.root, "1.19.3").unwrap().mode(),
+        DirectMode::Legacy
+    );
+
+    // arguments 为 None：按与实际启动 split_args 相同的规则去引号后核验。
+    fx.write_version(
+        "1.12.2",
+        &json!({
+            "id": "1.12.2",
+            "type": "release",
+            "mainClass": "net.minecraft.client.main.Main",
+            "minecraftArguments": "\"--username\" \"${auth_player_name}\" \"--version\" \"${version_name}\""
+        }),
+    );
+    assert_eq!(
+        resolve_support(&fx.root, "1.12.2").unwrap().mode(),
+        DirectMode::Legacy
+    );
+
+    // 去引号后才暴露的 quickPlay 标记：旧版原始参数拒绝。
+    fx.write_version(
+        "1.18.2",
+        &json!({
+            "id": "1.18.2",
+            "type": "release",
+            "mainClass": "net.minecraft.client.main.Main",
+            "minecraftArguments": "--username x --version y \"--quickPlayMultiplayer\" z"
+        }),
+    );
+    assert!(validate_support(&fx.root, "1.18.2").is_err());
+
+    // 残缺的旧版原始参数拒绝。
+    fx.write_version(
+        "1.17.1",
+        &json!({
+            "id": "1.17.1",
+            "type": "release",
+            "mainClass": "net.minecraft.client.main.Main",
+            "minecraftArguments": "--username ${auth_player_name}"
+        }),
+    );
+    assert!(validate_support(&fx.root, "1.17.1").is_err());
+}
+
+#[test]
+fn support_proof_is_send_and_carries_merged_version_json() {
+    fn assert_send<T: Send>() {}
+    assert_send::<SupportProof>();
+
+    let fx = GameFixture::new("proof-merged");
+    fx.write_version("1.20.4", &quickplay_json("1.20.4", "release"));
+    fx.write_version(
+        "MyPack",
+        &json!({
+            "id": "MyPack",
+            "type": "release",
+            "inheritsFrom": "1.20.4",
+            "clientVersion": "1.20.4",
+            "mainClass": "net.fabricmc.loader.impl.launch.knot.KnotClient"
+        }),
+    );
+    let proof = resolve_support(&fx.root, "MyPack").unwrap();
+    assert_eq!(proof.mode(), DirectMode::QuickPlay);
+    // 证明携带的是合并后的元数据：保留子层 mainClass 与父层 quickPlay 参数。
+    assert_eq!(
+        proof.merged().main_class,
+        "net.fabricmc.loader.impl.launch.knot.KnotClient"
+    );
+    assert_eq!(proof.merged().id, "MyPack");
+    assert!(proof.merged().arguments.is_some());
+    verify_support_unchanged(&fx.root, "MyPack", &proof).unwrap();
+
+    // 元数据被替换后，同一证明不再通过。
+    fx.write_version("1.20.4", &modern_legacy_json("1.20.4", "release"));
+    assert!(verify_support_unchanged(&fx.root, "MyPack", &proof).is_err());
+}
+
+#[test]
 fn support_proof_detects_metadata_replacement() {
     let fx = GameFixture::new("changed");
     fx.write_version("1.20.4", &quickplay_json("1.20.4", "release"));
@@ -691,4 +843,330 @@ fn support_proof_detects_metadata_replacement() {
 
     fx.write_version("1.20.4", &modern_legacy_json("1.20.4", "release"));
     assert!(verify_support_unchanged(&fx.root, "1.20.4", &proof).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// 存储读-改-写身份与摘要保护
+// ---------------------------------------------------------------------------
+
+#[test]
+fn read_modify_write_rejects_in_place_modification_and_preserves_foreign_content() {
+    let fx = StoreFixture::new("rw-modify");
+    let mut rename = default_rename;
+    save_at(&fx.path, "原条目", "127.0.0.1:25565", &mut rename).unwrap();
+    let foreign = format!(
+        r#"{{"schema":1,"servers":[{{"id":"{}","name":"外来条目","address":"127.0.0.2:25565"}}]}}"#,
+        uuid::Uuid::new_v4()
+    );
+    let mut hook = |path: &Path| {
+        fs::write(path, foreign.as_bytes()).unwrap();
+    };
+    let err = save_at_inner(
+        &fx.path,
+        "新条目",
+        "127.0.0.3:25565",
+        &mut rename,
+        &mut hook,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("替换") || err.contains("修改"),
+        "应以身份/摘要变化拒绝：{err}"
+    );
+    assert_eq!(fs::read(&fx.path).unwrap(), foreign.as_bytes());
+    assert!(fx.leftovers().is_empty(), "不应残留临时文件");
+    assert_eq!(list_at(&fx.path).unwrap()[0].name, "外来条目");
+}
+
+#[test]
+fn read_modify_write_rejects_replaced_target_identity() {
+    let fx = StoreFixture::new("rw-replace");
+    let mut rename = default_rename;
+    save_at(&fx.path, "原条目", "127.0.0.1:25565", &mut rename).unwrap();
+    let foreign = format!(
+        r#"{{"schema":1,"servers":[{{"id":"{}","name":"替换条目","address":"127.0.0.4:25565"}}]}}"#,
+        uuid::Uuid::new_v4()
+    );
+    let staged = fx.path.parent().unwrap().join("foreign-stage.json");
+    let mut hook = |path: &Path| {
+        fs::write(&staged, foreign.as_bytes()).unwrap();
+        fs::rename(&staged, path).unwrap();
+    };
+    let err = save_at_inner(
+        &fx.path,
+        "新条目",
+        "127.0.0.5:25565",
+        &mut rename,
+        &mut hook,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("替换") || err.contains("修改"),
+        "应以外来替换拒绝：{err}"
+    );
+    assert_eq!(fs::read(&fx.path).unwrap(), foreign.as_bytes());
+    assert!(!staged.exists());
+    assert!(fx.leftovers().is_empty());
+}
+
+#[test]
+fn absent_target_never_overwrites_foreign_file_appearing_mid_operation() {
+    let fx = StoreFixture::new("rw-absent");
+    let mut rename = default_rename;
+    let foreign = format!(
+        r#"{{"schema":1,"servers":[{{"id":"{}","name":"抢占条目","address":"127.0.0.6:25565"}}]}}"#,
+        uuid::Uuid::new_v4()
+    );
+    let mut hook = |path: &Path| {
+        fs::write(path, foreign.as_bytes()).unwrap();
+    };
+    let err = save_at_inner(&fx.path, "新条目", "127.0.0.7:25565", &mut rename, &mut hook)
+        .unwrap_err();
+    assert!(
+        err.contains("替换") || err.contains("修改"),
+        "原不存在时出现外来文件应拒绝：{err}"
+    );
+    assert_eq!(fs::read(&fx.path).unwrap(), foreign.as_bytes());
+    assert!(fx.leftovers().is_empty());
+}
+
+#[test]
+fn no_replace_publish_keeps_existing_foreign_target() {
+    let fx = StoreFixture::new("no-replace");
+    let pin = PlainParentPin::open(&fx.path).unwrap();
+    let tmp = pin.path.join("servers.json.owned.tmp");
+    let (mut file, temp_id) = create_owned_temp(&tmp).unwrap();
+    file.write_all(b"{\"schema\":1,\"servers\":[]}").unwrap();
+    file.sync_all().unwrap();
+    let target = pin.path.join("servers.json");
+    fs::write(&target, b"foreign-target").unwrap();
+    let result = publish_owned_temp_no_replace(&file, &tmp, &target);
+    assert!(result.is_err(), "目标存在时无覆盖发布必须失败");
+    assert_eq!(fs::read(&target).unwrap(), b"foreign-target");
+    drop(file);
+    cleanup_owned_temp(&tmp, temp_id);
+    assert!(!tmp.exists(), "自有临时文件应清理");
+}
+
+#[test]
+fn cleanup_removes_only_owned_temp_and_preserves_replaced_foreign_temp() {
+    let fx = StoreFixture::new("temp-swap");
+    let pin = PlainParentPin::open(&fx.path).unwrap();
+    let tmp = pin.path.join("servers.json.owned.tmp");
+    let (file, temp_id) = create_owned_temp(&tmp).unwrap();
+    drop(file);
+    fs::remove_file(&tmp).unwrap();
+    fs::write(&tmp, b"foreign-temp").unwrap();
+    cleanup_owned_temp(&tmp, temp_id);
+    assert_eq!(fs::read(&tmp).unwrap(), b"foreign-temp");
+    fs::remove_file(&tmp).unwrap();
+    let (file, temp_id) = create_owned_temp(&tmp).unwrap();
+    drop(file);
+    cleanup_owned_temp(&tmp, temp_id);
+    assert!(!tmp.exists(), "自有临时文件仍应可清理");
+}
+
+#[test]
+fn parent_pin_is_held_and_verified_before_publish() {
+    let fx = StoreFixture::new("parent-pin");
+    let pin = PlainParentPin::open(&fx.path).unwrap();
+    pin.verify().unwrap();
+    #[cfg(windows)]
+    {
+        let moved = pin.path.parent().unwrap().join("state-moved");
+        assert!(
+            fs::rename(&pin.path, &moved).is_err(),
+            "持有 parent/祖先 pin 时不应允许目录被改名替换"
+        );
+        pin.verify().unwrap();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 有界 DNS 解析槽与统一 deadline
+// ---------------------------------------------------------------------------
+
+struct DnsGate {
+    state: Mutex<(usize, usize, bool)>,
+    cv: Condvar,
+    calls: AtomicUsize,
+}
+
+impl DnsGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((0, 0, false)),
+            cv: Condvar::new(),
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn enter(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.0 += 1;
+        self.cv.notify_all();
+        while !state.2 {
+            state = self.cv.wait(state).unwrap();
+        }
+    }
+
+    fn leave(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.1 += 1;
+        self.cv.notify_all();
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.2 = true;
+        self.cv.notify_all();
+    }
+
+    fn wait_for(&self, timeout: Duration, cond: impl Fn(&(usize, usize, bool)) -> bool) {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if cond(&state) {
+                return;
+            }
+            let now = Instant::now();
+            assert!(now < deadline, "等待 DNS 解析线程状态超时");
+            let (next, _) = self.cv.wait_timeout(state, deadline - now).unwrap();
+            state = next;
+        }
+    }
+
+    fn wait_entered(&self, count: usize, timeout: Duration) {
+        self.wait_for(timeout, |s| s.0 >= count);
+    }
+
+    fn wait_exited(&self, count: usize, timeout: Duration) {
+        self.wait_for(timeout, |s| s.1 >= count);
+    }
+}
+
+fn gated_resolver(gate: &Arc<DnsGate>) -> EndpointResolver {
+    let gate = Arc::clone(gate);
+    EndpointResolver::new(move |_name: &str, port: u16| {
+        gate.calls.fetch_add(1, Ordering::SeqCst);
+        gate.enter();
+        gate.leave();
+        Ok(vec![SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port,
+        )])
+    })
+}
+
+fn wait_resolver_slots_free(resolver: &EndpointResolver) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while resolver.in_flight.load(Ordering::Acquire) != 0 {
+        assert!(Instant::now() < deadline, "解析槽未释放");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn status_deadline_includes_injected_slow_dns_resolver() {
+    let gate = Arc::new(DnsGate::new());
+    let resolver = gated_resolver(&gate);
+    let addr = parse_address("slow.example.com:25565").unwrap();
+    let started = Instant::now();
+    let result = status_with_timeout_with_resolver(&addr, Duration::from_millis(120), &resolver);
+    let elapsed = started.elapsed();
+    let err = result.unwrap_err();
+    assert!(err.contains("超时"), "{err}");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "DNS 必须计入统一超时：{elapsed:?}"
+    );
+    gate.wait_entered(1, Duration::from_secs(1));
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        resolver.in_flight.load(Ordering::Acquire),
+        1,
+        "调用方返回后阻塞解析仍只占用一个有界槽"
+    );
+    gate.release();
+    gate.wait_exited(1, Duration::from_secs(2));
+    wait_resolver_slots_free(&resolver);
+}
+
+#[test]
+fn resolver_capacity_bounds_blocked_threads_and_rejects_excess() {
+    let gate = Arc::new(DnsGate::new());
+    let resolver = Arc::new(gated_resolver(&gate));
+    let addr = Arc::new(parse_address("busy.example.com:25565").unwrap());
+    let mut handles = Vec::new();
+    for _ in 0..MAX_RESOLVER_SLOTS {
+        let resolver = Arc::clone(&resolver);
+        let addr = Arc::clone(&addr);
+        handles.push(thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            resolve_endpoints_with(&addr, deadline, &resolver)
+        }));
+    }
+    gate.wait_entered(MAX_RESOLVER_SLOTS, Duration::from_secs(2));
+    assert_eq!(
+        resolver.in_flight.load(Ordering::Acquire),
+        MAX_RESOLVER_SLOTS
+    );
+    let started = Instant::now();
+    let fifth = resolve_endpoints_with(
+        &addr,
+        Instant::now() + Duration::from_secs(5),
+        &resolver,
+    );
+    let elapsed = started.elapsed();
+    let err = fifth.unwrap_err();
+    assert!(err.contains("繁忙"), "{err}");
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "容量已满应立即拒绝：{elapsed:?}"
+    );
+    assert_eq!(
+        gate.calls.load(Ordering::SeqCst),
+        MAX_RESOLVER_SLOTS,
+        "不应启动第 5 个解析线程"
+    );
+    gate.release();
+    gate.wait_exited(MAX_RESOLVER_SLOTS, Duration::from_secs(2));
+    for handle in handles {
+        let endpoints = handle.join().unwrap().unwrap();
+        assert_eq!(endpoints.len(), 1);
+    }
+    wait_resolver_slots_free(&resolver);
+}
+
+#[test]
+fn expired_deadline_rejects_without_resolver_and_ip_bypasses_dns() {
+    let gate = Arc::new(DnsGate::new());
+    let resolver = gated_resolver(&gate);
+    let dns = parse_address("late.example.com:25565").unwrap();
+    let err = resolve_endpoints_with(&dns, Instant::now(), &resolver).unwrap_err();
+    assert!(err.contains("超时"), "{err}");
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(resolver.in_flight.load(Ordering::Acquire), 0);
+
+    let v4 = parse_address("127.0.0.1:25570").unwrap();
+    let v4_eps =
+        resolve_endpoints_with(&v4, Instant::now() + Duration::from_secs(1), &resolver).unwrap();
+    assert_eq!(
+        v4_eps,
+        vec![SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            25570
+        )]
+    );
+    let v6 = parse_address("[::1]:25571").unwrap();
+    let v6_eps =
+        resolve_endpoints_with(&v6, Instant::now() + Duration::from_secs(1), &resolver).unwrap();
+    assert_eq!(
+        v6_eps,
+        vec![SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            25571
+        )]
+    );
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 0, "IP 地址不应走 DNS");
 }

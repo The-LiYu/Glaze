@@ -10,7 +10,7 @@
 //!   通过后仅调用一次冻结回调 `AppWindow::invoke_server_launch(address, root, version)`，
 //!   由根模块完成二次核验并复用 G13 启动路径。
 
-use crate::mc::install::servers::{self as backend, ServerAddress, ServerEntry};
+use crate::mc::install::servers::{self as backend, ServerAddress, ServerEntry, SupportProof};
 use crate::prelude::*;
 use crate::ui::version::missing::BusyReason;
 use crate::ServerItem;
@@ -30,6 +30,19 @@ struct RowStatus {
     text: String,
 }
 
+enum ConfirmProof {
+    Real(Box<SupportProof>),
+    #[cfg(test)]
+    Fake,
+}
+
+struct DispatchProof {
+    address: String,
+    root: String,
+    version: String,
+    proof: Box<SupportProof>,
+}
+
 struct PendingConfirm {
     confirm_gen: u64,
     server_id: String,
@@ -37,6 +50,7 @@ struct PendingConfirm {
     root: String,
     root_path: PathBuf,
     version: String,
+    proof: ConfirmProof,
     ready: bool,
     consumed: bool,
 }
@@ -67,6 +81,31 @@ impl ServersUiState {
 
 thread_local! {
     static SERVERS_STATE: RefCell<ServersUiState> = const { RefCell::new(ServersUiState::new()) };
+    static DISPATCH_PROOF: RefCell<Option<DispatchProof>> = const { RefCell::new(None) };
+}
+
+/// 同步 Slint 回调一次性移交真实确认凭证，任意直接调用/旧回调无权启动。
+pub(crate) fn take_confirmed_support(address: &str, root: &str, version: &str) -> Option<Box<SupportProof>> {
+    DISPATCH_PROOF.with_borrow_mut(|slot| {
+        let proof = slot.take()?;
+        (proof.address == address && proof.root == root && proof.version == version).then_some(proof.proof)
+    })
+}
+
+const MAX_STATUS_WORKERS: usize = 4;
+static STATUS_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+struct StatusSlot;
+impl StatusSlot {
+    fn acquire() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        STATUS_WORKERS.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+            |n| (n < MAX_STATUS_WORKERS).then_some(n + 1)).ok().map(|_| Self)
+    }
+}
+impl Drop for StatusSlot {
+    fn drop(&mut self) {
+        STATUS_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 #[cfg(test)]
@@ -138,12 +177,21 @@ fn run_status(address: &AddressHandle) -> Result<String, String> {
     }
 }
 
-fn run_validate_support(game_root: &Path, version: &str) -> Result<(), String> {
+fn run_resolve_support(game_root: &Path, version: &str) -> Result<ConfirmProof, String> {
     #[cfg(test)]
     if let Some(hook) = get_test_servers_hook() {
-        return (hook.validate_support)(game_root, version);
+        return (hook.validate_support)(game_root, version).map(|_| ConfirmProof::Fake);
     }
-    backend::validate_support(game_root, version)
+    backend::resolve_support(game_root, version).map(|proof| ConfirmProof::Real(Box::new(proof)))
+}
+
+fn run_verify_support(game_root: &Path, version: &str, proof: &ConfirmProof) -> Result<(), String> {
+    match proof {
+        ConfirmProof::Real(proof) => backend::verify_support_unchanged(game_root, version, proof).map(|_| ()),
+        #[cfg(test)]
+        ConfirmProof::Fake => get_test_servers_hook().ok_or_else(|| "测试支持证明已失效".to_string())
+            .and_then(|hook| (hook.validate_support)(game_root, version)),
+    }
 }
 
 fn clone_entry(entry: &ServerEntry) -> ServerEntry {
@@ -310,6 +358,22 @@ fn reload_list(u: &AppWindow, clear_statuses: bool) {
 }
 
 /// 注册服务器收藏与直连弹窗回调（G14 冻结入口）。
+pub(crate) fn on_context_changed(u: &AppWindow) {
+    let invalidated = SERVERS_STATE.with_borrow_mut(|st| {
+        if st.pending.take().is_none() { return false; }
+        st.confirm_gen = st.confirm_gen.wrapping_add(1);
+        st.dispatch_lock = false;
+        sync_items(u, st);
+        true
+    });
+    if invalidated {
+        u.set_servers_confirm_ready(false);
+        if u.get_servers_confirm_open() {
+            u.set_servers_confirm_error("实例或目录已变化，请重新确认".into());
+        }
+    }
+}
+
 pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
     // 打开弹窗：只加载收藏列表，不自动发起任何网络状态检测
     {
@@ -484,6 +548,10 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                 }
             };
 
+            let Some(slot) = StatusSlot::acquire() else {
+                u.set_servers_error("检测任务较多，请稍后再试".into());
+                return;
+            };
             let (probe_gen, captured_list_gen) = SERVERS_STATE.with_borrow_mut(|st| {
                 st.status_seq = st.status_seq.wrapping_add(1);
                 let probe_gen = st.status_seq;
@@ -501,7 +569,9 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
             });
 
             let weak = u.as_weak();
-            std::thread::spawn(move || {
+            let error_id = target_id.clone();
+            let spawned = std::thread::Builder::new().name("glaze-server-status".into()).spawn(move || {
+                let _slot = slot;
                 let res = run_status(&parsed);
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(u) = weak.upgrade() else { return };
@@ -554,6 +624,14 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                     });
                 });
             });
+            if let Err(err) = spawned {
+                SERVERS_STATE.with_borrow_mut(|st| {
+                    st.statuses.insert(error_id, RowStatus {
+                        probe_gen, kind: "error", text: sanitize_inline(&format!("无法启动检测：{err}"), 180),
+                    });
+                    sync_items(&u, st);
+                });
+            }
         });
     }
 
@@ -592,24 +670,24 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
             u.set_servers_confirm_root(SharedString::from(sanitize_inline(&root_str, 400)));
             u.set_servers_confirm_version(SharedString::from(sanitize_inline(&version, 160)));
 
-            let validation_err = if let Some(msg) = launch_busy_reason(&u, &root_path, &version) {
-                Some(msg)
+            let proof = if let Some(msg) = launch_busy_reason(&u, &root_path, &version) {
+                Err(msg)
             } else if version.trim().is_empty() {
-                Some("请先在主页左侧选择一个游戏实例".to_string())
+                Err("请先在主页左侧选择一个游戏实例".to_string())
             } else if let Err(err) = run_parse_address(&entry.address) {
-                Some(format!("服务器地址无效：{err}"))
-            } else if let Err(err) = run_validate_support(&root_path, &version) {
-                Some(err)
+                Err(format!("服务器地址无效：{err}"))
             } else {
-                None
+                run_resolve_support(&root_path, &version)
             };
-
-            if let Some(err_msg) = validation_err {
-                u.set_servers_confirm_ready(false);
-                u.set_servers_confirm_error(SharedString::from(sanitize_inline(&err_msg, 300)));
-                SERVERS_STATE.with_borrow(|st| sync_items(&u, st));
-                return;
-            }
+            let proof = match proof {
+                Ok(proof) => proof,
+                Err(err_msg) => {
+                    u.set_servers_confirm_ready(false);
+                    u.set_servers_confirm_error(SharedString::from(sanitize_inline(&err_msg, 300)));
+                    SERVERS_STATE.with_borrow(|st| sync_items(&u, st));
+                    return;
+                }
+            };
 
             SERVERS_STATE.with_borrow_mut(|st| {
                 let confirm_gen = st.confirm_gen;
@@ -620,6 +698,7 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                     root: root_str,
                     root_path,
                     version,
+                    proof,
                     ready: true,
                     consumed: false,
                 });
@@ -743,10 +822,8 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                 Some(msg)
             } else if let Err(err) = run_parse_address(&pending.address) {
                 Some(format!("服务器地址无效：{err}"))
-            } else if let Err(err) = run_validate_support(&cur_root_path, &cur_version) {
-                Some(err)
             } else {
-                None
+                run_verify_support(&cur_root_path, &cur_version, &pending.proof).err()
             };
 
             if let Some(reason) = reject_reason {
@@ -770,11 +847,21 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
             clear_confirm_ui(&u);
             u.set_show_servers(false);
 
+            match pending.proof {
+                ConfirmProof::Real(proof) => DISPATCH_PROOF.with_borrow_mut(|slot| {
+                    *slot = Some(DispatchProof {
+                        address: pending.address.clone(), root: pending.root.clone(), version: pending.version.clone(), proof,
+                    });
+                }),
+                #[cfg(test)]
+                ConfirmProof::Fake => {}
+            }
             u.invoke_server_launch(
                 SharedString::from(pending.address.as_str()),
                 SharedString::from(pending.root.as_str()),
                 SharedString::from(pending.version.as_str()),
             );
+            DISPATCH_PROOF.with_borrow_mut(|slot| { *slot = None; });
 
             SERVERS_STATE.with_borrow_mut(|st| {
                 st.dispatch_lock = false;
@@ -870,6 +957,14 @@ mod tests {
             "Hello World!"
         );
         assert_eq!(sanitize_inline("abcdef", 4), "abcd…");
+    }
+
+    #[test]
+    fn status_worker_slots_are_bounded_and_released() {
+        let slots: Vec<_> = (0..MAX_STATUS_WORKERS).map(|_| StatusSlot::acquire().unwrap()).collect();
+        assert!(StatusSlot::acquire().is_none());
+        drop(slots);
+        assert!(StatusSlot::acquire().is_some());
     }
 
     #[test]
@@ -1130,6 +1225,15 @@ mod tests {
         assert!(!ui.get_servers_confirm_ready());
         ui.invoke_servers_confirm_launch();
         assert!(launch_calls.lock().unwrap().is_empty());
+
+        // 同步上下文回调即便当前标签相同也必须作废确认（重扫或同名替换）。
+        ui.set_sel_name("1.20.1".into());
+        ui.invoke_servers_prepare_launch("srv-1".into());
+        assert!(ui.get_servers_confirm_ready());
+        on_context_changed(&ui);
+        ui.invoke_servers_confirm_launch();
+        assert!(launch_calls.lock().unwrap().is_empty());
+        assert!(!ui.get_servers_confirm_ready());
 
         // ===== 8. 上下文过期（切版本 / ABA 回切 / 切游戏目录）拒绝启动 =====
         ui.invoke_servers_prepare_launch("srv-1".into());

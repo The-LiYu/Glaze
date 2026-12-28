@@ -149,6 +149,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let s = st.borrow();
             fill_sel(&u, &s);
             drop(s);
+            crate::ui::servers::on_context_changed(&u);
             crate::ui::version::cloning::on_context_changed(&u);
             crate::ui::version::saves::on_context_changed(&u);
             crate::ui::version::upgrade::on_context_changed(&u);
@@ -293,6 +294,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             u.set_roots(ModelRc::new(VecModel::from(root_items(&cfg))));
             u.set_root_name(SharedString::from(root_name_of(&cfg, &gr)));
             u.set_game_path(SharedString::from(gr.to_string_lossy().to_string()));
+            crate::ui::servers::on_context_changed(&u);
             crate::ui::version::cloning::on_context_changed(&u);
             crate::ui::version::saves::on_context_changed(&u);
             crate::ui::version::upgrade::on_context_changed(&u);

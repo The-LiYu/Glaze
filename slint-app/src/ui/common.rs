@@ -260,6 +260,7 @@ pub(crate) fn version_items(versions: &[RawVersion], sel: Option<usize>) -> Vec<
 }
 
 pub(crate) fn rescan_into(ui: &AppWindow, st: &mut AppState) {
+    crate::ui::servers::on_context_changed(ui);
     let gr = paths::game_dir();
     // 清单可能在异步拉取后更新了，先同步一份，版本类型标签才不会错
     st.manifest = manifest_snapshot();

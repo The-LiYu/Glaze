@@ -13,7 +13,7 @@ use crate::paths;
 use crate::settings::{Account, Settings};
 
 use super::install;
-use super::install::servers::{DirectMode, ServerAddress};
+use super::install::servers::{DirectMode, ServerAddress, SupportProof};
 use super::model::*;
 
 const LAUNCHER_NAME: &str = "Glaze";
@@ -321,25 +321,7 @@ fn substitute(arg: &str, map: &HashMap<&str, String>) -> String {
 }
 
 fn split_args(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    for ch in raw.chars() {
-        match ch {
-            '"' | '\'' if quote.is_none() => quote = Some(ch),
-            c if Some(c) == quote => quote = None,
-            ' ' | '\t' if quote.is_none() => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-            }
-            c => cur.push(c),
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
+    install::servers::split_raw_args(raw)
 }
 
 fn asset_root(assets_id: &str) -> PathBuf {
@@ -525,8 +507,67 @@ fn active_root_matches(expected_canonical: &Path) -> bool {
     }
 }
 
+/// 真正 spawn 前对直连状态做最终复核；普通启动（无直连参数/证明/模式）直接放行。
+fn check_direct_before_spawn(
+    game_root: &Path,
+    version: &str,
+    direct: Option<&ServerAddress>,
+    proof: Option<&install::servers::SupportProof>,
+    planned_mode: Option<DirectMode>,
+    root_matches: bool,
+) -> Result<Option<DirectMode>, String> {
+    match (direct, proof) {
+        (None, None) => {
+            if planned_mode.is_some() {
+                return Err("普通启动的直连状态无效，已取消启动".into());
+            }
+            Ok(None)
+        }
+        (Some(_), Some(proof)) => {
+            if planned_mode.is_none() {
+                return Err("直连启动缺少已生成的直连模式，已取消启动".into());
+            }
+            if !root_matches {
+                return Err("游戏目录已切换，已取消直连启动".into());
+            }
+            let current_mode =
+                install::servers::verify_support_unchanged(game_root, version, proof)
+                    .map_err(|e| format!("直连目标最终复核失败，已取消启动：{e}"))?;
+            if current_mode != proof.mode() {
+                return Err("直连支持模式已变化，已取消直连启动".into());
+            }
+            if planned_mode != Some(current_mode) {
+                return Err("直连参数与当前支持模式不一致，已取消直连启动".into());
+            }
+            Ok(Some(current_mode))
+        }
+        _ => Err("直连启动证明状态不完整，已取消启动".into()),
+    }
+}
+
+fn verify_direct_before_spawn(
+    game_root: &Path,
+    version: &str,
+    direct: Option<&ServerAddress>,
+    proof: Option<&install::servers::SupportProof>,
+    planned_mode: Option<DirectMode>,
+) -> Result<Option<DirectMode>, String> {
+    let root_matches = match (direct, proof) {
+        (Some(_), Some(proof)) => active_root_matches(proof.root_canonical()),
+        _ => false,
+    };
+    check_direct_before_spawn(
+        game_root,
+        version,
+        direct,
+        proof,
+        planned_mode,
+        root_matches,
+    )
+}
+
 /// quickPlayMultiplayer 参数只允许由版本元数据生成一次，值必须已替换为规范化地址。
-fn apply_quick_play_args(game: &mut Vec<String>, canonical: &str) -> Result<(), String> {
+fn apply_quick_play_args(game: &mut [String], canonical: &str) -> Result<(), String> {
     let mut flag_indices = Vec::new();
     for (i, arg) in game.iter().enumerate() {
         if arg.as_str() == "--quickPlayMultiplayer" {
@@ -602,21 +643,26 @@ pub async fn launch(
     account: &Account,
     version: &str,
     game_root: &Path,
-    direct: Option<&ServerAddress>,
+    direct: Option<(&ServerAddress, &SupportProof)>,
 ) -> Result<LaunchResult, String> {
-    // 直连启动在任何异步准备前先核实版本支持并固定目标身份；
-    // 后续任一步复核失败都直接报错，绝不回退到普通启动。
-    let direct_addr: Option<ServerAddress> = direct.cloned();
-    let direct_proof = match &direct_addr {
-        Some(_) => {
-            let proof = install::servers::resolve_support(game_root, version)
-                .map_err(|e| format!("该版本不支持直连服务器：{e}"))?;
+    // 直连启动只接受调用方确认阶段固定并传入的证明，绝不在此重新解析并采用新身份；
+    // 入口、生成参数前与 spawn 前三处复核任一失败都直接报错，不回退普通启动。
+    let direct_addr: Option<ServerAddress> = direct.map(|(addr, _)| addr.clone());
+    let direct_proof: Option<&SupportProof> = direct.map(|(_, proof)| proof);
+    let direct_entry_mode = match (&direct_addr, direct_proof) {
+        (None, None) => None,
+        (Some(_), Some(proof)) => {
             if !active_root_matches(proof.root_canonical()) {
                 return Err("当前游戏目录与确认的游戏根不一致，已拒绝直连启动".into());
             }
-            Some(proof)
+            let mode = install::servers::verify_support_unchanged(game_root, version, proof)
+                .map_err(|e| format!("直连目标入口复核失败，已取消启动：{e}"))?;
+            if mode != proof.mode() {
+                return Err("直连支持模式已变化，已拒绝直连启动".into());
+            }
+            Some(mode)
         }
-        None => None,
+        _ => return Err("直连启动证明状态不完整，已取消启动".into()),
     };
     // 在任何异步准备前固定本次游戏根与版本身份（始终取非隔离的 versions/<版本名>），
     // 之后不再读取可变的全局游戏根来决定账本。
@@ -630,7 +676,18 @@ pub async fn launch(
         }
     };
 
-    let merged = install::load_merged(version)?;
+    // 直连必须使用 SupportProof 携带的已核实合并元数据；普通启动沿用既有全局读取路径。
+    let loaded_merged: Option<VersionJson> = if direct_proof.is_none() {
+        Some(install::load_merged(version)?)
+    } else {
+        None
+    };
+    let merged: &VersionJson = match direct_proof {
+        Some(proof) => proof.merged(),
+        None => loaded_merged
+            .as_ref()
+            .ok_or_else(|| "无法加载版本元数据".to_string())?,
+    };
     let required = merged.required_java();
     let component = merged.java_version.as_ref().map(|j| j.component.clone()).unwrap_or_default();
 
@@ -651,17 +708,26 @@ pub async fn launch(
     prog.set_label("整理启动参数");
 
     // 生成参数前重新核实版本/目标：根目录切换、版本目录被替换或元数据变化都拒绝直连。
-    let direct_mode = match (&direct_addr, &direct_proof) {
+    let direct_mode = match (&direct_addr, direct_proof) {
         (Some(_), Some(proof)) => {
             if !active_root_matches(proof.root_canonical()) {
                 return Err("游戏目录已切换，已取消直连启动".into());
             }
-            Some(
+            let current_mode =
                 install::servers::verify_support_unchanged(game_root, version, proof)
-                    .map_err(|e| format!("直连目标复核失败，已取消启动：{e}"))?,
-            )
+                    .map_err(|e| format!("直连目标复核失败，已取消启动：{e}"))?;
+            if current_mode != proof.mode() || Some(current_mode) != direct_entry_mode {
+                return Err("直连支持模式在准备期间发生变化，已取消启动".into());
+            }
+            Some(current_mode)
         }
-        _ => None,
+        (None, None) => {
+            if direct_entry_mode.is_some() {
+                return Err("直连启动证明状态不完整，已取消启动".into());
+            }
+            None
+        }
+        _ => return Err("直连启动证明状态不完整，已取消启动".into()),
     };
 
     // 目录准备（游戏根与版本目录已在入口固定）
@@ -911,6 +977,16 @@ pub async fn launch(
             redact_game_args(&game).join(" ")
         ),
     );
+
+    // 参数生成与 authlib 准备之后、真正 spawn 之前做最终复核：
+    // 游戏根、版本身份/元数据摘要与直连模式任一变化都取消启动；普通启动直接通过。
+    let _final_direct_mode = verify_direct_before_spawn(
+        game_root,
+        version,
+        direct_addr.as_ref(),
+        direct_proof,
+        direct_mode,
+    )?;
 
     let mut child = cmd.spawn().map_err(|e| format!("启动进程失败：{e}"))?;
     let started_at = Instant::now();
@@ -1594,6 +1670,165 @@ mod tests {
                 "25565".to_string()
             ]
         );
+    }
+
+    struct DirectFinalFixture {
+        base: PathBuf,
+        root: PathBuf,
+    }
+
+    impl DirectFinalFixture {
+        fn new(tag: &str) -> Self {
+            let base = crate::util::temp_test_dir(&format!("launch-direct-{tag}"));
+            let root = base.join("game");
+            std::fs::create_dir_all(root.join("versions")).unwrap();
+            Self { base, root }
+        }
+
+        fn write_version(&self, id: &str, quickplay: bool) {
+            let dir = self.root.join("versions").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let value = if quickplay {
+                serde_json::json!({
+                    "id": id,
+                    "type": "release",
+                    "mainClass": "net.minecraft.client.main.Main",
+                    "assets": "5",
+                    "arguments": {
+                        "game": [
+                            "--username", "${auth_player_name}",
+                            "--version", "${version_name}",
+                            {
+                                "rules": [{"action": "allow", "features": {"is_quick_play_multiplayer": true}}],
+                                "value": ["--quickPlayMultiplayer", "${quickPlayMultiplayer}"]
+                            }
+                        ],
+                        "jvm": []
+                    }
+                })
+            } else {
+                serde_json::json!({
+                    "id": id,
+                    "type": "release",
+                    "mainClass": "net.minecraft.client.main.Main",
+                    "assets": "1.19",
+                    "arguments": {
+                        "game": [
+                            "--username", "${auth_player_name}",
+                            "--version", "${version_name}"
+                        ],
+                        "jvm": []
+                    }
+                })
+            };
+            std::fs::write(
+                dir.join(format!("{id}.json")),
+                serde_json::to_vec_pretty(&value).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+
+    impl Drop for DirectFinalFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    #[test]
+    fn final_direct_verification_before_spawn_scopes_and_inputs() {
+        let fx = DirectFinalFixture::new("final");
+        fx.write_version("1.20.4", true);
+        let addr =
+            crate::mc::install::servers::parse_address("play.example.com:25570").unwrap();
+        let proof = crate::mc::install::servers::resolve_support(&fx.root, "1.20.4").unwrap();
+        assert_eq!(proof.mode(), DirectMode::QuickPlay);
+
+        // 普通启动：无直连输入，不触发根目录或元数据复核。
+        assert_eq!(
+            check_direct_before_spawn(&fx.root, "1.20.4", None, None, None, false).unwrap(),
+            None
+        );
+
+        // 直连启动：根匹配、模式一致、元数据未变时保持证明模式。
+        assert_eq!(
+            check_direct_before_spawn(
+                &fx.root,
+                "1.20.4",
+                Some(&addr),
+                Some(&proof),
+                Some(DirectMode::QuickPlay),
+                true,
+            )
+            .unwrap(),
+            Some(DirectMode::QuickPlay)
+        );
+
+        // 当前生效根目录已切换。
+        let err = check_direct_before_spawn(
+            &fx.root,
+            "1.20.4",
+            Some(&addr),
+            Some(&proof),
+            Some(DirectMode::QuickPlay),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("游戏目录已切换"), "{err}");
+
+        // 已生成参数的模式与当前证明模式不一致。
+        let err = check_direct_before_spawn(
+            &fx.root,
+            "1.20.4",
+            Some(&addr),
+            Some(&proof),
+            Some(DirectMode::Legacy),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("模式不一致"), "{err}");
+
+        // 直连输入/证明/模式缺失或不一致。
+        assert!(check_direct_before_spawn(
+            &fx.root,
+            "1.20.4",
+            Some(&addr),
+            None,
+            Some(DirectMode::QuickPlay),
+            true,
+        )
+        .is_err());
+        assert!(check_direct_before_spawn(
+            &fx.root,
+            "1.20.4",
+            None,
+            Some(&proof),
+            None,
+            true,
+        )
+        .is_err());
+        assert!(check_direct_before_spawn(
+            &fx.root,
+            "1.20.4",
+            None,
+            None,
+            Some(DirectMode::QuickPlay),
+            false,
+        )
+        .is_err());
+
+        // 生成参数后版本元数据被替换：最终复核必须失败。
+        fx.write_version("1.20.4", false);
+        let err = check_direct_before_spawn(
+            &fx.root,
+            "1.20.4",
+            Some(&addr),
+            Some(&proof),
+            Some(DirectMode::QuickPlay),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("最终复核失败"), "{err}");
     }
 }
 

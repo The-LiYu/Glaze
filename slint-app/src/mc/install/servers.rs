@@ -16,7 +16,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::cloning;
@@ -37,6 +39,7 @@ const MAX_MOTD_RAW_CHARS: usize = 4096;
 const MAX_MOTD_CHARS: usize = 120;
 const MAX_VERSION_NAME_CHARS: usize = 64;
 const MAX_STATUS_ENDPOINTS: usize = 16;
+const MAX_RESOLVER_SLOTS: usize = 4;
 const PROTOCOL_VERSION: i32 = 0;
 
 const MAX_VERSION_JSON_BYTES: u64 = 16 * 1024 * 1024;
@@ -320,13 +323,120 @@ fn validate_entry_stored(entry: &ServerEntry) -> Result<(), String> {
     Ok(())
 }
 
-fn ensure_plain_parent_dir(file: &Path) -> Result<PathBuf, cloning::DirErr> {
-    let parent = file
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| cloning::DirErr::Other("服务器列表路径无效：缺少所在目录".into()))?;
-    cloning::open_plain_dir(parent, "服务器列表目录")?;
-    Ok(parent.to_path_buf())
+fn normalize_abs_lexical(path: &Path) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(p) => normalized.push(p.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return Err("目录路径无效".into());
+                }
+            }
+            Component::Normal(seg) => normalized.push(seg),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Err("目录路径为空".into());
+    }
+    Ok(normalized)
+}
+
+/// 仅当词法规范化（去除 `.` / `..`）与系统解析结果一致时才接受，避免经由链接改变 `..` 含义。
+fn verify_normalized_equiv(raw: &Path, normalized: &Path, what: &str) -> Result<(), String> {
+    if raw == normalized {
+        return Ok(());
+    }
+    let raw_canon =
+        std::fs::canonicalize(raw).map_err(|e| format!("无法解析{what}：{e}"))?;
+    let normalized_canon =
+        std::fs::canonicalize(normalized).map_err(|e| format!("无法解析{what}：{e}"))?;
+    if raw_canon != normalized_canon {
+        return Err(format!("{what}路径包含链接或联接点，已拒绝"));
+    }
+    Ok(())
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DestSnap {
+    Missing,
+    Present {
+        id: (u64, u64),
+        len: u64,
+        sha: [u8; 32],
+    },
+}
+
+/// 持有启动器目录及其祖先的普通目录只读句柄（不含删除共享），
+/// 覆盖整个读-改-写周期；同时记录父目录身份与规范路径用于复核。
+struct PlainParentPin {
+    _ancestors: Vec<File>,
+    handle: File,
+    id: (u64, u64),
+    canonical: PathBuf,
+    path: PathBuf,
+}
+
+impl PlainParentPin {
+    fn open(file: &Path) -> Result<Self, cloning::DirErr> {
+        let parent = file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| cloning::DirErr::Other("服务器列表路径无效：缺少所在目录".into()))?;
+        let raw_abs = if parent.is_absolute() {
+            parent.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(parent))
+                .map_err(|e| cloning::DirErr::Other(format!("无法解析服务器列表目录：{e}")))?
+        };
+        let abs = normalize_abs_lexical(&raw_abs).map_err(cloning::DirErr::Other)?;
+        let (handle, id, canonical) =
+            cloning::open_plain_dir_locked(&abs, "服务器列表目录")?;
+        verify_normalized_equiv(&raw_abs, &abs, "服务器列表目录")
+            .map_err(cloning::DirErr::Other)?;
+        let ancestors = super::health::local_dir_pins(&abs).ok_or_else(|| {
+            cloning::DirErr::Other(format!("服务器列表目录路径不安全：{}", abs.display()))
+        })?;
+        Ok(Self {
+            _ancestors: ancestors,
+            handle,
+            id,
+            canonical,
+            path: abs,
+        })
+    }
+
+    fn verify(&self) -> Result<(), String> {
+        let held = cloning::directory_id(&self.handle)
+            .map_err(|e| format!("无法确认服务器列表目录身份：{e}"))?;
+        if held != self.id {
+            return Err("服务器列表目录句柄身份已变化，已拒绝操作".into());
+        }
+        let (_handle, id, canonical) =
+            cloning::open_plain_dir_locked(&self.path, "服务器列表目录")
+                .map_err(|e| format!("服务器列表目录不可用：{}", dir_err_msg(e)))?;
+        if id != self.id || canonical != self.canonical {
+            return Err("服务器列表目录已被替换，已拒绝操作".into());
+        }
+        Ok(())
+    }
+
+    fn child_path(&self, file: &Path) -> Result<PathBuf, String> {
+        let name = file
+            .file_name()
+            .ok_or_else(|| "服务器列表路径无效".to_string())?;
+        Ok(self.path.join(name))
+    }
 }
 
 fn verify_file_handle(file: &File, what: &str) -> Result<(u64, u64), String> {
@@ -347,31 +457,85 @@ fn verify_file_handle(file: &File, what: &str) -> Result<(u64, u64), String> {
     Ok((id.volume, id.index))
 }
 
-fn read_servers_at(path: &Path) -> Result<Vec<ServerEntry>, String> {
-    match ensure_plain_parent_dir(path) {
-        Ok(_) => {}
-        Err(cloning::DirErr::Gone(_)) => return Ok(Vec::new()),
-        Err(err) => return Err(dir_err_msg(err)),
+fn read_file_bounded(file: &mut File, what: &str) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    {
+        let mut limited = file.by_ref().take((MAX_SERVERS_FILE_BYTES + 1) as u64);
+        limited
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("读取{what}失败：{e}"))?;
     }
-    let (file, len) = match cloning::open_plain_file(path, "服务器列表") {
+    if buf.len() > MAX_SERVERS_FILE_BYTES {
+        return Err(format!("{what}过大"));
+    }
+    Ok(buf)
+}
+
+fn snapshot_plain_file_at(
+    pin: &PlainParentPin,
+    target: &Path,
+    what: &str,
+) -> Result<Option<(Vec<u8>, DestSnap)>, String> {
+    pin.verify()?;
+    let (mut file, len) = match cloning::open_plain_file(target, what) {
         Ok(v) => v,
-        Err(cloning::FsErr::Missing(_)) => return Ok(Vec::new()),
+        Err(cloning::FsErr::Missing(_)) => {
+            pin.verify()?;
+            return Ok(None);
+        }
         Err(err) => return Err(fs_err_msg(err)),
     };
-    verify_file_handle(&file, "服务器列表")?;
+    let id = verify_file_handle(&file, what)?;
     if len > MAX_SERVERS_FILE_BYTES as u64 {
-        return Err(format!("服务器列表过大：{len} 字节"));
+        return Err(format!("{what}过大：{len} 字节"));
     }
-    let mut buf = Vec::new();
-    let mut limited = file.take((MAX_SERVERS_FILE_BYTES + 1) as u64);
-    limited
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("读取服务器列表失败：{e}"))?;
-    if buf.len() > MAX_SERVERS_FILE_BYTES {
-        return Err("服务器列表过大".into());
+    let buf = read_file_bounded(&mut file, what)?;
+    let id_after = verify_file_handle(&file, what)?;
+    if id_after != id {
+        return Err(format!("{what}在读取期间身份发生变化，已拒绝"));
     }
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("读取{what}信息失败：{e}"))?;
+    if meta.len() != buf.len() as u64 {
+        return Err(format!("{what}在读取期间发生变化，已拒绝"));
+    }
+    drop(file);
+    let (reopened, _) = match cloning::open_plain_file(target, what) {
+        Ok(v) => v,
+        Err(cloning::FsErr::Missing(_)) => {
+            return Err(format!("{what}在读取期间被移除，已拒绝"));
+        }
+        Err(err) => return Err(fs_err_msg(err)),
+    };
+    let path_id = verify_file_handle(&reopened, what)?;
+    drop(reopened);
+    if path_id != id {
+        return Err(format!("{what}在读取期间被替换，已拒绝"));
+    }
+    pin.verify()?;
+    let len = buf.len() as u64;
+    let sha = sha256_bytes(&buf);
+    Ok(Some((
+        buf,
+        DestSnap::Present {
+            id,
+            len,
+            sha,
+        },
+    )))
+}
+
+fn capture_dest_snapshot(pin: &PlainParentPin, target: &Path) -> Result<DestSnap, String> {
+    match snapshot_plain_file_at(pin, target, "服务器列表")? {
+        Some((_, snap)) => Ok(snap),
+        None => Ok(DestSnap::Missing),
+    }
+}
+
+fn parse_servers_bytes(buf: &[u8]) -> Result<Vec<ServerEntry>, String> {
     let parsed: ServersFile =
-        serde_json::from_slice(&buf).map_err(|e| format!("服务器列表损坏：{e}"))?;
+        serde_json::from_slice(buf).map_err(|e| format!("服务器列表损坏：{e}"))?;
     if parsed.schema != SERVERS_SCHEMA {
         return Err(format!("不支持的服务器列表 schema：{}", parsed.schema));
     }
@@ -388,28 +552,161 @@ fn read_servers_at(path: &Path) -> Result<Vec<ServerEntry>, String> {
     Ok(parsed.servers)
 }
 
-fn check_destination(path: &Path) -> Result<Option<(u64, u64)>, String> {
-    match cloning::open_plain_file(path, "服务器列表") {
-        Ok((file, _)) => verify_file_handle(&file, "服务器列表").map(Some),
-        Err(cloning::FsErr::Missing(_)) => Ok(None),
-        Err(err) => Err(fs_err_msg(err)),
+struct LoadedServers {
+    servers: Vec<ServerEntry>,
+    snap: DestSnap,
+}
+
+fn read_servers_pinned(pin: &PlainParentPin, path: &Path) -> Result<LoadedServers, String> {
+    let target = pin.child_path(path)?;
+    match snapshot_plain_file_at(pin, &target, "服务器列表")? {
+        Some((buf, snap)) => Ok(LoadedServers {
+            servers: parse_servers_bytes(&buf)?,
+            snap,
+        }),
+        None => Ok(LoadedServers {
+            servers: Vec::new(),
+            snap: DestSnap::Missing,
+        }),
     }
+}
+
+fn read_servers_at(path: &Path) -> Result<Vec<ServerEntry>, String> {
+    let pin = match PlainParentPin::open(path) {
+        Ok(pin) => pin,
+        Err(cloning::DirErr::Gone(_)) => return Ok(Vec::new()),
+        Err(err) => return Err(dir_err_msg(err)),
+    };
+    read_servers_pinned(&pin, path).map(|loaded| loaded.servers)
 }
 
 fn default_rename(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::rename(from, to)
 }
 
-fn write_servers_at(
+fn create_owned_temp(tmp: &Path) -> Result<(File, (u64, u64)), String> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const ACCESS_DELETE: u32 = 0x0001_0000;
+        options.access_mode(GENERIC_READ | GENERIC_WRITE | ACCESS_DELETE);
+        options.share_mode(FILE_SHARE_READ);
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options
+        .open(tmp)
+        .map_err(|e| format!("创建服务器列表临时文件失败：{e}"))?;
+    let (file_id, links) = match cloning::file_identity_links(&file) {
+        Ok(v) => v,
+        Err(e) => {
+            drop(file);
+            return Err(format!("读取服务器列表临时文件身份失败：{e}"));
+        }
+    };
+    let id = (file_id.volume, file_id.index);
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(e) => {
+            drop(file);
+            cleanup_owned_temp(tmp, id);
+            return Err(format!("读取服务器列表临时文件信息失败：{e}"));
+        }
+    };
+    if cloning::is_reparse(&meta)
+        || meta.file_type().is_symlink()
+        || !meta.file_type().is_file()
+        || links != 1
+    {
+        drop(file);
+        cleanup_owned_temp(tmp, id);
+        return Err("服务器列表临时文件不是普通单链接文件，已拒绝".into());
+    }
+    Ok((file, id))
+}
+
+fn cleanup_owned_temp(tmp: &Path, expected_id: (u64, u64)) {
+    let Ok((file, _)) = cloning::open_plain_file(tmp, "服务器列表临时文件") else {
+        return;
+    };
+    let Ok(id) = verify_file_handle(&file, "服务器列表临时文件") else {
+        return;
+    };
+    if id != expected_id {
+        return;
+    }
+    drop(file);
+    let _ = fs::remove_file(tmp);
+}
+
+fn check_owned_temp_file(
+    tmp: &Path,
+    expected_id: (u64, u64),
+    expected_len: u64,
+    expected_sha: [u8; 32],
+) -> Result<(), String> {
+    let (mut file, len) =
+        cloning::open_plain_file(tmp, "服务器列表临时文件").map_err(fs_err_msg)?;
+    let id = verify_file_handle(&file, "服务器列表临时文件")?;
+    if id != expected_id {
+        return Err("服务器列表临时文件已被替换，已拒绝发布".into());
+    }
+    if len != expected_len {
+        return Err("服务器列表临时文件大小不一致，已拒绝发布".into());
+    }
+    let buf = read_file_bounded(&mut file, "服务器列表临时文件")?;
+    let id_after = verify_file_handle(&file, "服务器列表临时文件")?;
+    if id_after != expected_id
+        || buf.len() as u64 != expected_len
+        || sha256_bytes(&buf) != expected_sha
+    {
+        return Err("服务器列表临时文件内容或身份已变化，已拒绝发布".into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn publish_owned_temp_no_replace(
+    file: &File,
+    _tmp: &Path,
+    target: &Path,
+) -> std::io::Result<()> {
+    super::health::rename_handle_noreplace(file, target)
+}
+
+#[cfg(not(windows))]
+fn publish_owned_temp_no_replace(
+    _file: &File,
+    tmp: &Path,
+    target: &Path,
+) -> std::io::Result<()> {
+    // 同目录硬链接创建目标，目标已存在时由系统原子拒绝；随后移除自有临时硬链接。
+    fs::hard_link(tmp, target)?;
+    fs::remove_file(tmp)
+}
+
+fn write_servers_pinned(
+    pin: &PlainParentPin,
     path: &Path,
     servers: &[ServerEntry],
+    expected: &DestSnap,
     rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<(), String> {
     if servers.len() > MAX_SERVERS {
         return Err("服务器列表条目已达上限".into());
     }
-    let parent = ensure_plain_parent_dir(path).map_err(dir_err_msg)?;
-    let dest_id = check_destination(path)?;
+    let target = pin.child_path(path)?;
+    pin.verify()?;
+    let current = capture_dest_snapshot(pin, &target)?;
+    if &current != expected {
+        return Err("服务器列表在读取后被替换或修改，已拒绝覆盖".into());
+    }
     let body = ServersFile {
         schema: SERVERS_SCHEMA,
         servers: servers.to_vec(),
@@ -419,47 +716,127 @@ fn write_servers_at(
     if bytes.len() > MAX_SERVERS_FILE_BYTES {
         return Err("服务器列表过大".into());
     }
-    let file_name = path
+    let bytes_sha = sha256_bytes(&bytes);
+    let file_name = target
         .file_name()
         .ok_or_else(|| "服务器列表路径无效".to_string())?;
     let mut tmp_name = OsString::from(file_name);
     tmp_name.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
-    let tmp = parent.join(tmp_name);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .map_err(|e| format!("创建服务器列表临时文件失败：{e}"))?;
+    let tmp = pin.path.join(tmp_name);
+    let (mut file, temp_id) = create_owned_temp(&tmp)?;
+    if let Err(msg) = pin.verify() {
+        drop(file);
+        cleanup_owned_temp(&tmp, temp_id);
+        return Err(msg);
+    }
     let write_result = (|| -> Result<(), String> {
-        verify_file_handle(&file, "服务器列表临时文件")?;
         file.write_all(&bytes)
             .map_err(|e| format!("写入服务器列表临时文件失败：{e}"))?;
         file.sync_all()
             .map_err(|e| format!("同步服务器列表临时文件失败：{e}"))?;
         verify_file_handle(&file, "服务器列表临时文件")?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("读取服务器列表临时文件信息失败：{e}"))?;
+        if meta.len() != bytes.len() as u64 {
+            return Err("服务器列表临时文件大小不一致".into());
+        }
         Ok(())
     })();
-    drop(file);
     if let Err(msg) = write_result {
-        let _ = fs::remove_file(&tmp);
+        drop(file);
+        cleanup_owned_temp(&tmp, temp_id);
         return Err(msg);
     }
-    let check = check_destination(path).and_then(|id| {
-        if id != dest_id {
-            Err("服务器列表在写入期间被替换，已拒绝覆盖".to_string())
+    if let Err(msg) = pin.verify() {
+        drop(file);
+        cleanup_owned_temp(&tmp, temp_id);
+        return Err(msg);
+    }
+    if let Err(msg) = check_owned_temp_file(&tmp, temp_id, bytes.len() as u64, bytes_sha) {
+        drop(file);
+        cleanup_owned_temp(&tmp, temp_id);
+        return Err(msg);
+    }
+    let dest_check = capture_dest_snapshot(pin, &target).and_then(|current| {
+        if &current != expected {
+            Err("服务器列表在写入期间被替换或修改，已拒绝覆盖".to_string())
         } else {
             Ok(())
         }
     });
-    if let Err(msg) = check {
-        let _ = fs::remove_file(&tmp);
+    if let Err(msg) = dest_check {
+        drop(file);
+        cleanup_owned_temp(&tmp, temp_id);
         return Err(msg);
     }
-    let result = rename(&tmp, path);
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
+    match expected {
+        DestSnap::Missing => {
+            let result = publish_owned_temp_no_replace(&file, &tmp, &target);
+            drop(file);
+            if let Err(e) = result {
+                cleanup_owned_temp(&tmp, temp_id);
+                return Err(format!("写入服务器列表失败：{e}"));
+            }
+        }
+        DestSnap::Present { .. } => {
+            drop(file);
+            if let Err(msg) =
+                check_owned_temp_file(&tmp, temp_id, bytes.len() as u64, bytes_sha)
+            {
+                cleanup_owned_temp(&tmp, temp_id);
+                return Err(msg);
+            }
+            if let Err(msg) = pin.verify() {
+                cleanup_owned_temp(&tmp, temp_id);
+                return Err(msg);
+            }
+            let dest_check = capture_dest_snapshot(pin, &target).and_then(|current| {
+                if &current != expected {
+                    Err("服务器列表在写入期间被替换或修改，已拒绝覆盖".to_string())
+                } else {
+                    Ok(())
+                }
+            });
+            if let Err(msg) = dest_check {
+                cleanup_owned_temp(&tmp, temp_id);
+                return Err(msg);
+            }
+            if let Err(e) = rename(&tmp, &target) {
+                cleanup_owned_temp(&tmp, temp_id);
+                return Err(format!("写入服务器列表失败：{e}"));
+            }
+        }
     }
-    result.map_err(|e| format!("写入服务器列表失败：{e}"))
+    pin.verify()?;
+    let want = DestSnap::Present {
+        id: temp_id,
+        len: bytes.len() as u64,
+        sha: bytes_sha,
+    };
+    match snapshot_plain_file_at(pin, &target, "服务器列表") {
+        Ok(Some((_, snap))) if snap == want => Ok(()),
+        Ok(_) => {
+            cleanup_owned_temp(&tmp, temp_id);
+            Err("写入服务器列表后复核失败：目标文件身份或内容不一致".into())
+        }
+        Err(e) => {
+            cleanup_owned_temp(&tmp, temp_id);
+            Err(e)
+        }
+    }
+}
+
+#[allow(dead_code)] // 测试与内部校验入口
+fn write_servers_at(
+    path: &Path,
+    servers: &[ServerEntry],
+    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let pin = PlainParentPin::open(path).map_err(dir_err_msg)?;
+    let target = pin.child_path(path)?;
+    let expected = capture_dest_snapshot(&pin, &target)?;
+    write_servers_pinned(&pin, path, servers, &expected, rename)
 }
 
 fn list_at(path: &Path) -> Result<Vec<ServerEntry>, String> {
@@ -467,16 +844,19 @@ fn list_at(path: &Path) -> Result<Vec<ServerEntry>, String> {
     read_servers_at(path)
 }
 
-fn save_at(
+fn save_at_inner(
     path: &Path,
     name: &str,
     address: &str,
     rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+    between_read_and_write: &mut dyn FnMut(&Path),
 ) -> Result<ServerEntry, String> {
     let name = normalize_entry_name(name)?;
     let address = parse_address(address)?;
     let _guard = lock_servers();
-    let mut servers = read_servers_at(path)?;
+    let pin = PlainParentPin::open(path).map_err(dir_err_msg)?;
+    let loaded = read_servers_pinned(&pin, path)?;
+    let mut servers = loaded.servers;
     if servers.len() >= MAX_SERVERS {
         return Err("服务器列表条目已达上限".into());
     }
@@ -497,8 +877,19 @@ fn save_at(
         address: address.canonical(),
     };
     servers.push(entry.clone());
-    write_servers_at(path, &servers, rename)?;
+    between_read_and_write(path);
+    write_servers_pinned(&pin, path, &servers, &loaded.snap, rename)?;
     Ok(entry)
+}
+
+fn save_at(
+    path: &Path,
+    name: &str,
+    address: &str,
+    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<ServerEntry, String> {
+    let mut noop = |_: &Path| {};
+    save_at_inner(path, name, address, rename, &mut noop)
 }
 
 fn remove_at(
@@ -510,12 +901,14 @@ fn remove_at(
         return Err("服务器条目 ID 无效".into());
     }
     let _guard = lock_servers();
-    let mut servers = read_servers_at(path)?;
+    let pin = PlainParentPin::open(path).map_err(dir_err_msg)?;
+    let loaded = read_servers_pinned(&pin, path)?;
+    let mut servers = loaded.servers;
     let Some(pos) = servers.iter().position(|entry| entry.id == id) else {
         return Err("找不到该服务器".into());
     };
     servers.remove(pos);
-    write_servers_at(path, &servers, rename)
+    write_servers_pinned(&pin, path, &servers, &loaded.snap, rename)
 }
 
 /// 读取本地服务器收藏（按保存顺序）。
@@ -632,7 +1025,7 @@ impl DeadlineIo<'_> {
     }
 }
 
-fn encode_varint(mut value: i32, out: &mut Vec<u8>) {
+fn encode_varint(value: i32, out: &mut Vec<u8>) {
     let mut v = value as u32;
     loop {
         let mut byte = (v & 0x7F) as u8;
@@ -682,28 +1075,138 @@ fn read_varint_slice(data: &[u8], pos: &mut usize) -> Result<i32, String> {
     Err("状态响应 VarInt 过长".into())
 }
 
-fn resolve_endpoints(address: &ServerAddress) -> Result<Vec<SocketAddr>, String> {
+type ResolverFn = dyn Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + Sync;
+
+struct ResolverSlotRelease(Arc<AtomicUsize>);
+
+impl Drop for ResolverSlotRelease {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// 有界的后台 DNS 解析器：最多占用 `MAX_RESOLVER_SLOTS` 个后台槽；
+/// 调用方按统一 deadline 等待，超时返回后阻塞中的系统解析仍占用槽位直至完成，
+/// 后续查询在槽位满时直接拒绝，不会无限累积阻塞线程。
+struct EndpointResolver {
+    resolve_fn: Arc<ResolverFn>,
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl EndpointResolver {
+    fn new<F>(resolve: F) -> Self
+    where
+        F: Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + Sync + 'static,
+    {
+        let resolve_fn: Arc<ResolverFn> = Arc::new(resolve);
+        Self {
+            resolve_fn,
+            in_flight: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn query(&self, name: &str, port: u16, deadline: Instant) -> Result<Vec<SocketAddr>, String> {
+        if Instant::now() >= deadline {
+            return Err("服务器状态查询超时".into());
+        }
+        loop {
+            let current = self.in_flight.load(Ordering::Acquire);
+            if current >= MAX_RESOLVER_SLOTS {
+                return Err("服务器地址解析繁忙，请稍后重试".into());
+            }
+            if self
+                .in_flight
+                .compare_exchange_weak(
+                    current,
+                    current + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                break;
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let resolve_fn = Arc::clone(&self.resolve_fn);
+        let slots = Arc::clone(&self.in_flight);
+        let host = name.to_string();
+        let spawned = std::thread::Builder::new()
+            .name("glaze-dns-resolve".into())
+            .spawn(move || {
+                let _slot = ResolverSlotRelease(slots);
+                let result = (resolve_fn.as_ref())(&host, port);
+                let _ = tx.send(result);
+            });
+        if spawned.is_err() {
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            return Err("无法启动服务器地址解析线程".into());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("服务器状态查询超时".into());
+        }
+        let remaining = deadline
+            .duration_since(now)
+            .max(Duration::from_millis(1));
+        match rx.recv_timeout(remaining) {
+            Ok(Ok(endpoints)) => normalize_endpoints(endpoints),
+            Ok(Err(e)) => Err(format!("解析服务器地址失败：{e}")),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err("服务器状态查询超时".into()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("解析服务器地址失败：解析线程异常中止".into())
+            }
+        }
+    }
+}
+
+fn normalize_endpoints(endpoints: Vec<SocketAddr>) -> Result<Vec<SocketAddr>, String> {
+    let mut out = Vec::new();
+    for endpoint in endpoints {
+        if !out.contains(&endpoint) {
+            out.push(endpoint);
+        }
+        if out.len() >= MAX_STATUS_ENDPOINTS {
+            break;
+        }
+    }
+    if out.is_empty() {
+        return Err("服务器地址没有可用端点".into());
+    }
+    Ok(out)
+}
+
+fn resolve_host_os(name: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    let mut out = Vec::new();
+    for endpoint in (name, port).to_socket_addrs()? {
+        if !out.contains(&endpoint) {
+            out.push(endpoint);
+        }
+        if out.len() >= MAX_STATUS_ENDPOINTS {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+static DNS_RESOLVER: OnceLock<EndpointResolver> = OnceLock::new();
+
+fn dns_resolver() -> &'static EndpointResolver {
+    DNS_RESOLVER.get_or_init(|| EndpointResolver::new(resolve_host_os))
+}
+
+fn resolve_endpoints_with(
+    address: &ServerAddress,
+    deadline: Instant,
+    resolver: &EndpointResolver,
+) -> Result<Vec<SocketAddr>, String> {
+    if Instant::now() >= deadline {
+        return Err("服务器状态查询超时".into());
+    }
     match &address.host {
         Host::V4(ip) => Ok(vec![SocketAddr::new(IpAddr::V4(*ip), address.port)]),
         Host::V6(ip) => Ok(vec![SocketAddr::new(IpAddr::V6(*ip), address.port)]),
-        Host::Dns(name) => {
-            let iter = (name.as_str(), address.port)
-                .to_socket_addrs()
-                .map_err(|e| format!("解析服务器地址失败：{e}"))?;
-            let mut out = Vec::new();
-            for endpoint in iter {
-                if !out.contains(&endpoint) {
-                    out.push(endpoint);
-                }
-                if out.len() >= MAX_STATUS_ENDPOINTS {
-                    break;
-                }
-            }
-            if out.is_empty() {
-                return Err("服务器地址没有可用端点".into());
-            }
-            Ok(out)
-        }
+        Host::Dns(name) => resolver.query(name, address.port, deadline),
     }
 }
 
@@ -878,13 +1381,21 @@ fn parse_status_json(bytes: &[u8]) -> Result<String, String> {
 }
 
 fn status_with_timeout(address: &ServerAddress, timeout: Duration) -> Result<String, String> {
+    status_with_timeout_with_resolver(address, timeout, dns_resolver())
+}
+
+fn status_with_timeout_with_resolver(
+    address: &ServerAddress,
+    timeout: Duration,
+    resolver: &EndpointResolver,
+) -> Result<String, String> {
     if timeout.is_zero() {
         return Err("服务器状态查询超时".into());
     }
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or_else(|| "服务器状态查询超时".to_string())?;
-    let endpoints = resolve_endpoints(address)?;
+    let endpoints = resolve_endpoints_with(address, deadline, resolver)?;
     let mut stream: Option<TcpStream> = None;
     let mut last_err = String::new();
     for endpoint in endpoints {
@@ -985,6 +1496,7 @@ struct VersionLayer {
 /// 启动前固定的版本/根目录身份与元数据指纹，用于生成参数前复核。
 pub(crate) struct SupportProof {
     mode: DirectMode,
+    merged: VersionJson,
     root_id: (u64, u64),
     root_canonical: PathBuf,
     versions_id: (u64, u64),
@@ -1002,6 +1514,11 @@ impl SupportProof {
 
     pub(crate) fn root_canonical(&self) -> &Path {
         &self.root_canonical
+    }
+
+    /// 与本次证明指纹一致、已核实合并后的版本元数据。
+    pub(crate) fn merged(&self) -> &VersionJson {
+        &self.merged
     }
 }
 
@@ -1035,6 +1552,13 @@ fn parse_version_json(bytes: &[u8]) -> Result<VersionJson, String> {
     serde_json::from_value::<VersionJson>(value).map_err(|e| format!("版本 JSON 结构无效：{e}"))
 }
 
+fn is_known_stable_release(id: &str) -> bool {
+    LEGACY_RELEASES
+        .iter()
+        .chain(QUICKPLAY_RELEASES.iter())
+        .any(|known| known.eq_ignore_ascii_case(id))
+}
+
 fn resolve_base_version(layers: &[VersionLayer]) -> Result<String, String> {
     let mut client_versions: BTreeSet<String> = BTreeSet::new();
     for layer in layers {
@@ -1050,22 +1574,35 @@ fn resolve_base_version(layers: &[VersionLayer]) -> Result<String, String> {
         .last()
         .ok_or_else(|| "版本元数据为空".to_string())?;
     let root_id = root.parsed.id.trim();
-    let root_is_vanilla = root
+    let root_has_parent = root
         .parsed
         .inherits_from
         .as_deref()
-        .map(|p| p.trim().is_empty())
-        .unwrap_or(true)
-        && !root_id.is_empty();
-    let root_candidate = root_is_vanilla.then(|| root_id.to_string());
+        .map(|p| !p.trim().is_empty())
+        .unwrap_or(false);
+    let root_is_vanilla = !root_has_parent && !root_id.is_empty();
     let client_candidate = client_versions.into_iter().next();
-    match (client_candidate, root_candidate) {
-        (Some(cv), Some(rid)) if !rid.eq_ignore_ascii_case(&cv) => Err(format!(
-            "版本元数据对 Minecraft 版本声明矛盾：{cv} 与 {rid}"
-        )),
-        (Some(cv), _) => Ok(cv),
-        (None, Some(rid)) => Ok(rid),
-        (None, None) => Err("无法从版本元数据确定 Minecraft 版本".into()),
+    match (client_candidate, root_is_vanilla) {
+        (Some(cv), true) => {
+            // 薄继承链的根层 id 就是底座声明；单层合并 JSON 常把 id 写成实例名
+            // （加载器 / 整合包 / 克隆），已有 clientVersion 时仅在 id 本身也命中
+            // 另一个已知稳定正式版时判为矛盾，否则采信 clientVersion。
+            let conflict = if layers.len() > 1 {
+                !root_id.eq_ignore_ascii_case(&cv)
+            } else {
+                is_known_stable_release(root_id) && !root_id.eq_ignore_ascii_case(&cv)
+            };
+            if conflict {
+                Err(format!(
+                    "版本元数据对 Minecraft 版本声明矛盾：{cv} 与 {root_id}"
+                ))
+            } else {
+                Ok(cv)
+            }
+        }
+        (Some(cv), false) => Ok(cv),
+        (None, true) => Ok(root_id.to_string()),
+        (None, false) => Err("无法从版本元数据确定 Minecraft 版本".into()),
     }
 }
 
@@ -1096,6 +1633,36 @@ fn quick_play_tokens(tokens: &[String]) -> Result<usize, String> {
 
 fn has_launch_markers(tokens: &[String]) -> bool {
     tokens.iter().any(|t| t == "--username") && tokens.iter().any(|t| t == "--version")
+}
+
+/// 与 `launch.rs` 展开旧版 `minecraftArguments` 完全一致的分词规则：
+/// 支持单/双引号包裹，仅空格与制表符分隔，引号本身不进入参数。
+pub(crate) fn split_raw_args(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in raw.chars() {
+        match ch {
+            '"' | '\'' if quote.is_none() => quote = Some(ch),
+            c if Some(c) == quote => quote = None,
+            ' ' | '\t' if quote.is_none() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn has_quick_play_flag(tokens: &[String]) -> bool {
+    tokens
+        .iter()
+        .any(|t| t == "--quickPlayMultiplayer" || t.starts_with("--quickPlayMultiplayer="))
 }
 
 fn determine_mode(layers: &[VersionLayer], merged: &VersionJson) -> Result<DirectMode, String> {
@@ -1163,26 +1730,17 @@ fn determine_mode(layers: &[VersionLayer], merged: &VersionJson) -> Result<Direc
         ));
     }
 
-    // 旧版：需要本地元数据显示传统启动参数，且不能混入 quickPlay 参数。
-    let raw_tokens: Vec<String> = merged
-        .minecraft_arguments
-        .as_deref()
-        .unwrap_or("")
-        .split(|c: char| c.is_whitespace())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
-    let raw_ok = !raw_tokens.is_empty()
-        && has_launch_markers(&raw_tokens)
-        && !raw_tokens
-            .iter()
-            .any(|t| t == "--quickPlayMultiplayer" || t.starts_with("--quickPlayMultiplayer="));
-    let modern_ok = merged.arguments.is_some()
-        && has_launch_markers(&normal_tokens)
-        && !normal_tokens
-            .iter()
-            .any(|t| t == "--quickPlayMultiplayer" || t.starts_with("--quickPlayMultiplayer="));
-    if !raw_ok && !modern_ok {
+    // 旧版：与实际启动分支保持一致——`arguments: Some` 时只用 modern 分支，
+    // 仅 `arguments: None` 时才按启动器相同的 `split_args` 规则展开旧版原始参数。
+    let legacy_ok = if merged.arguments.is_some() {
+        has_launch_markers(&normal_tokens) && !has_quick_play_flag(&normal_tokens)
+    } else {
+        let raw_tokens = split_raw_args(merged.minecraft_arguments.as_deref().unwrap_or(""));
+        !raw_tokens.is_empty()
+            && has_launch_markers(&raw_tokens)
+            && !has_quick_play_flag(&raw_tokens)
+    };
+    if !legacy_ok {
         return Err(format!(
             "版本 {base} 的本地元数据缺少可核实的传统启动参数证据"
         ));
@@ -1202,13 +1760,16 @@ pub(crate) fn resolve_support(
         return Err("版本名无效".into());
     }
     super::validate_name(version).map_err(|e| format!("版本名无效：{e}"))?;
-    let root_path = if game_root.is_absolute() {
+    let raw_root = if game_root.is_absolute() {
         game_root.to_path_buf()
     } else {
         std::env::current_dir()
             .map_err(|e| format!("无法解析游戏根目录：{e}"))?
             .join(game_root)
     };
+    let root_path = normalize_abs_lexical(&raw_root)
+        .map_err(|e| format!("游戏根目录路径无效：{e}"))?;
+    verify_normalized_equiv(&raw_root, &root_path, "游戏根目录")?;
     let _pins = super::health::local_dir_pins(&root_path)
         .ok_or_else(|| format!("游戏根目录路径不安全：{}", root_path.display()))?;
     let (_root_handle, root_id, root_canonical) =
@@ -1262,7 +1823,7 @@ pub(crate) fn resolve_support(
         let parsed = parse_version_json(&buf)
             .map_err(|e| format!("版本 {current} 元数据无效：{e}"))?;
         hasher.update(current.as_bytes());
-        hasher.update(&[0u8]);
+        hasher.update([0u8]);
         hasher.update((buf.len() as u64).to_be_bytes());
         hasher.update(&buf);
         let parent = parsed
@@ -1290,6 +1851,7 @@ pub(crate) fn resolve_support(
     let fingerprint: [u8; 32] = hasher.finalize().into();
     Ok(SupportProof {
         mode,
+        merged,
         root_id,
         root_canonical,
         versions_id,
