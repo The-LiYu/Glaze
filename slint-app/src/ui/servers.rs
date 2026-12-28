@@ -1015,7 +1015,8 @@ mod tests {
         let (stale_done_tx, stale_done_rx) = mpsc::channel::<()>();
         let stale_done_tx = Arc::new(Mutex::new(Some(stale_done_tx)));
 
-        let parse_fn: Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync> =
+        type ParseHook = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+        let parse_fn: ParseHook =
             Arc::new(|raw: &str| {
                 let trimmed = raw.trim();
                 if trimmed.is_empty()
