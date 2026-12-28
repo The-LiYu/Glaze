@@ -3844,11 +3844,14 @@ mod tests {
         let rec_in_tx = Mutex::new(Some(rec_in_tx));
         let rec_go_rx = Mutex::new(rec_go_rx);
         let finish_calls = Arc::new(AtomicUsize::new(0));
+        let discover_calls = Arc::new(AtomicUsize::new(0));
         let recover_calls = Arc::new(AtomicUsize::new(0));
         let fail_apply_once = Arc::new(AtomicBool::new(true));
 
         let make_race_hooks = {
             let finish_calls = Arc::clone(&finish_calls);
+            let finished_for_discover = Arc::clone(&finish_calls);
+            let discover_calls = Arc::clone(&discover_calls);
             let recover_calls = Arc::clone(&recover_calls);
             let fail_apply_once = Arc::clone(&fail_apply_once);
             TestBisectHooks {
@@ -3908,10 +3911,13 @@ mod tests {
                     s.view.phase = Phase::Finished;
                     Ok(s.view.clone())
                 }),
-                discover: Arc::new(|| {
-                    let mut v = sample_view(Phase::RecoveryRequired, false, 1);
-                    v.recovery_detail = "不应在活跃 Session 期间调用 discover/recover".to_string();
-                    Ok(vec![("rec-1".to_string(), v)])
+                discover: Arc::new(move || {
+                    discover_calls.fetch_add(1, Ordering::SeqCst);
+                    if finished_for_discover.load(Ordering::SeqCst) != 2 {
+                        return Err("不应在活跃 Session 恢复成功前调用 discover".into());
+                    }
+                    // finish 已核验原状态并释放 Session：重新发现确实无剩余事务。
+                    Ok(Vec::new())
                 }),
                 recover: Arc::new(move |_id| {
                     recover_calls.fetch_add(1, Ordering::SeqCst);
@@ -4035,6 +4041,11 @@ mod tests {
             recover_calls.load(Ordering::SeqCst),
             0,
             "活跃 Session 存在时绝不能调用自身互斥的 recover(id)"
+        );
+        assert_eq!(
+            discover_calls.load(Ordering::SeqCst),
+            1,
+            "活跃 Session 成功恢复后必须恰好复查一次剩余事务"
         );
         ui.invoke_bisect_close();
         assert!(!ui.get_show_bisect());
