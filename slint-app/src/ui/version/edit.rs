@@ -1926,7 +1926,7 @@ mod tests {
                 if let Some(err) = c.verify_err.clone() {
                     return Err(err);
                 }
-                if !super::cloning::path_eq(&target.root, gr) || target.version != ver {
+                if !super::super::cloning::path_eq(&target.root, gr) || target.version != ver {
                     return Err("目标与当前选择不匹配".to_string());
                 }
                 Ok(())
@@ -2252,7 +2252,7 @@ mod tests {
         assert_eq!(counters.borrow().dialog_calls.len(), 1);
         assert_eq!(counters.borrow().verify_calls.len(), 1);
         assert_eq!(counters.borrow().verify_calls[0].0.version, "InstValid");
-        assert!(super::cloning::path_eq(
+        assert!(super::super::cloning::path_eq(
             &counters.borrow().verify_calls[0].1,
             &game_root_a
         ));
@@ -2289,13 +2289,13 @@ mod tests {
         {
             let c = counters.borrow();
             assert_eq!(c.capture_calls.len(), 1);
-            assert!(super::cloning::path_eq(&c.capture_calls[0].0, &game_root_a));
+            assert!(super::super::cloning::path_eq(&c.capture_calls[0].0, &game_root_a));
             assert_eq!(c.capture_calls[0].1, "我的 整合包 1.20.1");
             assert_eq!(c.dialog_calls, ["我的 整合包 1.20.1.lnk"]);
             assert_eq!(c.verify_calls.len(), 1);
             assert_eq!(c.write_calls.len(), 1);
             assert_eq!(c.verify_calls[0].0, c.write_calls[0].0);
-            assert!(super::cloning::path_eq(&c.verify_calls[0].1, &game_root_a));
+            assert!(super::super::cloning::path_eq(&c.verify_calls[0].1, &game_root_a));
             assert_eq!(c.verify_calls[0].2, "我的 整合包 1.20.1");
             assert_eq!(c.write_calls[0].1, ok_out);
         }

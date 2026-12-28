@@ -355,8 +355,49 @@ fn token_validation_rejects_malformed_tampered_and_unbounded_values() {
     truncated["version_dir"]["volume"] = serde_json::json!(0);
     assert!(ShortcutTarget::decode_token(&raw_token(&truncated.to_string())).is_err());
 
+    let mut missing_created = value.clone();
+    missing_created["root_dir"]
+        .as_object_mut()
+        .unwrap()
+        .remove("creation_time");
+    assert!(ShortcutTarget::decode_token(&raw_token(&missing_created.to_string())).is_err());
+
+    let mut zero_created = value.clone();
+    zero_created["version_dir"]["creation_time"] = serde_json::json!(0);
+    assert!(ShortcutTarget::decode_token(&raw_token(&zero_created.to_string())).is_err());
+
     let trailing = raw_token(&format!("{value}{{}}"));
     assert!(ShortcutTarget::decode_token(&trailing).is_err());
+}
+
+#[test]
+fn resolve_rejects_mismatched_directory_creation_time() {
+    let fx = Fixture::new("creation-time");
+    let target = ShortcutTarget::capture(&fx.cfg, &fx.root, VERSION).unwrap();
+    let token = target.encode_token().unwrap();
+    let plain = String::from_utf8(
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(token.as_bytes())
+            .unwrap(),
+    )
+    .unwrap();
+    let value: serde_json::Value = serde_json::from_str(&plain).unwrap();
+    for key in ["root_dir", "versions_dir", "version_dir"] {
+        let mut tampered = value.clone();
+        let creation_time = tampered[key]["creation_time"].as_u64().unwrap();
+        tampered[key]["creation_time"] =
+            serde_json::json!(creation_time.wrapping_add(1).max(1));
+        let decoded =
+            ShortcutTarget::decode_token(&raw_token(&tampered.to_string())).unwrap();
+        assert_ne!(decoded, target, "{key}");
+        assert!(decoded.resolve(&fx.cfg).is_err(), "{key}");
+        assert!(
+            decoded
+                .verify_selected(&fx.cfg, &fx.root, VERSION)
+                .is_err(),
+            "{key}"
+        );
+    }
 }
 
 #[test]
@@ -450,28 +491,7 @@ $data = @{
 
 #[cfg(windows)]
 fn run_powershell(script: &str, envs: &[(&str, &std::ffi::OsStr)]) -> bool {
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-    let encoded = encode_powershell(script);
-    let mut command = Command::new("powershell.exe");
-    command
-        .arg("-NoLogo")
-        .arg("-NoProfile")
-        .arg("-NonInteractive")
-        .arg("-ExecutionPolicy")
-        .arg("Bypass")
-        .arg("-WindowStyle")
-        .arg("Hidden")
-        .arg("-EncodedCommand")
-        .arg(encoded)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(0x08000000);
-    for (key, value) in envs {
-        command.env(key, value);
-    }
-    command.status().map(|s| s.success()).unwrap_or(false)
+    run_powershell_script(script, envs, "测试 PowerShell").is_ok()
 }
 
 #[cfg(windows)]
@@ -549,4 +569,18 @@ fn write_shortcut_rejects_invalid_destinations() {
     std::fs::create_dir(&dir_dest).unwrap();
     assert!(write_shortcut(&target, &dir_dest).is_err());
     assert!(dir_dest.is_dir());
+}
+
+#[test]
+fn registered_relative_root_uses_launcher_base_and_bad_config_fails_closed() {
+    let fx = Fixture::new("registered-relative");
+    assert_eq!(registered_game_root_at(&fx.base, " 游戏 根目录 "), fx.root);
+    assert_eq!(registered_game_root_at(&fx.base, &fx.root.to_string_lossy()), fx.root);
+
+    let target = ShortcutTarget::capture(&fx.cfg, &fx.root, VERSION).unwrap();
+    let mut cfg = fx.cfg.clone();
+    cfg.load_error = Some("synthetic invalid configuration".into());
+    assert!(ShortcutTarget::capture(&cfg, &fx.root, VERSION).is_err());
+    assert!(target.resolve(&cfg).is_err());
+    assert!(target.verify_selected(&cfg, &fx.root, VERSION).is_err());
 }

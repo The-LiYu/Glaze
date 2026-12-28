@@ -1035,8 +1035,21 @@ pub async fn launch(
         direct_mode,
     )?;
     if shortcut.is_some() {
+        let current = Settings::load();
+        if current.load_error.is_some() {
+            return Err("启动准备期间配置无法读取，已取消快捷启动".into());
+        }
+        let Some(selected) = current.current_account() else {
+            return Err("启动准备期间账号已移除，已取消快捷启动".into());
+        };
+        if selected.uuid != account.uuid || selected.kind != account.kind
+            || selected.name != account.name || selected.auth_server != account.auth_server
+            || selected.access_token != account.access_token
+        {
+            return Err("启动准备期间账号已变化，已取消快捷启动".into());
+        }
         check_shortcut_before_spawn(
-            settings,
+            &current,
             game_root,
             version,
             shortcut,

@@ -29,23 +29,52 @@ const MAX_ROOT_ID_BYTES: usize = 64;
 struct DirIdentity {
     volume: u64,
     index: u64,
+    creation_time: u64,
 }
 
 impl DirIdentity {
-    fn from_pair(id: (u64, u64)) -> Self {
-        Self { volume: id.0, index: id.1 }
-    }
-
-    fn pair(self) -> (u64, u64) {
-        (self.volume, self.index)
-    }
-
     fn validate(self) -> Result<(), String> {
         if self.volume == 0 && self.index == 0 {
             return Err("快捷方式缺少有效的目录身份".into());
         }
+        if self.creation_time == 0 {
+            return Err("快捷方式缺少有效的目录创建时间".into());
+        }
         Ok(())
     }
+}
+
+/// 从同一句柄读取卷、文件索引与真实创建时间（NTFS 创建/出生时间，跨改名稳定）。
+#[cfg(windows)]
+fn handle_identity(file: &File) -> std::io::Result<DirIdentity> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // SAFETY: file 在调用期间持有有效句柄，成功时系统完整填充信息结构。
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let info = unsafe { info.assume_init() };
+    Ok(DirIdentity {
+        volume: u64::from(info.dwVolumeSerialNumber),
+        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        creation_time: (u64::from(info.ftCreationTime.dwHighDateTime) << 32)
+            | u64::from(info.ftCreationTime.dwLowDateTime),
+    })
+}
+
+#[cfg(unix)]
+fn handle_identity(file: &File) -> std::io::Result<DirIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    let creation_time = (meta.ctime() as u64) << 32 | (meta.ctime_nsec() as u64 & 0xffff_ffff);
+    Ok(DirIdentity {
+        volume: meta.dev(),
+        index: meta.ino(),
+        creation_time: creation_time.max(1),
+    })
 }
 
 /// 持久化在快捷方式参数里的最小目标身份（非秘密，不含任何账号信息）。
@@ -73,15 +102,18 @@ impl ShortcutTarget {
     /// 在当前配置与磁盘状态间固定一个已注册根下的实例身份。
     #[allow(dead_code)] // 冻结接口：UI 创建快捷方式时调用
     pub(crate) fn capture(cfg: &Settings, root: &Path, version: &str) -> Result<Self, String> {
+        if cfg.load_error.is_some() {
+            return Err("无法读取有效启动器配置，已拒绝创建快捷方式".into());
+        }
         validate_version_name(version)?;
         let root_pin = PinnedDir::open(root, "游戏根目录")?;
 
         let mut matched = Vec::new();
         for entry in &cfg.game_roots {
-            if entry.path.is_empty() {
+            if entry.path.trim().is_empty() {
                 continue;
             }
-            let Some(canonical) = canonical_dir_hint(Path::new(&entry.path)) else {
+            let Some(canonical) = canonical_dir_hint(&registered_game_root(&entry.path)) else {
                 continue;
             };
             if same_path(&canonical, &root_pin.canonical) {
@@ -100,7 +132,7 @@ impl ShortcutTarget {
             return Err("配置中存在重复的游戏根目录 ID，已拒绝".into());
         }
 
-        let cfg_root = PinnedDir::open(Path::new(&entry.path), "游戏根目录")?;
+        let cfg_root = PinnedDir::open(&registered_game_root(&entry.path), "游戏根目录")?;
         if cfg_root.id != root_pin.id {
             return Err("游戏根目录路径身份不一致，已拒绝".into());
         }
@@ -119,9 +151,9 @@ impl ShortcutTarget {
         let target = ShortcutTarget {
             schema: TOKEN_SCHEMA,
             root_id: entry.id.clone(),
-            root_dir: DirIdentity::from_pair(cfg_root.id),
-            versions_dir: DirIdentity::from_pair(versions_pin.id),
-            version_dir: DirIdentity::from_pair(version_pin.id),
+            root_dir: cfg_root.id,
+            versions_dir: versions_pin.id,
+            version_dir: version_pin.id,
             created_at: crate::mc::manifest::now_iso(),
             version: version.to_string(),
         };
@@ -184,6 +216,9 @@ impl ShortcutTarget {
 
     /// 按已注册根 ID 与该根内目录稳定身份唯一解析当前实例（改名后返回新名称）。
     pub(crate) fn resolve(&self, cfg: &Settings) -> Result<ResolvedTarget, String> {
+        if cfg.load_error.is_some() {
+            return Err("无法读取有效启动器配置，已取消快捷启动".into());
+        }
         self.validate()?;
         let mut entries = cfg.game_roots.iter().filter(|r| r.id == self.root_id);
         let entry = entries
@@ -192,16 +227,16 @@ impl ShortcutTarget {
         if entries.next().is_some() {
             return Err("快捷方式对应的游戏根目录 ID 重复，已拒绝".into());
         }
-        if entry.path.is_empty() {
+        if entry.path.trim().is_empty() {
             return Err("快捷方式对应的游戏根目录路径为空，已拒绝".into());
         }
 
-        let root_pin = PinnedDir::open(Path::new(&entry.path), "游戏根目录")?;
-        if root_pin.id != self.root_dir.pair() {
+        let root_pin = PinnedDir::open(&registered_game_root(&entry.path), "游戏根目录")?;
+        if root_pin.id != self.root_dir {
             return Err("快捷方式对应的游戏根目录已被替换，已拒绝".into());
         }
         let versions_pin = PinnedDir::open(&root_pin.path.join("versions"), "版本目录")?;
-        if versions_pin.id != self.versions_dir.pair() {
+        if versions_pin.id != self.versions_dir {
             return Err("快捷方式对应的版本目录已被替换，已拒绝".into());
         }
 
@@ -227,8 +262,15 @@ impl ShortcutTarget {
             else {
                 continue;
             };
+            let Ok(identity) = handle_identity(&handle) else {
+                drop(handle);
+                continue;
+            };
             drop(handle);
-            if id == self.version_dir.pair() {
+            if (identity.volume, identity.index) != id {
+                continue;
+            }
+            if identity == self.version_dir {
                 let name = entry
                     .file_name()
                     .to_str()
@@ -241,7 +283,7 @@ impl ShortcutTarget {
         let version = select_unique_match(matched)?;
 
         let version_pin = PinnedDir::open(&versions_pin.path.join(&version), "实例目录")?;
-        if version_pin.id != self.version_dir.pair() {
+        if version_pin.id != self.version_dir {
             return Err("快捷方式对应的实例目录已被替换，已拒绝".into());
         }
         verify_instance_json(&version_pin.path, &version)?;
@@ -263,6 +305,9 @@ impl ShortcutTarget {
         root: &Path,
         version: &str,
     ) -> Result<(), String> {
+        if cfg.load_error.is_some() {
+            return Err("无法读取有效启动器配置，已取消快捷启动".into());
+        }
         self.validate()?;
         if cfg.active_root != self.root_id {
             return Err("当前选择的游戏根目录与快捷方式不一致，已拒绝".into());
@@ -274,7 +319,7 @@ impl ShortcutTarget {
         }
 
         let supplied = PinnedDir::open(root, "游戏根目录")?;
-        if supplied.id != self.root_dir.pair() {
+        if supplied.id != self.root_dir {
             return Err("当前游戏根目录身份与快捷方式不一致，已拒绝".into());
         }
         let configured = PinnedDir::open(Path::new(&resolved.root), "游戏根目录")?;
@@ -283,14 +328,14 @@ impl ShortcutTarget {
         }
         let supplied_versions =
             PinnedDir::open(&supplied.path.join("versions"), "版本目录")?;
-        if supplied_versions.id != self.versions_dir.pair() {
+        if supplied_versions.id != self.versions_dir {
             return Err("当前版本目录身份与快捷方式不一致，已拒绝".into());
         }
         let supplied_version = PinnedDir::open(
             &supplied.path.join("versions").join(version),
             "实例目录",
         )?;
-        if supplied_version.id != self.version_dir.pair() {
+        if supplied_version.id != self.version_dir {
             return Err("当前实例目录身份与快捷方式不一致，已拒绝".into());
         }
         verify_instance_json(&supplied_version.path, version)?;
@@ -497,6 +542,15 @@ fn fs_err_msg(err: cloning::FsErr) -> String {
     }
 }
 
+fn registered_game_root_at(base: &Path, raw: &str) -> PathBuf {
+    let path = PathBuf::from(raw.trim());
+    if path.is_absolute() { path } else { base.join(path) }
+}
+
+fn registered_game_root(raw: &str) -> PathBuf {
+    registered_game_root_at(&crate::paths::root(), raw)
+}
+
 fn canonical_dir_hint(raw: &Path) -> Option<PathBuf> {
     let absolute = if raw.is_absolute() {
         raw.to_path_buf()
@@ -514,7 +568,7 @@ fn canonical_dir_hint(raw: &Path) -> Option<PathBuf> {
 struct PinnedDir {
     _ancestors: Vec<File>,
     handle: File,
-    id: (u64, u64),
+    id: DirIdentity,
     canonical: PathBuf,
     path: PathBuf,
 }
@@ -538,29 +592,35 @@ impl PinnedDir {
             .ok_or_else(|| format!("{what}路径不安全：{}", path.display()))?;
         let (handle, id, canonical) =
             cloning::open_plain_dir_locked(&path, what).map_err(dir_err_msg)?;
-        let held = cloning::directory_id(&handle)
+        let held = handle_identity(&handle)
             .map_err(|e| format!("无法确认{what}身份：{e}"))?;
-        if held != id {
+        if (held.volume, held.index) != id {
             return Err(format!("{what}身份不一致，已拒绝"));
         }
         Ok(Self {
             _ancestors: ancestors,
             handle,
-            id,
+            id: held,
             canonical,
             path,
         })
     }
 
     fn verify(&self, what: &str) -> Result<(), String> {
-        let held = cloning::directory_id(&self.handle)
+        let held = handle_identity(&self.handle)
             .map_err(|e| format!("无法确认{what}身份：{e}"))?;
         if held != self.id {
             return Err(format!("{what}句柄身份已变化，已拒绝"));
         }
-        let (_handle, id, canonical) =
+        let (handle, id, canonical) =
             cloning::open_plain_dir_locked(&self.path, what).map_err(dir_err_msg)?;
-        if id != self.id || !same_path(&canonical, &self.canonical) {
+        let reopened = handle_identity(&handle)
+            .map_err(|e| format!("无法确认{what}身份：{e}"))?;
+        drop(handle);
+        if (reopened.volume, reopened.index) != id
+            || reopened != self.id
+            || !same_path(&canonical, &self.canonical)
+        {
             return Err(format!("{what}已被替换，已拒绝"));
         }
         Ok(())
@@ -590,12 +650,140 @@ $shortcut.Save()
 "#;
 
 #[cfg(windows)]
+const READ_SHORTCUT_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
+$shell = New-Object -ComObject WScript.Shell
+$shortcut = $shell.CreateShortcut($env:GLAZE_G15_SHORTCUT_READ_LNK)
+$data = @{
+  target = $shortcut.TargetPath
+  arguments = $shortcut.Arguments
+  workdir = $shortcut.WorkingDirectory
+} | ConvertTo-Json -Compress
+[System.IO.File]::WriteAllText($env:GLAZE_G15_SHORTCUT_READ_OUT, $data, (New-Object System.Text.UTF8Encoding($false)))
+"#;
+
+#[cfg(windows)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShortcutReadback {
+    target: String,
+    arguments: String,
+    workdir: String,
+}
+
+#[cfg(windows)]
+const SHORTCUT_TEMP_FILE: &str = "shortcut.lnk";
+
+#[cfg(windows)]
+const SHORTCUT_READBACK_FILE: &str = "readback.json";
+
+#[cfg(windows)]
+const MAX_READBACK_BYTES: u64 = 64 * 1024;
+
+#[cfg(windows)]
+const CHILD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(windows)]
+const GENERIC_READ: u32 = 0x8000_0000;
+
+#[cfg(windows)]
+const ACCESS_DELETE: u32 = 0x0001_0000;
+
+#[cfg(windows)]
 fn encode_powershell(script: &str) -> String {
     let wide: Vec<u8> = script
         .encode_utf16()
         .flat_map(|unit| unit.to_le_bytes())
         .collect();
     base64::engine::general_purpose::STANDARD.encode(&wide)
+}
+
+/// 只使用系统目录下固定的 Windows PowerShell 绝对路径，不按 PATH/当前目录查找。
+#[cfg(windows)]
+fn powershell_path() -> Result<PathBuf, String> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = [0u16; 260];
+    // SAFETY: buf 有效且长度匹配，成功时系统写入以 NUL 结尾的目录路径。
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    if len == 0 || len as usize >= buf.len() {
+        return Err("无法确定 Windows 系统目录，已拒绝创建快捷方式".into());
+    }
+    let mut path = PathBuf::from(OsString::from_wide(&buf[..len as usize]));
+    path.push("WindowsPowerShell");
+    path.push("v1.0");
+    path.push("powershell.exe");
+    if !path.is_absolute() {
+        return Err("Windows PowerShell 路径无效，已拒绝创建快捷方式".into());
+    }
+    let meta = std::fs::symlink_metadata(&path)
+        .map_err(|e| format!("无法确认 Windows PowerShell：{e}"))?;
+    if cloning::is_reparse(&meta) || !meta.is_file() {
+        return Err("Windows PowerShell 不是有效的普通文件，已拒绝创建快捷方式".into());
+    }
+    Ok(path)
+}
+
+#[cfg(windows)]
+fn run_powershell_script(
+    script: &str,
+    envs: &[(&str, &OsStr)],
+    what: &str,
+) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let powershell = powershell_path()?;
+    let system_dir = powershell
+        .parent()
+        .ok_or_else(|| "Windows PowerShell 路径无效".to_string())?;
+    let mut command = Command::new(&powershell);
+    command
+        .arg("-NoLogo")
+        .arg("-NoProfile")
+        .arg("-NonInteractive")
+        .arg("-ExecutionPolicy")
+        .arg("Bypass")
+        .arg("-WindowStyle")
+        .arg("Hidden")
+        .arg("-EncodedCommand")
+        .arg(encode_powershell(script))
+        .current_dir(system_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    for &(key, value) in envs {
+        command.env(key, value);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("无法启动{what}：{e}"))?;
+    let deadline = std::time::Instant::now() + CHILD_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(format!("{what}失败"));
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("{what}超时，已终止"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("等待{what}失败：{e}"));
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -630,33 +818,167 @@ fn ensure_dest_absent(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn cleanup_temp(path: &Path, expected_id: Option<(u64, u64)>) {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
+fn open_owned_plain_file(
+    path: &Path,
+    what: &str,
+    delete_access: bool,
+) -> Result<(File, DirIdentity, u64), String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("找不到{what}：{}", path.display()));
+        }
+        Err(e) => return Err(format!("检查{what}失败 {}：{e}", path.display())),
+    };
+    if cloning::is_reparse(&meta) || meta.file_type().is_symlink() {
+        return Err(format!("{what} {} 是符号链接或联接点，已拒绝", path.display()));
+    }
+    if !meta.is_file() {
+        return Err(format!("{what} {} 不是普通文件", path.display()));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    let mut access = GENERIC_READ;
+    if delete_access {
+        access |= ACCESS_DELETE;
+    }
+    options.access_mode(access);
+    options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    let file = options
+        .open(path)
+        .map_err(|e| format!("打开{what}失败 {}：{e}", path.display()))?;
+    let meta2 = file
+        .metadata()
+        .map_err(|e| format!("检查{what}失败 {}：{e}", path.display()))?;
+    if cloning::is_reparse(&meta2) || meta2.file_type().is_symlink() || !meta2.is_file() {
+        return Err(format!("{what} {} 不是普通文件，已拒绝", path.display()));
+    }
+    let identity = handle_identity(&file)
+        .map_err(|e| format!("无法确认{what}身份：{e}"))?;
+    let (fid, links) = cloning::file_identity_links(&file)
+        .map_err(|e| format!("无法确认{what}身份：{e}"))?;
+    if links != 1 {
+        return Err(format!("{what}存在硬链接，已拒绝"));
+    }
+    if (identity.volume, identity.index) != (fid.volume, fid.index) {
+        return Err(format!("{what}身份不一致，已拒绝"));
+    }
+    Ok((file, identity, meta2.len()))
+}
+
+#[cfg(windows)]
+fn mark_delete_handle(file: &File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle;
+    let info = [1u8; 1];
+    // FileDispositionInfo = 4
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            4,
+            info.as_ptr() as *const core::ffi::c_void,
+            info.len() as u32,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// 只按句柄核实的自有身份标记删除，绝不删除被外部替换的临时文件。
+#[cfg(windows)]
+fn cleanup_temp_file(path: &Path, expected: Option<&DirIdentity>) {
+    let Some(expected) = expected else {
         return;
     };
-    if !meta.is_file() || cloning::is_reparse(&meta) {
+    let Ok((file, identity, _len)) = open_owned_plain_file(path, "临时快捷方式", true)
+    else {
+        return;
+    };
+    if identity != *expected {
         return;
     }
-    if let Some(expected) = expected_id {
-        let Ok((file, _)) = cloning::open_plain_file(path, "临时快捷方式") else {
-            return;
-        };
-        let Ok((id, links)) = cloning::file_identity_links(&file) else {
-            return;
-        };
-        if links != 1 || (id.volume, id.index) != expected {
-            return;
-        }
+    let _ = mark_delete_handle(&file);
+}
+
+/// 仅对已记录身份的空临时目录设置删除，不触碰其中任何外部文件。
+#[cfg(windows)]
+fn cleanup_temp_dir(path: &Path, expected: Option<&DirIdentity>) {
+    let Some(expected) = expected else {
+        return;
+    };
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    options.access_mode(GENERIC_READ | ACCESS_DELETE);
+    options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    let Ok(file) = options.open(path) else {
+        return;
+    };
+    let Ok(meta) = file.metadata() else {
+        return;
+    };
+    if cloning::is_reparse(&meta) || !meta.is_dir() {
+        return;
     }
-    let _ = std::fs::remove_file(path);
+    let Ok(identity) = handle_identity(&file) else {
+        return;
+    };
+    if identity != *expected {
+        return;
+    }
+    let _ = mark_delete_handle(&file);
+}
+
+#[cfg(windows)]
+fn read_shortcut_back(
+    readback_path: &Path,
+    expected_exe: &Path,
+    expected_arguments: &str,
+    expected_workdir: &Path,
+) -> Result<(), String> {
+    use std::io::Read;
+    let (mut file, _identity, len) =
+        open_owned_plain_file(readback_path, "快捷方式回读结果", true)?;
+    if len == 0 || len > MAX_READBACK_BYTES {
+        return Err("快捷方式回读结果大小无效".into());
+    }
+    let mut buf = Vec::new();
+    (&mut file)
+        .take(len + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取快捷方式回读结果失败：{e}"))?;
+    if buf.len() as u64 != len {
+        return Err("快捷方式回读结果大小不一致".into());
+    }
+    let rb: ShortcutReadback = serde_json::from_slice(&buf)
+        .map_err(|_| "快捷方式回读结果格式无效".to_string())?;
+    if !same_path(Path::new(&rb.target), expected_exe)
+        || rb.arguments != expected_arguments
+        || !same_path(Path::new(&rb.workdir), expected_workdir)
+    {
+        return Err("创建的快捷方式内容与预期不一致，已拒绝发布".into());
+    }
+    let _ = mark_delete_handle(&file);
+    Ok(())
 }
 
 #[cfg(windows)]
 fn write_shortcut_windows(target: &ShortcutTarget, destination: &Path) -> Result<(), String> {
     use std::io::Read;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
 
     target.validate()?;
     let token = target.encode_token()?;
@@ -712,76 +1034,89 @@ fn write_shortcut_windows(target: &ShortcutTarget, destination: &Path) -> Result
     }
     let arguments = format!("--launch-instance {token}");
 
-    let mut temp_path = None;
+    let mut temp_dir = None;
     for _ in 0..8 {
         let candidate = parent_pin
             .path
-            .join(format!(".glaze-g15-{}.lnk", uuid::Uuid::new_v4()));
-        match std::fs::symlink_metadata(&candidate) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                temp_path = Some(candidate);
+            .join(format!(".glaze-g15-{}", uuid::Uuid::new_v4()));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => {
+                temp_dir = Some(candidate);
                 break;
             }
-            Ok(_) => continue,
-            Err(e) => return Err(format!("检查临时快捷方式路径失败：{e}")),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("创建临时快捷方式目录失败：{e}")),
         }
     }
-    let temp_path =
-        temp_path.ok_or_else(|| "无法生成唯一的临时快捷方式路径".to_string())?;
+    let temp_dir_path =
+        temp_dir.ok_or_else(|| "无法生成唯一的临时快捷方式目录".to_string())?;
+    let temp_dir_pin = PinnedDir::open(&temp_dir_path, "临时快捷方式目录")?;
+    let temp_dir_id = temp_dir_pin.id;
+    let temp_lnk = temp_dir_pin.path.join(SHORTCUT_TEMP_FILE);
+    let readback_path = temp_dir_pin.path.join(SHORTCUT_READBACK_FILE);
 
-    let encoded = encode_powershell(WRITE_SHORTCUT_SCRIPT);
-    let mut staged_id: Option<(u64, u64)> = None;
+    let mut staged_id: Option<DirIdentity> = None;
     let result = (|| -> Result<(), String> {
-        let mut command = Command::new("powershell.exe");
-        command
-            .arg("-NoLogo")
-            .arg("-NoProfile")
-            .arg("-NonInteractive")
-            .arg("-ExecutionPolicy")
-            .arg("Bypass")
-            .arg("-WindowStyle")
-            .arg("Hidden")
-            .arg("-EncodedCommand")
-            .arg(&encoded)
-            .env("GLAZE_G15_SHORTCUT_TMP", &temp_path)
-            .env("GLAZE_G15_SHORTCUT_EXE", &exe)
-            .env("GLAZE_G15_SHORTCUT_ARGS", &arguments)
-            .env("GLAZE_G15_SHORTCUT_WORKDIR", &workdir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(0x08000000);
-        let status = command
-            .status()
-            .map_err(|e| format!("无法启动快捷方式创建组件：{e}"))?;
-        if !status.success() {
-            return Err("创建快捷方式失败".into());
+        match std::fs::symlink_metadata(&readback_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => return Err("临时回读路径已存在，已拒绝".into()),
+            Err(e) => return Err(format!("检查临时回读路径失败：{e}")),
         }
+        let write_envs = [
+            ("GLAZE_G15_SHORTCUT_TMP", temp_lnk.as_os_str()),
+            ("GLAZE_G15_SHORTCUT_EXE", exe.as_os_str()),
+            ("GLAZE_G15_SHORTCUT_ARGS", OsStr::new(arguments.as_str())),
+            ("GLAZE_G15_SHORTCUT_WORKDIR", workdir.as_os_str()),
+        ];
+        run_powershell_script(WRITE_SHORTCUT_SCRIPT, &write_envs, "快捷方式创建组件")?;
 
         parent_pin.verify("快捷方式保存目录")?;
-        let (mut file, len) = cloning::open_plain_file(&temp_path, "临时快捷方式")
-            .map_err(|e| format!("快捷方式未生成：{}", fs_err_msg(e)))?;
-        let (fid, links) = cloning::file_identity_links(&file)
-            .map_err(|e| format!("无法确认临时快捷方式身份：{e}"))?;
-        if links != 1 {
-            return Err("临时快捷方式存在硬链接，已拒绝".into());
-        }
+        temp_dir_pin.verify("临时快捷方式目录")?;
+
+        let (mut file, staged_identity, len) =
+            open_owned_plain_file(&temp_lnk, "临时快捷方式", false)?;
         if len < LNK_HEADER_BYTES as u64 || len > MAX_LNK_BYTES {
             return Err("生成的快捷方式文件大小无效".into());
         }
-        let mut header = [0u8; 20];
-        file.read_exact(&mut header)
+        let mut staged_bytes = Vec::with_capacity(len as usize);
+        (&mut file)
+            .take(len + 1)
+            .read_to_end(&mut staged_bytes)
             .map_err(|e| format!("读取临时快捷方式失败：{e}"))?;
         drop(file);
-        if header[0..4] != [0x4C, 0, 0, 0][..] || header[4..20] != LNK_CLSID[..] {
+        if staged_bytes.len() as u64 != len
+            || staged_bytes[0..4] != [0x4C, 0, 0, 0][..]
+            || staged_bytes[4..20] != LNK_CLSID[..]
+        {
             return Err("生成的快捷方式文件格式无效".into());
         }
-        let id = (fid.volume, fid.index);
-        staged_id = Some(id);
+        staged_id = Some(staged_identity);
 
+        let read_envs = [
+            ("GLAZE_G15_SHORTCUT_READ_LNK", temp_lnk.as_os_str()),
+            ("GLAZE_G15_SHORTCUT_READ_OUT", readback_path.as_os_str()),
+        ];
+        run_powershell_script(READ_SHORTCUT_SCRIPT, &read_envs, "快捷方式回读组件")?;
+        temp_dir_pin.verify("临时快捷方式目录")?;
+        read_shortcut_back(&readback_path, &exe, &arguments, &workdir)?;
+
+        let (mut file, staged_again, len_again) =
+            open_owned_plain_file(&temp_lnk, "临时快捷方式", true)?;
+        if staged_again != staged_identity || len_again != len {
+            return Err("临时快捷方式在回读期间已被替换，已拒绝发布".into());
+        }
+        let mut final_bytes = Vec::with_capacity(len_again as usize);
+        (&mut file)
+            .take(len_again + 1)
+            .read_to_end(&mut final_bytes)
+            .map_err(|e| format!("读取临时快捷方式失败：{e}"))?;
+        if final_bytes != staged_bytes {
+            return Err("临时快捷方式内容在回读期间已变化，已拒绝发布".into());
+        }
         ensure_dest_absent(&dest)?;
         parent_pin.verify("快捷方式保存目录")?;
-        cloning::rename_dir_no_replace(&temp_path, &dest).map_err(|e| {
+        temp_dir_pin.verify("临时快捷方式目录")?;
+        super::health::rename_handle_noreplace(&file, &dest).map_err(|e| {
             if cloning::is_already_exists_error(&e)
                 || std::fs::symlink_metadata(&dest).is_ok()
             {
@@ -790,19 +1125,35 @@ fn write_shortcut_windows(target: &ShortcutTarget, destination: &Path) -> Result
                 format!("发布快捷方式失败：{e}")
             }
         })?;
+        drop(file);
 
         parent_pin.verify("快捷方式保存目录")?;
-        let (check, check_len) = cloning::open_plain_file(&dest, "快捷方式")
-            .map_err(|e| format!("无法确认已保存的快捷方式：{}", fs_err_msg(e)))?;
-        let (check_id, check_links) = cloning::file_identity_links(&check)
-            .map_err(|e| format!("无法确认快捷方式身份：{e}"))?;
-        if check_links != 1 || (check_id.volume, check_id.index) != id || check_len != len {
+        temp_dir_pin.verify("临时快捷方式目录")?;
+        match std::fs::symlink_metadata(&temp_lnk) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => return Err("临时快捷方式发布后仍存在，已拒绝".into()),
+            Err(e) => return Err(format!("检查临时快捷方式发布结果失败：{e}")),
+        }
+        let (mut check_file, check_identity, check_len) =
+            open_owned_plain_file(&dest, "快捷方式", false)?;
+        let mut check_bytes = Vec::with_capacity(check_len as usize);
+        (&mut check_file)
+            .take(check_len + 1)
+            .read_to_end(&mut check_bytes)
+            .map_err(|e| format!("读取已保存的快捷方式失败：{e}"))?;
+        drop(check_file);
+        if check_identity != staged_identity
+            || check_len != len
+            || check_bytes != staged_bytes
+        {
             return Err("快捷方式发布后身份校验失败，已拒绝".into());
         }
         Ok(())
     })();
+    drop(temp_dir_pin);
     if result.is_err() {
-        cleanup_temp(&temp_path, staged_id);
+        cleanup_temp_file(&temp_lnk, staged_id.as_ref());
     }
+    cleanup_temp_dir(&temp_dir_path, Some(&temp_dir_id));
     result
 }

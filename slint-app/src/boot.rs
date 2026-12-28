@@ -68,6 +68,8 @@ pub(crate) fn ensure_single_instance(shortcut_requested: bool) -> bool {
         INSTANCE_MUTEX.store(handle as isize, std::sync::atomic::Ordering::SeqCst);
         return true;
     }
+    // 已存在实例时不能让阻塞提示框延长命名互斥体生命周期。
+    unsafe { windows_sys::Win32::Foundation::CloseHandle(handle); }
     let title: Vec<u16> = "Glaze\0".encode_utf16().collect();
     let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
     if !hwnd.is_null() {
@@ -79,7 +81,6 @@ pub(crate) fn ensure_single_instance(shortcut_requested: bool) -> bool {
     if shortcut_requested {
         shortcut_notice("Glaze 已经运行。本次快捷启动未启动任何游戏；请关闭启动器后重试，或在当前窗口手动选择实例。");
     }
-    unsafe { windows_sys::Win32::Foundation::CloseHandle(handle); }
     false
 }
 
