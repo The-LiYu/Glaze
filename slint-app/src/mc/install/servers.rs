@@ -460,7 +460,7 @@ fn verify_file_handle(file: &File, what: &str) -> Result<(u64, u64), String> {
 fn read_file_bounded(file: &mut File, what: &str) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     {
-        let mut limited = Read::by_ref(&mut file).take((MAX_SERVERS_FILE_BYTES + 1) as u64);
+        let mut limited = Read::by_ref(file).take((MAX_SERVERS_FILE_BYTES + 1) as u64);
         limited
             .read_to_end(&mut buf)
             .map_err(|e| format!("读取{what}失败：{e}"))?;
