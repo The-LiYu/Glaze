@@ -185,6 +185,25 @@ pub(crate) fn reset_test_state() {
     PANEL.take();
 }
 
+#[cfg(test)]
+pub(crate) fn try_begin_recheck_for_test(game_root: &Path, name: &str) -> u64 {
+    let key = InstanceKey::new(game_root, name);
+    let op_gen = next_generation();
+    set_active_op(
+        &key,
+        ActiveOp {
+            op_gen,
+            kind: OpKind::Recheck,
+        },
+    );
+    op_gen
+}
+
+#[cfg(test)]
+pub(crate) fn end_test_op(game_root: &Path, name: &str, op_gen: u64) {
+    clear_active_op(&InstanceKey::new(game_root, name), op_gen);
+}
+
 fn active_retry_cancel(key: &InstanceKey) -> Option<Arc<AtomicBool>> {
     match active_op_for(key)?.kind {
         OpKind::Retry { cancel } => Some(cancel),
@@ -845,6 +864,13 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let target = panel.target;
             let key = InstanceKey::of(&target);
             if let Some(msg) =
+                super::cloning::busy_conflict_for_instance(&u, &target.game_root, &target.name)
+            {
+                u.set_toast_text(SharedString::from(msg));
+                u.set_show_toast(true);
+                return;
+            }
+            if let Some(msg) =
                 crate::ui::mods::busy_conflict_for_mods(&target.game_root, &target.name, target.isolated)
             {
                 u.set_toast_text(SharedString::from(msg));
@@ -995,6 +1021,13 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let Some(panel) = current_panel() else { return };
             let target = panel.target;
             let key = InstanceKey::of(&target);
+            if let Some(msg) =
+                super::cloning::busy_conflict_for_instance(&u, &target.game_root, &target.name)
+            {
+                u.set_toast_text(SharedString::from(msg));
+                u.set_show_toast(true);
+                return;
+            }
             if let Some(msg) =
                 crate::ui::mods::busy_conflict_for_mods(&target.game_root, &target.name, target.isolated)
             {

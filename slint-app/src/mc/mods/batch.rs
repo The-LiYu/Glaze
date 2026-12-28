@@ -2064,6 +2064,56 @@ fn has_incomplete(
     Ok(false)
 }
 
+/// 只读检查实例是否存在未完成或需要恢复的批量事务；不执行任何恢复动作。
+pub(crate) fn has_unfinished_transaction(instance_dir: &Path) -> Result<bool, String> {
+    check_instance_dir(instance_dir)?;
+    let Some(batches) = open_batches_dir(instance_dir, false)? else {
+        return Ok(false);
+    };
+    let dirs = list_tx_dirs(&batches)?;
+    let instance_key = fs::canonicalize(instance_dir)
+        .map_err(|e| format!("无法确认实例目录 {}：{e}", instance_dir.display()))?
+        .to_string_lossy()
+        .into_owned();
+    for dir in dirs {
+        let Some(dir_name) = tx_dir_name(&dir) else {
+            continue;
+        };
+        let manifest_path = dir.join(MANIFEST);
+        match fs::symlink_metadata(&manifest_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if looks_like_own_orphan(&dir, &dir_name)? {
+                    return Ok(true);
+                }
+                continue;
+            }
+            Err(e) => return Err(format!("检查事务清单失败 {}：{e}", manifest_path.display())),
+            Ok(meta) => {
+                if is_link(&meta) || !meta.is_file() {
+                    return Err(format!(
+                        "事务清单不是普通文件：{}",
+                        manifest_path.display()
+                    ));
+                }
+            }
+        }
+        let manifest = load_manifest(&dir)?;
+        if manifest.tx_id != dir_name {
+            continue;
+        }
+        if manifest.instance != instance_key {
+            continue;
+        }
+        if !matches!(
+            manifest.status.as_str(),
+            "committed" | "rolled_back" | "undone"
+        ) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn check_tx_links(tx_dir: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(tx_dir)
         .map_err(|e| format!("检查事务目录失败 {}：{e}", tx_dir.display()))?;

@@ -138,6 +138,8 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             }
             let s = st.borrow();
             fill_sel(&u, &s);
+            drop(s);
+            crate::ui::version::cloning::on_context_changed(&u);
         });
     }
     // 搜索
@@ -223,6 +225,11 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let st = state.clone();
         ui.on_switch_root(move |id| {
             let Some(u) = u.upgrade() else { return };
+            if let Some(msg) = crate::ui::version::cloning::busy_message_if_busy(&u) {
+                u.set_toast_text(SharedString::from(msg));
+                u.set_show_toast(true);
+                return;
+            }
             if u.get_install_busy() {
                 u.set_toast_text(SharedString::from("正在安装，等这次装完再切游戏目录"));
                 u.set_show_toast(true);
@@ -257,6 +264,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             u.set_roots(ModelRc::new(VecModel::from(root_items(&cfg))));
             u.set_root_name(SharedString::from(root_name_of(&cfg, &gr)));
             u.set_game_path(SharedString::from(gr.to_string_lossy().to_string()));
+            crate::ui::version::cloning::on_context_changed(&u);
             u.set_toast_text(SharedString::from(format!("已切换到 {label}")));
             u.set_show_toast(true);
         });

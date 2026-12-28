@@ -14,6 +14,11 @@ use crate::prelude::*;
 
 /// 真正开始导入：UI 线程调用，内部再开线程跑网络/解压
 pub(crate) fn start(u: &AppWindow, path: PathBuf) {
+    if let Some(msg) = crate::ui::version::cloning::busy_message_if_busy(u) {
+        u.set_toast_text(SharedString::from(msg));
+        u.set_show_toast(true);
+        return;
+    }
     if u.get_install_busy() {
         u.set_toast_text(SharedString::from("正在安装，先等它完成"));
         u.set_show_toast(true);

@@ -88,6 +88,10 @@ fn toast(u: &AppWindow, text: impl Into<SharedString>) {
 }
 
 fn busy(u: &AppWindow) -> bool {
+    if let Some(msg) = crate::ui::version::cloning::busy_message_if_busy(u) {
+        toast(u, msg);
+        return true;
+    }
     if u.get_res_dl_busy() {
         toast(u, "已有资源下载正在进行");
         return true;

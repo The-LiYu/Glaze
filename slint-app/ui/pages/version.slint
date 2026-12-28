@@ -86,6 +86,7 @@ export component VersionPage inherits Rectangle {
     callback repair-version();
     callback open-pack-missing();
     callback open-ins();
+    callback open-clone();
     callback export-pack();
 
     version-fade := VersionFade { version-name: root.sel-name; }
@@ -322,6 +323,7 @@ export component VersionPage inherits Rectangle {
                             GhostButton { text: "打开版本目录"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.open-dir(0); } }
                             GhostButton { text: "重命名"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.edit-note = false; root.edit-title = "重命名版本"; root.edit-value = root.sel-name; root.show-edit = true; } }
                             GhostButton { text: "编辑备注"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.edit-note = true; root.edit-title = "版本备注"; root.edit-value = root.sel-note; root.show-edit = true; } }
+                            GhostButton { text: "克隆实例"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.open-clone(); } }
                         }
                         HorizontalLayout {
                             width: 100%;

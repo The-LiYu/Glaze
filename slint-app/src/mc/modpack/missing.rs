@@ -143,7 +143,7 @@ fn is_link(meta: &fs::Metadata) -> bool {
     }
 }
 
-fn validate_segment(seg: &str) -> Result<(), String> {
+pub(crate) fn validate_segment(seg: &str) -> Result<(), String> {
     if seg.is_empty() || seg == "." || seg == ".." {
         return Err("路径片段无效".into());
     }

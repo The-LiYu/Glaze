@@ -10,6 +10,11 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let st = state.clone();
         ui.on_open_install(move |mc_id| {
             let Some(u) = u.upgrade() else { return };
+            if let Some(msg) = crate::ui::version::cloning::busy_message_if_busy(&u) {
+                u.set_toast_text(SharedString::from(msg));
+                u.set_show_toast(true);
+                return;
+            }
             if u.get_install_busy() {
                 u.set_toast_text(SharedString::from("正在装另一个版本，等它完成"));
                 u.set_show_toast(true);
@@ -162,6 +167,11 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let u = ui.as_weak();
         ui.on_install_start(move || {
             let Some(u) = u.upgrade() else { return };
+            if let Some(msg) = crate::ui::version::cloning::busy_message_if_busy(&u) {
+                u.set_toast_text(SharedString::from(msg));
+                u.set_show_toast(true);
+                return;
+            }
             if u.get_install_busy() {
                 u.set_toast_text(SharedString::from("正在装另一个版本，等它完成"));
                 u.set_show_toast(true);

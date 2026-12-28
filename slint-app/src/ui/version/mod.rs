@@ -1,6 +1,7 @@
 //! 版本设置页
 
 use crate::prelude::*;
+pub(crate) mod cloning;
 mod edit;
 mod export;
 mod loader;
@@ -9,6 +10,7 @@ pub(crate) mod missing;
 mod skin;
 
 pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
+    cloning::bind(ui, state.clone());
     edit::bind(ui, state.clone());
     loader::bind(ui, state.clone());
     instance::bind(ui, state.clone());

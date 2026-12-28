@@ -463,6 +463,14 @@ fn current_mods_busy_msg(u: &AppWindow) -> Option<String> {
         if let Some(msg) = busy_conflict_for_mods(&game_root, &version_name, isolated) {
             return Some(msg);
         }
+        if let Some(msg) = crate::ui::version::cloning::busy_conflict_for_mods(
+            u,
+            &game_root,
+            &version_name,
+            &mods_dir,
+        ) {
+            return Some(msg);
+        }
     }
     if u.get_mod_batch_busy() {
         return Some("正在执行 Mod 批量更新或回滚，请等待完成后再操作".to_string());
@@ -530,6 +538,11 @@ fn cross_module_conflict(
 ) -> Option<String> {
     if u.get_del_busy() {
         return Some("正在备份并删除版本，请等待完成后再操作".to_string());
+    }
+    if let Some(msg) =
+        crate::ui::version::cloning::busy_conflict_for_mods(u, game_root, version_name, mods_dir)
+    {
+        return Some(msg);
     }
     if let Some(reason) =
         crate::ui::version::missing::busy_reason_sharing_mods(game_root, version_name, mods_dir)
@@ -2018,7 +2031,13 @@ pub(crate) fn bind(ui: &AppWindow) {
                 return;
             }
             let dir = dir_of(&name);
-            if let Some(msg) = mods_dir_is_busy(&dir).or_else(|| current_mods_busy_msg(&u)) {
+            let game_root = paths::game_dir();
+            if let Some(msg) = mods_dir_is_busy(&dir)
+                .or_else(|| {
+                    crate::ui::version::cloning::busy_conflict_for_mods(&u, &game_root, &name, &dir)
+                })
+                .or_else(|| current_mods_busy_msg(&u))
+            {
                 toast(&u, &msg);
                 return;
             }
@@ -2031,7 +2050,11 @@ pub(crate) fn bind(ui: &AppWindow) {
                 let Some(path) = picked else { return };
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(u) = weak.upgrade() else { return };
-                    if let Some(msg) = mods_dir_is_busy(&dir) {
+                    if let Some(msg) = mods_dir_is_busy(&dir).or_else(|| {
+                        crate::ui::version::cloning::busy_conflict_for_mods(
+                            &u, &game_root, &name, &dir,
+                        )
+                    }) {
                         toast(&u, &msg);
                         return;
                     }
@@ -2975,6 +2998,106 @@ pub(crate) fn bind(ui: &AppWindow) {
 }
 
 #[cfg(test)]
+pub(crate) struct TestCheckHookGuard;
+
+#[cfg(test)]
+impl Drop for TestCheckHookGuard {
+    fn drop(&mut self) {
+        *TEST_CHECK_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_check_hook(
+    f: impl Fn(String, String, String, Vec<jar::updates::Input>) -> Vec<jar::updates::Row>
+        + Send
+        + Sync
+        + 'static,
+) -> TestCheckHookGuard {
+    *TEST_CHECK_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
+    TestCheckHookGuard
+}
+
+#[cfg(test)]
+pub(crate) struct TestRecoverHookGuard;
+
+#[cfg(test)]
+impl Drop for TestRecoverHookGuard {
+    fn drop(&mut self) {
+        *TEST_BATCH_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_recover_hook(
+    f: impl Fn(&jar::batch::Target) -> Result<(), String> + Send + Sync + 'static,
+) -> TestRecoverHookGuard {
+    *TEST_BATCH_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(TestBatchHooks {
+        preview: Arc::new(|_, _, _, _| Err("unexpected preview".into())),
+        apply: Arc::new(|_, _, _| Err("unexpected apply".into())),
+        can_undo: Arc::new(|_| Ok(false)),
+        undo: Arc::new(|_| Ok(())),
+        recover: Arc::new(f),
+    });
+    TestRecoverHookGuard
+}
+
+#[cfg(test)]
+pub(crate) fn test_is_scanning() -> bool {
+    lock().as_ref().is_some_and(|st| st.scanning)
+}
+
+#[cfg(test)]
+pub(crate) fn test_recover_pending() -> bool {
+    lock().as_ref().is_some_and(|st| st.recover_pending)
+}
+
+#[cfg(test)]
+pub(crate) fn begin_batch_for_test(
+    game_root: &Path,
+    version_name: &str,
+    mods_dir: &Path,
+    phase: u8,
+) -> u64 {
+    let op_gen = BATCH_OP_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    let phase = match phase {
+        1 => BatchPhase::Undoing,
+        2 => BatchPhase::Recovering,
+        _ => BatchPhase::Applying,
+    };
+    set_active_batch(ActiveBatchOp {
+        op_gen,
+        phase,
+        game_root: game_root.to_path_buf(),
+        version_name: version_name.to_owned(),
+        instance_dir: game_root.join("versions").join(version_name),
+        mods_dir: mods_dir.to_path_buf(),
+        cancel: Arc::new(AtomicBool::new(false)),
+    });
+    op_gen
+}
+
+#[cfg(test)]
+pub(crate) fn end_batch_for_test(op_gen: u64) {
+    clear_active_batch(op_gen);
+}
+
+#[cfg(test)]
+pub(crate) fn reset_test_state() {
+    *lock() = None;
+    *ACTIVE_BATCH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    PENDING_BATCH.take();
+    batch_notices()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    *TEST_CHECK_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *TEST_BATCH_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *res_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    crate::ui::version::missing::reset_test_state();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write as _;
@@ -3018,17 +3141,8 @@ mod tests {
     }
 
     fn reset_mods_state() {
-        *lock() = None;
-        *ACTIVE_BATCH.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        PENDING_BATCH.take();
-        batch_notices()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        *TEST_CHECK_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *TEST_BATCH_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *res_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
-        crate::ui::version::missing::reset_test_state();
+        reset_test_state();
+        crate::ui::version::cloning::reset_test_state();
     }
 
     fn write_test_jar(path: &Path, id: &str, name: &str, version: &str) {

@@ -4,7 +4,15 @@ use crate::prelude::*;
 use crate::update;
 
 static BUSY: AtomicBool = AtomicBool::new(false);
+static INSTALLING: AtomicBool = AtomicBool::new(false);
 static LATEST: Mutex<Option<update::Release>> = Mutex::new(None);
+
+/// 当前是否正在下载或安装启动器更新（完成后可能替换 exe 并重启进程）。
+pub(crate) fn is_installing(u: &AppWindow) -> bool {
+    INSTALLING.load(Ordering::SeqCst)
+        || (u.get_update_busy()
+            && matches!(u.get_update_status().as_str(), "downloading" | "installing"))
+}
 
 fn show_available(ui: &AppWindow, rel: &update::Release) {
     ui.set_update_status(SharedString::from("available"));
@@ -102,6 +110,11 @@ pub fn bind(ui: &AppWindow) {
         let weak = ui.as_weak();
         ui.on_install_update(move || {
             let Some(u) = weak.upgrade() else { return };
+            if let Some(msg) = crate::ui::version::cloning::busy_message_if_busy(&u) {
+                u.set_toast_text(SharedString::from(msg));
+                u.set_show_toast(true);
+                return;
+            }
             if BUSY.swap(true, Ordering::SeqCst) {
                 return;
             }
@@ -114,6 +127,7 @@ pub fn bind(ui: &AppWindow) {
                 u.set_update_msg(SharedString::from("没有可安装的更新，请先检查更新"));
                 return;
             };
+            INSTALLING.store(true, Ordering::SeqCst);
             u.set_update_busy(true);
             u.set_update_status(SharedString::from("downloading"));
             u.set_update_prog(0.0);
@@ -171,6 +185,7 @@ pub fn bind(ui: &AppWindow) {
                     Ok(_) => {
                         log_info!("更新完成，已启动新版本：{}", exe.display());
                         let _ = slint::invoke_from_event_loop(move || {
+                            INSTALLING.store(false, Ordering::SeqCst);
                             BUSY.store(false, Ordering::SeqCst);
                             if let Some(u) = w.upgrade() {
                                 crate::window_state::capture(u.window());
@@ -202,6 +217,7 @@ fn finish_install_err(weak: &slint::Weak<AppWindow>, msg: String) {
     let w = weak.clone();
     let text = msg.clone();
     let _ = slint::invoke_from_event_loop(move || {
+        INSTALLING.store(false, Ordering::SeqCst);
         BUSY.store(false, Ordering::SeqCst);
         if let Some(u) = w.upgrade() {
             u.set_update_busy(false);

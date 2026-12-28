@@ -54,6 +54,13 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 u.set_show_ins(false);
                 return;
             }
+            if let Some(msg) =
+                super::cloning::busy_conflict_for_instance(&u, &paths::game_dir(), &name)
+            {
+                u.set_toast_text(SharedString::from(msg));
+                u.set_show_toast(true);
+                return;
+            }
             let num = |t: SharedString, label: &str| -> Result<Option<u32>, String> {
                 let t = t.trim().to_string();
                 if t.is_empty() {
@@ -117,6 +124,13 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let name = u.get_ins_name().to_string();
             if name.trim().is_empty() {
                 u.set_show_ins(false);
+                return;
+            }
+            if let Some(msg) =
+                super::cloning::busy_conflict_for_instance(&u, &paths::game_dir(), &name)
+            {
+                u.set_toast_text(SharedString::from(msg));
+                u.set_show_toast(true);
                 return;
             }
             match instance::save(&name, &instance::InstanceSettings::default()) {

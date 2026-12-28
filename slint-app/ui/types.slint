@@ -146,3 +146,11 @@ export struct PackMissingItem {
     retryable: bool,
     has-link: bool,
 }
+
+// 克隆实例弹窗里可单独勾选的可选内容条目
+export struct CloneOptionItem {
+    key: string,
+    label: string,
+    meta: string,
+    checked: bool,
+}

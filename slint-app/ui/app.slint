@@ -3,7 +3,7 @@
 
 import { ListView, ScrollView } from "std-widgets.slint";
 
-import { ChangelogBlock, VersionItem, DlItem, DownloadTask, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ResDepItem, ModItem, ExportItem, PackMissingItem, ResDeliveryRow } from "types.slint";
+import { ChangelogBlock, CloneOptionItem, VersionItem, DlItem, DownloadTask, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ResDepItem, ModItem, ExportItem, PackMissingItem, ResDeliveryRow } from "types.slint";
 
 import { CapeItem } from "types.slint";
 import { PackMissingDialog } from "pack_missing.slint";
@@ -315,6 +315,27 @@ export component AppWindow inherits Window {
             root.cancel-delete();
         }
     }
+    // 克隆实例弹窗
+    in-out property <bool> show-clone: false;
+    in-out property <string> clone-source: "";
+    in-out property <string> clone-target: "";
+    // idle | previewing | ready | cloning
+    in-out property <string> clone-phase: "";
+    in-out property <bool> clone-busy: false;
+    in-out property <bool> clone-cancelling: false;
+    in-out property <bool> clone-isolated: true;
+    in-out property <string> clone-required-size: "";
+    in-out property <string> clone-total-size: "";
+    in-out property <[CloneOptionItem]> clone-items;
+    in-out property <[string]> clone-warnings;
+    in-out property <string> clone-status: "";
+    in-out property <string> clone-error: "";
+    in-out property <float> clone-progress: 0.0;
+    in-out property <bool> clone-indeterminate: true;
+    in-out property <string> clone-progress-text: "";
+    changed clone-target => {
+        root.clone-target-edited(root.clone-target);
+    }
     // 删除账号确认
     in-out property <bool> show-acc-del: false;
     in-out property <string> acc-del-name: "";
@@ -613,6 +634,12 @@ export component AppWindow inherits Window {
     callback prepare-delete();
     callback cancel-delete();
     callback delete-version();
+    callback open-clone();
+    callback clone-target-edited(string);
+    callback clone-preview();
+    callback clone-toggle(string);
+    callback clone-confirm();
+    callback clone-cancel();
     callback ms-login();
     /// 关闭账号弹窗：同时清掉设备码等待状态，下次打开回到初始界面
     callback close-account();
@@ -1078,6 +1105,7 @@ export component AppWindow inherits Window {
                     repair-version() => { root.repair-version(); }
                     open-pack-missing() => { root.open-pack-missing(); }
                     open-ins() => { root.open-ins(); }
+                    open-clone() => { root.open-clone(); }
                     export-pack() => { root.open-export(); }
                 }
 
@@ -1369,6 +1397,280 @@ export component AppWindow inherits Window {
                 danger: true;
                 clickable: false;
                 width: root.del-saves.length > 0 ? 124px : 96px;
+            }
+        }
+    }
+
+    // ---------- 克隆实例 ----------
+    Dialog {
+        open: root.show-clone;
+        dismissed => { if (!root.clone-busy) { root.clone-cancel(); } }
+        card-width: 520px;
+        HorizontalLayout {
+            width: 100%;
+            spacing: 8px;
+            Text {
+                text: "克隆实例";
+                color: Theme.text-primary;
+                font-size: 17px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+            Rectangle {
+                height: 22px;
+                border-radius: 11px;
+                background: root.clone-isolated ? Theme.accent-soft : Theme.warning-soft;
+                border-width: 1px;
+                border-color: root.clone-isolated ? Theme.accent-border : Theme.warning-border;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    Text {
+                        text: root.clone-isolated ? "版本隔离" : "共享目录";
+                        color: root.clone-isolated ? Theme.accent-text : Theme.warning-text;
+                        font-size: Theme.font-micro;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        Text {
+            text: "源实例：" + root.clone-source;
+            color: Theme.text-secondary;
+            font-size: 12.5px;
+            overflow: elide;
+        }
+        HorizontalLayout {
+            width: 100%;
+            spacing: 8px;
+            if !root.clone-busy : InsInput {
+                value <=> root.clone-target;
+                placeholder: "输入新实例名称";
+                height: 36px;
+                edited(t) => { root.clone-target-edited(t); }
+                accepted => { root.clone-preview(); }
+            }
+            if root.clone-busy : Rectangle {
+                horizontal-stretch: 1;
+                height: 36px;
+                border-radius: Theme.radius-control;
+                background: Theme.inset;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    Text {
+                        text: root.clone-target;
+                        color: Theme.text-secondary;
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+            GhostButton {
+                text: root.clone-phase == "previewing" ? "预览中…" : "预览";
+                accent: root.clone-phase == "idle" && !root.clone-busy;
+                clickable: !root.clone-busy && root.clone-target != "";
+                height: 36px;
+                width: 84px;
+                clicked => { root.clone-preview(); }
+            }
+        }
+        if root.clone-error != "" : Text {
+            text: root.clone-error;
+            color: Theme.danger-text;
+            font-size: 12.5px;
+            wrap: word-wrap;
+        }
+        if root.clone-status != "" : Text {
+            text: root.clone-status;
+            color: Theme.text-secondary;
+            font-size: 12.5px;
+            wrap: word-wrap;
+        }
+        if root.clone-phase == "previewing" || root.clone-phase == "cloning" : VerticalLayout {
+            spacing: 6px;
+            Rectangle {
+                height: 6px;
+                border-radius: 3px;
+                background: Theme.control-bg;
+                clip: true;
+                Rectangle {
+                    x: 0px;
+                    height: parent.height;
+                    width: root.clone-indeterminate
+                        ? parent.width * 0.35
+                        : parent.width * max(0, min(1, root.clone-progress));
+                    border-radius: 3px;
+                    background: Theme.accent;
+                    animate width { duration: 120ms; easing: ease-out; }
+                }
+            }
+            if root.clone-progress-text != "" : Text {
+                text: root.clone-progress-text;
+                color: Theme.text-muted;
+                font-size: Theme.font-caption;
+                overflow: elide;
+            }
+        }
+        if root.show-clone && (root.clone-phase == "ready" || root.clone-phase == "cloning") && root.clone-required-size != "" : Rectangle {
+            border-radius: Theme.radius-control;
+            background: Theme.surface-2;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 16px;
+                Text {
+                    text: "必选内容：" + root.clone-required-size;
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-caption;
+                    vertical-alignment: center;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Text {
+                    text: "预计总计：" + root.clone-total-size;
+                    color: Theme.text-primary;
+                    font-size: Theme.font-caption;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        if root.show-clone && root.clone-warnings.length > 0 : Rectangle {
+            height: min(112px, root.clone-warnings.length * 36px + 16px);
+            border-radius: Theme.radius-control;
+            background: Theme.warning-soft;
+            border-width: 1px;
+            border-color: Theme.warning-border;
+            clip: true;
+            ScrollView {
+                width: 100%;
+                height: 100%;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 6px;
+                    alignment: start;
+                    for warn in root.clone-warnings : Text {
+                        text: "• " + warn;
+                        color: Theme.warning-text;
+                        font-size: Theme.font-caption;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+        if root.show-clone && root.clone-items.length > 0 : VerticalLayout {
+            spacing: 6px;
+            Text {
+                text: "可选内容";
+                color: Theme.text-secondary;
+                font-size: Theme.font-small;
+                font-weight: 600;
+            }
+            Rectangle {
+                height: min(190px, root.clone-items.length * 46px + 12px);
+                border-radius: Theme.radius-control;
+                background: Theme.inset;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                clip: true;
+                ScrollView {
+                    width: 100%;
+                    height: 100%;
+                    VerticalLayout {
+                        padding: 6px;
+                        spacing: 6px;
+                        alignment: start;
+                        for opt in root.clone-items : Rectangle {
+                            height: 40px;
+                            border-radius: Theme.radius-sm;
+                            background: Theme.surface-2;
+                            border-width: 1px;
+                            border-color: opt.checked ? Theme.accent-border : Theme.border-subtle;
+                            opacity: root.clone-busy ? 0.65 : 1.0;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 10px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text {
+                                        text: opt.label;
+                                        color: Theme.text-primary;
+                                        font-size: 12.5px;
+                                        font-weight: 500;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: opt.meta;
+                                        color: Theme.text-muted;
+                                        font-size: Theme.font-micro;
+                                        overflow: elide;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Switch {
+                                        checked: opt.checked;
+                                        passive: true;
+                                        opacity: root.clone-busy ? 0.55 : 1.0;
+                                        tip: opt.checked ? "取消勾选此项" : "勾选此项";
+                                        toggled(v) => {
+                                            if (!root.clone-busy) {
+                                                root.clone-toggle(opt.key);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if root.show-clone && root.clone-phase == "ready" && root.clone-items.length == 0 : Text {
+            text: root.clone-isolated
+                ? "未发现额外的可选内容，将仅复制版本必需文件。"
+                : "当前为共享目录模式，仅复制版本私有必需文件。";
+            color: Theme.text-muted;
+            font-size: Theme.font-caption;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            width: 100%;
+            spacing: 8px;
+            Rectangle { horizontal-stretch: 1; }
+            GhostButton {
+                text: root.clone-busy ? (root.clone-cancelling ? "正在取消…" : "取消") : "取消";
+                width: 96px;
+                clickable: !root.clone-busy || !root.clone-cancelling;
+                clicked => { root.clone-cancel(); }
+            }
+            if root.clone-phase == "ready" && !root.clone-busy : PrimaryButton {
+                text: "开始克隆";
+                width: 102px;
+                clicked => { root.clone-confirm(); }
+            }
+            if root.clone-phase == "previewing" : GhostButton {
+                text: root.clone-cancelling ? "正在取消…" : "预览中…";
+                accent: true;
+                clickable: false;
+                width: 102px;
+            }
+            if root.clone-phase == "cloning" : GhostButton {
+                text: root.clone-cancelling ? "正在取消…" : "克隆中…";
+                accent: true;
+                clickable: false;
+                width: 102px;
             }
         }
     }

@@ -33,6 +33,11 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let u = ui.as_weak();
         ui.on_add_root(move || {
             let Some(u) = u.upgrade() else { return };
+            if let Some(msg) = crate::ui::version::cloning::busy_message_if_busy(&u) {
+                u.set_toast_text(SharedString::from(msg));
+                u.set_show_toast(true);
+                return;
+            }
             if u.get_install_busy() {
                 u.set_toast_text(SharedString::from("正在安装，等这次装完再改游戏目录"));
                 u.set_show_toast(true);
@@ -78,6 +83,11 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let st = state.clone();
         ui.on_remove_root(move |id| {
             let Some(u) = u.upgrade() else { return };
+            if let Some(msg) = crate::ui::version::cloning::busy_message_if_busy(&u) {
+                u.set_toast_text(SharedString::from(msg));
+                u.set_show_toast(true);
+                return;
+            }
             if u.get_install_busy() {
                 u.set_toast_text(SharedString::from("正在安装，等这次装完再改游戏目录"));
                 u.set_show_toast(true);
@@ -110,6 +120,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                         s.sel = None;
                         rescan_into(&u, &mut s);
                     }
+                    crate::ui::version::cloning::on_context_changed(&u);
                     push_log(&u, &format!("[Glaze] 已移除游戏目录 {removed}"));
                     u.set_toast_text(SharedString::from(format!("已移除目录 {removed}")));
                     u.set_show_toast(true);
@@ -243,7 +254,17 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             cfg.auto_memory = u.get_cfg_auto_memory();
             cfg.memory_mb = u.get_cfg_memory().clamp(512, 65536) as u32;
             cfg.optimize_jvm = u.get_cfg_optimize();
-            cfg.version_isolation = u.get_cfg_isolation();
+            let prev_isolation = cfg.version_isolation;
+            let want_isolation = u.get_cfg_isolation();
+            let mut blocked_isolation = false;
+            if want_isolation != prev_isolation
+                && (crate::ui::version::cloning::busy() || u.get_clone_busy())
+            {
+                u.set_cfg_isolation(prev_isolation);
+                blocked_isolation = true;
+            } else {
+                cfg.version_isolation = want_isolation;
+            }
             cfg.update_dialog = u.get_cfg_update_dialog();
             cfg.mirror = u.get_cfg_mirror().to_string();
             // CurseForge key：去掉粘贴时带进来的空白，空串表示不限（资源页会给提示）
@@ -268,7 +289,13 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     u.set_cf_key_set(curseforge::has_key());
                     // 下载页右上角的“下载源：…”要跟着立刻变，不用重启
                     u.set_mirror_tip(SharedString::from(mirror_tip_text(&cfg.mirror)));
-                    if empty_threads {
+                    if cfg.version_isolation != prev_isolation {
+                        crate::ui::version::cloning::on_context_changed(&u);
+                    }
+                    if blocked_isolation {
+                        u.set_toast_text(SharedString::from("正在克隆实例，暂不可切换版本隔离"));
+                        true
+                    } else if empty_threads {
                         false
                     } else {
                         u.set_toast_text(SharedString::from(if invalid_threads {
