@@ -9,7 +9,7 @@ use crate::net::{self, DlTask, Mirror, Progress};
 use crate::paths;
 
 mod delete;
-pub(crate) use delete::{delete_version, plan_delete_version, DeletePlan};
+pub(crate) use delete::{delete_version, delete_version_without_backup, plan_delete_version, DeletePlan};
 pub(crate) mod cloning;
 pub(crate) use cloning::upgrade;
 pub(crate) mod saves;

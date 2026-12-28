@@ -4105,7 +4105,7 @@ fn apply_overwrite_commit(
         if fs::symlink_metadata(&preserved_world).is_ok() {
             return Err(SaveError::failed("保护备份位置已存在，已停止"));
         }
-        // 最终占用检查与改名之间不再扫描整份备份；持有字节锁和目录句柄完成交接。
+        // 最终占用检查与改名之间不再扫描整份备份；保留目录身份保护直到改名完成。
         let session_guard = SessionLockGuard::acquire(&existing.path, "目标世界")?;
         let expected_parent = saves_canon.parent().unwrap_or(Path::new(""));
         let saves_parent_handle =
@@ -4124,15 +4124,18 @@ fn apply_overwrite_commit(
         if fs::symlink_metadata(&preserved_world).is_ok() {
             return Err(SaveError::failed("保护备份位置已存在，已停止"));
         }
+        // Windows 无法移动仍有打开子文件的目录，即使 session.lock 允许共享删除。
+        // 在无覆盖改名之前才释放已检查的字节锁；若游戏此时打开子文件，改名会失败。
+        // 目录身份保护保持有效，移动后仍完整比对原世界的文件身份与摘要。
+        drop(session_guard);
         if let Err(e) = rename_dir_no_replace(&existing.path, &preserved_world) {
             drop(existing_handle);
             drop(saves_parent_handle);
-            drop(session_guard);
-            let occupied = fs::symlink_metadata(&existing.path).is_ok()
+            let occupied = fs::symlink_metadata(&preserved_world).is_ok()
                 || is_already_exists_error(&e);
             return Err(if occupied {
                 SaveError::changed(format!(
-                    "目标世界路径已被占用，未覆盖，原世界保留在 {}",
+                    "保护备份路径已被占用，未覆盖，原世界保留在 {}",
                     existing.path.display()
                 ))
             } else {
@@ -4143,10 +4146,9 @@ fn apply_overwrite_commit(
             });
         }
         let held_after = directory_id(&existing_handle);
-        // 旧世界已移出游戏目录：释放字节锁和目录句柄，后续可安全完整校验备份。
+        // 旧世界已移出游戏目录：释放目录句柄，后续可安全完整校验备份。
         drop(existing_handle);
         drop(saves_parent_handle);
-        drop(session_guard);
         if held_after.ok() != Some(existing.root_id) {
             let (err, keep) = rollback_moved_old(
                 existing,
@@ -4935,6 +4937,18 @@ mod tests {
         assert_eq!(fs::read(world.join("level.dat")).unwrap(), b"changed");
         assert_eq!(backup_dir_count(&root), 1);
         drop(holder);
+        assert!(!stage_leftover(&root));
+
+        // Minecraft 正常退出后 session.lock 文件仍存在。不能让自己的锁阻止目录移动。
+        let cat = list_saves(&root, "v1", true, &prog()).unwrap();
+        let overwrite_plan = plan_save(&cat, SaveAction::Overwrite(0), &prog()).unwrap();
+        let out = apply_save(overwrite_plan, &prog()).unwrap();
+        assert_eq!(fs::read(world.join("level.dat")).unwrap(), b"locked-data");
+        assert_eq!(fs::read(world.join("session.lock")).unwrap(), b"12345");
+        let preserved = out.preserved.expect("覆盖必须保护原件");
+        assert_eq!(fs::read(preserved.join("saves/世界/level.dat")).unwrap(), b"changed");
+        assert_eq!(fs::read(preserved.join("saves/世界/session.lock")).unwrap(), b"12345");
+        assert_eq!(backup_dir_count(&root), 2);
         assert!(!stage_leftover(&root));
         let _ = fs::remove_dir_all(&root);
     }

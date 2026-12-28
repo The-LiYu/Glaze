@@ -306,6 +306,7 @@ export component AppWindow inherits Window {
     // 删除确认弹窗
     in-out property <bool> show-del: false;
     in-out property <[string]> del-saves;
+    in-out property <bool> del-backup-saves: true;
     in-out property <string> del-target: "";
     in-out property <bool> del-ready: false;
     in-out property <bool> del-busy: false;
@@ -1407,7 +1408,7 @@ export component AppWindow inherits Window {
             wrap: word-wrap;
         }
         if root.del-busy : Text {
-            text: root.del-saves.length > 0
+            text: root.del-saves.length > 0 && root.del-backup-saves
                 ? "正在备份「" + root.del-target + "」的存档并删除实例，请勿关闭…"
                 : "正在删除版本「" + root.del-target + "」，请稍候…";
             color: Theme.text-secondary;
@@ -1415,8 +1416,32 @@ export component AppWindow inherits Window {
             wrap: word-wrap;
         }
         if root.del-ready && !root.del-busy && root.del-saves.length > 0 : Text {
-            text: "版本「" + root.del-target + "」包含以下 " + root.del-saves.length + " 个独立存档。删除前会先将它们备份到实例目录之外并校验，备份失败将停止删除。";
+            text: "版本「" + root.del-target + "」包含以下 " + root.del-saves.length + " 个独立存档，将删除整个实例目录。";
             color: Theme.text-secondary;
+            font-size: 12.5px;
+            wrap: word-wrap;
+        }
+        if root.del-ready && !root.del-busy && root.del-saves.length > 0 : HorizontalLayout {
+            width: 100%;
+            spacing: 12px;
+            Text {
+                text: "备份存档";
+                color: Theme.text-primary;
+                font-size: 13px;
+                vertical-alignment: center;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Switch {
+                checked: root.del-backup-saves;
+                passive: true;
+                toggled(v) => { root.del-backup-saves = v; }
+            }
+        }
+        if root.del-ready && !root.del-busy && root.del-saves.length > 0 : Text {
+            text: root.del-backup-saves
+                ? "删除前会将独立存档备份到实例目录之外并校验，备份失败将停止删除。"
+                : "关闭备份后，这些独立存档将随实例永久删除，无法恢复。";
+            color: root.del-backup-saves ? Theme.text-secondary : Theme.danger-text;
             font-size: 12.5px;
             wrap: word-wrap;
         }
@@ -1472,12 +1497,12 @@ export component AppWindow inherits Window {
                 clicked => { root.cancel-delete(); }
             }
             if root.del-ready && !root.del-busy : DangerButton {
-                text: root.del-saves.length > 0 ? "备份并删除" : "删除";
+                text: root.del-saves.length > 0 ? (root.del-backup-saves ? "备份并删除" : "直接删除") : "删除";
                 width: root.del-saves.length > 0 ? 112px : 86px;
                 clicked => { root.delete-version(); }
             }
             if root.del-busy : GhostButton {
-                text: root.del-saves.length > 0 ? "备份并删除中…" : "删除中…";
+                text: root.del-saves.length > 0 && root.del-backup-saves ? "备份并删除中…" : "删除中…";
                 danger: true;
                 clickable: false;
                 width: root.del-saves.length > 0 ? 124px : 96px;

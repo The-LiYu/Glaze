@@ -49,6 +49,7 @@ fn clear_app_sel() {
 
 fn reset_delete_dialog_ui(u: &AppWindow) {
     u.set_del_saves(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+    u.set_del_backup_saves(true);
     u.set_del_target(SharedString::default());
     u.set_del_ready(false);
     u.set_del_error(SharedString::default());
@@ -383,6 +384,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             });
             u.set_del_target(SharedString::from(name.as_str()));
             u.set_del_saves(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+            u.set_del_backup_saves(true);
             u.set_del_ready(false);
             u.set_del_busy(false);
             u.set_del_error(SharedString::default());
@@ -486,7 +488,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             }
         });
     }
-    // 版本管理：确认删除版本目录（有存档先备份并校验，后台执行，不占全局安装槽）
+    // 版本管理：确认删除版本目录（按本次选择备份存档，后台执行，不占全局安装槽）
     {
         let u = ui.as_weak();
         let st = state.clone();
@@ -560,6 +562,8 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 u.set_show_toast(true);
                 return;
             }
+            let backup_saves = u.get_del_backup_saves();
+            let skipped_backup = !backup_saves && !plan.saves().is_empty();
             let op_gen = match super::missing::try_begin_delete(&game_root, &name) {
                 Ok(g) => g,
                 Err(reason) => {
@@ -591,7 +595,11 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     name_bg.clone(),
                     op_gen,
                 );
-                let res = mc::install::delete_version(plan);
+                let res = if backup_saves {
+                    mc::install::delete_version(plan)
+                } else {
+                    mc::install::delete_version_without_backup(plan)
+                };
                 let _ = slint::invoke_from_event_loop(move || {
                     guard.disarm();
                     let u = weak.upgrade();
@@ -645,8 +653,13 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                                     u.invoke_select_version(SharedString::from(other.as_str()));
                                 }
                             }
-                            push_log(&u, &format!("[Glaze] 已删除版本 {name_bg}"));
-                            u.set_toast_text(SharedString::from(format!("已删除 {name_bg}")));
+                            let msg = if skipped_backup {
+                                format!("已删除 {name_bg}（未备份存档）")
+                            } else {
+                                format!("已删除 {name_bg}")
+                            };
+                            push_log(&u, &format!("[Glaze] {msg}"));
+                            u.set_toast_text(SharedString::from(msg));
                             u.set_show_toast(true);
                         }
                         Err(e) => {
@@ -882,6 +895,7 @@ mod tests {
             &[("WorldAlpha", b"alpha-world"), ("WorldBeta", b"beta-world")],
         );
         create_test_instance(&game_root_a, "InstNoSaves", &[]);
+        create_test_instance(&game_root_a, "InstSkipBackup", &[("SkipWorld", b"skip-world")]);
         create_test_instance(&game_root_a, "InstCancel", &[("CancelWorld", b"cancel-world")]);
         create_test_instance(&game_root_a, "InstBusy", &[("BusyWorld", b"busy-world")]);
         create_test_instance(&game_root_a, "InstKeep", &[]);
@@ -952,6 +966,7 @@ mod tests {
             "有存档实例 prepare-delete 超时",
         );
         assert_eq!(ui.get_del_target().as_str(), "InstWithSaves");
+        assert!(ui.get_del_backup_saves(), "每次打开默认备份");
         let saves = del_save_list(&ui);
         assert_eq!(saves.len(), 2);
         assert!(saves.iter().any(|s| s == "WorldAlpha"));
@@ -983,6 +998,32 @@ mod tests {
             std::fs::read(backup_dir.join("saves").join("WorldBeta").join("level.dat")).unwrap(),
             b"beta-world"
         );
+
+        // 1b. 用户主动关闭备份开关：直接删除自己的实例，既有备份和共享存档保持完好。
+        let backups = game_root_a.join("backups/Glaze");
+        let before = std::fs::read_dir(&backups).unwrap().count();
+        ui.invoke_select_version("InstSkipBackup".into());
+        ui.invoke_prepare_delete();
+        wait_until(
+            &ui,
+            |u| u.get_del_ready(),
+            Duration::from_secs(15),
+            "关闭备份测试 prepare-delete 超时",
+        );
+        assert!(ui.get_del_backup_saves());
+        ui.set_del_backup_saves(false);
+        ui.invoke_delete_version();
+        wait_until(
+            &ui,
+            |u| !u.get_del_busy(),
+            Duration::from_secs(20),
+            "不备份直接删除超时",
+        );
+        assert!(!game_root_a.join("versions/InstSkipBackup").exists());
+        assert_eq!(std::fs::read_dir(&backups).unwrap().count(), before);
+        assert!(ui.get_toast_text().contains("未备份存档"));
+        assert_eq!(std::fs::read(shared_world.join("level.dat")).unwrap(), b"shared-world-bytes");
+        assert!(ui.get_del_backup_saves(), "不记住危险的关闭状态");
 
         // 2. 无存档：仅删除实例，无备份提示，且共享存档保持完好
         ui.invoke_select_version("InstNoSaves".into());

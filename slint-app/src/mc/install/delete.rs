@@ -94,7 +94,20 @@ pub(crate) fn delete_version(plan: DeletePlan) -> Result<Option<PathBuf>, String
     delete_version_with(plan, &Faults::default())
 }
 
-fn delete_version_with(mut plan: DeletePlan, faults: &Faults) -> Result<Option<PathBuf>, String> {
+/// Explicitly skip backup; identity, path, and source snapshot checks still apply.
+pub(crate) fn delete_version_without_backup(plan: DeletePlan) -> Result<Option<PathBuf>, String> {
+    delete_version_with_options(plan, false, &Faults::default())
+}
+
+fn delete_version_with(plan: DeletePlan, faults: &Faults) -> Result<Option<PathBuf>, String> {
+    delete_version_with_options(plan, true, faults)
+}
+
+fn delete_version_with_options(
+    mut plan: DeletePlan,
+    backup_saves: bool,
+    faults: &Faults,
+) -> Result<Option<PathBuf>, String> {
     validate_id(&plan.id)?;
     {
         let inspected = inspect(&plan.game_root, &plan.id)?;
@@ -107,8 +120,9 @@ fn delete_version_with(mut plan: DeletePlan, faults: &Faults) -> Result<Option<P
         }
     }
     let target = plan.target.clone();
-    if plan.snapshot.saves.is_empty() {
-        verify_current_identity(&plan)?;
+    if plan.snapshot.saves.is_empty() || !backup_saves {
+        // The explicit opt-out only skips copying saves, never the final safety check.
+        verify_final_source(&plan)?;
         drop(plan.handle.take());
         if faults.remove_fail {
             return Err(format!("删除实例目录失败：模拟失败（目标：{}）", target.display()));
@@ -905,6 +919,32 @@ mod tests {
         assert!(!target2.exists());
         assert!(backup_dirs(&root).is_empty());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn no_backup_is_explicit_and_shared_saves_are_preserved() {
+        let root = fixture("skip-backup");
+        let target = make_instance(&root, "v1");
+        let local = target.join("saves/Local");
+        let shared = root.join("saves/Shared");
+        fs::create_dir_all(&local).unwrap();
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(local.join("level.dat"), b"local").unwrap();
+        fs::write(shared.join("level.dat"), b"shared").unwrap();
+
+        let plan = plan_delete_version(&root, "v1").unwrap();
+        assert!(!plan.saves().is_empty());
+        // Skipping backup is not allowed to bypass the confirmation snapshot.
+        fs::write(local.join("level.dat"), b"changed").unwrap();
+        assert!(delete_version_without_backup(plan).is_err());
+        assert!(target.exists());
+        assert!(backup_dirs(&root).is_empty());
+        let plan = plan_delete_version(&root, "v1").unwrap();
+        assert!(delete_version_without_backup(plan).unwrap().is_none());
+        assert!(!target.exists());
+        assert!(backup_dirs(&root).is_empty());
+        assert_eq!(fs::read(shared.join("level.dat")).unwrap(), b"shared");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
