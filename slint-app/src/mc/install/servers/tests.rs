@@ -288,7 +288,7 @@ fn reparse_servers_file_is_rejected_without_touching_outside_target() {
 // 合成 loopback 状态服务器
 // ---------------------------------------------------------------------------
 
-fn test_varint(mut value: i32) -> Vec<u8> {
+fn test_varint(value: i32) -> Vec<u8> {
     let mut out = Vec::new();
     let mut v = value as u32;
     loop {

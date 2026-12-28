@@ -98,8 +98,14 @@ struct StatusSlot;
 impl StatusSlot {
     fn acquire() -> Option<Self> {
         use std::sync::atomic::Ordering;
-        STATUS_WORKERS.fetch_update(Ordering::AcqRel, Ordering::Acquire,
-            |n| (n < MAX_STATUS_WORKERS).then_some(n + 1)).ok().map(|_| Self)
+        let mut active = STATUS_WORKERS.load(Ordering::Acquire);
+        loop {
+            if active >= MAX_STATUS_WORKERS { return None; }
+            match STATUS_WORKERS.compare_exchange_weak(active, active + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self),
+                Err(current) => active = current,
+            }
+        }
     }
 }
 impl Drop for StatusSlot {
