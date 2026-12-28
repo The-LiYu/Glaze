@@ -1290,9 +1290,12 @@ async fn compare_overlap(
         _ => return health::OverlapVerdict::Unverified,
     };
     let status = resp.status();
-    if status == reqwest::StatusCode::OK || status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
-        || status != reqwest::StatusCode::PARTIAL_CONTENT
-    {
+    // 有些镜像忽略 Range 并返回 HTTP 200 整文件。此时不拼接，
+    // 但有可信摘要的任务可以直接从快速镜像整份重下，而不是退回卡住的旧源。
+    if status == reqwest::StatusCode::OK && resp.content_length().is_none_or(|len| len == file_size) {
+        return health::OverlapVerdict::WholeFileOnly;
+    }
+    if status != reqwest::StatusCode::PARTIAL_CONTENT {
         return health::OverlapVerdict::Unverified;
     }
     let actual = resp.headers().get(reqwest::header::CONTENT_RANGE)
@@ -2329,7 +2332,11 @@ impl Manager {
                 pos,
                 got_data,
                 result,
-            } => self.on_seg(job, seg, src, pos, got_data, result),
+            } => {
+                self.on_seg(job, seg, src, pos, got_data, result);
+                // 所有旧连接的退出结果都必须推进换源状态机，包括超时、限流和不支持 Range。
+                self.maybe_decide_switch(job);
+            }
             Ev::Overlap { job, slow_src, verdict } => self.on_overlap(job, slow_src, verdict),
             Ev::Single { job, result } => {
                 self.active = self.active.saturating_sub(1);
@@ -2411,13 +2418,7 @@ impl Manager {
             sources[src].fails = 0;
         }
         match result {
-            SegResult::Done | SegResult::Stopped | SegResult::Cancelled => {
-                let cancelled = matches!(result, SegResult::Cancelled);
-                drop(sources);
-                if !cancelled {
-                    self.maybe_decide_switch(job_idx);
-                }
-            }
+            SegResult::Done | SegResult::Stopped | SegResult::Cancelled => {}
             SegResult::SustainedSlow => {
                 job.note_retry();
                 drop(sources);
@@ -2427,8 +2428,6 @@ impl Manager {
                     discard_counted(&job, &self.prog, unflushed_seg_bytes(&job, seg_idx));
                     rewind_seg_to_confirmed(&job, seg_idx);
                     self.retry_seg(job_idx, &job, seg_idx, false);
-                } else {
-                    self.maybe_decide_switch(job_idx);
                 }
             }
             SegResult::Throttled(delay) => {
@@ -2567,7 +2566,19 @@ impl Manager {
 
     fn maybe_decide_switch(&mut self, job_idx: usize) {
         let Some(job) = self.jobs.get(job_idx).cloned() else { return };
-        if !job.switching.load(Ordering::SeqCst) || job.active.load(Ordering::SeqCst) != 0 {
+        if !job.switching.load(Ordering::SeqCst)
+            || job.active.load(Ordering::SeqCst) != 0
+            || job.done.load(Ordering::Relaxed)
+            || job.failed().is_some()
+            || self.first_err.is_some()
+            || self.prog.cancelled()
+        {
+            return;
+        }
+        // 等待旧连接退出时可能遇到 NoRange 或重试耗尽，已转入单连接的任务不再核对重叠。
+        if job.single.load(Ordering::SeqCst) {
+            job.switching.store(false, Ordering::SeqCst);
+            job.switch_decided.store(false, Ordering::SeqCst);
             return;
         }
         if job.switch_decided.swap(true, Ordering::SeqCst) {
@@ -2668,6 +2679,13 @@ impl Manager {
             health::OverlapVerdict::Mismatch => {
                 crate::log_warn!(
                     "[download] 重叠字节不一致，不拼接，整份换源：{}",
+                    job.task.path.display()
+                );
+                self.commit_full_redownload(job_idx, slow_src);
+            }
+            health::OverlapVerdict::WholeFileOnly => {
+                crate::log_warn!(
+                    "[download] 备用源不支持 Range，不拼接，整份换源：{}",
                     job.task.path.display()
                 );
                 self.commit_full_redownload(job_idx, slow_src);
@@ -3380,6 +3398,95 @@ mod tests {
             disabled: false,
             fails: 0,
             bmclapi: is_bmclapi(url),
+        }
+    }
+
+    #[tokio::test]
+    async fn overlap_whole_file_response_allows_full_redownload() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let dir = crate::util::temp_test_dir("v2-whole-overlap");
+        let part = dir.join("file.jar.v2.part");
+        let size = 2 * 1024 * 1024u64;
+        let prefix = 1024 * 1024u64;
+        std::fs::write(&part, vec![42u8; prefix as usize]).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            let mut req = Vec::new();
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                req.extend_from_slice(&buf[..n]);
+            }
+            assert!(String::from_utf8_lossy(&req).to_ascii_lowercase().contains("range: bytes="));
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n");
+            stream.write_all(head.as_bytes()).await.unwrap();
+            // 只需响应头即可识别，不能将响应体写进现有分段。
+        });
+        let verdict = compare_overlap(
+            part.clone(), format!("http://127.0.0.1:{port}/file.jar"),
+            size, prefix, Progress::default(), Arc::new(AtomicBool::new(false)), Instant::now(),
+        ).await;
+        server.await.unwrap();
+        assert_eq!(verdict, health::OverlapVerdict::WholeFileOnly);
+        assert_eq!(std::fs::metadata(&part).unwrap().len(), prefix);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn slow_switch_drains_last_connection_retry_or_no_range() {
+        for result in [SegResult::Retry("connection stalled".into()), SegResult::NoRange] {
+            let dir = crate::util::temp_test_dir("v2-switch-drain");
+            let task = DlTask {
+                url: "https://slow-switch.example/file.jar".into(),
+                alt_url: Some("https://fast-switch.example/file.jar".into()),
+                path: dir.join("file.jar"),
+                sha1: Some("abc".into()),
+                sha512: None,
+                extra_urls: Vec::new(),
+                size: 2 * 1024 * 1024,
+            };
+            let job = Arc::new(Job::new(task, vec![
+                src("https://slow-switch.example/file.jar"),
+                src("https://fast-switch.example/file.jar"),
+            ], false));
+            {
+                let mut segs = job.segs.lock().unwrap();
+                *segs = vec![Seg::new(0, 1024 * 1024 - 1, 0),
+                            Seg::new(1024 * 1024, 2 * 1024 * 1024 - 1, 1024 * 1024)];
+                for seg in segs.iter_mut() {
+                    seg.free = false;
+                    seg.attempts = 1;
+                }
+            }
+            job.started.store(true, Ordering::SeqCst);
+            job.active.store(2, Ordering::SeqCst);
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut manager = Manager {
+                jobs: vec![job.clone()], pending: VecDeque::new(), live: vec![0],
+                prog: Progress::default(), workers: 2, max_workers: 2,
+                next_adjust: Instant::now(), previous_rate: 0, low_gain: 0,
+                stop: Arc::new(AtomicBool::new(false)), active: 2, tx, rx,
+                joins: JoinSet::new(), first_err: None, speed: Speed::new(0),
+                high_water: Arc::new(AtomicU64::new(0)),
+                last_bmcl: Instant::now() - BMCL_GAP, finished: 0, expected: 1,
+                incoming_permits: HashMap::new(), streaming: false,
+                stream_failures: Vec::new(), delayed: Default::default(),
+                previous_usage: None, usage_at: Instant::now(),
+            };
+            manager.on_event(Ev::Seg { job: 0, seg: 0, src: 0, pos: 0,
+                got_data: false, result: SegResult::SustainedSlow });
+            assert!(job.switching.load(Ordering::SeqCst));
+            assert_eq!(job.active.load(Ordering::SeqCst), 1);
+            manager.on_event(Ev::Seg { job: 0, seg: 1, src: 0, pos: 1024 * 1024,
+                got_data: false, result });
+            assert_eq!(job.active.load(Ordering::SeqCst), 0);
+            assert!(!job.switching.load(Ordering::SeqCst), "换源不能一直等待已经退出的连接");
+            assert!(job.single.load(Ordering::SeqCst), "无可校验前缀或不支持 Range 时整包重下");
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 

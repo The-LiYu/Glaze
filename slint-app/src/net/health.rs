@@ -238,7 +238,9 @@ pub(super) enum OverlapVerdict {
     Match { resume_at: u64 },
     /// 内容不同。拒绝拼接。
     Mismatch,
-    /// 超时、传输失败或对方不认 Range。不是内容不一致。
+    /// 对方明确返回整文件，不能拼接，但可以重新下载并核验摘要。
+    WholeFileOnly,
+    /// 超时、传输失败或无法验证响应区间。不是内容不一致。
     Unverified,
 }
 
