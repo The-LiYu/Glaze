@@ -23,6 +23,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     .or_else(|| super::saves::busy_message_if_busy(&u))
                     .or_else(|| super::upgrade::busy_message_if_busy(&u))
                     .or_else(|| super::health::busy_message_if_busy(&u))
+                    .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u))
             {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);
@@ -98,6 +99,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 .or_else(|| super::saves::busy_message_if_busy(&u))
                 .or_else(|| super::upgrade::busy_message_if_busy(&u))
                 .or_else(|| super::health::busy_message_if_busy(&u))
+                .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u))
             {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);
@@ -197,6 +199,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 .or_else(|| super::saves::busy_message_if_busy(&u))
                 .or_else(|| super::upgrade::busy_message_if_busy(&u))
                 .or_else(|| super::health::busy_message_if_busy(&u))
+                .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u))
             {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);

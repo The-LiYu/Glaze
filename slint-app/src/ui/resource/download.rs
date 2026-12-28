@@ -92,6 +92,7 @@ fn busy(u: &AppWindow) -> bool {
         .or_else(|| crate::ui::version::saves::busy_message_if_busy(u))
         .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(u))
         .or_else(|| crate::ui::version::health::busy_message_if_busy(u))
+        .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(u))
     {
         toast(u, msg);
         return true;

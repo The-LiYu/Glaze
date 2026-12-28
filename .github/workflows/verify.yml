@@ -39,15 +39,18 @@ jobs:
         working-directory: slint-app
         run: cargo clippy --locked --release --all-targets -- -D warnings
       - name: Full offline regression
+        if: ${{ !endsWith(github.ref_name, '-preflight') }}
         shell: pwsh
         working-directory: slint-app
         run: cargo test --locked --release -- --test-threads=1
       - name: Windows Slint callback verification
+        if: ${{ !endsWith(github.ref_name, '-preflight') }}
         shell: pwsh
         working-directory: slint-app
         run: |
           $ErrorActionPreference = 'Stop'
           $callbacks = @(
+            'bisect_callbacks',
             'health_callbacks',
             'pack_upgrade_callbacks',
             'save_manager_callbacks',
@@ -69,16 +72,19 @@ jobs:
             }
           }
       - name: Release compile
+        if: ${{ !endsWith(github.ref_name, '-preflight') }}
         shell: pwsh
         working-directory: slint-app
         run: cargo build --locked --release
       - name: Record test build checksum
+        if: ${{ !endsWith(github.ref_name, '-preflight') }}
         shell: pwsh
         run: |
           $file = 'slint-app/target/release/glaze-slint.exe'
           $sha = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
           Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY "Test executable SHA-256: $sha"
       - uses: actions/upload-artifact@v4
+        if: ${{ !endsWith(github.ref_name, '-preflight') }}
         with:
           name: glaze-windows-verification-${{ github.sha }}
           path: slint-app/target/release/glaze-slint.exe
@@ -91,3 +97,4 @@ jobs:
           Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY "Commit: $env:GITHUB_SHA"
           Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY "This is a test-only run. No tags, release, deployment, or write token."
           Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY "Read individual step results above; no skipped/failed test is counted as a pass."
+          if ($env:GITHUB_REF_NAME.EndsWith('-preflight')) { Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY "Preflight only: Clippy/type-check, no tests or Release artifact. This cannot be accepted as stage completion." }

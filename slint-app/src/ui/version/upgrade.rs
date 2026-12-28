@@ -619,6 +619,7 @@ fn reverse_conflict(
     super::cloning::busy_message_if_busy(u)
         .or_else(|| super::saves::busy_message_if_busy(u))
         .or_else(|| super::health::busy_message_if_busy(u))
+        .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(u))
         .or_else(|| reverse_conflict_base(u, game_root, source, target, isolated, "升级整合包"))
 }
 
@@ -681,7 +682,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let st = state.clone();
         ui.on_open_upgrade(move || {
             let Some(u) = u.upgrade() else { return };
-            if let Some(msg) = super::health::busy_message_if_busy(&u) {
+            if let Some(msg) = super::health::busy_message_if_busy(&u).or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u)) {
                 toast(&u, &msg);
                 return;
             }

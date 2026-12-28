@@ -254,6 +254,11 @@ pub(crate) fn handle_close_request(u: &AppWindow) -> slint::CloseRequestResponse
         u.set_show_toast(true);
         return slint::CloseRequestResponse::KeepWindowShown;
     }
+    if crate::ui::mods::bisect::busy() && !crate::ui::mods::bisect::exit_with_record_allowed() {
+        u.set_toast_text(SharedString::from("辅助排错事务未完成，请恢复原始状态或明确保留恢复记录后再退出"));
+        u.set_show_toast(true);
+        return slint::CloseRequestResponse::KeepWindowShown;
+    }
     capture(u.window());
     slint::CloseRequestResponse::HideWindow
 }

@@ -194,3 +194,9 @@ export struct HealthIssueItem {
     size-text: string,
     shared: bool,
 }
+
+// 辅助二分排错弹窗（G12）：依赖分组条目（仅展示后端提供的分组标签与文件清单）
+export struct BisectGroupItem {
+    label: string,
+    files: [string],
+}

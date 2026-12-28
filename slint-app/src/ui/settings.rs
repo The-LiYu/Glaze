@@ -37,6 +37,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 .or_else(|| crate::ui::version::saves::busy_message_if_busy(&u))
                 .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(&u))
                 .or_else(|| crate::ui::version::health::busy_message_if_busy(&u))
+                .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u))
             {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);
@@ -91,6 +92,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 .or_else(|| crate::ui::version::saves::busy_message_if_busy(&u))
                 .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(&u))
                 .or_else(|| crate::ui::version::health::busy_message_if_busy(&u))
+                .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u))
             {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);
@@ -147,6 +149,11 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let u = ui.as_weak();
         ui.on_pick_cache(move || {
             let Some(u) = u.upgrade() else { return };
+            if let Some(msg) = crate::ui::mods::bisect::busy_message_if_busy(&u) {
+                u.set_toast_text(SharedString::from(msg));
+                u.set_show_toast(true);
+                return;
+            }
             let picked = rfd::FileDialog::new().set_title("选择缓存目录（将在其中创建 Glaze-cache）").pick_folder();
             let Some(dir) = picked else { return };
             let raw = dir.to_string_lossy().to_string();
@@ -173,6 +180,11 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let u = ui.as_weak();
         ui.on_reset_cache(move || {
             let Some(u) = u.upgrade() else { return };
+            if let Some(msg) = crate::ui::mods::bisect::busy_message_if_busy(&u) {
+                u.set_toast_text(SharedString::from(msg));
+                u.set_show_toast(true);
+                return;
+            }
             let mut cfg = settings::Settings::load();
             let Ok(_guard) = cache::GATE.try_write() else { return busy(&u) };
             cfg.cache_dir = String::new();
@@ -194,6 +206,11 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let weak = ui.as_weak();
         ui.on_clean_cache(move || {
             let Some(u) = weak.upgrade() else { return };
+            if let Some(msg) = crate::ui::mods::bisect::busy_message_if_busy(&u) {
+                u.set_toast_text(SharedString::from(msg));
+                u.set_show_toast(true);
+                return;
+            }
             if !cache::manual() { busy(&u); }
         });
     }
@@ -202,7 +219,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let u = ui.as_weak();
         ui.on_pick_java(move || {
             let Some(u) = u.upgrade() else { return };
-            if let Some(msg) = crate::ui::version::health::busy_message_if_busy(&u) {
+            if let Some(msg) = crate::ui::version::health::busy_message_if_busy(&u).or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u)) {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);
                 return;
@@ -212,7 +229,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 .add_filter("Java 可执行文件", &["exe"])
                 .pick_file();
             let Some(p) = picked else { return };
-            if let Some(msg) = crate::ui::version::health::busy_message_if_busy(&u) {
+            if let Some(msg) = crate::ui::version::health::busy_message_if_busy(&u).or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u)) {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);
                 return;
@@ -240,7 +257,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let u = ui.as_weak();
         ui.on_reset_java(move || {
             let Some(u) = u.upgrade() else { return };
-            if let Some(msg) = crate::ui::version::health::busy_message_if_busy(&u) {
+            if let Some(msg) = crate::ui::version::health::busy_message_if_busy(&u).or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u)) {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);
                 return;
@@ -265,6 +282,12 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let u = ui.as_weak();
         ui.on_cfg_changed(move || {
             let Some(u) = u.upgrade() else { return };
+            if let Some(msg) = crate::ui::mods::bisect::busy_message_if_busy(&u) {
+                u.set_cfg_isolation(settings::Settings::load().version_isolation);
+                u.set_toast_text(SharedString::from(msg));
+                u.set_show_toast(true);
+                return;
+            }
             let mut cfg = settings::Settings::load();
             let old_health_policy = (cfg.mirror.clone(), cfg.download_threads, cfg.window_mode.clone(), cfg.width, cfg.height);
             let thread_text = u.get_cfg_threads();

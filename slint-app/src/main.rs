@@ -41,12 +41,53 @@ use prelude::*;
 // net / settings / mc::launch 里按 crate::USER_AGENT 引用，这里保持同一路径
 pub(crate) use boot::USER_AGENT;
 
+fn run_bisect_recovery(settings: &settings::Settings) -> Result<(), slint::PlatformError> {
+    let ui = AppWindow::new()?;
+    ui.set_ver_text(SharedString::from(concat!("v", env!("CARGO_PKG_VERSION"))));
+    ui.set_cfg_theme(SharedString::from(settings.theme.as_str()));
+    ui::mods::bind_recovery(&ui);
+    let weak = ui.as_weak();
+    ui.on_quit(move || {
+        let Some(u) = weak.upgrade() else { return };
+        if ui::mods::bisect::busy() && !ui::mods::bisect::exit_with_record_allowed() {
+            u.set_toast_text(SharedString::from("请先恢复原始状态或明确保留恢复记录后退出"));
+            u.set_show_toast(true);
+            return;
+        }
+        let _ = u.hide();
+        let _ = slint::quit_event_loop();
+    });
+    let weak = ui.as_weak();
+    ui.window().on_close_requested(move || {
+        if let Some(u) = weak.upgrade() {
+            if ui::mods::bisect::busy() && !ui::mods::bisect::exit_with_record_allowed() {
+                u.set_toast_text(SharedString::from("请先恢复原始状态或明确保留恢复记录后退出"));
+                u.set_show_toast(true);
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
+        }
+        slint::CloseRequestResponse::HideWindow
+    });
+    ui.show()?;
+    ui::mods::bisect::startup_recovery(&ui);
+    ui.set_toast_text(SharedString::from("完成辅助排错恢复后，请退出并重新打开 Glaze 进入正常模式"));
+    ui.set_show_toast(true);
+    window_state::restore(ui.window(), settings);
+    ui.run()
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     if !ensure_single_instance() {
         return Ok(());
     }
     let root = paths::init();
     let mut settings = settings::Settings::load();
+    // G12 interrupted transactions take precedence over all normal initialisation.
+    // Recovery mode binds only recovery/exit callbacks: do not probe Java, start background
+    // downloads or updates, run debug auto-actions, or write the active game root.
+    if !matches!(mc::install::bisect::discover(), Ok(records) if records.is_empty()) {
+        return run_bisect_recovery(&settings);
+    }
     // 调试用：GLAZE_ACC=<序号> 指定当前账号，方便截图不同账号的皮肤页
     if let Ok(i) = std::env::var("GLAZE_ACC") {
         if let Ok(i) = i.parse::<i64>() {

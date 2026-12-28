@@ -586,7 +586,7 @@ fn reverse_conflict(
     target: Option<&str>,
     isolated: bool,
 ) -> Option<String> {
-    super::health::busy_message_if_busy(u)
+    super::health::busy_message_if_busy(u).or_else(|| crate::ui::mods::bisect::busy_message_if_busy(u))
         .or_else(|| reverse_conflict_base(u, game_root, source, target, isolated, "克隆实例"))
         .or_else(|| super::saves::busy_message_if_busy(u))
         .or_else(|| super::upgrade::busy_message_if_busy(u))

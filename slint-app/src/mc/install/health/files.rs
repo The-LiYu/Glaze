@@ -41,6 +41,137 @@ struct LibEntry {
     layer: Option<String>,
 }
 
+/// G12 只读加载器证据入口：只解析版本链、安装清单与加载器库坐标，
+/// 不检查游戏文件、Java 或 Mod，也不写任何文件。
+pub(crate) fn bisect_loader_evidence(
+    target: &HealthTarget,
+    prog: &Progress,
+) -> Result<BisectLoaderEvidence, HealthError> {
+    if prog.cancelled() {
+        return Err(HealthError::Cancelled);
+    }
+    if target.game_root.as_os_str().is_empty() {
+        return Err(HealthError::InvalidTarget("游戏根目录为空".into()));
+    }
+    if let Err(e) = crate::mc::modpack::missing::validate_segment(&target.version) {
+        return Err(HealthError::InvalidTarget(format!("版本名不安全：{e}")));
+    }
+    crate::mc::install::validate_name(&target.version)
+        .map_err(|e| HealthError::InvalidTarget(format!("版本名无效：{e}")))?;
+    let root_path = if target.game_root.is_absolute() {
+        target.game_root.clone()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| HealthError::InvalidTarget(format!("无法解析游戏根目录：{e}")))?
+            .join(&target.game_root)
+    };
+    let _root_ancestors = local_dir_pins(&root_path)
+        .ok_or_else(|| HealthError::Unsafe("游戏根目录或上级路径不安全，已拒绝检查".into()))?;
+    let (root_handle, root_id, root_canonical) =
+        cloning::open_plain_dir_locked(&root_path, "游戏根目录")
+            .map_err(|e| HealthError::InvalidTarget(dir_err_message(e)))?;
+    drop(root_handle);
+    let versions_path = root_path.join("versions");
+    let (versions_handle, versions_id, versions_canonical) =
+        cloning::open_plain_dir_locked(&versions_path, "版本目录")
+            .map_err(|e| HealthError::InvalidTarget(dir_err_message(e)))?;
+    drop(versions_handle);
+    let instance_path = versions_path.join(&target.version);
+    let (instance_handle, instance_id, instance_canonical) =
+        cloning::open_plain_dir_locked(&instance_path, "实例目录").map_err(|e| {
+            HealthError::InvalidTarget(format!(
+                "找不到或无法安全访问实例：{}",
+                dir_err_message(e)
+            ))
+        })?;
+    drop(instance_handle);
+    let game_path = crate::paths::instance_dir_at(&root_path, &target.version, target.isolated);
+    let (game_handle, game_id, game_canonical) =
+        cloning::open_plain_dir_locked(&game_path, "实例游戏目录")
+            .map_err(|e| HealthError::InvalidTarget(dir_err_message(e)))?;
+    drop(game_handle);
+    let mut state = ScanState {
+        target: target.clone(),
+        issues: Vec::new(),
+        targets: Vec::new(),
+        summary: HealthSummary {
+            mc: None,
+            loader: None,
+            loader_version: None,
+            java_required: None,
+            java_requirement_explicit: false,
+            files_checked: 0,
+            mods_checked: 0,
+            mods_unknown: 0,
+            incomplete: false,
+        },
+        root_path: root_path.clone(),
+        root_canonical,
+        root_id,
+        versions_canonical,
+        versions_id,
+        instance_canonical,
+        instance_id,
+        game_canonical,
+        game_id,
+        isolated: target.isolated,
+        layers: Vec::new(),
+        manifest: PlanFileSnap {
+            rel: String::new(),
+            state: PathSnap::Missing,
+        },
+        instance_config: PlanFileSnap {
+            rel: String::new(),
+            state: PathSnap::Missing,
+        },
+        asset_index: PlanFileSnap {
+            rel: String::new(),
+            state: PathSnap::Missing,
+        },
+        mods_snap: ModsPlanSnap {
+            dir_rel: String::new(),
+            dir_id: None,
+            dir_canonical: None,
+            unsafe_state: false,
+            files: Vec::new(),
+        },
+        repair_rel_keys: BTreeMap::new(),
+        loader_reliable: false,
+    };
+    let (layers, merged, chain_complete) =
+        read_version_chain(&mut state, &target.version, prog)?;
+    let manifest_parsed = read_install_manifest(&mut state, &target.version, prog)?;
+    let mc = resolve_mc(
+        &mut state,
+        &target.version,
+        &layers,
+        manifest_parsed.as_ref(),
+        chain_complete,
+    );
+    state.summary.mc = mc.clone();
+    resolve_loader(
+        &mut state,
+        &target.version,
+        &layers,
+        merged.as_ref(),
+        manifest_parsed.as_ref(),
+        mc.as_deref(),
+        chain_complete,
+    );
+    let issues = state
+        .issues
+        .iter()
+        .map(|i| format!("{}：{}", i.title, i.evidence))
+        .collect();
+    Ok(BisectLoaderEvidence {
+        mc,
+        loader: state.summary.loader,
+        loader_version: state.summary.loader_version,
+        reliable: state.loader_reliable,
+        issues,
+    })
+}
+
 pub(super) fn run_scan(
     target: HealthTarget,
     prog: &Progress,

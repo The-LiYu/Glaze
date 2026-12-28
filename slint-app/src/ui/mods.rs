@@ -1,5 +1,7 @@
 //! Mod 管理页：扫描实例 mods、搜索、检查更新、行级锁定、禁用/启用、卸载、从文件安装。
 
+pub(crate) mod bisect;
+
 use crate::mc::mods as jar;
 use crate::prelude::*;
 use slint::Model as _;
@@ -439,6 +441,9 @@ fn mods_dir_is_busy(mods_dir: &Path) -> Option<String> {
 }
 
 fn current_mods_busy_msg(u: &AppWindow) -> Option<String> {
+    if let Some(msg) = bisect::busy_message_if_busy(u) {
+        return Some(msg);
+    }
     if let Some((game_root, version_name, instance_dir, mods_dir)) = {
         let guard = lock();
         guard.as_ref().filter(|st| st.has_ver).map(|st| {
@@ -472,6 +477,7 @@ fn current_mods_busy_msg(u: &AppWindow) -> Option<String> {
         .or_else(|| crate::ui::version::saves::busy_message_if_busy(u))
         .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(u))
         .or_else(|| crate::ui::version::health::busy_message_if_busy(u))
+        .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(u))
         {
             return Some(msg);
         }
@@ -548,6 +554,7 @@ fn cross_module_conflict(
             .or_else(|| crate::ui::version::saves::busy_message_if_busy(u))
             .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(u))
             .or_else(|| crate::ui::version::health::busy_message_if_busy(u))
+            .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(u))
     {
         return Some(msg);
     }
@@ -1398,6 +1405,10 @@ fn sync_selection(u: &AppWindow) {
 
 /// 进页时调用：读当前选中版本的 mods
 pub(crate) fn enter(u: &AppWindow) {
+    if let Some(msg) = bisect::busy_message_if_busy(u) {
+        toast(u, &msg);
+        return;
+    }
     invalidate_batch_preview(u);
     let name = u.get_sel_name().to_string();
     if name.trim().is_empty() {
@@ -1419,6 +1430,10 @@ pub(crate) fn enter(u: &AppWindow) {
 }
 
 fn scan(u: &AppWindow, name: &str) {
+    if let Some(msg) = bisect::busy_message_if_busy(u) {
+        toast(u, &msg);
+        return;
+    }
     let game_root = paths::game_dir();
     let version_name = name.to_string();
     let instance_dir = game_root.join("versions").join(&version_name);
@@ -1715,7 +1730,12 @@ fn visible_indices() -> Vec<usize> {
         .collect()
 }
 
+pub(crate) fn bind_recovery(ui: &AppWindow) {
+    bisect::bind(ui);
+}
+
 pub(crate) fn bind(ui: &AppWindow) {
+    bisect::bind(ui);
     // 搜索
     {
         let u = ui.as_weak();
@@ -2046,6 +2066,7 @@ pub(crate) fn bind(ui: &AppWindow) {
                 .or_else(|| crate::ui::version::saves::busy_message_if_busy(&u))
                 .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(&u))
                 .or_else(|| crate::ui::version::health::busy_message_if_busy(&u))
+                .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u))
                 .or_else(|| current_mods_busy_msg(&u))
             {
                 toast(&u, &msg);
@@ -2069,6 +2090,7 @@ pub(crate) fn bind(ui: &AppWindow) {
                         .or_else(|| crate::ui::version::saves::busy_message_if_busy(&u))
                         .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(&u))
                         .or_else(|| crate::ui::version::health::busy_message_if_busy(&u))
+                        .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u))
                     {
                         toast(&u, &msg);
                         return;
@@ -2352,7 +2374,7 @@ pub(crate) fn bind(ui: &AppWindow) {
         let u = ui.as_weak();
         ui.on_mod_batch_update(move || {
             let Some(u) = u.upgrade() else { return };
-            if let Some(msg) = crate::ui::version::health::busy_message_if_busy(&u) {
+            if let Some(msg) = crate::ui::version::health::busy_message_if_busy(&u).or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u)) {
                 toast(&u, &msg);
                 return;
             }
@@ -2593,7 +2615,7 @@ pub(crate) fn bind(ui: &AppWindow) {
         let u = ui.as_weak();
         ui.on_mod_batch_confirm(move || {
             let Some(u) = u.upgrade() else { return };
-            if let Some(msg) = crate::ui::version::health::busy_message_if_busy(&u) {
+            if let Some(msg) = crate::ui::version::health::busy_message_if_busy(&u).or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u)) {
                 toast(&u, &msg);
                 return;
             }
@@ -2831,7 +2853,7 @@ pub(crate) fn bind(ui: &AppWindow) {
         let u = ui.as_weak();
         ui.on_mod_batch_undo(move || {
             let Some(u) = u.upgrade() else { return };
-            if let Some(msg) = crate::ui::version::health::busy_message_if_busy(&u) {
+            if let Some(msg) = crate::ui::version::health::busy_message_if_busy(&u).or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u)) {
                 toast(&u, &msg);
                 return;
             }

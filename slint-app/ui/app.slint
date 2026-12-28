@@ -3,13 +3,14 @@
 
 import { ListView, ScrollView } from "std-widgets.slint";
 
-import { ChangelogBlock, CloneOptionItem, HealthIssueItem, SaveWorldItem, SaveBackupItem, UpgradeConfigItem, VersionItem, DlItem, DownloadTask, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ResDepItem, ModItem, ExportItem, PackMissingItem, ResDeliveryRow } from "types.slint";
+import { BisectGroupItem, ChangelogBlock, CloneOptionItem, HealthIssueItem, SaveWorldItem, SaveBackupItem, UpgradeConfigItem, VersionItem, DlItem, DownloadTask, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ResDepItem, ModItem, ExportItem, PackMissingItem, ResDeliveryRow } from "types.slint";
 
 import { CapeItem } from "types.slint";
 import { PackMissingDialog } from "pack_missing.slint";
 import { SavesDialog } from "saves_dialog.slint";
 import { UpgradeDialog } from "upgrade_dialog.slint";
 import { HealthDialog } from "health_dialog.slint";
+import { BisectDialog } from "bisect_dialog.slint";
 import { SkinPage } from "pages/skin.slint";
 import { ModsPage } from "pages/mods.slint";
 import { SettingsPage } from "pages/settings.slint";
@@ -435,6 +436,35 @@ export component AppWindow inherits Window {
     in-out property <[string]> health-confirm-files;
     in-out property <string> health-confirm-size: "";
     in-out property <string> health-confirm-risk: "";
+    // 辅助二分排错弹窗（G12）
+    in-out property <bool> show-bisect: false;
+    in-out property <bool> bisect-busy: false;
+    in-out property <bool> bisect-working: false;
+    in-out property <bool> bisect-cancelling: false;
+    in-out property <bool> bisect-can-cancel: false;
+    // idle | previewing | preview | beginning | ready | applying | awaiting | restoring | discovering | recovering | recovery | finished | error
+    in-out property <string> bisect-phase: "idle";
+    in-out property <string> bisect-target-label: "";
+    in-out property <bool> bisect-isolated: true;
+    in-out property <bool> bisect-can-execute: false;
+    in-out property <int> bisect-round-id: 0;
+    in-out property <string> bisect-status: "";
+    in-out property <string> bisect-error: "";
+    in-out property <[BisectGroupItem]> bisect-groups;
+    in-out property <[string]> bisect-candidates;
+    in-out property <[string]> bisect-history;
+    in-out property <[string]> bisect-changed-files;
+    in-out property <[string]> bisect-warnings;
+    in-out property <[string]> bisect-round-keep;
+    in-out property <[string]> bisect-round-disable;
+    in-out property <[string]> bisect-round-changed-files;
+    in-out property <string> bisect-round-warning: "";
+    in-out property <string> bisect-recovery-detail: "";
+    in-out property <string> bisect-manual-path: "";
+    in-out property <int> bisect-recovery-count: 0;
+    in-out property <float> bisect-progress: 0;
+    in-out property <bool> bisect-indeterminate: true;
+    in-out property <string> bisect-progress-text: "";
     // 删除账号确认
     in-out property <bool> show-acc-del: false;
     in-out property <string> acc-del-name: "";
@@ -763,6 +793,14 @@ export component AppWindow inherits Window {
     callback health-confirm();
     callback health-cancel();
     callback health-close();
+    callback bisect-open();
+    callback bisect-begin();
+    callback bisect-apply();
+    callback bisect-feedback(int);
+    callback bisect-finish();
+    callback bisect-recover();
+    callback bisect-close();
+    callback bisect-exit-with-record();
     callback ms-login();
     /// 关闭账号弹窗：同时清掉设备码等待状态，下次打开回到初始界面
     callback close-account();
@@ -1327,6 +1365,7 @@ export component AppWindow inherits Window {
                     locked-count: root.mod-locked-count;
                     update-summary: root.mod-update-summary;
                     batch-busy: root.mod-batch-busy;
+                    bisect-busy: root.bisect-busy;
                     can-undo: root.mod-can-undo;
                     batch-pick-count: root.mod-batch-pick-count;
                     batch-notice: root.mod-batch-notice;
@@ -1337,6 +1376,7 @@ export component AppWindow inherits Window {
                     open-dir() => { root.mod-open-dir(); }
                     pick-file() => { root.mod-pick-file(); }
                     check-updates() => { root.mod-check-updates(); }
+                    bisect-open() => { root.bisect-open(); }
                     batch-update() => { root.mod-batch-update(); }
                     batch-undo() => { root.mod-batch-undo(); }
                     refresh() => { root.mod-refresh(); }
@@ -3106,6 +3146,44 @@ export component AppWindow inherits Window {
         confirm => { root.health-confirm(); }
         cancel => { root.health-cancel(); }
         close => { root.health-close(); }
+    }
+
+    // ---------- 辅助二分排错（G12） ----------
+    BisectDialog {
+        open: root.show-bisect;
+        busy: root.bisect-busy;
+        working: root.bisect-working;
+        cancelling: root.bisect-cancelling;
+        can-cancel: root.bisect-can-cancel;
+        phase: root.bisect-phase;
+        target-label: root.bisect-target-label;
+        isolated: root.bisect-isolated;
+        can-execute: root.bisect-can-execute;
+        round-id: root.bisect-round-id;
+        status: root.bisect-status;
+        error: root.bisect-error;
+        groups: root.bisect-groups;
+        candidates: root.bisect-candidates;
+        history: root.bisect-history;
+        changed-files: root.bisect-changed-files;
+        warnings: root.bisect-warnings;
+        round-keep: root.bisect-round-keep;
+        round-disable: root.bisect-round-disable;
+        round-changed-files: root.bisect-round-changed-files;
+        round-warning: root.bisect-round-warning;
+        recovery-detail: root.bisect-recovery-detail;
+        manual-path: root.bisect-manual-path;
+        recovery-count: root.bisect-recovery-count;
+        progress: root.bisect-progress;
+        indeterminate: root.bisect-indeterminate;
+        progress-text: root.bisect-progress-text;
+        begin => { root.bisect-begin(); }
+        apply => { root.bisect-apply(); }
+        feedback(ans) => { root.bisect-feedback(ans); }
+        finish => { root.bisect-finish(); }
+        recover => { root.bisect-recover(); }
+        close => { root.bisect-close(); }
+        exit-with-record => { root.bisect-exit-with-record(); }
     }
 
     // ---------- 错误弹窗 ----------

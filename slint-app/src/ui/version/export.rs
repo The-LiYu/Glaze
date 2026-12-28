@@ -110,7 +110,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let st = state.clone();
         ui.on_open_export(move || {
             let Some(u) = u.upgrade() else { return };
-            if let Some(msg) = super::health::busy_message_if_busy(&u) {
+            if let Some(msg) = super::health::busy_message_if_busy(&u).or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u)) {
                 toast(&u, &msg);
                 return;
             }
@@ -213,7 +213,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let st = state.clone();
         ui.on_exp_start(move || {
             let Some(u) = u.upgrade() else { return };
-            if let Some(msg) = super::health::busy_message_if_busy(&u) {
+            if let Some(msg) = super::health::busy_message_if_busy(&u).or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u)) {
                 toast(&u, &msg);
                 return;
             }
@@ -246,7 +246,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let Some(out) = dialog.save_file() else {
                 return;
             };
-            if let Some(msg) = super::health::busy_message_if_busy(&u) {
+            if let Some(msg) = super::health::busy_message_if_busy(&u).or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u)) {
                 toast(&u, &msg);
                 return;
             }

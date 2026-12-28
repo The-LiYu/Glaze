@@ -1553,7 +1553,7 @@ fn publish_one(
 }
 
 #[cfg(windows)]
-fn rename_handle_noreplace(file: &fs::File, target_abs: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_handle_noreplace(file: &fs::File, target_abs: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle;
@@ -1595,7 +1595,7 @@ fn rename_handle_noreplace(file: &fs::File, target_abs: &Path) -> std::io::Resul
 }
 
 #[cfg(not(windows))]
-fn rename_handle_noreplace(_file: &fs::File, _target_abs: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_handle_noreplace(_file: &fs::File, _target_abs: &Path) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "当前平台不支持句柄级安全重命名",

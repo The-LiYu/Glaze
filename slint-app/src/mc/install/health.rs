@@ -23,6 +23,92 @@ mod repair;
 mod tests;
 
 pub(crate) use config::read_instance_override;
+pub(crate) use files::bisect_loader_evidence;
+pub(crate) use mods::{bisect_eval_range, bisect_metadata_file};
+pub(crate) use repair::rename_handle_noreplace;
+
+/// G12 只读适配：逐文件声明、依赖与不确定原因，不经过健康报告文案或展示元数据。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BisectProvideDecl {
+    pub(crate) id: String,
+    pub(crate) version: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BisectCmpOp {
+    Ge,
+    Gt,
+    Le,
+    Lt,
+    Eq,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BisectRange {
+    Any,
+    Preds(Vec<(BisectCmpOp, Vec<u64>)>),
+    Maven {
+        low: Option<(Vec<u64>, bool)>,
+        high: Option<(Vec<u64>, bool)>,
+    },
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BisectDepDecl {
+    pub(crate) id: String,
+    pub(crate) range: BisectRange,
+    pub(crate) conditional: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BisectModDecl {
+    pub(crate) id: String,
+    pub(crate) version: Option<String>,
+    pub(crate) provides: Vec<BisectProvideDecl>,
+    pub(crate) depends: Vec<BisectDepDecl>,
+    pub(crate) nested: bool,
+    pub(crate) uncertain: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BisectFileMeta {
+    pub(crate) decls: Vec<BisectModDecl>,
+    pub(crate) cross_format_issue: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BisectVerdict {
+    Match,
+    Mismatch,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BisectLoaderEvidence {
+    pub(crate) mc: Option<String>,
+    pub(crate) loader: Option<String>,
+    pub(crate) loader_version: Option<String>,
+    pub(crate) reliable: bool,
+    pub(crate) issues: Vec<String>,
+}
+
+/// 实例覆盖配置的严格只读快照摘要：缺失返回 (false, "")，异常/不安全返回 Err。
+pub(crate) fn bisect_config_snapshot(
+    game_root: &Path,
+    version: &str,
+) -> Result<(bool, String), String> {
+    match config::read_instance_override_snapshot(game_root, version)? {
+        Some((_settings, snap)) => {
+            let mut out = String::with_capacity(64);
+            for b in &snap.sha {
+                out.push_str(&format!("{b:02x}"));
+            }
+            Ok((true, out))
+        }
+        None => Ok((false, String::new())),
+    }
+}
 // ---------------------------------------------------------------------------
 // 冻结接口模型
 // ---------------------------------------------------------------------------

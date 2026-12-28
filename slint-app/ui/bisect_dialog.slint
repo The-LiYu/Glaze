@@ -1,0 +1,1217 @@
+//! 辅助二分排错弹窗（G12）：只读依赖分组预览 → 明确基线复现后开始会话 →
+//! 每轮预览改名清单并确认外部游戏已结束 → 外部手动测试后反馈（复现/未复现/不确定）→
+//! 恢复并核验原状后进入下一轮或结束；异常态展示恢复记录与手动路径，仅无 worker 的
+//! RecoveryRequired 允许经显式二次确认保留记录并退出。
+
+import { BisectGroupItem } from "types.slint";
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { GhostButton, PrimaryButton, DangerButton } from "components.slint";
+
+component BisectTag inherits Rectangle {
+    in property <string> text: "";
+    in property <color> bg: Theme.neutral-soft;
+    in property <color> border: Theme.neutral-border;
+    in property <color> fg: Theme.neutral-text;
+
+    height: 20px;
+    horizontal-stretch: 0;
+    border-radius: Theme.radius-sm;
+    background: root.bg;
+    border-width: 1px;
+    border-color: root.border;
+
+    HorizontalLayout {
+        padding-left: 7px;
+        padding-right: 7px;
+        Text {
+            text: root.text;
+            color: root.fg;
+            font-size: Theme.font-micro;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component BisectCheckRow inherits Rectangle {
+    accessible-role: checkbox;
+    accessible-checked: root.checked;
+    accessible-enabled: root.clickable;
+    accessible-label: root.label;
+    accessible-action-default => {
+        if (root.clickable) {
+            root.toggled();
+        }
+    }
+    in property <bool> checked: false;
+    in property <bool> clickable: true;
+    in property <string> label: "";
+    in property <bool> danger: false;
+    callback toggled();
+
+    border-radius: Theme.radius-control;
+    background: root.checked
+        ? (root.danger ? Theme.danger-soft : Theme.accent-soft)
+        : (ta.has-hover && root.clickable ? Theme.surface-3 : Theme.surface-2);
+    border-width: 1px;
+    border-color: root.checked
+        ? (root.danger ? Theme.danger-border : Theme.accent-border)
+        : (ta.has-hover && root.clickable ? Theme.border-strong : Theme.border-default);
+    opacity: root.clickable ? 1.0 : 0.45;
+    animate background { duration: Theme.motion-fast; }
+
+    ta := TouchArea {
+        enabled: root.clickable;
+        mouse-cursor: root.clickable ? pointer : default;
+        clicked => { root.toggled(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 9px;
+
+        VerticalLayout {
+            alignment: start;
+            padding-top: 1px;
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: 5px;
+                background: root.checked ? (root.danger ? Theme.danger : Theme.accent) : Theme.control-bg;
+                border-width: 1px;
+                border-color: root.checked ? transparent : Theme.border-strong;
+                if root.checked : Path {
+                    x: 2.5px;
+                    y: 2.5px;
+                    width: 13px;
+                    height: 13px;
+                    viewbox-width: 16;
+                    viewbox-height: 16;
+                    commands: "M 3 8.4 L 6.4 11.8 L 13 4.6";
+                    fill: transparent;
+                    stroke: root.danger ? #ffffff : Theme.text-on-accent;
+                    stroke-width: 1.9px;
+                }
+            }
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: root.label;
+            color: root.danger ? Theme.danger-text : Theme.text-primary;
+            font-size: Theme.font-small;
+            wrap: word-wrap;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component BisectDialog inherits Rectangle {
+    in property <bool> open: false;
+    in property <bool> busy: false;
+    in property <bool> working: false;
+    in property <bool> cancelling: false;
+    in property <bool> can-cancel: false;
+
+    // idle | previewing | preview | beginning | ready | applying | awaiting | restoring | discovering | recovering | recovery | finished | error
+    in property <string> phase: "idle";
+    in property <string> target-label: "";
+    in property <bool> isolated: true;
+    in property <bool> can-execute: false;
+    in property <int> round-id: 0;
+    in property <string> status: "";
+    in property <string> error: "";
+
+    in property <[BisectGroupItem]> groups;
+    in property <[string]> candidates;
+    in property <[string]> history;
+    in property <[string]> changed-files;
+    in property <[string]> warnings;
+
+    in property <[string]> round-keep;
+    in property <[string]> round-disable;
+    in property <[string]> round-changed-files;
+    in property <string> round-warning: "";
+
+    in property <string> recovery-detail: "";
+    in property <string> manual-path: "";
+    in property <int> recovery-count: 0;
+
+    in property <float> progress: 0;
+    in property <bool> indeterminate: true;
+    in property <string> progress-text: "";
+
+    callback begin();
+    callback apply();
+    callback feedback(int);
+    callback finish();
+    callback recover();
+    callback close();
+    callback exit-with-record();
+
+    // 显式人工确认状态：任何开关、切阶段、换轮次或进入 worker 时一律重置，防止沿用旧勾选
+    private property <bool> baseline-confirmed: false;
+    private property <bool> apply-confirmed: false;
+    private property <bool> game-closed-confirmed: false;
+    private property <bool> show-exit-confirm: false;
+    private property <bool> exit-ack-checked: false;
+
+    private property <bool> can-dismiss: !root.busy && !root.working && !root.cancelling
+        && (root.phase == "idle" || root.phase == "preview" || root.phase == "finished" || root.phase == "error");
+
+    changed open => {
+        root.baseline-confirmed = false;
+        root.apply-confirmed = false;
+        root.game-closed-confirmed = false;
+        root.show-exit-confirm = false;
+        root.exit-ack-checked = false;
+    }
+    changed phase => {
+        root.baseline-confirmed = false;
+        root.apply-confirmed = false;
+        root.game-closed-confirmed = false;
+        root.show-exit-confirm = false;
+        root.exit-ack-checked = false;
+    }
+    changed round-id => {
+        root.apply-confirmed = false;
+        root.game-closed-confirmed = false;
+    }
+    changed working => {
+        if (root.working) {
+            root.show-exit-confirm = false;
+            root.exit-ack-checked = false;
+        }
+    }
+
+    visible: root.open;
+    opacity: root.open ? 1 : 0;
+    animate opacity { duration: Theme.motion-base; easing: ease-out; }
+    width: 100%;
+    height: 100%;
+    background: Theme.overlay;
+
+    // 模态遮罩：拦截底层点击；仅可安全关闭时允许点击遮罩关闭
+    TouchArea {
+        enabled: true;
+        clicked => {
+            if (root.can-dismiss) {
+                root.close();
+            }
+        }
+    }
+
+    VerticalLayout {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        Rectangle { vertical-stretch: 1; }
+        HorizontalLayout {
+            Rectangle { horizontal-stretch: 1; }
+            Rectangle {
+                width: min(880px, max(760px, root.width - 64px));
+                height: min(640px, max(540px, root.height - 48px));
+                border-radius: Theme.radius-modal;
+                background: Theme.modal;
+                border-width: 1px;
+                border-color: root.phase == "recovery" ? Theme.danger-border : Theme.border-strong;
+                drop-shadow-blur: 24px;
+                drop-shadow-offset-y: 8px;
+                drop-shadow-color: Theme.shadow;
+                clip: true;
+
+                TouchArea { }
+
+                VerticalLayout {
+                    width: 100%;
+                    height: 100%;
+                    padding: 18px;
+                    spacing: 10px;
+
+                    // ===== 1. 标题栏 =====
+                    HorizontalLayout {
+                        height: 28px;
+                        width: 100%;
+                        spacing: 8px;
+                        Text {
+                            text: root.phase == "recovery" || root.phase == "recovering" || root.phase == "discovering"
+                                ? "辅助二分排错 · 事务恢复"
+                                : (root.phase == "finished" ? "辅助二分排错 · 排错结果"
+                                : (root.phase == "awaiting" ? "辅助二分排错 · 等待测试反馈"
+                                : (root.phase == "ready" ? "辅助二分排错 · 本轮预览"
+                                : "辅助二分排错")));
+                            color: Theme.text-primary;
+                            font-size: 17px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                        if root.phase != "discovering" && root.phase != "recovery" && root.phase != "recovering" : VerticalLayout {
+                            alignment: center;
+                            BisectTag {
+                                text: root.isolated ? "版本隔离" : "共享目录（只读）";
+                                bg: root.isolated ? Theme.accent-soft : Theme.warning-soft;
+                                border: root.isolated ? Theme.accent-border : Theme.warning-border;
+                                fg: root.isolated ? Theme.accent-text : Theme.warning-text;
+                            }
+                        }
+                        if root.round-id > 0 && (root.phase == "ready" || root.phase == "applying" || root.phase == "awaiting") : VerticalLayout {
+                            alignment: center;
+                            BisectTag {
+                                text: "第 " + root.round-id + " 轮";
+                                bg: Theme.info-soft;
+                                border: Theme.info-border;
+                                fg: Theme.info-text;
+                            }
+                        }
+                        if root.phase == "recovery" : VerticalLayout {
+                            alignment: center;
+                            BisectTag {
+                                text: root.recovery-count > 1 ? ("待恢复 " + root.recovery-count + " 条") : "需要恢复";
+                                bg: Theme.danger-soft;
+                                border: Theme.danger-border;
+                                fg: Theme.danger-text;
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Rectangle {
+                            width: 28px;
+                            height: 28px;
+                            border-radius: Theme.radius-control;
+                            background: (root.can-dismiss && close-ta.has-hover) ? Theme.surface-4 : transparent;
+                            opacity: root.can-dismiss ? 1.0 : 0.35;
+                            Path {
+                                width: 10px;
+                                height: 10px;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                viewbox-width: 10;
+                                viewbox-height: 10;
+                                commands: "M 1 1 L 9 9 M 9 1 L 1 9";
+                                stroke: (root.can-dismiss && close-ta.has-hover) ? Theme.text-primary : Theme.text-secondary;
+                                stroke-width: 1.3px;
+                            }
+                            close-ta := TouchArea {
+                                enabled: root.can-dismiss;
+                                mouse-cursor: root.can-dismiss ? pointer : default;
+                                clicked => { root.close(); }
+                            }
+                        }
+                    }
+
+                    // ===== 2. 目标与排错边界声明（常驻） =====
+                    Rectangle {
+                        border-radius: Theme.radius-control;
+                        background: Theme.surface-2;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        VerticalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            padding-top: 8px;
+                            padding-bottom: 8px;
+                            spacing: 4px;
+                            Text {
+                                text: "目标：" + (root.target-label == "" ? "待识别" : root.target-label);
+                                color: Theme.text-primary;
+                                font-size: Theme.font-body;
+                                font-weight: 600;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: "仅隔离可靠依赖分组，原有已禁用 Mod 保持不动；全程须在外部手动启动并关闭游戏，Glaze 不自动启动/终止游戏，也不宣称唯一根因。";
+                                color: Theme.text-muted;
+                                font-size: Theme.font-caption;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // 共享目录阻断提示
+                    if !root.isolated && (root.phase == "preview" || root.phase == "error") : Rectangle {
+                        border-radius: Theme.radius-sm;
+                        background: Theme.warning-soft;
+                        border-width: 1px;
+                        border-color: Theme.warning-border;
+                        VerticalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            padding-top: 7px;
+                            padding-bottom: 7px;
+                            Text {
+                                text: "当前为共享目录模式：仅允许只读分组预览，禁止执行实际改名排错，也不会自动更改版本隔离设置。";
+                                color: Theme.warning-text;
+                                font-size: Theme.font-caption;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // 错误提示条
+                    if root.error != "" : Rectangle {
+                        border-radius: Theme.radius-sm;
+                        background: Theme.danger-soft;
+                        border-width: 1px;
+                        border-color: Theme.danger-border;
+                        VerticalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            padding-top: 7px;
+                            padding-bottom: 7px;
+                            Text {
+                                text: root.error;
+                                color: Theme.danger-text;
+                                font-size: Theme.font-caption;
+                                wrap: char-wrap;
+                            }
+                        }
+                    }
+
+                    // 后台进度条
+                    if root.working : Rectangle {
+                        border-radius: Theme.radius-control;
+                        background: Theme.surface-2;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 6px;
+                            HorizontalLayout {
+                                width: 100%;
+                                spacing: 8px;
+                                Text {
+                                    text: root.cancelling
+                                        ? "正在取消，等待后台任务安全收尾…"
+                                        : (root.status != "" ? root.status : "正在处理…");
+                                    color: Theme.text-primary;
+                                    font-size: Theme.font-small;
+                                    font-weight: 500;
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    overflow: elide;
+                                }
+                                BisectTag {
+                                    text: root.can-cancel ? "可取消" : "恢复/校验不可取消";
+                                    bg: root.can-cancel ? Theme.accent-soft : Theme.warning-soft;
+                                    border: root.can-cancel ? Theme.accent-border : Theme.warning-border;
+                                    fg: root.can-cancel ? Theme.accent-text : Theme.warning-text;
+                                }
+                            }
+                            Rectangle {
+                                height: 6px;
+                                border-radius: 3px;
+                                background: Theme.control-bg;
+                                clip: true;
+                                Rectangle {
+                                    x: 0px;
+                                    height: parent.height;
+                                    width: (root.indeterminate || root.cancelling)
+                                        ? parent.width * 0.35
+                                        : parent.width * max(0, min(1, root.progress));
+                                    border-radius: 3px;
+                                    background: root.cancelling ? Theme.warning : Theme.accent;
+                                    animate width { duration: 120ms; easing: ease-out; }
+                                }
+                            }
+                            if root.progress-text != "" : Text {
+                                text: root.progress-text;
+                                color: Theme.text-muted;
+                                font-size: Theme.font-caption;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    // 非忙态状态说明
+                    if !root.working && root.status != "" : Text {
+                        text: root.status;
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-caption;
+                        wrap: word-wrap;
+                    }
+
+                    // ===== 3. 主体可滚动内容区 =====
+                    Rectangle {
+                        vertical-stretch: 1;
+                        min-height: 0px;
+                        border-radius: Theme.radius-control;
+                        background: Theme.inset;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        clip: true;
+
+                        // 3A. 后台执行中占位
+                        if root.working : VerticalLayout {
+                            width: 100%;
+                            height: 100%;
+                            alignment: center;
+                            padding: 24px;
+                            spacing: 8px;
+                            Text {
+                                text: root.cancelling
+                                    ? "已请求取消，正在等待当前步骤安全收尾…"
+                                    : (root.phase == "previewing" ? "正在只读分析启用 Mod 与可靠依赖分组…"
+                                    : (root.phase == "beginning" ? "正在创建持久事务日志并生成首轮预览…"
+                                    : (root.phase == "applying" ? "正在按已确认清单校验并临时禁用本轮 Mod…"
+                                    : (root.phase == "restoring" ? "正在记录反馈并逆序恢复全部 Mod 原状…"
+                                    : (root.phase == "discovering" ? "正在检查启动器中未完成的排错事务…"
+                                    : "正在核验文件身份并恢复未完成的排错事务…")))));
+                                color: Theme.text-primary;
+                                font-size: Theme.font-section;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: root.can-cancel
+                                    ? "此阶段尚未进入不可逆恢复，可点击右下角取消并等待安全收尾。"
+                                    : "恢复与核验阶段禁止中途取消或关闭窗口，以确保每个 Mod 的身份与内容完整还原。";
+                                color: Theme.text-muted;
+                                font-size: Theme.font-small;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        // 3B. 非忙态主体（按阶段滚动展示）
+                        if root.open && !root.working && (root.phase == "preview" || root.phase == "ready" || root.phase == "awaiting" || root.phase == "recovery" || root.phase == "finished") : ScrollView {
+                            width: 100%;
+                            height: 100%;
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 10px;
+                                alignment: start;
+
+                                // --- 风险/阻断告警（各阶段共用） ---
+                                if root.warnings.length > 0 : VerticalLayout {
+                                    spacing: 5px;
+                                    Text {
+                                        text: "提示与限制（" + root.warnings.length + "）";
+                                        color: Theme.warning-text;
+                                        font-size: Theme.font-small;
+                                        font-weight: 600;
+                                    }
+                                    for w in root.warnings : Rectangle {
+                                        border-radius: Theme.radius-sm;
+                                        background: Theme.warning-soft;
+                                        border-width: 1px;
+                                        border-color: Theme.warning-border;
+                                        VerticalLayout {
+                                            padding: 8px;
+                                            Text {
+                                                text: "• " + w;
+                                                color: Theme.warning-text;
+                                                font-size: Theme.font-caption;
+                                                wrap: char-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // --- 阶段：预览分组（preview） ---
+                                if root.phase == "preview" : VerticalLayout {
+                                    spacing: 10px;
+                                    if root.groups.length > 0 : VerticalLayout {
+                                        spacing: 6px;
+                                        Text {
+                                            text: "可靠必需依赖分组（共 " + root.groups.length + " 组，不可拆分）";
+                                            color: Theme.text-primary;
+                                            font-size: Theme.font-small;
+                                            font-weight: 600;
+                                        }
+                                        for g[gi] in root.groups : Rectangle {
+                                            border-radius: Theme.radius-sm;
+                                            background: Theme.surface-2;
+                                            border-width: 1px;
+                                            border-color: Theme.border-subtle;
+                                            VerticalLayout {
+                                                padding: 9px;
+                                                spacing: 4px;
+                                                Text {
+                                                    text: (gi + 1) + ". " + g.label + "（" + g.files.length + " 个文件）";
+                                                    color: Theme.text-primary;
+                                                    font-size: Theme.font-small;
+                                                    font-weight: 600;
+                                                    wrap: char-wrap;
+                                                }
+                                                for f in g.files : Text {
+                                                    text: "   · " + f;
+                                                    color: Theme.text-secondary;
+                                                    font-size: Theme.font-caption;
+                                                    wrap: char-wrap;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if root.groups.length == 0 : Text {
+                                        text: "当前未生成可执行的依赖分组。请查看上方提示信息。";
+                                        color: Theme.text-muted;
+                                        font-size: Theme.font-small;
+                                        wrap: word-wrap;
+                                    }
+                                    if root.can-execute && root.isolated : VerticalLayout {
+                                        spacing: 6px;
+                                        Rectangle {
+                                            border-radius: Theme.radius-sm;
+                                            background: Theme.info-soft;
+                                            border-width: 1px;
+                                            border-color: Theme.info-border;
+                                            VerticalLayout {
+                                                padding: 9px;
+                                                Text {
+                                                    text: "开始排错只会先建立本地事务日志并预览第一轮改名清单，此时尚未改动任何 Mod 文件。请先确保原问题在当前全启用状态下可明确复现。";
+                                                    color: Theme.info-text;
+                                                    font-size: Theme.font-caption;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                        }
+                                        BisectCheckRow {
+                                            checked: root.baseline-confirmed;
+                                            label: "我已确认基线问题可明确复现，且外部游戏已完全关闭，理解本功能仅隔离可靠依赖且不自动启动游戏。";
+                                            toggled => { root.baseline-confirmed = !root.baseline-confirmed; }
+                                        }
+                                    }
+                                }
+
+                                // --- 阶段：就绪 / 本轮改名清单预览（ready） ---
+                                if root.phase == "ready" : VerticalLayout {
+                                    spacing: 10px;
+                                    Rectangle {
+                                        border-radius: Theme.radius-sm;
+                                        background: Theme.warning-soft;
+                                        border-width: 1px;
+                                        border-color: Theme.warning-border;
+                                        VerticalLayout {
+                                            padding: 9px;
+                                            spacing: 4px;
+                                            Text {
+                                                text: "执行前提醒：请确保所有外部手动启动的游戏已完全关闭（Glaze 不会自动关闭游戏）。本轮仅临时禁用以下 Mod，反馈或结束时会自动恢复原状。";
+                                                color: Theme.warning-text;
+                                                font-size: Theme.font-caption;
+                                                wrap: word-wrap;
+                                            }
+                                            if root.round-warning != "" : Text {
+                                                text: root.round-warning;
+                                                color: Theme.warning-text;
+                                                font-size: Theme.font-caption;
+                                                wrap: char-wrap;
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        width: 100%;
+                                        spacing: 10px;
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            preferred-width: 0px;
+                                            border-radius: Theme.radius-sm;
+                                            background: Theme.surface-2;
+                                            border-width: 1px;
+                                            border-color: Theme.border-subtle;
+                                            VerticalLayout {
+                                                padding: 9px;
+                                                spacing: 4px;
+                                                Text {
+                                                    text: "本轮保持启用（" + root.round-keep.length + "）";
+                                                    color: Theme.success-text;
+                                                    font-size: Theme.font-small;
+                                                    font-weight: 600;
+                                                }
+                                                for item in root.round-keep : Text {
+                                                    text: "• " + item;
+                                                    color: Theme.text-secondary;
+                                                    font-size: Theme.font-caption;
+                                                    wrap: char-wrap;
+                                                }
+                                                if root.round-keep.length == 0 : Text {
+                                                    text: "无";
+                                                    color: Theme.text-muted;
+                                                    font-size: Theme.font-caption;
+                                                }
+                                            }
+                                        }
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            preferred-width: 0px;
+                                            border-radius: Theme.radius-sm;
+                                            background: Theme.surface-2;
+                                            border-width: 1px;
+                                            border-color: Theme.border-subtle;
+                                            VerticalLayout {
+                                                padding: 9px;
+                                                spacing: 4px;
+                                                Text {
+                                                    text: "本轮临时禁用（" + root.round-disable.length + "）";
+                                                    color: Theme.warning-text;
+                                                    font-size: Theme.font-small;
+                                                    font-weight: 600;
+                                                }
+                                                for item in root.round-disable : Text {
+                                                    text: "• " + item;
+                                                    color: Theme.text-secondary;
+                                                    font-size: Theme.font-caption;
+                                                    wrap: char-wrap;
+                                                }
+                                                if root.round-disable.length == 0 : Text {
+                                                    text: "无";
+                                                    color: Theme.text-muted;
+                                                    font-size: Theme.font-caption;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 4px;
+                                        Text {
+                                            text: "本轮改名清单（" + root.round-changed-files.length + " 项）";
+                                            color: Theme.accent-text;
+                                            font-size: Theme.font-small;
+                                            font-weight: 600;
+                                        }
+                                        for item[idx] in root.round-changed-files : Rectangle {
+                                            border-radius: Theme.radius-sm;
+                                            background: Theme.surface-2;
+                                            border-width: 1px;
+                                            border-color: Theme.border-subtle;
+                                            VerticalLayout {
+                                                padding-left: 9px;
+                                                padding-right: 9px;
+                                                padding-top: 6px;
+                                                padding-bottom: 6px;
+                                                Text {
+                                                    text: (idx + 1) + ". " + item;
+                                                    color: Theme.text-primary;
+                                                    font-size: Theme.font-caption;
+                                                    wrap: char-wrap;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if root.history.length > 0 : VerticalLayout {
+                                        spacing: 4px;
+                                        Text {
+                                            text: "历史轮次反馈（" + root.history.length + "）";
+                                            color: Theme.text-secondary;
+                                            font-size: Theme.font-small;
+                                            font-weight: 600;
+                                        }
+                                        for h in root.history : Text {
+                                            text: "• " + h;
+                                            color: Theme.text-muted;
+                                            font-size: Theme.font-caption;
+                                            wrap: char-wrap;
+                                        }
+                                    }
+                                    if root.round-id > 0 : BisectCheckRow {
+                                        checked: root.apply-confirmed;
+                                        label: "我已确认外部游戏已完全结束，同意按上述本轮改名清单执行临时禁用。";
+                                        toggled => { root.apply-confirmed = !root.apply-confirmed; }
+                                    }
+                                }
+
+                                // --- 阶段：等待外部测试与人工反馈（awaiting） ---
+                                if root.phase == "awaiting" : VerticalLayout {
+                                    spacing: 10px;
+                                    Rectangle {
+                                        border-radius: Theme.radius-sm;
+                                        background: Theme.info-soft;
+                                        border-width: 1px;
+                                        border-color: Theme.info-border;
+                                        VerticalLayout {
+                                            padding: 10px;
+                                            spacing: 4px;
+                                            Text {
+                                                text: "请在外部手动启动游戏验证当前 Mod 组合（Glaze 不会自动启动游戏）";
+                                                color: Theme.info-text;
+                                                font-size: Theme.font-body;
+                                                font-weight: 600;
+                                                wrap: word-wrap;
+                                            }
+                                            Text {
+                                                text: "完成测试后，请先彻底关闭外部游戏，再勾选下方确认并选择「问题复现 / 未复现 / 不确定」。提交后系统会先完整恢复全部 Mod 原状并核验，恢复成功后才进入下一轮。";
+                                                color: Theme.text-secondary;
+                                                font-size: Theme.font-caption;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                    if root.changed-files.length > 0 : VerticalLayout {
+                                        spacing: 4px;
+                                        Text {
+                                            text: "当前已临时改名文件（" + root.changed-files.length + " 项）";
+                                            color: Theme.warning-text;
+                                            font-size: Theme.font-small;
+                                            font-weight: 600;
+                                        }
+                                        for item[idx] in root.changed-files : Rectangle {
+                                            border-radius: Theme.radius-sm;
+                                            background: Theme.surface-2;
+                                            border-width: 1px;
+                                            border-color: Theme.border-subtle;
+                                            VerticalLayout {
+                                                padding-left: 9px;
+                                                padding-right: 9px;
+                                                padding-top: 6px;
+                                                padding-bottom: 6px;
+                                                Text {
+                                                    text: (idx + 1) + ". " + item;
+                                                    color: Theme.text-primary;
+                                                    font-size: Theme.font-caption;
+                                                    wrap: char-wrap;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if root.history.length > 0 : VerticalLayout {
+                                        spacing: 4px;
+                                        Text {
+                                            text: "已完成轮次（" + root.history.length + "）";
+                                            color: Theme.text-secondary;
+                                            font-size: Theme.font-small;
+                                            font-weight: 600;
+                                        }
+                                        for h in root.history : Text {
+                                            text: "• " + h;
+                                            color: Theme.text-muted;
+                                            font-size: Theme.font-caption;
+                                            wrap: char-wrap;
+                                        }
+                                    }
+                                    BisectCheckRow {
+                                        checked: root.game-closed-confirmed;
+                                        label: "我已确认外部手动启动的游戏已完全关闭，现在可以恢复全部 Mod 原状并提交本轮反馈。";
+                                        toggled => { root.game-closed-confirmed = !root.game-closed-confirmed; }
+                                    }
+                                }
+
+                                // --- 阶段：异常恢复（recovery） ---
+                                if root.phase == "recovery" : VerticalLayout {
+                                    spacing: 10px;
+                                    Rectangle {
+                                        border-radius: Theme.radius-sm;
+                                        background: Theme.danger-soft;
+                                        border-width: 1px;
+                                        border-color: Theme.danger-border;
+                                        VerticalLayout {
+                                            padding: 10px;
+                                            spacing: 4px;
+                                            Text {
+                                                text: "检测到未完成的排错事务或恢复异常，常规操作已锁定";
+                                                color: Theme.danger-text;
+                                                font-size: Theme.font-body;
+                                                font-weight: 600;
+                                                wrap: word-wrap;
+                                            }
+                                            Text {
+                                                text: "为防止进一步损坏或覆盖文件，系统已停止自动猜测。请先确保外部游戏与文件占用已完全关闭，再点击「重试恢复」；切勿删除下方事务记录目录。";
+                                                color: Theme.text-secondary;
+                                                font-size: Theme.font-caption;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                    Rectangle {
+                                        border-radius: Theme.radius-sm;
+                                        background: Theme.surface-2;
+                                        border-width: 1px;
+                                        border-color: Theme.border-strong;
+                                        VerticalLayout {
+                                            padding: 10px;
+                                            spacing: 5px;
+                                            Text {
+                                                text: "恢复记录目录与手动核对路径";
+                                                color: Theme.text-primary;
+                                                font-size: Theme.font-small;
+                                                font-weight: 600;
+                                            }
+                                            Text {
+                                                text: root.manual-path != "" ? root.manual-path : "（启动器根目录）/glaze/bisect";
+                                                color: Theme.accent-text;
+                                                font-size: Theme.font-caption;
+                                                wrap: char-wrap;
+                                            }
+                                            Text {
+                                                text: "手动恢复指引：若重试仍因外部篡改、同名文件冲突或目录异常被阻断，可打开上述目录内对应 UUID 的最新序号 JSON，逐项核对文件原名、临时名与 SHA-256 后手动处理；请保留记录以便复核。";
+                                                color: Theme.text-muted;
+                                                font-size: Theme.font-caption;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                    if root.recovery-detail != "" : Rectangle {
+                                        border-radius: Theme.radius-sm;
+                                        background: Theme.surface-2;
+                                        border-width: 1px;
+                                        border-color: Theme.danger-border;
+                                        VerticalLayout {
+                                            padding: 10px;
+                                            spacing: 4px;
+                                            Text {
+                                                text: "异常与恢复记录详情";
+                                                color: Theme.danger-text;
+                                                font-size: Theme.font-small;
+                                                font-weight: 600;
+                                            }
+                                            Text {
+                                                text: root.recovery-detail;
+                                                color: Theme.text-primary;
+                                                font-size: Theme.font-caption;
+                                                wrap: char-wrap;
+                                            }
+                                        }
+                                    }
+                                    if !root.show-exit-confirm : BisectCheckRow {
+                                        checked: root.game-closed-confirmed;
+                                        label: "我已确认外部游戏与占用程序已完全关闭，准备重试校验并恢复。";
+                                        toggled => { root.game-closed-confirmed = !root.game-closed-confirmed; }
+                                    }
+                                    if root.show-exit-confirm : Rectangle {
+                                        border-radius: Theme.radius-control;
+                                        background: Theme.danger-soft;
+                                        border-width: 1px;
+                                        border-color: Theme.danger-border;
+                                        VerticalLayout {
+                                            padding: 10px;
+                                            spacing: 8px;
+                                            Text {
+                                                text: "确认「保留恢复记录并退出」？";
+                                                color: Theme.danger-text;
+                                                font-size: Theme.font-body;
+                                                font-weight: 600;
+                                            }
+                                            Text {
+                                                text: "退出启动器不会删除或修改任何事务记录；在您彻底恢复之前，所有常规操作保持阻断，下次启动 Glaze 将自动回到此恢复界面。";
+                                                color: Theme.text-secondary;
+                                                font-size: Theme.font-caption;
+                                                wrap: word-wrap;
+                                            }
+                                            BisectCheckRow {
+                                                danger: true;
+                                                checked: root.exit-ack-checked;
+                                                label: "我明确确认在保留恢复记录的前提下退出启动器，并已知晓 Mod 可能尚未恢复原状。";
+                                                toggled => { root.exit-ack-checked = !root.exit-ack-checked; }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // --- 阶段：完成结果（finished） ---
+                                if root.phase == "finished" : VerticalLayout {
+                                    spacing: 10px;
+                                    Rectangle {
+                                        border-radius: Theme.radius-sm;
+                                        background: Theme.accent-soft;
+                                        border-width: 1px;
+                                        border-color: Theme.accent-border;
+                                        VerticalLayout {
+                                            padding: 10px;
+                                            spacing: 4px;
+                                            Text {
+                                                text: "全部 Mod 已恢复至原始状态并完成核验";
+                                                color: Theme.accent-text;
+                                                font-size: Theme.font-body;
+                                                font-weight: 600;
+                                            }
+                                            Text {
+                                                text: "以下可疑候选组合与反馈历史仅供参考，不构成唯一根因结论（可能涉及跨组交互冲突、配置或环境因素）。";
+                                                color: Theme.text-secondary;
+                                                font-size: Theme.font-caption;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 4px;
+                                        Text {
+                                            text: "可疑候选组合（" + root.candidates.length + "）";
+                                            color: Theme.text-primary;
+                                            font-size: Theme.font-small;
+                                            font-weight: 600;
+                                        }
+                                        for c[idx] in root.candidates : Rectangle {
+                                            border-radius: Theme.radius-sm;
+                                            background: Theme.surface-2;
+                                            border-width: 1px;
+                                            border-color: Theme.border-subtle;
+                                            VerticalLayout {
+                                                padding: 8px;
+                                                Text {
+                                                    text: (idx + 1) + ". " + c;
+                                                    color: Theme.text-primary;
+                                                    font-size: Theme.font-caption;
+                                                    wrap: char-wrap;
+                                                }
+                                            }
+                                        }
+                                        if root.candidates.length == 0 : Text {
+                                            text: "暂无进一步缩小的候选记录。";
+                                            color: Theme.text-muted;
+                                            font-size: Theme.font-caption;
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 4px;
+                                        Text {
+                                            text: "反馈历史（" + root.history.length + "）";
+                                            color: Theme.text-primary;
+                                            font-size: Theme.font-small;
+                                            font-weight: 600;
+                                        }
+                                        for h in root.history : Text {
+                                            text: "• " + h;
+                                            color: Theme.text-secondary;
+                                            font-size: Theme.font-caption;
+                                            wrap: char-wrap;
+                                        }
+                                        if root.history.length == 0 : Text {
+                                            text: "无反馈记录。";
+                                            color: Theme.text-muted;
+                                            font-size: Theme.font-caption;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 3C. 空闲或预检错误占位
+                        if !root.working && (root.phase == "idle" || root.phase == "error") : VerticalLayout {
+                            width: 100%;
+                            height: 100%;
+                            alignment: center;
+                            padding: 24px;
+                            spacing: 6px;
+                            Text {
+                                text: root.phase == "error" ? "无法准备辅助排错" : "辅助排错尚未开始";
+                                color: root.phase == "error" ? Theme.danger-text : Theme.text-primary;
+                                font-size: Theme.font-section;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                            }
+                            Text {
+                                text: root.phase == "error"
+                                    ? "请查看上方错误详情与限制原因，处理后可关闭并重新进入。"
+                                    : "请从 Mod 管理页点击「辅助排错」开始。";
+                                color: Theme.text-muted;
+                                font-size: Theme.font-small;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // ===== 4. 固定底部操作栏 =====
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    // 4A. 后台工作态
+                    if root.working : HorizontalLayout {
+                        height: 32px;
+                        width: 100%;
+                        spacing: 8px;
+                        Text {
+                            text: root.cancelling
+                                ? "正在等待后台任务安全退出，请勿关闭窗口…"
+                                : (root.can-cancel
+                                    ? "任务执行期间请勿关闭窗口，可点击右侧安全取消"
+                                    : "恢复与校验阶段不可取消，请耐心等待完成");
+                            color: Theme.text-muted;
+                            font-size: Theme.font-micro;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            overflow: elide;
+                        }
+                        if root.can-cancel : GhostButton {
+                            text: root.cancelling ? "正在取消…" : "取消";
+                            danger: true;
+                            width: 104px;
+                            clickable: !root.cancelling;
+                            clicked => { root.close(); }
+                        }
+                        if !root.can-cancel : GhostButton {
+                            text: "不可取消";
+                            clickable: false;
+                            width: 104px;
+                        }
+                    }
+
+                    // 4B. 预览态
+                    if !root.working && root.phase == "preview" : HorizontalLayout {
+                        height: 32px;
+                        width: 100%;
+                        spacing: 8px;
+                        Text {
+                            text: root.can-execute && root.isolated
+                                ? "开始排错前请先勾选上方基线复现确认"
+                                : "当前实例仅支持只读预览，不可执行改名排错";
+                            color: Theme.text-muted;
+                            font-size: Theme.font-micro;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            overflow: elide;
+                        }
+                        GhostButton {
+                            text: "关闭";
+                            width: 82px;
+                            clicked => { root.close(); }
+                        }
+                        if root.can-execute && root.isolated && root.baseline-confirmed : PrimaryButton {
+                            text: "开始排错";
+                            width: 112px;
+                            clicked => { root.begin(); }
+                        }
+                        if !root.can-execute || !root.isolated || !root.baseline-confirmed : GhostButton {
+                            text: (root.can-execute && root.isolated) ? "开始排错" : "不可执行";
+                            accent: root.can-execute && root.isolated;
+                            clickable: false;
+                            width: 112px;
+                        }
+                    }
+
+                    // 4C. 就绪态（本轮预览待确认执行）
+                    if !root.working && root.phase == "ready" : HorizontalLayout {
+                        height: 32px;
+                        width: 100%;
+                        spacing: 8px;
+                        GhostButton {
+                            text: "结束并恢复";
+                            danger: true;
+                            width: 108px;
+                            clicked => { root.finish(); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        if root.round-id > 0 && root.apply-confirmed : PrimaryButton {
+                            text: "确认执行本轮";
+                            width: 128px;
+                            clicked => { root.apply(); }
+                        }
+                        if root.round-id <= 0 || !root.apply-confirmed : GhostButton {
+                            text: root.round-id > 0 ? "确认执行本轮" : "无可应用轮次";
+                            accent: root.round-id > 0;
+                            clickable: false;
+                            width: 128px;
+                        }
+                    }
+
+                    // 4D. 等待外部测试反馈态
+                    if !root.working && root.phase == "awaiting" : HorizontalLayout {
+                        height: 32px;
+                        width: 100%;
+                        spacing: 8px;
+                        GhostButton {
+                            text: "取消并恢复";
+                            danger: true;
+                            width: 108px;
+                            clickable: root.game-closed-confirmed;
+                            clicked => { root.finish(); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        GhostButton {
+                            text: "不确定";
+                            width: 88px;
+                            clickable: root.game-closed-confirmed;
+                            clicked => { root.feedback(2); }
+                        }
+                        GhostButton {
+                            text: "未复现";
+                            width: 88px;
+                            clickable: root.game-closed-confirmed;
+                            clicked => { root.feedback(1); }
+                        }
+                        if root.game-closed-confirmed : PrimaryButton {
+                            text: "问题复现";
+                            width: 104px;
+                            clicked => { root.feedback(0); }
+                        }
+                        if !root.game-closed-confirmed : GhostButton {
+                            text: "问题复现";
+                            accent: true;
+                            clickable: false;
+                            width: 104px;
+                        }
+                    }
+
+                    // 4E. 恢复异常态（无 worker 时支持显式二次确认保留记录退出）
+                    if !root.working && root.phase == "recovery" && !root.show-exit-confirm : HorizontalLayout {
+                        height: 32px;
+                        width: 100%;
+                        spacing: 8px;
+                        GhostButton {
+                            text: "保留恢复记录并退出";
+                            danger: true;
+                            min-width: 152px;
+                            clicked => {
+                                root.show-exit-confirm = true;
+                                root.exit-ack-checked = false;
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        if root.game-closed-confirmed : PrimaryButton {
+                            text: "重试恢复";
+                            width: 112px;
+                            clicked => { root.recover(); }
+                        }
+                        if !root.game-closed-confirmed : GhostButton {
+                            text: "重试恢复";
+                            accent: true;
+                            clickable: false;
+                            width: 112px;
+                        }
+                    }
+
+                    if !root.working && root.phase == "recovery" && root.show-exit-confirm : HorizontalLayout {
+                        height: 32px;
+                        width: 100%;
+                        spacing: 8px;
+                        GhostButton {
+                            text: "返回恢复";
+                            width: 96px;
+                            clicked => {
+                                root.show-exit-confirm = false;
+                                root.exit-ack-checked = false;
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        if root.exit-ack-checked : DangerButton {
+                            text: "确认保留记录并退出";
+                            min-width: 164px;
+                            clicked => { root.exit-with-record(); }
+                        }
+                        if !root.exit-ack-checked : GhostButton {
+                            text: "确认保留记录并退出";
+                            danger: true;
+                            clickable: false;
+                            min-width: 164px;
+                        }
+                    }
+
+                    // 4F. 完成 / 错误 / 空闲态
+                    if !root.working && (root.phase == "finished" || root.phase == "error" || root.phase == "idle") : HorizontalLayout {
+                        height: 32px;
+                        width: 100%;
+                        spacing: 8px;
+                        Rectangle { horizontal-stretch: 1; }
+                        if root.phase == "finished" : PrimaryButton {
+                            text: "关闭";
+                            width: 92px;
+                            clicked => { root.close(); }
+                        }
+                        if root.phase != "finished" : GhostButton {
+                            text: "关闭";
+                            width: 92px;
+                            clicked => { root.close(); }
+                        }
+                    }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        Rectangle { vertical-stretch: 1; }
+    }
+}

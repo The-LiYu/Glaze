@@ -88,6 +88,11 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let st = state.clone();
         ui.on_ver_reorder(move |from, to| {
             let Some(u) = u.upgrade() else { return };
+            if let Some(msg) = crate::ui::mods::bisect::busy_message_if_busy(&u) {
+                u.set_toast_text(SharedString::from(msg));
+                u.set_show_toast(true);
+                return;
+            }
             let mut s = st.borrow_mut();
             let from = from.max(0) as usize;
             let to = to.max(0) as usize;
@@ -117,7 +122,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let st = state.clone();
         ui.on_select_version(move |name| {
             let Some(u) = u.upgrade() else { return };
-            if let Some(msg) = crate::ui::version::health::busy_message_if_busy(&u) {
+            if let Some(msg) = crate::ui::version::health::busy_message_if_busy(&u).or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u)) {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);
                 return;
@@ -215,7 +220,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let st = state.clone();
         ui.on_rescan(move || {
             let Some(u) = u.upgrade() else { return };
-            if let Some(msg) = crate::ui::version::health::busy_message_if_busy(&u) {
+            if let Some(msg) = crate::ui::version::health::busy_message_if_busy(&u).or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u)) {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);
                 return;
@@ -243,6 +248,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 .or_else(|| crate::ui::version::saves::busy_message_if_busy(&u))
                 .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(&u))
                 .or_else(|| crate::ui::version::health::busy_message_if_busy(&u))
+                .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u))
             {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);
@@ -332,6 +338,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                         .or_else(|| crate::ui::version::cloning::busy_message_if_busy(&u))
                         .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(&u))
                         .or_else(|| crate::ui::version::health::busy_message_if_busy(&u))
+                        .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u))
                     {
                         u.set_toast_text(SharedString::from(msg));
                         u.set_show_toast(true);

@@ -981,7 +981,7 @@ fn start_poll_timer(
 /// 正向互斥检查：复用 G08 `reverse_conflict_base` 与 G08/G09/G10 现有忙碌检查，
 /// 并补齐 G11 自身状态、G06 Mod 检查更新、导出整合包与保守游戏运行保护。
 fn forward_conflict(u: &AppWindow, target: &HealthTarget, action: &str) -> Option<String> {
-    if let Some(msg) = busy_message_if_busy(u) {
+    if let Some(msg) = busy_message_if_busy(u).or_else(|| crate::ui::mods::bisect::busy_message_if_busy(u)) {
         return Some(msg);
     }
     if let Some(msg) = super::cloning::busy_message_if_busy(u)

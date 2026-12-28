@@ -1089,6 +1089,113 @@ fn scan_metadata_file(
     Ok((out, cross_format_issue))
 }
 
+pub(crate) fn bisect_metadata_file(
+    path: &Path,
+    name_display: &str,
+    prog: &Progress,
+    loader: Option<&str>,
+) -> Result<BisectFileMeta, String> {
+    let (decls, cross_format_issue) = match scan_metadata_file(path, name_display, prog, loader) {
+        Ok(v) => v,
+        Err(MetaReadErr::Unknown(m)) => return Err(m),
+        Err(MetaReadErr::Cancelled) => return Err("已取消".into()),
+    };
+    let decls = decls
+        .into_iter()
+        .map(|d| BisectModDecl {
+            id: d.id,
+            version: d.version,
+            provides: d
+                .provides
+                .into_iter()
+                .map(|p| BisectProvideDecl {
+                    id: p.id,
+                    version: p.version,
+                })
+                .collect(),
+            depends: d
+                .depends
+                .into_iter()
+                .map(|dep| BisectDepDecl {
+                    id: dep.id,
+                    range: bisect_range_out(&dep.range),
+                    conditional: dep.conditional,
+                })
+                .collect(),
+            nested: d.nested,
+            uncertain: d.uncertain,
+        })
+        .collect();
+    Ok(BisectFileMeta {
+        decls,
+        cross_format_issue,
+    })
+}
+
+fn bisect_range_out(range: &VersionRange) -> BisectRange {
+    match range {
+        VersionRange::Any => BisectRange::Any,
+        VersionRange::Unknown => BisectRange::Unknown,
+        VersionRange::Preds(preds) => BisectRange::Preds(
+            preds
+                .iter()
+                .map(|(op, ver)| {
+                    (
+                        match op {
+                            CmpOp::Ge => BisectCmpOp::Ge,
+                            CmpOp::Gt => BisectCmpOp::Gt,
+                            CmpOp::Le => BisectCmpOp::Le,
+                            CmpOp::Lt => BisectCmpOp::Lt,
+                            CmpOp::Eq => BisectCmpOp::Eq,
+                        },
+                        ver.clone(),
+                    )
+                })
+                .collect(),
+        ),
+        VersionRange::Maven { low, high } => BisectRange::Maven {
+            low: low.clone(),
+            high: high.clone(),
+        },
+    }
+}
+
+fn bisect_range_in(range: &BisectRange) -> VersionRange {
+    match range {
+        BisectRange::Any => VersionRange::Any,
+        BisectRange::Unknown => VersionRange::Unknown,
+        BisectRange::Preds(preds) => VersionRange::Preds(
+            preds
+                .iter()
+                .map(|(op, ver)| {
+                    (
+                        match op {
+                            BisectCmpOp::Ge => CmpOp::Ge,
+                            BisectCmpOp::Gt => CmpOp::Gt,
+                            BisectCmpOp::Le => CmpOp::Le,
+                            BisectCmpOp::Lt => CmpOp::Lt,
+                            BisectCmpOp::Eq => CmpOp::Eq,
+                        },
+                        ver.clone(),
+                    )
+                })
+                .collect(),
+        ),
+        BisectRange::Maven { low, high } => VersionRange::Maven {
+            low: low.clone(),
+            high: high.clone(),
+        },
+    }
+}
+
+pub(crate) fn bisect_eval_range(range: &BisectRange, actual: Option<&str>) -> BisectVerdict {
+    match eval_range(&bisect_range_in(range), actual) {
+        Verdict::Match => BisectVerdict::Match,
+        Verdict::Mismatch => BisectVerdict::Mismatch,
+        Verdict::Unknown => BisectVerdict::Unknown,
+    }
+}
+
 pub(super) fn scan(state: &mut ScanState, prog: &Progress) -> Result<(), HealthError> {
     if prog.cancelled() {
         return Err(HealthError::Cancelled);
