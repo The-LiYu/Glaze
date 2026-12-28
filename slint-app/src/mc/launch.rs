@@ -87,6 +87,7 @@ fn apply_finish_checked(
     (matched, GameExit { code, stopped })
 }
 
+#[cfg(test)]
 fn apply_finish(
     game: &mut Option<GameRunInfo>,
     token: &mut Option<RunToken>,
