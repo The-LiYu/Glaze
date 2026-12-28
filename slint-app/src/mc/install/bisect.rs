@@ -222,6 +222,14 @@ pub(crate) struct RecoveryId {
     digest: String,
 }
 
+impl RecoveryId {
+    /// Compare only transaction identity, never a debug/display path. A changed digest still
+    /// needs a fresh explicit UI confirmation and is revalidated by recover().
+    pub(crate) fn same_transaction(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct RecoveryInfo {
     pub(crate) id: RecoveryId,

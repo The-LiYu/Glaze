@@ -167,6 +167,7 @@ enum RecoveryIdHandle {
     Fake(String),
 }
 
+#[derive(Clone)]
 struct RecoveryEntry {
     id: RecoveryIdHandle,
     view: View,
@@ -2789,10 +2790,10 @@ pub(super) fn bind(ui: &AppWindow) {
                 return;
             }
 
-            let (expected_identity, active_session, display_target_label) =
+            let (expected_entry, active_session, display_target_label) =
                 BISECT_STATE.with_borrow_mut(|bs| {
                     let prev_list = std::mem::take(&mut bs.pending_recoveries);
-                    let expected = prev_list.first().map(extract_recovery_identity);
+                    let expected = prev_list.first().cloned();
                     let prev_label = prev_list
                         .first()
                         .map(|r| r.view.target_label.clone())
@@ -2845,6 +2846,8 @@ pub(super) fn bind(ui: &AppWindow) {
             let target_label_bg = target_label.clone();
             let session_slot = Arc::new(Mutex::new(active_session));
             let session_slot_bg = Arc::clone(&session_slot);
+            let expected_slot = Arc::new(Mutex::new(expected_entry));
+            let expected_slot_bg = Arc::clone(&expected_slot);
             let spawned = std::thread::Builder::new()
                 .name("glaze-bisect-recover".into())
                 .spawn(move || {
@@ -2854,7 +2857,8 @@ pub(super) fn bind(ui: &AppWindow) {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .take();
-                    let outcome = perform_recovery_step(expected_identity, active_session);
+                    let expected = expected_slot_bg.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    let outcome = perform_recovery_step(expected, active_session);
                     let _ = slint::invoke_from_event_loop(move || {
                         guard.disarm();
                         let is_current = BISECT_STATE.with_borrow_mut(|bs| {
@@ -2993,9 +2997,11 @@ pub(super) fn bind(ui: &AppWindow) {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .take();
-                let count = usize::from(restored.is_some());
-                let view = restored.as_ref().map(|s| s.session.view());
+                let expected = expected_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let count = usize::from(restored.is_some() || expected.is_some());
+                let view = restored.as_ref().map(|s| s.session.view()).or_else(|| expected.as_ref().map(|entry| entry.view.clone()));
                 BISECT_STATE.with_borrow_mut(|bs| {
+                    bs.pending_recoveries = expected.into_iter().collect();
                     if bs.active_op_gen == Some(op_gen) {
                         bs.active_op_gen = None;
                     }
@@ -3113,6 +3119,7 @@ pub(super) fn bind(ui: &AppWindow) {
     }
 }
 
+#[cfg(test)]
 fn extract_recovery_identity(entry: &RecoveryEntry) -> RecoveryIdentity {
     entry.id.clone()
 }
@@ -3126,61 +3133,50 @@ fn find_matching_recovery_index(
     if matches.next().is_some() { None } else { Some(index) }
 }
 
-fn refresh_after_recover_failure(
-    expected: &RecoveryIdentity,
-    fallback_view: View,
-    base_error: String,
-) -> RecoverWorkerOutcome {
+fn same_recovery_transaction(a: &RecoveryIdHandle, b: &RecoveryIdHandle) -> bool {
+    match (a, b) {
+        (RecoveryIdHandle::Real(a), RecoveryIdHandle::Real(b)) => a.same_transaction(b),
+        #[cfg(test)]
+        (RecoveryIdHandle::Fake(a), RecoveryIdHandle::Fake(b)) => {
+            fn key(id: &str) -> &str {
+                id.rsplit_once("-v").filter(|(_, version)| !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit())).map_or(id, |(key, _)| key)
+            }
+            key(a) == key(b)
+        }
+        #[cfg(test)]
+        _ => false,
+    }
+}
+
+fn unique_current_transaction(expected: &RecoveryEntry, records: &[RecoveryEntry]) -> Option<usize> {
+    let mut matching = records.iter().enumerate().filter(|(_, entry)| same_recovery_transaction(&expected.id, &entry.id));
+    let (index, _) = matching.next()?;
+    if matching.next().is_some() { None } else { Some(index) }
+}
+
+fn preserve_unverified_recovery(expected: RecoveryEntry, error: String) -> RecoverWorkerOutcome {
+    let view = expected.view.clone();
+    RecoverWorkerOutcome::Failed { recoveries: vec![expected], session: None, view: Some(Box::new(view)), error }
+}
+
+fn refresh_after_recover_failure(expected: RecoveryEntry, fallback_view: View, base_error: String) -> RecoverWorkerOutcome {
     match run_discover() {
-        Ok(mut refreshed) if !refreshed.is_empty() => {
-            if let Some(idx) = find_matching_recovery_index(expected, &refreshed) {
-                if idx != 0 {
-                    let item = refreshed.remove(idx);
-                    refreshed.insert(0, item);
-                }
+        Ok(mut refreshed) => {
+            if let Some(idx) = unique_current_transaction(&expected, &refreshed) {
+                if idx != 0 { let entry = refreshed.remove(idx); refreshed.insert(0, entry); }
                 let mut disp = refreshed[0].view.clone();
-                if disp.recovery_detail.trim().is_empty()
-                    && !fallback_view.recovery_detail.trim().is_empty()
-                {
-                    disp.recovery_detail = fallback_view.recovery_detail;
-                }
-                RecoverWorkerOutcome::Failed {
-                    recoveries: refreshed,
-                    session: None,
-                    view: Some(Box::new(disp)),
-                    error: base_error,
-                }
+                if disp.recovery_detail.trim().is_empty() { disp.recovery_detail = fallback_view.recovery_detail; }
+                RecoverWorkerOutcome::Failed { recoveries: refreshed, session: None, view: Some(Box::new(disp)), error: base_error }
             } else {
-                let first = refreshed[0].view.clone();
-                RecoverWorkerOutcome::Failed {
-                    recoveries: refreshed,
-                    session: None,
-                    view: Some(Box::new(first)),
-                    error: format!(
-                        "{base_error}；同时检测到待恢复事务列表已变化，请核对更新后的事务详情后重新勾选确认。"
-                    ),
-                }
+                preserve_unverified_recovery(expected, format!("{base_error}；原恢复记录已消失或无法唯一确认，未核验原始状态，继续锁定。请检查原事务目录。"))
             }
         }
-        Ok(_) => RecoverWorkerOutcome::Failed {
-            recoveries: Vec::new(),
-            session: None,
-            view: Some(Box::new(fallback_view)),
-            error: format!(
-                "{base_error}（刷新恢复列表未发现可重试记录，已保持锁定，请检查恢复记录目录后重试）"
-            ),
-        },
-        Err(d_err) => RecoverWorkerOutcome::Failed {
-            recoveries: Vec::new(),
-            session: None,
-            view: Some(Box::new(fallback_view)),
-            error: format!("{base_error}；且刷新最新恢复列表失败（已保守锁定）：{d_err}"),
-        },
+        Err(err) => preserve_unverified_recovery(expected, format!("{base_error}；刷新最新记录失败，仍保留原恢复目标：{err}")),
     }
 }
 
 fn perform_recovery_step(
-    expected_identity: Option<RecoveryIdentity>,
+    expected_entry: Option<RecoveryEntry>,
     active_session: Option<ActiveSessionState>,
 ) -> RecoverWorkerOutcome {
     // 1. 存在活跃 Session 时必须优先通过 finish(&mut session) 恢复并保持 Session 可达；
@@ -3189,7 +3185,11 @@ fn perform_recovery_step(
         return match run_finish(&mut active.session) {
             Ok(view) if matches!(view.phase, Phase::Finished) => {
                 drop(active);
-                RecoverWorkerOutcome::AllCleared(Box::new(view))
+                match run_discover() {
+                    Ok(remaining) if remaining.is_empty() => RecoverWorkerOutcome::AllCleared(Box::new(view)),
+                    Ok(remaining) => RecoverWorkerOutcome::MoreRemaining { recoveries: remaining },
+                    Err(err) => RecoverWorkerOutcome::Failed { recoveries: Vec::new(), session: None, view: Some(Box::new(view)), error: format!("当前会话已核验恢复，但复查其他事务失败：{err}") },
+                }
             }
             Ok(view) => RecoverWorkerOutcome::Failed {
                 recoveries: Vec::new(),
@@ -3214,16 +3214,18 @@ fn perform_recovery_step(
     let latest = match run_discover() {
         Ok(found) => found,
         Err(err) => {
-            return RecoverWorkerOutcome::Failed {
-                recoveries: Vec::new(),
-                session: None,
-                view: None,
-                error: format!("读取最新恢复事务记录失败，已保持锁定：{err}"),
+            let error = format!("读取最新恢复事务记录失败，已保持锁定：{err}");
+            return match expected_entry {
+                Some(expected) => preserve_unverified_recovery(expected, error),
+                None => RecoverWorkerOutcome::Failed { recoveries: Vec::new(), session: None, view: None, error },
             };
         }
     };
 
     if latest.is_empty() {
+        if let Some(expected) = expected_entry {
+            return preserve_unverified_recovery(expected, "原已确认的恢复记录已消失，未核验任何原始文件，不能视为恢复完成。请检查原事务日志目录后再试。".into());
+        }
         return RecoverWorkerOutcome::AllCleared(Box::new(View {
             phase: Phase::Finished,
             target_label: String::new(),
@@ -3239,7 +3241,7 @@ fn perform_recovery_step(
         }));
     }
 
-    let Some(expected) = expected_identity else {
+    let Some(expected) = expected_entry else {
         return RecoverWorkerOutcome::NeedsConfirmation {
             recoveries: latest,
             error: "已重新发现待恢复事务，请核对下方目标与详情后重新勾选确认并点击「重试恢复」。"
@@ -3247,11 +3249,14 @@ fn perform_recovery_step(
         };
     };
 
-    let Some(pick_idx) = find_matching_recovery_index(&expected, &latest) else {
-        return RecoverWorkerOutcome::NeedsConfirmation {
-            recoveries: latest,
-            error: "检测到待恢复事务已变化（原事务已不存在或发现其他事务），已取消自动恢复；请核对新的事务详情后重新勾选确认并点击「重试恢复」。".to_string(),
-        };
+    let Some(pick_idx) = find_matching_recovery_index(&expected.id, &latest) else {
+        if let Some(idx) = unique_current_transaction(&expected, &latest) {
+            let mut refreshed = latest;
+            let entry = refreshed.remove(idx);
+            refreshed.insert(0, entry);
+            return RecoverWorkerOutcome::NeedsConfirmation { recoveries: refreshed, error: "原事务日志记录已变化，请核对更新后的详情并重新勾选确认，不会沿用旧ID".into() };
+        }
+        return preserve_unverified_recovery(expected, "原已确认的事务记录消失或无法唯一确认，未核验原始文件；不能用其他事务替代。请检查原记录目录。".into());
     };
 
     let chosen_id = latest[pick_idx].id.clone();
@@ -3259,9 +3264,9 @@ fn perform_recovery_step(
 
     match run_recover(&chosen_id) {
         Ok(view) => {
-            if matches!(view.phase, Phase::RecoveryRequired) {
+            if !matches!(view.phase, Phase::Finished) {
                 refresh_after_recover_failure(
-                    &expected,
+                    expected,
                     view,
                     "恢复未完全通过安全核验，请查看下方异常详情与手动恢复路径。".to_string(),
                 )
@@ -3285,7 +3290,7 @@ fn perform_recovery_step(
             }
         }
         Err(err) => refresh_after_recover_failure(
-            &expected,
+            expected,
             chosen_fallback,
             format!("恢复事务失败：{err}"),
         ),
@@ -4291,21 +4296,22 @@ mod tests {
             swap_recover_ids.lock().unwrap().is_empty(),
             "重新发现不同事务时绝不能自动调用 recover 恢复其他实例"
         );
-        assert!(ui
-            .get_bisect_recovery_detail()
-            .as_str()
-            .contains("22222222-2222-4222-8222-222222222222"));
-        assert!(ui.get_bisect_error().as_str().contains("重新勾选确认"));
-        // 用户看到更新后的 tx-b 并再次明确确认后，才允许恢复 tx-b-v1
+        assert!(ui.get_bisect_recovery_detail().as_str().contains("11111111-1111-4111-8111-111111111111"));
+        assert!(ui.get_bisect_error().as_str().contains("消失"));
+        // Even if every on-disk record vanishes, repeated clicks retain the original target.
+        swap_state.store(0, Ordering::SeqCst);
+        for _ in 0..2 {
+            ui.invoke_bisect_recover();
+            wait_until(&ui, |u| !u.get_bisect_working() && u.get_bisect_phase().as_str() == "recovery", Duration::from_secs(10), "5E 缺失记录必须保持锁定");
+            assert!(busy());
+            assert!(swap_recover_ids.lock().unwrap().is_empty());
+        }
+        // Only the original validated record reappears; then explicit recovery can proceed.
+        swap_state.store(1, Ordering::SeqCst);
         ui.invoke_bisect_recover();
-        wait_until(
-            &ui,
-            |u| !u.get_bisect_working() && u.get_bisect_phase().as_str() == "finished",
-            Duration::from_secs(10),
-            "5E 用户确认新事务后恢复超时",
-        );
+        wait_until(&ui, |u| !u.get_bisect_working() && u.get_bisect_phase().as_str() == "finished", Duration::from_secs(10), "5E 原记录恢复超时");
         assert!(!busy());
-        assert_eq!(*swap_recover_ids.lock().unwrap(), vec!["tx-b-v1".to_string()]);
+        assert_eq!(*swap_recover_ids.lock().unwrap(), vec!["tx-a-v1".to_string()]);
         ui.invoke_bisect_close();
         assert!(!ui.get_show_bisect());
 

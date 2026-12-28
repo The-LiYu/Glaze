@@ -1006,12 +1006,14 @@ fn physical_central_entry_count(
     }
 }
 
+type ScannedModMetadata = (Vec<ModDecl>, Option<String>, Vec<ModFmt>);
+
 fn scan_metadata_file(
     path: &Path,
     name_display: &str,
     prog: &Progress,
     loader: Option<&str>,
-) -> Result<(Vec<ModDecl>, Option<String>, Vec<ModFmt>), MetaReadErr> {
+) -> Result<ScannedModMetadata, MetaReadErr> {
     let (file, _) = cloning::open_plain_file(path, "Mod 文件").map_err(|e| match e {
         cloning::FsErr::Cancelled => MetaReadErr::Cancelled,
         cloning::FsErr::Link(m) | cloning::FsErr::Missing(m) | cloning::FsErr::Other(m) => {

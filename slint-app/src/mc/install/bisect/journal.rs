@@ -465,7 +465,6 @@ fn validate_current_round(record: &JournalRecord) -> Result<(), Error> {
     if record.pending_restore.len() > round.disable.len()
         || !round
             .disable
-            .as_slice()
             .starts_with(record.pending_restore.as_slice())
     {
         return Err(Error::UnsafePath("事务日志恢复栈与当前轮次不一致".into()));
@@ -700,7 +699,7 @@ fn validate_transition(
     }
     if cur.history.len() < prev.history.len()
         || cur.history.len() > prev.history.len().saturating_add(1)
-        || !cur.history.as_slice().starts_with(prev.history.as_slice())
+        || !cur.history.starts_with(prev.history.as_slice())
     {
         return Err(Error::UnsafePath("事务日志历史记录被改写".into()));
     }
@@ -781,7 +780,6 @@ fn validate_transition(
                 if cur.pending_restore.len() != prev.pending_restore.len() + 1
                     || !cur
                         .pending_restore
-                        .as_slice()
                         .starts_with(prev.pending_restore.as_slice())
                     || cur.pending_restore.last() != Some(&old.original_name)
                 {
@@ -802,7 +800,6 @@ fn validate_transition(
                     || cur.pending_restore.len() + 1 != prev.pending_restore.len()
                     || !prev
                         .pending_restore
-                        .as_slice()
                         .starts_with(cur.pending_restore.as_slice())
                 {
                     return Err(Error::UnsafePath("事务日志恢复栈弹出非法".into()));
