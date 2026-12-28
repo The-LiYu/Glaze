@@ -3,8 +3,9 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use crate::report::Emitter;
 
 use crate::net::Progress;
@@ -33,6 +34,15 @@ pub struct GameRunInfo {
 
 static GAME: Mutex<Option<GameRunInfo>> = Mutex::new(None);
 
+/// 内部启动代次：等待线程只清理自己这一代，避免 PID 复用误清新进程。
+struct RunToken {
+    pid: u32,
+    generation: u64,
+}
+
+static NEXT_RUN_GENERATION: AtomicU64 = AtomicU64::new(1);
+static RUN_TOKEN: Mutex<Option<RunToken>> = Mutex::new(None);
+
 #[derive(Serialize, Deserialize, Debug)]
 pub(crate) struct GameExit {
     pub code: i64,
@@ -45,14 +55,62 @@ impl GameExit {
     }
 }
 
-fn finish_game(pid: u32, code: i64) -> GameExit {
-    let mut game = GAME.lock().unwrap_or_else(|e| e.into_inner());
-    let stopped = if game.as_ref().map(|info| info.pid) == Some(pid) {
+fn apply_finish(
+    game: &mut Option<GameRunInfo>,
+    token: &mut Option<RunToken>,
+    pid: u32,
+    generation: Option<u64>,
+    code: i64,
+) -> GameExit {
+    let matched = match generation {
+        Some(gen) => {
+            token
+                .as_ref()
+                .is_some_and(|t| t.pid == pid && t.generation == gen)
+                && game.as_ref().is_some_and(|info| info.pid == pid)
+        }
+        None => game.as_ref().is_some_and(|info| info.pid == pid),
+    };
+    let stopped = if matched {
+        let token_same = match (generation, token.as_ref()) {
+            (Some(gen), Some(t)) => t.pid == pid && t.generation == gen,
+            (None, Some(t)) => t.pid == pid,
+            (_, None) => false,
+        };
+        if token_same {
+            *token = None;
+        }
         game.take().is_some_and(|info| info.stopped)
     } else {
         false
     };
     GameExit { code, stopped }
+}
+
+fn register_game_run(pid: u32, version: &str) -> u64 {
+    let generation = NEXT_RUN_GENERATION.fetch_add(1, Ordering::Relaxed);
+    let mut game = GAME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut token = RUN_TOKEN.lock().unwrap_or_else(|e| e.into_inner());
+    *game = Some(GameRunInfo {
+        pid,
+        version: version.to_string(),
+        stopped: false,
+    });
+    *token = Some(RunToken { pid, generation });
+    generation
+}
+
+#[cfg(test)]
+fn finish_game(pid: u32, code: i64) -> GameExit {
+    let mut game = GAME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut token = RUN_TOKEN.lock().unwrap_or_else(|e| e.into_inner());
+    apply_finish(&mut game, &mut token, pid, None, code)
+}
+
+fn finish_game_generation(pid: u32, generation: u64, code: i64) -> GameExit {
+    let mut game = GAME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut token = RUN_TOKEN.lock().unwrap_or_else(|e| e.into_inner());
+    apply_finish(&mut game, &mut token, pid, Some(generation), code)
 }
 
 /// 最近一次启动实际用的游戏目录（版本隔离时是 versions/<版本名>），崩溃定位得找这里
@@ -358,6 +416,32 @@ impl Drop for StopGuard {
     }
 }
 
+/// 本次启动固定的游戏目录与实例身份目录。
+/// 版本身份始终取 `<游戏根>/versions/<版本名>`，与版本隔离设置无关。
+fn launch_paths(game_root: &Path, version: &str, isolated: bool) -> (PathBuf, PathBuf) {
+    (
+        paths::instance_dir_at(game_root, version, isolated),
+        game_root.join("versions").join(version),
+    )
+}
+
+/// 只在 wait 成功时消费一次会话；wait 失败直接丢弃，不结算。
+fn consume_session_on_wait<T>(
+    wait_ok: bool,
+    session: Option<T>,
+    ended: Instant,
+    finish: impl FnOnce(T, Instant) -> Result<(), String>,
+) -> Result<(), String> {
+    if wait_ok {
+        match session {
+            Some(session) => finish(session, ended),
+            None => Ok(()),
+        }
+    } else {
+        Ok(())
+    }
+}
+
 fn redact_game_args(args: &[String]) -> Vec<String> {
     let mut redact_next = false;
     args.iter()
@@ -406,13 +490,21 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
 
     prog.set_label("整理启动参数");
 
-    // 目录准备
+    // 目录准备：固定本次游戏根与版本目录，启动前锁定版本目录身份
     let isolated = settings.version_isolation;
-    let game_dir = paths::instance_dir(version, isolated);
+    let game_root = paths::game_dir();
+    let (game_dir, version_dir) = launch_paths(&game_root, version, isolated);
+    let playtime_pin = match install::playtime::pin(&version_dir) {
+        Ok(pin) => Some(pin),
+        Err(e) => {
+            crate::log_warn!("本次游玩时长不统计：{e}");
+            None
+        }
+    };
     for sub in ["mods", "saves", "resourcepacks", "shaderpacks", "config", "logs", "screenshots"] {
         let _ = std::fs::create_dir_all(game_dir.join(sub));
     }
-    let natives = paths::versions_dir().join(version).join("natives");
+    let natives = version_dir.join("natives");
     let _ = std::fs::create_dir_all(&natives);
     // 全屏 / 窗口尺寸都靠 options.txt 落地，启动前先按设置覆盖
     apply_window_mode(&game_dir, settings);
@@ -638,6 +730,8 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
     );
 
     let mut child = cmd.spawn().map_err(|e| format!("启动进程失败：{e}"))?;
+    let started_at = Instant::now();
+    let playtime_session = playtime_pin.map(|pin| pin.start(started_at));
     let pid = child.id();
     crate::log_info!(
         "启动游戏：版本={version} pid={pid} java={} 目录={}",
@@ -656,9 +750,7 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
     if settings.window_mode == "maximized" {
         spawn_maximize(pid);
     }
-    if let Ok(mut g) = GAME.lock() {
-        *g = Some(GameRunInfo { pid, version: version.to_string(), stopped: false });
-    }
+    let generation = register_game_run(pid, version);
 
     // 输出转发：logs 目录不一定存在（新建的根目录、游戏没起来就崩），先建出来再写
     let log_dir = game_dir.join("logs");
@@ -723,6 +815,17 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
     let app3 = app.clone();
     std::thread::spawn(move || {
         let status = child.wait();
+        let ended_at = Instant::now();
+        // wait 成功才消费一次会话；结算失败只记录，不改变退出分类、不阻塞事件
+        let settlement = consume_session_on_wait(
+            status.is_ok(),
+            playtime_session,
+            ended_at,
+            install::playtime::Session::finish,
+        );
+        if let Err(e) = settlement {
+            crate::log_warn!("游玩时长保存失败（pid={pid}）：{e}");
+        }
         let code = match status {
             Ok(s) => s.code().unwrap_or(-1),
             Err(_) => -1,
@@ -738,7 +841,7 @@ pub async fn launch(app: Option<Emitter>, settings: &Settings, account: &Account
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let exit = finish_game(pid, i64::from(code));
+        let exit = finish_game_generation(pid, generation, i64::from(code));
         if exit.stopped {
             crate::log_info!("游戏已主动结束：pid={pid} code={code}");
         } else if exit.is_crash() {
@@ -989,6 +1092,93 @@ mod tests {
         let status = child.wait().unwrap();
         let exit = finish_game(pid, i64::from(status.code().unwrap_or(-1)));
         assert!(exit.is_crash());
+    }
+
+    #[test]
+    fn shared_and_isolated_use_same_version_identity_dir() {
+        let root = Path::new("game-root");
+        let (shared_game, shared_ver) = launch_paths(root, "1.20.4", false);
+        let (isolated_game, isolated_ver) = launch_paths(root, "1.20.4", true);
+        assert_eq!(shared_game.as_path(), root);
+        assert_eq!(isolated_game, root.join("versions").join("1.20.4"));
+        assert_eq!(shared_ver, root.join("versions").join("1.20.4"));
+        assert_eq!(shared_ver, isolated_ver, "实例身份目录与隔离开关无关");
+    }
+
+    #[test]
+    fn playtime_session_is_consumed_once_only_after_successful_wait() {
+        struct Dummy;
+        let ended = Instant::now();
+        let calls = std::cell::Cell::new(0);
+        let ok = consume_session_on_wait(false, Some(Dummy), ended, |_, _| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        });
+        assert!(ok.is_ok());
+        assert_eq!(calls.get(), 0, "wait 错误不能结算");
+
+        let ok = consume_session_on_wait::<Dummy>(true, None, ended, |_, _| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        });
+        assert!(ok.is_ok());
+        assert_eq!(calls.get(), 0, "准备或 spawn 失败没有会话可结算");
+
+        let seen = std::cell::Cell::new(None);
+        let ok = consume_session_on_wait(true, Some(Dummy), ended, |_, at| {
+            calls.set(calls.get() + 1);
+            seen.set(Some(at));
+            Ok(())
+        });
+        assert!(ok.is_ok());
+        assert_eq!(calls.get(), 1, "成功 wait 只结算一次");
+        assert_eq!(seen.get(), Some(ended), "必须使用 wait 返回时注入的结束时间");
+
+        let error =
+            consume_session_on_wait(true, Some(Dummy), ended, |_, _| Err("disk full".into()));
+        assert_eq!(error.unwrap_err(), "disk full");
+    }
+
+    #[test]
+    fn stale_generation_cannot_clear_new_run_with_reused_pid() {
+        let mut game = Some(GameRunInfo {
+            pid: 4242,
+            version: "new".into(),
+            stopped: false,
+        });
+        let mut token = Some(RunToken {
+            pid: 4242,
+            generation: 2,
+        });
+        let stale = apply_finish(&mut game, &mut token, 4242, Some(1), 1);
+        assert_eq!(stale.code, 1);
+        assert!(!stale.stopped);
+        assert!(game.is_some(), "旧代次不能清掉新会话");
+        assert_eq!(token.as_ref().map(|t| t.generation), Some(2));
+
+        let current = apply_finish(&mut game, &mut token, 4242, Some(2), 0);
+        assert_eq!(current.code, 0);
+        assert!(!current.stopped);
+        assert!(game.is_none());
+        assert!(token.is_none());
+
+        let mut game = Some(GameRunInfo {
+            pid: 7,
+            version: "x".into(),
+            stopped: true,
+        });
+        let mut token = Some(RunToken {
+            pid: 7,
+            generation: 9,
+        });
+        let stopped = apply_finish(&mut game, &mut token, 7, Some(9), 1);
+        assert!(stopped.stopped, "主动结束分类保留");
+        assert!(!stopped.is_crash());
+
+        let mut game = None;
+        let mut token = None;
+        let repeated = apply_finish(&mut game, &mut token, 7, Some(9), 0);
+        assert!(!repeated.stopped, "重复退出通知不再结算");
     }
 }
 

@@ -15,6 +15,7 @@ pub(crate) use cloning::upgrade;
 pub(crate) mod health;
 pub(crate) mod bisect;
 pub(crate) mod saves;
+pub(crate) mod playtime;
 
 const MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 

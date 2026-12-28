@@ -92,6 +92,7 @@ pub(crate) fn make_emitter(weak: slint::Weak<AppWindow>) -> report::Emitter {
                     }
                     u.set_game_running(false);
                     u.set_game_time(SharedString::from("00:00"));
+                    refresh_sel_playtime(&u);
                     if exit.stopped {
                         push_log(&u, &format!("[Glaze] 已主动结束游戏（code={code}）"));
                         u.set_toast_text(SharedString::from("游戏已结束"));
@@ -288,6 +289,7 @@ pub(crate) fn fill_sel(ui: &AppWindow, st: &AppState) {
     ui.set_sel_dir(SharedString::from(v.dir.to_string_lossy().to_string()));
     ui.set_sel_note(SharedString::from(v.note.as_str()));
     ui.set_sel_loader(SharedString::from(l));
+    refresh_sel_playtime(ui);
 
     let mut badges: Vec<SharedString> = Vec::new();
     if !l.is_empty() {
@@ -343,12 +345,86 @@ pub(crate) fn clear_sel(ui: &AppWindow) {
     ui.set_sel_dir(SharedString::default());
     ui.set_sel_note(SharedString::default());
     ui.set_sel_loader(SharedString::default());
+    ui.set_sel_playtime(SharedString::default());
     ui.set_sel_main(SharedString::default());
     ui.set_sel_java(SharedString::default());
     ui.set_sel_libs(SharedString::default());
     ui.set_sel_base(SharedString::default());
     ui.set_sel_badges(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
     ui.set_pack_missing_count(0);
+}
+
+#[cfg(test)]
+type PlaytimeQueryHook = std::sync::Arc<dyn Fn(&Path) -> Result<u64, String> + Send + Sync>;
+
+#[cfg(test)]
+static TEST_PLAYTIME_HOOK: OnceLock<Mutex<Option<PlaytimeQueryHook>>> = OnceLock::new();
+
+#[cfg(test)]
+fn test_playtime_hook_slot() -> &'static Mutex<Option<PlaytimeQueryHook>> {
+    TEST_PLAYTIME_HOOK.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(test)]
+fn query_playtime_ms(version_dir: &Path) -> Result<u64, String> {
+    let hook = test_playtime_hook_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(hook) = hook {
+        return hook(version_dir);
+    }
+    crate::mc::install::playtime::total_ms(version_dir)
+}
+
+#[cfg(not(test))]
+fn query_playtime_ms(version_dir: &Path) -> Result<u64, String> {
+    crate::mc::install::playtime::total_ms(version_dir)
+}
+
+/// 当前选中版本在当前游戏根目录下的版本目录（`<game_dir>/versions/<sel_name>`）。
+/// 累计时长按版本目录身份只读查询，与隔离开关和历史事件版本无关。
+fn selected_version_dir(sel_name: &str) -> Option<PathBuf> {
+    if sel_name.is_empty() {
+        return None;
+    }
+    Some(paths::versions_dir().join(sel_name))
+}
+
+/// 将累计游玩毫秒数格式化为首页展示文案。
+/// - `Ok(0)` -> `"累计游玩 0分钟"`
+/// - `Ok(1..60_000)` -> `"累计游玩 <1分钟"`
+/// - `Ok(ms)` -> `"累计游玩 M分钟"` / `"累计游玩 H小时"` / `"累计游玩 H小时M分钟"`
+/// - `Err(_)` -> `"累计游玩 —"`
+pub(crate) fn format_playtime_text(total_ms: Result<u64, String>) -> String {
+    match total_ms {
+        Ok(0) => "累计游玩 0分钟".to_string(),
+        Ok(ms) if ms < 60_000 => "累计游玩 <1分钟".to_string(),
+        Ok(ms) => {
+            let total_mins = ms / 60_000;
+            let hours = total_mins / 60;
+            let mins = total_mins % 60;
+            if hours == 0 {
+                format!("累计游玩 {mins}分钟")
+            } else if mins == 0 {
+                format!("累计游玩 {hours}小时")
+            } else {
+                format!("累计游玩 {hours}小时{mins}分钟")
+            }
+        }
+        Err(_) => "累计游玩 —".to_string(),
+    }
+}
+
+/// 仅本地只读刷新当前选中版本的累计游玩展示；未选择时置空隐藏。
+pub(crate) fn refresh_sel_playtime(ui: &AppWindow) {
+    let sel_name = ui.get_sel_name();
+    let Some(version_dir) = selected_version_dir(sel_name.as_str()) else {
+        ui.set_sel_playtime(SharedString::default());
+        return;
+    };
+    let text = format_playtime_text(query_playtime_ms(&version_dir));
+    ui.set_sel_playtime(SharedString::from(text));
 }
 
 pub(crate) fn refresh_dl(ui: &AppWindow, st: &AppState) {
@@ -648,7 +724,78 @@ pub(crate) fn set_skin_full(ui: &AppWindow, local: &Path, model: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{dl_items_of, selection_or_first};
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    struct TestPlaytimeHookGuard;
+
+    impl Drop for TestPlaytimeHookGuard {
+        fn drop(&mut self) {
+            set_test_playtime_hook(None);
+        }
+    }
+
+    fn set_test_playtime_hook(hook: Option<PlaytimeQueryHook>) {
+        *test_playtime_hook_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    fn wait_until(
+        ui: &AppWindow,
+        predicate: impl Fn(&AppWindow) -> bool + 'static,
+        timeout: Duration,
+        message: &str,
+    ) {
+        let predicate = Rc::new(predicate);
+        if predicate(ui) {
+            return;
+        }
+        let deadline = Instant::now() + timeout;
+        let timer = slint::Timer::default();
+        let weak = ui.as_weak();
+        let pred_timer = Rc::clone(&predicate);
+        timer.start(slint::TimerMode::Repeated, Duration::from_millis(20), move || {
+            if weak.upgrade().is_none_or(|u| pred_timer(&u)) || Instant::now() >= deadline {
+                let _ = slint::quit_event_loop();
+            }
+        });
+        slint::run_event_loop_until_quit().unwrap();
+        assert!(predicate(ui), "{message}");
+    }
+
+    fn configure_roots(roots: &[(&str, &str, &Path)], active: &str, isolated: bool) {
+        let mut cfg = settings::Settings::load();
+        cfg.version_isolation = isolated;
+        cfg.game_roots = roots
+            .iter()
+            .map(|(id, name, path)| settings::GameRoot {
+                id: (*id).into(),
+                name: (*name).into(),
+                path: path.to_string_lossy().into_owned(),
+            })
+            .collect();
+        cfg.active_root = active.into();
+        cfg.save().unwrap();
+        if let Some((_, _, path)) = roots.iter().find(|(id, _, _)| *id == active) {
+            paths::set_game_root(&path.to_string_lossy());
+        }
+        paths::ensure_dirs().unwrap();
+    }
+
+    fn create_synthetic_instance(game_root: &Path, id: &str) {
+        let vdir = game_root.join("versions").join(id);
+        std::fs::create_dir_all(&vdir).unwrap();
+        std::fs::write(
+            vdir.join(format!("{id}.json")),
+            format!(
+                r#"{{"id":"{id}","type":"release","clientVersion":"1.21.1","mainClass":"net.minecraft.client.main.Main","libraries":[]}}"#
+            ),
+        )
+        .unwrap();
+    }
 
     #[test]
     fn rescanning_selects_first_version_when_selection_is_missing_or_invalid() {
@@ -672,6 +819,359 @@ mod tests {
         let april_fools = dl_items_of(&manifest, "april_fools", "");
         assert_eq!(april_fools.len(), 1);
         assert_eq!(april_fools[0].ver_id.as_str(), "25w14craftmine");
+    }
+
+    #[test]
+    fn format_playtime_text_covers_zero_subminute_minutes_hours_and_error() {
+        assert_eq!(format_playtime_text(Ok(0)), "累计游玩 0分钟");
+        assert_eq!(format_playtime_text(Ok(1)), "累计游玩 <1分钟");
+        assert_eq!(format_playtime_text(Ok(59_999)), "累计游玩 <1分钟");
+        assert_eq!(format_playtime_text(Ok(60_000)), "累计游玩 1分钟");
+        assert_eq!(format_playtime_text(Ok(3_599_999)), "累计游玩 59分钟");
+        assert_eq!(format_playtime_text(Ok(3_600_000)), "累计游玩 1小时");
+        assert_eq!(format_playtime_text(Ok(3_660_000)), "累计游玩 1小时1分钟");
+        assert_eq!(
+            format_playtime_text(Ok(12 * 3_600_000 + 34 * 60_000)),
+            "累计游玩 12小时34分钟"
+        );
+        assert!(format_playtime_text(Ok(u64::MAX)).contains("小时"));
+        assert_eq!(
+            format_playtime_text(Err("playtime ledger corrupt".into())),
+            "累计游玩 —"
+        );
+    }
+
+    #[test]
+    fn selected_version_dir_uses_active_root_versions_dir_and_rejects_empty() {
+        assert_eq!(selected_version_dir(""), None);
+        assert_eq!(
+            selected_version_dir("InstA"),
+            Some(paths::versions_dir().join("InstA"))
+        );
+    }
+
+    #[test]
+    #[ignore = "G13 isolated Slint playtime callback integration"]
+    fn playtime_callbacks() {
+        let _hook_guard = TestPlaytimeHookGuard;
+        let temp_base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("project directory")
+            .join("Temp");
+        let root = temp_base.join(format!("g13-ui-{}", uuid::Uuid::new_v4()));
+        let launcher_dir = root.join("launcher");
+        let root_a = root.join("root-a");
+        let root_b = root.join("root-b");
+        let root_empty = root.join("root-empty");
+        std::fs::create_dir_all(&launcher_dir).unwrap();
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        std::fs::create_dir_all(&root_empty).unwrap();
+
+        std::env::set_var("GLAZE_ROOT", &launcher_dir);
+        let _ = paths::init();
+        assert!(
+            paths::root().starts_with(&temp_base),
+            "测试不得读写真实启动器根目录：{:?}",
+            paths::root()
+        );
+        configure_roots(
+            &[
+                ("r_a", "RootA", &root_a),
+                ("r_b", "RootB", &root_b),
+                ("r_empty", "RootEmpty", &root_empty),
+            ],
+            "r_a",
+            true,
+        );
+
+        create_synthetic_instance(&root_a, "InstA");
+        create_synthetic_instance(&root_a, "InstB");
+        create_synthetic_instance(&root_a, "InstC");
+        create_synthetic_instance(&root_a, "InstErr");
+        create_synthetic_instance(&root_b, "InstA");
+
+        let dir_a_inst_a = root_a.join("versions").join("InstA");
+        let dir_a_inst_b = root_a.join("versions").join("InstB");
+        let dir_a_inst_c = root_a.join("versions").join("InstC");
+        let dir_a_inst_err = root_a.join("versions").join("InstErr");
+        let dir_a_renamed = root_a.join("versions").join("InstARenamed");
+        let dir_b_inst_a = root_b.join("versions").join("InstA");
+
+        let ledger: Arc<Mutex<HashMap<PathBuf, Result<u64, String>>>> = Arc::new(Mutex::new(
+            HashMap::from([
+                (dir_a_inst_a.clone(), Ok(0)),
+                (dir_a_inst_b.clone(), Ok(45_000)),
+                (dir_a_inst_c.clone(), Ok(12 * 3_600_000 + 34 * 60_000)),
+                (dir_a_inst_err.clone(), Err("playtime ledger unreadable".into())),
+                (dir_b_inst_a.clone(), Ok(2 * 3_600_000 + 5 * 60_000)),
+            ]),
+        ));
+        let queried: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let ledger = Arc::clone(&ledger);
+            let queried = Arc::clone(&queried);
+            set_test_playtime_hook(Some(Arc::new(move |version_dir: &Path| {
+                queried
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(version_dir.to_path_buf());
+                ledger
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(version_dir)
+                    .cloned()
+                    .unwrap_or_else(|| Err(format!("unexpected path: {}", version_dir.display())))
+            })));
+        }
+
+        let ui = AppWindow::new().unwrap();
+        assert_eq!(ui.get_sel_playtime().as_str(), "", "未选择时 sel-playtime 初始应为空串");
+        assert_eq!(ui.get_game_time().as_str(), "00:00");
+
+        let state = Rc::new(RefCell::new(AppState {
+            root: launcher_dir.clone(),
+            versions: Vec::new(),
+            manifest: Vec::new(),
+            accounts: Vec::new(),
+            sel: None,
+            dl_filter: String::new(),
+            dl_search: String::new(),
+            ip_edited: false,
+            res_cat: 0,
+            res_q: String::new(),
+            res_all_mc: false,
+            res_loader: "auto".into(),
+            res_sort: 0,
+            res_src: 0,
+            res_page: 1,
+        }));
+        crate::ui::home::bind(&ui, state.clone());
+
+        {
+            let mut s = state.borrow_mut();
+            rescan_into(&ui, &mut s);
+        }
+
+        // ===== 1. 选择各档位与不可读态 + 不影响 game-time =====
+        ui.set_game_time(SharedString::from("04:19"));
+        queried.lock().unwrap().clear();
+        ui.invoke_select_version("InstA".into());
+        assert_eq!(ui.get_sel_playtime().as_str(), "累计游玩 0分钟");
+        assert_eq!(queried.lock().unwrap().as_slice(), &[dir_a_inst_a.clone()]);
+        assert_eq!(ui.get_game_time().as_str(), "04:19", "切换选择不得改写本次运行计时");
+
+        ui.invoke_select_version("InstB".into());
+        assert_eq!(ui.get_sel_playtime().as_str(), "累计游玩 <1分钟");
+        assert_eq!(queried.lock().unwrap().last(), Some(&dir_a_inst_b));
+
+        ui.invoke_select_version("InstC".into());
+        assert_eq!(ui.get_sel_playtime().as_str(), "累计游玩 12小时34分钟");
+        assert_eq!(queried.lock().unwrap().last(), Some(&dir_a_inst_c));
+
+        ui.invoke_select_version("InstErr".into());
+        assert_eq!(ui.get_sel_playtime().as_str(), "累计游玩 —");
+        assert_eq!(queried.lock().unwrap().last(), Some(&dir_a_inst_err));
+
+        // ===== 2. 清空选择隐藏 =====
+        queried.lock().unwrap().clear();
+        clear_sel(&ui);
+        assert_eq!(ui.get_sel_name().as_str(), "");
+        assert_eq!(ui.get_sel_playtime().as_str(), "");
+        assert!(queried.lock().unwrap().is_empty());
+
+        ui.invoke_select_version("InstB".into());
+        assert_eq!(ui.get_sel_playtime().as_str(), "累计游玩 <1分钟");
+        queried.lock().unwrap().clear();
+        ui.invoke_select_version("".into());
+        assert_eq!(ui.get_sel_name().as_str(), "");
+        assert_eq!(ui.get_sel_playtime().as_str(), "");
+        assert!(queried.lock().unwrap().is_empty());
+
+        // ===== 3. 关闭版本隔离时仍查询 <root>/versions/<name>，绝不查游戏根目录 =====
+        let mut cfg = settings::Settings::load();
+        cfg.version_isolation = false;
+        cfg.save().unwrap();
+        queried.lock().unwrap().clear();
+        ui.invoke_select_version("InstA".into());
+        assert_eq!(ui.get_sel_playtime().as_str(), "累计游玩 0分钟");
+        assert_eq!(
+            queried.lock().unwrap().as_slice(),
+            &[dir_a_inst_a.clone()],
+            "共享游戏目录模式下仍须查询 versions/<版本名>，不得查询隔离/共享根目录"
+        );
+        cfg.version_isolation = true;
+        cfg.save().unwrap();
+
+        // ===== 4. 切换不同 root（含同名实例与空 root） =====
+        queried.lock().unwrap().clear();
+        ui.invoke_switch_root("r_b".into());
+        assert_eq!(ui.get_sel_name().as_str(), "InstA");
+        assert_eq!(ui.get_sel_playtime().as_str(), "累计游玩 2小时5分钟");
+        assert_eq!(queried.lock().unwrap().as_slice(), &[dir_b_inst_a.clone()]);
+
+        queried.lock().unwrap().clear();
+        ui.invoke_switch_root("r_empty".into());
+        assert_eq!(ui.get_sel_name().as_str(), "");
+        assert_eq!(ui.get_sel_playtime().as_str(), "");
+        assert!(queried.lock().unwrap().is_empty());
+
+        ui.invoke_switch_root("r_a".into());
+        ui.invoke_select_version("InstA".into());
+        assert_eq!(ui.get_sel_playtime().as_str(), "累计游玩 0分钟");
+
+        // ===== 5. game-exit 在核心结算后刷新当前选择 =====
+        let emitter = make_emitter(ui.as_weak());
+
+        // 5a. 正常退出：刷新当前选中的 InstA
+        ui.set_game_running(true);
+        ui.set_game_ver("InstA".into());
+        ui.set_game_time("01:30".into());
+        ui.set_log_text(SharedString::default());
+        ledger
+            .lock()
+            .unwrap()
+            .insert(dir_a_inst_a.clone(), Ok(90_000));
+        queried.lock().unwrap().clear();
+        emitter.emit("game-exit", mc::launch::GameExit { code: 0, stopped: false });
+        wait_until(
+            &ui,
+            |u| !u.get_game_running() && !u.get_log_text().is_empty(),
+            Duration::from_secs(5),
+            "正常退出事件未在事件循环中完成刷新",
+        );
+        assert_eq!(ui.get_game_time().as_str(), "00:00");
+        assert_eq!(ui.get_sel_playtime().as_str(), "累计游玩 1分钟");
+        assert_eq!(queried.lock().unwrap().as_slice(), &[dir_a_inst_a.clone()]);
+
+        // 5b. 运行中切换实例：旧事件 InstA 退出不得把值串到当前选中的 InstB
+        ui.set_game_running(true);
+        ui.set_game_ver("InstA".into());
+        ui.set_game_time("02:00".into());
+        ui.invoke_select_version("InstB".into());
+        assert_eq!(ui.get_sel_playtime().as_str(), "累计游玩 <1分钟");
+        ledger
+            .lock()
+            .unwrap()
+            .insert(dir_a_inst_a.clone(), Ok(3_660_000));
+        ui.set_log_text(SharedString::default());
+        queried.lock().unwrap().clear();
+        emitter.emit("game-exit", mc::launch::GameExit { code: 0, stopped: false });
+        wait_until(
+            &ui,
+            |u| !u.get_game_running() && !u.get_log_text().is_empty(),
+            Duration::from_secs(5),
+            "切换实例后的退出事件未完成处理",
+        );
+        assert_eq!(ui.get_sel_name().as_str(), "InstB");
+        assert_eq!(
+            ui.get_sel_playtime().as_str(),
+            "累计游玩 <1分钟",
+            "运行中切换实例后，退出事件不得串显示旧会话实例时长"
+        );
+        assert_eq!(queried.lock().unwrap().as_slice(), &[dir_a_inst_b.clone()]);
+        ui.invoke_select_version("InstA".into());
+        assert_eq!(ui.get_sel_playtime().as_str(), "累计游玩 1小时1分钟");
+
+        // 5c. 运行中切换 root：root_a 的 InstA 退出不得串写 root_b 的同名 InstA
+        ui.set_game_running(true);
+        ui.set_game_ver("InstA".into());
+        ui.invoke_switch_root("r_b".into());
+        assert_eq!(ui.get_sel_playtime().as_str(), "累计游玩 2小时5分钟");
+        ledger
+            .lock()
+            .unwrap()
+            .insert(dir_a_inst_a.clone(), Ok(3 * 3_600_000));
+        ui.set_log_text(SharedString::default());
+        queried.lock().unwrap().clear();
+        emitter.emit("game-exit", mc::launch::GameExit { code: 0, stopped: true });
+        wait_until(
+            &ui,
+            |u| !u.get_game_running() && !u.get_log_text().is_empty(),
+            Duration::from_secs(5),
+            "切换 root 后的退出事件未完成处理",
+        );
+        assert_eq!(ui.get_sel_playtime().as_str(), "累计游玩 2小时5分钟");
+        assert_eq!(queried.lock().unwrap().as_slice(), &[dir_b_inst_a.clone()]);
+
+        // 5d. 早退事件（launching 尚未转 running）与未选择时退出不串值
+        ui.invoke_switch_root("r_a".into());
+        ui.invoke_select_version("InstA".into());
+        assert_eq!(ui.get_sel_playtime().as_str(), "累计游玩 3小时");
+        ui.set_launching(true);
+        ui.set_game_running(false);
+        if let Ok(mut g) = LAST_EXIT.lock() {
+            *g = None;
+        }
+        ledger
+            .lock()
+            .unwrap()
+            .insert(dir_a_inst_a.clone(), Ok(3 * 3_600_000 + 180_000));
+        ui.set_log_text(SharedString::default());
+        queried.lock().unwrap().clear();
+        emitter.emit("game-exit", mc::launch::GameExit { code: 0, stopped: true });
+        wait_until(
+            &ui,
+            |u| !u.get_log_text().is_empty(),
+            Duration::from_secs(5),
+            "早退事件未完成刷新",
+        );
+        assert_eq!(*LAST_EXIT.lock().unwrap(), Some(0));
+        assert!(!ui.get_game_running());
+        assert_eq!(ui.get_sel_playtime().as_str(), "累计游玩 3小时3分钟");
+        assert_eq!(queried.lock().unwrap().as_slice(), &[dir_a_inst_a.clone()]);
+        ui.set_launching(false);
+
+        clear_sel(&ui);
+        ui.set_log_text(SharedString::default());
+        queried.lock().unwrap().clear();
+        emitter.emit("game-exit", mc::launch::GameExit { code: 0, stopped: true });
+        wait_until(
+            &ui,
+            |u| !u.get_log_text().is_empty(),
+            Duration::from_secs(5),
+            "未选择状态下的退出事件未完成处理",
+        );
+        assert_eq!(ui.get_sel_playtime().as_str(), "");
+        assert!(queried.lock().unwrap().is_empty());
+
+        // ===== 6. 改名后重扫并选中，按新目录路径自动刷新 =====
+        mc::install::rename_version("InstA", "InstARenamed").unwrap();
+        ledger
+            .lock()
+            .unwrap()
+            .insert(dir_a_renamed.clone(), Ok(3 * 3_600_000 + 180_000));
+        queried.lock().unwrap().clear();
+        {
+            let mut s = state.borrow_mut();
+            rescan_into(&ui, &mut s);
+        }
+        ui.invoke_select_version("InstARenamed".into());
+        assert_eq!(ui.get_sel_name().as_str(), "InstARenamed");
+        assert_eq!(ui.get_sel_playtime().as_str(), "累计游玩 3小时3分钟");
+        assert_eq!(queried.lock().unwrap().last(), Some(&dir_a_renamed));
+
+        // ===== 7. 清除测试 hook，直连核心 crate::mc::install::playtime::total_ms =====
+        set_test_playtime_hook(None);
+        if paths::root() == launcher_dir {
+            ui.invoke_select_version("InstB".into());
+            assert_eq!(
+                ui.get_sel_playtime().as_str(),
+                "累计游玩 0分钟",
+                "无账本文件时核心 total_ms 应视为零"
+            );
+            let ledger_path = launcher_dir.join("playtime.json");
+            std::fs::write(&ledger_path, b"{not-valid-json").unwrap();
+            ui.invoke_select_version("InstB".into());
+            assert_eq!(
+                ui.get_sel_playtime().as_str(),
+                "累计游玩 —",
+                "账本损坏时应显示不可读占位符 —"
+            );
+            let _ = std::fs::remove_file(&ledger_path);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

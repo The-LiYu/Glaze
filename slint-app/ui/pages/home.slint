@@ -12,6 +12,7 @@ export component HomePage inherits Rectangle {
     in property <string> root-name;
     in property <[VersionItem]> versions;
     in property <string> sel-name;
+    in property <string> sel-playtime;
     in property <[string]> sel-badges;
     in property <image> acc-head-image;
     in property <bool> acc-has-head;
@@ -336,12 +337,37 @@ export component HomePage inherits Rectangle {
                     VerticalLayout {
                         padding: 24px;
                         spacing: 8px;
-                        Text {
-                            text: root.has-sel ? "当前版本" : "MINECRAFT   /   JAVA EDITION";
-                            color: Theme.scene-text;
-                            font-weight: 600;
-                            font-size: Theme.font-small;
-                            letter-spacing: 1px;
+                        HorizontalLayout {
+                            height: 20px;
+                            spacing: 8px;
+                            Text {
+                                text: root.has-sel ? "当前版本" : "MINECRAFT   /   JAVA EDITION";
+                                color: Theme.scene-text;
+                                font-weight: 600;
+                                font-size: Theme.font-small;
+                                letter-spacing: 1px;
+                                vertical-alignment: center;
+                            }
+                            if root.has-sel && root.sel-playtime != "" : Rectangle {
+                                height: 20px;
+                                opacity: version-fade.content-opacity;
+                                border-radius: Theme.radius-sm;
+                                background: Theme.scene-shade.transparentize(22%);
+                                border-width: 1px;
+                                border-color: Theme.scene-text.transparentize(78%);
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    Text {
+                                        text: root.sel-playtime;
+                                        color: Theme.scene-text;
+                                        font-size: Theme.font-micro;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
                         }
                         Rectangle {
                             height: root.width < 960px ? 32px : 40px;

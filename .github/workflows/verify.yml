@@ -50,6 +50,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $callbacks = @(
+            'playtime_callbacks',
             'bisect_callbacks',
             'health_callbacks',
             'pack_upgrade_callbacks',

@@ -6,6 +6,7 @@ Temp/
 /cache/
 /logs/
 /config.json
+/playtime.json
 /*.exe
 /dist/
 
