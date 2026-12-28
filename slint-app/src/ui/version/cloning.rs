@@ -182,7 +182,7 @@ fn get_test_clone_hook() -> Option<TestCloneHooks> {
         .clone()
 }
 
-fn path_eq(a: &Path, b: &Path) -> bool {
+pub(super) fn path_eq(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
         a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
@@ -193,7 +193,7 @@ fn path_eq(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn name_eq(a: &str, b: &str) -> bool {
+pub(super) fn name_eq(a: &str, b: &str) -> bool {
     #[cfg(windows)]
     {
         a.eq_ignore_ascii_case(b)
@@ -429,7 +429,7 @@ fn build_option_items(items: &[CloneItem], selected: &[String]) -> Vec<CloneOpti
         .collect()
 }
 
-fn format_progress_text(snap: &net::ProgressPayload, cancelling: bool) -> String {
+pub(super) fn format_progress_text(snap: &net::ProgressPayload, cancelling: bool) -> String {
     if cancelling {
         return "正在取消…".to_string();
     }
@@ -572,6 +572,10 @@ fn reverse_conflict(
     // 6. 启动器自更新下载或安装中（完成后会替换 exe 并重启进程）
     if crate::ui::update::is_installing(u) {
         return Some("正在下载或安装启动器更新，请等待完成后再克隆实例".to_string());
+    }
+    // 7. G09 存档管理（列表/预览/备份/恢复进行中）
+    if let Some(msg) = super::saves::busy_message_if_busy(u) {
+        return Some(msg);
     }
     None
 }
@@ -1468,6 +1472,7 @@ mod tests {
     #[ignore = "单独运行 Slint 真实回调，使用 Temp/ 独立临时游戏根验证 G08 克隆实例全流程与双向互斥"]
     fn clone_version_callbacks() {
         reset_test_state();
+        super::super::saves::reset_test_state();
         super::super::missing::reset_test_state();
         crate::ui::mods::reset_test_state();
 
@@ -2544,6 +2549,7 @@ mod tests {
         }
 
         reset_test_state();
+        super::super::saves::reset_test_state();
         super::super::missing::reset_test_state();
         crate::ui::mods::reset_test_state();
         paths::set_game_root("");

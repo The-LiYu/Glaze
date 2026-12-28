@@ -188,6 +188,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 let game_root = paths::game_dir();
                 if let Some(msg) = super::cloning::busy_conflict_for_instance(&u, &game_root, &name)
                     .or_else(|| super::cloning::busy_conflict_for_instance(&u, &game_root, &val))
+                    .or_else(|| super::saves::busy_message_if_busy(&u))
                 {
                     u.set_show_edit(false);
                     u.set_toast_text(SharedString::from(msg));
@@ -248,6 +249,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             } else {
                 if let Some(msg) =
                     super::cloning::busy_conflict_for_instance(&u, &paths::game_dir(), &name)
+                        .or_else(|| super::saves::busy_message_if_busy(&u))
                 {
                     u.set_show_edit(false);
                     u.set_toast_text(SharedString::from(msg));
@@ -335,7 +337,9 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 return;
             };
             let game_root = paths::game_dir();
-            if let Some(msg) = super::cloning::busy_conflict_for_instance(&u, &game_root, &name) {
+            if let Some(msg) = super::cloning::busy_conflict_for_instance(&u, &game_root, &name)
+                .or_else(|| super::saves::busy_message_if_busy(&u))
+            {
                 cancel_pending_plan(&u);
                 u.set_show_del(false);
                 u.set_toast_text(SharedString::from(msg));
@@ -498,7 +502,9 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 return;
             };
             let game_root = paths::game_dir();
-            if let Some(msg) = super::cloning::busy_conflict_for_instance(&u, &game_root, &name) {
+            if let Some(msg) = super::cloning::busy_conflict_for_instance(&u, &game_root, &name)
+                .or_else(|| super::saves::busy_message_if_busy(&u))
+            {
                 cancel_pending_plan(&u);
                 u.set_show_del(false);
                 u.set_toast_text(SharedString::from(msg));
@@ -666,7 +672,9 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let st = state.clone();
         ui.on_install_version(move |id| {
             let Some(u) = u.upgrade() else { return };
-            if let Some(msg) = super::cloning::busy_message_if_busy(&u) {
+            if let Some(msg) = super::cloning::busy_message_if_busy(&u)
+                .or_else(|| super::saves::busy_message_if_busy(&u))
+            {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);
                 return;
@@ -747,7 +755,9 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let u = ui.as_weak();
         ui.on_pick_pack(move || {
             let Some(u) = u.upgrade() else { return };
-            if let Some(msg) = super::cloning::busy_message_if_busy(&u) {
+            if let Some(msg) = super::cloning::busy_message_if_busy(&u)
+                .or_else(|| super::saves::busy_message_if_busy(&u))
+            {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);
                 return;
@@ -789,6 +799,7 @@ mod tests {
         });
         super::super::missing::reset_test_state();
         super::super::cloning::reset_test_state();
+        super::super::saves::reset_test_state();
     }
 
     fn wait_until(

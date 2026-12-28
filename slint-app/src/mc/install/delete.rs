@@ -2,25 +2,17 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
+use super::saves::{
+    collect_dir, copy_tree, create_unique_backup_dir, entries_from_tree,
+    prepare_backup_glaze, same_tree_content, verify_backup_manifest_against_tree,
+    write_backup_manifest, BackupManifest, Node, Tree, SCHEMA,
+};
 use super::validate_name;
 
 const RECONFIRM_ERROR: &str = "删除计划已过期：实例或存档发生变化，请重新确认";
-
-type Tree = BTreeMap<PathBuf, Node>;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Node {
-    Dir,
-    File {
-        size: u64,
-        mtime: Option<SystemTime>,
-        sha: [u8; 32],
-    },
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Identity {
@@ -484,10 +476,10 @@ fn verify_final_source(plan: &DeletePlan) -> Result<(), String> {
     Ok(())
 }
 
-fn check_shared_saves_links(
+pub(super) fn check_shared_saves_overlaps(
     game_root: &Path,
-    target_canon: &Path,
-    saves_canon: Option<&Path>,
+    targets: &[PathBuf],
+    what: &str,
 ) -> Result<(), String> {
     let global = game_root.join("saves");
     let meta = match fs::symlink_metadata(&global) {
@@ -497,6 +489,16 @@ fn check_shared_saves_links(
     };
     if !meta.is_dir() && !is_reparse(&meta) {
         return Ok(());
+    }
+    let global_canon = fs::canonicalize(&global)
+        .map_err(|e| format!("无法解析共享存档目录 {}：{e}", global.display()))?;
+    for target in targets {
+        if overlaps(&global_canon, target) {
+            return Err(format!(
+                "共享存档目录 {} 与{what}路径重叠，已拒绝",
+                global.display()
+            ));
+        }
     }
     let rd = fs::read_dir(&global)
         .map_err(|e| format!("读取共享存档目录失败 {}：{e}", global.display()))?;
@@ -511,17 +513,26 @@ fn check_shared_saves_links(
         }
         let resolved = fs::canonicalize(&path)
             .map_err(|e| format!("无法确认共享存档链接 {}：{e}", path.display()))?;
-        let hits = overlaps(&resolved, target_canon)
-            || saves_canon.map(|s| overlaps(&resolved, s)).unwrap_or(false);
-        if hits {
+        if targets.iter().any(|target| overlaps(&resolved, target)) {
             return Err(format!(
-                "共享存档入口 {} 指向待删实例 {}，已拒绝删除",
-                path.display(),
-                target_canon.display()
+                "共享存档入口 {} 指向{what}，已拒绝",
+                path.display()
             ));
         }
     }
     Ok(())
+}
+
+fn check_shared_saves_links(
+    game_root: &Path,
+    target_canon: &Path,
+    saves_canon: Option<&Path>,
+) -> Result<(), String> {
+    let mut targets = vec![target_canon.to_path_buf()];
+    if let Some(s) = saves_canon {
+        targets.push(s.to_path_buf());
+    }
+    check_shared_saves_overlaps(game_root, &targets, "待删实例")
 }
 
 fn check_plain_dir(path: &Path, what: &str) -> Result<(), String> {
@@ -537,39 +548,6 @@ fn check_plain_dir(path: &Path, what: &str) -> Result<(), String> {
         return Err(format!("{what} {} 不是目录", path.display()));
     }
     Ok(())
-}
-
-fn ensure_plain_dir(path: &Path, what: &str) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if is_reparse(&meta) {
-                return Err(format!(
-                    "{what} {} 是符号链接或联接点，已拒绝",
-                    path.display()
-                ));
-            }
-            if !meta.is_dir() {
-                return Err(format!("{what} {} 不是目录", path.display()));
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            match fs::create_dir(path) {
-                Ok(()) => {}
-                Err(ce) if ce.kind() != std::io::ErrorKind::AlreadyExists => {
-                    return Err(format!("创建{what} {} 失败：{ce}", path.display()));
-                }
-                Err(_) => {}
-            }
-            let meta = fs::symlink_metadata(path)
-                .map_err(|e| format!("无法检查{what} {}：{e}", path.display()))?;
-            if is_reparse(&meta) || !meta.is_dir() {
-                return Err(format!("{what} {} 不是普通目录", path.display()));
-            }
-            Ok(())
-        }
-        Err(e) => Err(format!("无法检查{what} {}：{e}", path.display())),
-    }
 }
 
 fn overlaps(a: &Path, b: &Path) -> bool {
@@ -588,64 +566,6 @@ fn global_saves_path(root: &Path) -> Result<PathBuf, String> {
         }
         Err(e) => Err(format!("无法检查共享存档目录 {}：{e}", p.display())),
     }
-}
-
-fn hash_file(path: &Path) -> Result<(u64, [u8; 32]), String> {
-    let mut f =
-        fs::File::open(path).map_err(|e| format!("读取文件失败 {}：{e}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = f
-            .read(&mut buf)
-            .map_err(|e| format!("读取文件失败 {}：{e}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        total = total.saturating_add(n as u64);
-    }
-    let sha: [u8; 32] = hasher.finalize().into();
-    Ok((total, sha))
-}
-
-fn collect_dir(dir: &Path, rel: &Path, tree: &mut Tree) -> Result<(), String> {
-    let mut entries = Vec::new();
-    let rd = fs::read_dir(dir).map_err(|e| format!("读取目录失败 {}：{e}", dir.display()))?;
-    for entry in rd {
-        let entry = entry.map_err(|e| format!("读取目录失败 {}：{e}", dir.display()))?;
-        entries.push(entry);
-    }
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        let name = entry.file_name();
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|e| format!("读取条目失败 {}：{e}", path.display()))?;
-        if is_reparse(&meta) {
-            return Err(format!(
-                "存档目录包含符号链接或联接点，已拒绝：{}",
-                path.display()
-            ));
-        }
-        let child_rel = if rel.as_os_str().is_empty() {
-            PathBuf::from(&name)
-        } else {
-            rel.join(&name)
-        };
-        if meta.is_dir() {
-            tree.insert(child_rel.clone(), Node::Dir);
-            collect_dir(&path, &child_rel, tree)?;
-        } else if meta.is_file() {
-            let mtime = meta.modified().ok();
-            let (size, sha) = hash_file(&path)?;
-            tree.insert(child_rel, Node::File { size, mtime, sha });
-        } else {
-            return Err(format!("不支持的存档条目类型：{}", path.display()));
-        }
-    }
-    Ok(())
 }
 
 fn scan_saves(saves: &Path) -> Result<(Vec<String>, Tree), String> {
@@ -675,7 +595,7 @@ fn scan_saves(saves: &Path) -> Result<(Vec<String>, Tree), String> {
             }
             names.sort();
             let mut tree = Tree::new();
-            collect_dir(saves, Path::new(""), &mut tree)?;
+            collect_dir(saves, Path::new(""), &mut tree, 0)?;
             Ok((names, tree))
         }
     }
@@ -803,6 +723,8 @@ struct Backup {
     root: PathBuf,
     dir_id: (u64, u64),
     tree: Tree,
+    backup_id: String,
+    manifest: BackupManifest,
 }
 
 fn verify_backup(backup: &Backup) -> Result<(), String> {
@@ -814,13 +736,15 @@ fn verify_backup(backup: &Backup) -> Result<(), String> {
     let saves = backup.root.join("saves");
     check_plain_dir(&saves, "备份存档目录")?;
     let mut tree = Tree::new();
-    collect_dir(&saves, Path::new(""), &mut tree)?;
+    collect_dir(&saves, Path::new(""), &mut tree, 0)?;
     if tree != backup.tree {
         return Err(format!(
             "备份校验失败：{} 与已验证内容不一致",
             saves.display()
         ));
     }
+    verify_backup_manifest_against_tree(&backup.root, &backup.backup_id, &backup.manifest, &tree)
+        .map_err(|e| format!("备份校验失败（{}）：{e}", backup.root.display()))?;
     Ok(())
 }
 
@@ -828,99 +752,17 @@ fn make_backup(plan: &DeletePlan, faults: &Faults) -> Result<Backup, String> {
     let root = &plan.game_root;
     let target = &plan.target;
     let saves = target.join("saves");
-    let root_canon = fs::canonicalize(root)
-        .map_err(|e| format!("无法解析游戏目录 {}：{e}", root.display()))?;
     let target_canon = fs::canonicalize(target)
         .map_err(|e| format!("无法解析实例目录 {}：{e}", target.display()))?;
     let saves_canon = fs::canonicalize(&saves)
         .map_err(|e| format!("无法解析存档目录 {}：{e}", saves.display()))?;
     let gs = global_saves_path(root)?;
-    let reject = |p: &Path, shown: &Path| -> Result<(), String> {
-        if overlaps(p, &target_canon) || overlaps(p, &saves_canon) || overlaps(p, &gs) {
-            Err(format!(
-                "备份目录 {} 与实例或共享存档路径重叠，已拒绝",
-                shown.display()
-            ))
-        } else {
-            Ok(())
-        }
-    };
+    let conflicts = [target_canon.clone(), saves_canon.clone(), gs.clone()];
+    let glaze = prepare_backup_glaze(root, true, &conflicts)?
+        .ok_or_else(|| "无法准备备份目录".to_string())?;
 
-    // 创建任何备份目录前，先核对已有父级与拟建路径，避免向共享存档树写入。
-    let backups = root.join("backups");
-    let backups_planned = match fs::symlink_metadata(&backups) {
-        Ok(_) => {
-            check_plain_dir(&backups, "备份目录")?;
-            let c = fs::canonicalize(&backups)
-                .map_err(|e| format!("无法解析备份目录 {}：{e}", backups.display()))?;
-            if !c.starts_with(&root_canon) || c == root_canon {
-                return Err(format!("备份目录路径异常：{}", backups.display()));
-            }
-            reject(&c, &backups)?;
-            c
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let planned = root_canon.join("backups");
-            reject(&planned, &backups)?;
-            ensure_plain_dir(&backups, "备份目录")?;
-            let c = fs::canonicalize(&backups)
-                .map_err(|e| format!("无法解析备份目录 {}：{e}", backups.display()))?;
-            if !c.starts_with(&root_canon) || c == root_canon {
-                return Err(format!("备份目录路径异常：{}", backups.display()));
-            }
-            reject(&c, &backups)?;
-            c
-        }
-        Err(e) => return Err(format!("无法检查备份目录 {}：{e}", backups.display())),
-    };
-    let glaze = backups.join("Glaze");
-    let glaze_canon = match fs::symlink_metadata(&glaze) {
-        Ok(_) => {
-            check_plain_dir(&glaze, "备份目录")?;
-            let c = fs::canonicalize(&glaze)
-                .map_err(|e| format!("无法解析备份目录 {}：{e}", glaze.display()))?;
-            if c.parent() != Some(backups_planned.as_path()) {
-                return Err(format!("备份目录路径异常：{}", glaze.display()));
-            }
-            reject(&c, &glaze)?;
-            c
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let planned = backups_planned.join("Glaze");
-            reject(&planned, &glaze)?;
-            ensure_plain_dir(&glaze, "备份目录")?;
-            let c = fs::canonicalize(&glaze)
-                .map_err(|e| format!("无法解析备份目录 {}：{e}", glaze.display()))?;
-            if c.parent() != Some(backups_planned.as_path()) {
-                return Err(format!("备份目录路径异常：{}", glaze.display()));
-            }
-            reject(&c, &glaze)?;
-            c
-        }
-        Err(e) => return Err(format!("无法检查备份目录 {}：{e}", glaze.display())),
-    };
-
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let candidate = loop {
-        let name = format!("{}-{millis}-{}", plan.id, uuid::Uuid::new_v4().simple());
-        let candidate = glaze.join(&name);
-        match fs::create_dir(&candidate) {
-            Ok(()) => break candidate,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(format!(
-                    "创建备份目录失败 {}：{e}",
-                    candidate.display()
-                ))
-            }
-        }
-    };
-    let mut guard = BackupGuard::new(candidate);
-    let path = guard.path.as_deref().expect("备份目录").to_path_buf();
-    let dir_id = dir_id_checked(&path, "备份目录")?;
+    let (path, backup_id, created_ms, dir_id) = create_unique_backup_dir(&glaze, &plan.id)?;
+    let mut guard = BackupGuard::new(path.clone());
     guard.id = Some(dir_id);
 
     let backup_canon = fs::canonicalize(&path)
@@ -928,8 +770,8 @@ fn make_backup(plan: &DeletePlan, faults: &Faults) -> Result<Backup, String> {
     if overlaps(&backup_canon, &target_canon)
         || overlaps(&backup_canon, &saves_canon)
         || overlaps(&backup_canon, &gs)
-        || !backup_canon.starts_with(&glaze_canon)
-        || backup_canon == glaze_canon
+        || !backup_canon.starts_with(&glaze.canonical)
+        || backup_canon == glaze.canonical
     {
         return Err(format!(
             "备份目录 {} 与实例或共享存档路径重叠，已拒绝",
@@ -940,68 +782,45 @@ fn make_backup(plan: &DeletePlan, faults: &Faults) -> Result<Backup, String> {
     let backup_saves = path.join("saves");
     fs::create_dir(&backup_saves)
         .map_err(|e| format!("创建备份存档目录失败 {}：{e}", backup_saves.display()))?;
-    copy_tree(&plan.snapshot.tree, &saves, &backup_saves, faults)?;
+    copy_tree(
+        &plan.snapshot.tree,
+        &saves,
+        &backup_saves,
+        faults.write_fail_at,
+    )?;
 
     check_plain_dir(&backup_saves, "备份存档目录")?;
     let mut backup_tree = Tree::new();
-    collect_dir(&backup_saves, Path::new(""), &mut backup_tree)?;
+    collect_dir(&backup_saves, Path::new(""), &mut backup_tree, 0)?;
     if faults.verify_fail || !same_tree_content(&backup_tree, &plan.snapshot.tree) {
         return Err(format!(
             "备份校验失败：{} 与源存档不一致",
             backup_saves.display()
         ));
     }
+    let manifest = BackupManifest {
+        schema: SCHEMA,
+        backup_id: backup_id.clone(),
+        source: plan.id.clone(),
+        isolated: true,
+        created_ms,
+        kind: "version_delete".into(),
+        entries: entries_from_tree(&backup_tree)?,
+    };
+    write_backup_manifest(&path, &manifest)?;
+    if faults.verify_fail {
+        return Err(format!("备份校验失败：{}", path.display()));
+    }
+    verify_backup_manifest_against_tree(&path, &backup_id, &manifest, &backup_tree)?;
 
     let returned = guard.disarm();
     Ok(Backup {
         root: returned,
         dir_id,
         tree: backup_tree,
+        backup_id,
+        manifest,
     })
-}
-
-// A copied file can have a new mtime; compare its contents separately from source identity.
-fn same_tree_content(left: &Tree, right: &Tree) -> bool {
-    left.len() == right.len() && left.iter().all(|(path, node)| {
-        match (node, right.get(path)) {
-            (Node::Dir, Some(Node::Dir)) => true,
-            (Node::File { size: a, sha: a_sha, .. }, Some(Node::File { size: b, sha: b_sha, .. })) => a == b && a_sha == b_sha,
-            _ => false,
-        }
-    })
-}
-
-fn copy_tree(tree: &Tree, src_root: &Path, dst_root: &Path, faults: &Faults) -> Result<(), String> {
-    let mut file_idx = 0usize;
-    for (rel, node) in tree {
-        let src = src_root.join(rel);
-        let dst = dst_root.join(rel);
-        match node {
-            Node::Dir => {
-                fs::create_dir_all(&dst)
-                    .map_err(|e| format!("创建备份目录失败 {}：{e}", dst.display()))?;
-            }
-            Node::File { .. } => {
-                if faults.write_fail_at == Some(file_idx) {
-                    return Err(format!("写入备份文件失败（模拟）：{}", dst.display()));
-                }
-                file_idx += 1;
-                let mut input = fs::File::open(&src)
-                    .map_err(|e| format!("读取源文件失败 {}：{e}", src.display()))?;
-                let mut output = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&dst)
-                    .map_err(|e| format!("创建备份文件失败 {}：{e}", dst.display()))?;
-                std::io::copy(&mut input, &mut output)
-                    .map_err(|e| format!("写入备份文件失败 {}：{e}", dst.display()))?;
-                output
-                    .sync_all()
-                    .map_err(|e| format!("写入备份文件失败 {}：{e}", dst.display()))?;
-            }
-        }
-    }
-    Ok(())
 }
 
 fn available_bytes(path: &Path, faults: &Faults) -> Option<u64> {
@@ -1016,6 +835,7 @@ mod tests {
     use super::super::{delete_version, plan_delete_version};
     use super::*;
     use std::collections::BTreeMap as TestMap;
+    use std::time::UNIX_EPOCH;
 
     fn fixture(name: &str) -> PathBuf {
         let base = Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -154,3 +154,22 @@ export struct CloneOptionItem {
     meta: string,
     checked: bool,
 }
+
+// 存档管理弹窗：当前世界条目（顺序与后端目录严格一致）
+export struct SaveWorldItem {
+    name: string,
+    size: string,
+    modified: string,
+}
+
+// 存档管理弹窗：本游戏根下的备份条目（顺序与后端目录严格一致）
+export struct SaveBackupItem {
+    backup-id: string,
+    world-name: string,
+    source: string,
+    scope: string,
+    size: string,
+    created: string,
+    modified: string,
+    can-overwrite: bool,
+}

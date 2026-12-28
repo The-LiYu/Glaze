@@ -7,6 +7,7 @@ mod export;
 mod loader;
 mod instance;
 pub(crate) mod missing;
+pub(crate) mod saves;
 mod skin;
 
 pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
@@ -16,5 +17,6 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
     instance::bind(ui, state.clone());
     export::bind(ui, state.clone());
     missing::bind(ui, state.clone());
+    saves::bind(ui, state.clone());
     skin::bind(ui, state);
 }

@@ -11,7 +11,8 @@ pub(crate) use crate::util::*;
 // Slint 生成的界面类型与数据结构都在 crate 根
 pub(crate) use crate::{
     AccountItem, AppWindow, CapeItem, CloneOptionItem, DlItem, DownloadTask, ExportItem, JavaItem,
-    ModItem, PackMissingItem, ResDepItem, ResItem, ResVerItem, RootItem, VersionItem,
+    ModItem, PackMissingItem, ResDepItem, ResItem, ResVerItem, RootItem, SaveBackupItem,
+    SaveWorldItem, VersionItem,
 };
 
 // 同级业务模块：各页里直接写 settings:: / paths:: / mc:: 等

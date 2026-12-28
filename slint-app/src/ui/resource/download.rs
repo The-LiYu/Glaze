@@ -88,7 +88,9 @@ fn toast(u: &AppWindow, text: impl Into<SharedString>) {
 }
 
 fn busy(u: &AppWindow) -> bool {
-    if let Some(msg) = crate::ui::version::cloning::busy_message_if_busy(u) {
+    if let Some(msg) = crate::ui::version::cloning::busy_message_if_busy(u)
+        .or_else(|| crate::ui::version::saves::busy_message_if_busy(u))
+    {
         toast(u, msg);
         return true;
     }

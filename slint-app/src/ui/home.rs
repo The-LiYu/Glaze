@@ -140,6 +140,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             fill_sel(&u, &s);
             drop(s);
             crate::ui::version::cloning::on_context_changed(&u);
+            crate::ui::version::saves::on_context_changed(&u);
         });
     }
     // 搜索
@@ -225,7 +226,9 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let st = state.clone();
         ui.on_switch_root(move |id| {
             let Some(u) = u.upgrade() else { return };
-            if let Some(msg) = crate::ui::version::cloning::busy_message_if_busy(&u) {
+            if let Some(msg) = crate::ui::version::cloning::busy_message_if_busy(&u)
+                .or_else(|| crate::ui::version::saves::busy_message_if_busy(&u))
+            {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);
                 return;
@@ -265,6 +268,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             u.set_root_name(SharedString::from(root_name_of(&cfg, &gr)));
             u.set_game_path(SharedString::from(gr.to_string_lossy().to_string()));
             crate::ui::version::cloning::on_context_changed(&u);
+            crate::ui::version::saves::on_context_changed(&u);
             u.set_toast_text(SharedString::from(format!("已切换到 {label}")));
             u.set_show_toast(true);
         });
@@ -286,8 +290,8 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 }
                 1 => open_path(&paths::game_dir(), false),
                 2 => open_path(&paths::logs_dir(), false),
-                // 3 mods / 4 saves / 5 screenshots：都在实例目录下（按是否版本隔离取根）
-                3..=5 => {
+                // 3 mods / 5 screenshots：都在实例目录下（按是否版本隔离取根）
+                3 | 5 => {
                     let n = u.get_sel_name().to_string();
                     if n.trim().is_empty() {
                         u.set_toast_text(SharedString::from("先在左边选一个版本"));
@@ -296,12 +300,36 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     }
                     let cfg = settings::Settings::load();
                     let base = paths::instance_dir(&n, cfg.version_isolation);
-                    let sub = match kind {
-                        3 => "mods",
-                        4 => "saves",
-                        _ => "screenshots",
-                    };
+                    let sub = if kind == 3 { "mods" } else { "screenshots" };
                     open_path(&base.join(sub), false);
+                }
+                // 4 saves：忙时拦截，且仅打开已存在、父链安全的普通目录，绝不自动创建
+                4 => {
+                    let n = u.get_sel_name().to_string();
+                    if n.trim().is_empty() {
+                        u.set_toast_text(SharedString::from("先在左边选一个版本"));
+                        u.set_show_toast(true);
+                        return;
+                    }
+                    if let Some(msg) = crate::ui::version::saves::busy_message_if_busy(&u)
+                        .or_else(|| crate::ui::version::cloning::busy_message_if_busy(&u))
+                    {
+                        u.set_toast_text(SharedString::from(msg));
+                        u.set_show_toast(true);
+                        return;
+                    }
+                    let cfg = instance::effective(&settings::Settings::load(), &n);
+                    match crate::ui::version::saves::validated_existing_saves_dir(
+                        &paths::game_dir(),
+                        &n,
+                        cfg.version_isolation,
+                    ) {
+                        Ok(dir) => open_path(&dir, true),
+                        Err(msg) => {
+                            u.set_toast_text(SharedString::from(msg));
+                            u.set_show_toast(true);
+                        }
+                    }
                 }
                 _ => open_path(&paths::config_path(), true),
             }

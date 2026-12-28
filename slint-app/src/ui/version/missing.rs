@@ -865,6 +865,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let key = InstanceKey::of(&target);
             if let Some(msg) =
                 super::cloning::busy_conflict_for_instance(&u, &target.game_root, &target.name)
+                    .or_else(|| super::saves::busy_message_if_busy(&u))
             {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);
@@ -1023,6 +1024,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let key = InstanceKey::of(&target);
             if let Some(msg) =
                 super::cloning::busy_conflict_for_instance(&u, &target.game_root, &target.name)
+                    .or_else(|| super::saves::busy_message_if_busy(&u))
             {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);

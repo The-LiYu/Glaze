@@ -235,6 +235,13 @@ pub(crate) fn handle_close_request(u: &AppWindow) -> slint::CloseRequestResponse
         u.set_show_toast(true);
         return slint::CloseRequestResponse::KeepWindowShown;
     }
+    if u.get_saves_busy() || crate::ui::version::saves::busy() {
+        u.set_toast_text(SharedString::from(
+            "正在执行存档操作，请等待完成或取消后再关闭启动器",
+        ));
+        u.set_show_toast(true);
+        return slint::CloseRequestResponse::KeepWindowShown;
+    }
     capture(u.window());
     slint::CloseRequestResponse::HideWindow
 }

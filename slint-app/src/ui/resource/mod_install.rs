@@ -801,7 +801,9 @@ impl Target {
 pub(super) fn start(u: &AppWindow, state: &AppState, source: Source) {
     let candidate = u.get_resource_delivery_candidate();
     u.set_resource_delivery_candidate(Default::default());
-    if let Some(msg) = crate::ui::version::cloning::busy_message_if_busy(u) {
+    if let Some(msg) = crate::ui::version::cloning::busy_message_if_busy(u)
+        .or_else(|| crate::ui::version::saves::busy_message_if_busy(u))
+    {
         u.set_toast_text(msg.into());
         u.set_show_toast(true);
         return;

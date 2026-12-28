@@ -96,16 +96,16 @@ fn changed(msg: impl Into<String>) -> CloneError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileId {
-    volume: u64,
-    index: u64,
+pub(super) struct FileId {
+    pub(super) volume: u64,
+    pub(super) index: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct FileSnap {
-    size: u64,
-    sha: [u8; 32],
-    id: FileId,
+pub(super) struct FileSnap {
+    pub(super) size: u64,
+    pub(super) sha: [u8; 32],
+    pub(super) id: FileId,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,7 +122,7 @@ struct DirRef {
     handle: fs::File,
 }
 
-enum DirErr {
+pub(super) enum DirErr {
     Link(String),
     Gone(String),
     Other(String),
@@ -252,7 +252,7 @@ struct ChainNode {
     value: Value,
 }
 
-fn is_reparse(meta: &fs::Metadata) -> bool {
+pub(super) fn is_reparse(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
@@ -269,7 +269,7 @@ fn is_reparse(meta: &fs::Metadata) -> bool {
 }
 
 #[cfg(windows)]
-fn file_identity_links(file: &fs::File) -> std::io::Result<(FileId, u32)> {
+pub(super) fn file_identity_links(file: &fs::File) -> std::io::Result<(FileId, u32)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
@@ -290,7 +290,7 @@ fn file_identity_links(file: &fs::File) -> std::io::Result<(FileId, u32)> {
 }
 
 #[cfg(unix)]
-fn file_identity_links(file: &fs::File) -> std::io::Result<(FileId, u32)> {
+pub(super) fn file_identity_links(file: &fs::File) -> std::io::Result<(FileId, u32)> {
     use std::os::unix::fs::MetadataExt;
     let m = file.metadata()?;
     Ok((
@@ -302,19 +302,19 @@ fn file_identity_links(file: &fs::File) -> std::io::Result<(FileId, u32)> {
     ))
 }
 
-fn directory_id(file: &fs::File) -> std::io::Result<(u64, u64)> {
+pub(super) fn directory_id(file: &fs::File) -> std::io::Result<(u64, u64)> {
     let (id, _) = file_identity_links(file)?;
     Ok((id.volume, id.index))
 }
 
-fn open_plain_dir(
+pub(super) fn open_plain_dir(
     path: &Path,
     what: &str,
 ) -> Result<(fs::File, (u64, u64), PathBuf), DirErr> {
     open_plain_dir_mode(path, what, true)
 }
 
-fn open_plain_dir_locked(
+pub(super) fn open_plain_dir_locked(
     path: &Path,
     what: &str,
 ) -> Result<(fs::File, (u64, u64), PathBuf), DirErr> {
@@ -402,14 +402,14 @@ fn open_plain_dir_mode(
     Ok((file, id, canonical))
 }
 
-enum FsErr {
+pub(super) enum FsErr {
     Link(String),
     Missing(String),
     Other(String),
     Cancelled,
 }
 
-fn open_plain_file(path: &Path, what: &str) -> Result<(fs::File, u64), FsErr> {
+pub(super) fn open_plain_file(path: &Path, what: &str) -> Result<(fs::File, u64), FsErr> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -467,7 +467,7 @@ fn open_plain_file(path: &Path, what: &str) -> Result<(fs::File, u64), FsErr> {
     Ok((file, meta2.len()))
 }
 
-fn read_plain_file_with_snap(
+pub(super) fn read_plain_file_with_snap(
     path: &Path,
     what: &str,
 ) -> Result<(Vec<u8>, FileSnap), FsErr> {
@@ -650,7 +650,7 @@ fn check_target_available_plan(versions: &Path, target: &str) -> Result<(), Stri
     }
 }
 
-fn rel_to_path(root: &Path, rel: &str) -> PathBuf {
+pub(super) fn rel_to_path(root: &Path, rel: &str) -> PathBuf {
     let mut out = root.to_path_buf();
     for seg in rel.split('/') {
         out.push(seg);
@@ -2214,21 +2214,21 @@ struct Faults {
 }
 
 #[derive(Debug, Default)]
-struct StageOwnership {
-    root: Option<(u64, u64)>,
-    dirs: BTreeMap<String, (u64, u64)>,
-    files: BTreeMap<String, FileId>,
+pub(super) struct StageOwnership {
+    pub(super) root: Option<(u64, u64)>,
+    pub(super) dirs: BTreeMap<String, (u64, u64)>,
+    pub(super) files: BTreeMap<String, FileId>,
 }
 
-struct StagingGuard {
-    path: PathBuf,
-    canonical: PathBuf,
-    owned: StageOwnership,
-    armed: bool,
+pub(super) struct StagingGuard {
+    pub(super) path: PathBuf,
+    pub(super) canonical: PathBuf,
+    pub(super) owned: StageOwnership,
+    pub(super) armed: bool,
 }
 
 impl StagingGuard {
-    fn new(path: PathBuf, canonical: PathBuf, id: (u64, u64)) -> Self {
+    pub(super) fn new(path: PathBuf, canonical: PathBuf, id: (u64, u64)) -> Self {
         Self {
             path,
             canonical,
@@ -2241,7 +2241,11 @@ impl StagingGuard {
         }
     }
 
-    fn cleanup(&mut self, cleanup_hook: Option<StageHook>) -> Option<PathBuf> {
+    pub(super) fn cleanup_owned(&mut self) -> Option<PathBuf> {
+        self.cleanup(None)
+    }
+
+    pub(super) fn cleanup(&mut self, cleanup_hook: Option<StageHook>) -> Option<PathBuf> {
         if !self.armed {
             return None;
         }
@@ -2258,7 +2262,7 @@ impl StagingGuard {
         cleanup_stage_owned(&self.path, &self.canonical, &self.owned, cleanup_hook)
     }
 
-    fn disarm(mut self) -> PathBuf {
+    pub(super) fn disarm(mut self) -> PathBuf {
         self.armed = false;
         self.path.clone()
     }
@@ -2272,7 +2276,7 @@ impl Drop for StagingGuard {
     }
 }
 
-fn canonical_child(root_canonical: &Path, rel: &str) -> PathBuf {
+pub(super) fn canonical_child(root_canonical: &Path, rel: &str) -> PathBuf {
     let mut out = root_canonical.to_path_buf();
     for seg in rel.split('/') {
         if !seg.is_empty() {
@@ -2282,7 +2286,7 @@ fn canonical_child(root_canonical: &Path, rel: &str) -> PathBuf {
     out
 }
 
-fn verify_locked_parent(
+pub(super) fn verify_locked_parent(
     stage_path: &Path,
     stage_canonical: &Path,
     owned: &StageOwnership,
@@ -3020,7 +3024,7 @@ fn verify_staging(
     Ok(())
 }
 
-fn is_already_exists_error(e: &std::io::Error) -> bool {
+pub(super) fn is_already_exists_error(e: &std::io::Error) -> bool {
     if e.kind() == std::io::ErrorKind::AlreadyExists {
         return true;
     }
@@ -3035,7 +3039,7 @@ fn is_already_exists_error(e: &std::io::Error) -> bool {
 }
 
 #[cfg(windows)]
-fn rename_dir_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(super) fn rename_dir_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     let from_w: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -3047,7 +3051,7 @@ fn rename_dir_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn rename_dir_no_replace(_from: &Path, _to: &Path) -> std::io::Result<()> {
+pub(super) fn rename_dir_no_replace(_from: &Path, _to: &Path) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "当前平台无法保证无覆盖目录改名，已安全失败",

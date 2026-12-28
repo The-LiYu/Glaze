@@ -52,6 +52,7 @@ export component HomePage inherits Rectangle {
     callback select-version(string);
     callback ver-reorder(int, int);
     callback open-dir(int);
+    callback open-saves();
     callback open-account();
     callback launch();
     callback stop-game();
@@ -520,7 +521,7 @@ export component HomePage inherits Rectangle {
                     spacing: 10px;
                     QuickCard { label: "版本目录"; kind: 8; clickable: root.has-sel; clicked => { root.open-dir(0); } }
                     QuickCard { label: "Mod 目录"; kind: 2; clickable: root.has-sel && root.sel-loader != ""; clicked => { root.open-dir(3); } }
-                    QuickCard { label: "存档目录"; kind: 11; clickable: root.has-sel; clicked => { root.open-dir(4); } }
+                    QuickCard { label: "存档管理"; kind: 11; clickable: root.has-sel; clicked => { root.open-saves(); } }
                     QuickCard { label: "截图目录"; kind: 12; clickable: root.has-sel; clicked => { root.open-dir(5); } }
                 }
 

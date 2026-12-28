@@ -468,7 +468,9 @@ fn current_mods_busy_msg(u: &AppWindow) -> Option<String> {
             &game_root,
             &version_name,
             &mods_dir,
-        ) {
+        )
+        .or_else(|| crate::ui::version::saves::busy_message_if_busy(u))
+        {
             return Some(msg);
         }
     }
@@ -541,6 +543,7 @@ fn cross_module_conflict(
     }
     if let Some(msg) =
         crate::ui::version::cloning::busy_conflict_for_mods(u, game_root, version_name, mods_dir)
+            .or_else(|| crate::ui::version::saves::busy_message_if_busy(u))
     {
         return Some(msg);
     }
@@ -2036,6 +2039,7 @@ pub(crate) fn bind(ui: &AppWindow) {
                 .or_else(|| {
                     crate::ui::version::cloning::busy_conflict_for_mods(&u, &game_root, &name, &dir)
                 })
+                .or_else(|| crate::ui::version::saves::busy_message_if_busy(&u))
                 .or_else(|| current_mods_busy_msg(&u))
             {
                 toast(&u, &msg);
@@ -2050,11 +2054,14 @@ pub(crate) fn bind(ui: &AppWindow) {
                 let Some(path) = picked else { return };
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(u) = weak.upgrade() else { return };
-                    if let Some(msg) = mods_dir_is_busy(&dir).or_else(|| {
-                        crate::ui::version::cloning::busy_conflict_for_mods(
-                            &u, &game_root, &name, &dir,
-                        )
-                    }) {
+                    if let Some(msg) = mods_dir_is_busy(&dir)
+                        .or_else(|| {
+                            crate::ui::version::cloning::busy_conflict_for_mods(
+                                &u, &game_root, &name, &dir,
+                            )
+                        })
+                        .or_else(|| crate::ui::version::saves::busy_message_if_busy(&u))
+                    {
                         toast(&u, &msg);
                         return;
                     }
@@ -3143,6 +3150,7 @@ mod tests {
     fn reset_mods_state() {
         reset_test_state();
         crate::ui::version::cloning::reset_test_state();
+        crate::ui::version::saves::reset_test_state();
     }
 
     fn write_test_jar(path: &Path, id: &str, name: &str, version: &str) {

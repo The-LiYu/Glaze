@@ -56,6 +56,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             }
             if let Some(msg) =
                 super::cloning::busy_conflict_for_instance(&u, &paths::game_dir(), &name)
+                    .or_else(|| super::saves::busy_message_if_busy(&u))
             {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);
@@ -128,6 +129,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             }
             if let Some(msg) =
                 super::cloning::busy_conflict_for_instance(&u, &paths::game_dir(), &name)
+                    .or_else(|| super::saves::busy_message_if_busy(&u))
             {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);

@@ -3,10 +3,11 @@
 
 import { ListView, ScrollView } from "std-widgets.slint";
 
-import { ChangelogBlock, CloneOptionItem, VersionItem, DlItem, DownloadTask, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ResDepItem, ModItem, ExportItem, PackMissingItem, ResDeliveryRow } from "types.slint";
+import { ChangelogBlock, CloneOptionItem, SaveWorldItem, SaveBackupItem, VersionItem, DlItem, DownloadTask, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ResDepItem, ModItem, ExportItem, PackMissingItem, ResDeliveryRow } from "types.slint";
 
 import { CapeItem } from "types.slint";
 import { PackMissingDialog } from "pack_missing.slint";
+import { SavesDialog } from "saves_dialog.slint";
 import { SkinPage } from "pages/skin.slint";
 import { ModsPage } from "pages/mods.slint";
 import { SettingsPage } from "pages/settings.slint";
@@ -336,6 +337,32 @@ export component AppWindow inherits Window {
     changed clone-target => {
         root.clone-target-edited(root.clone-target);
     }
+    // 存档管理弹窗（G09）
+    in-out property <bool> show-saves: false;
+    in-out property <string> saves-instance: "";
+    in-out property <bool> saves-isolated: true;
+    // idle | loading | previewing | ready | applying
+    in-out property <string> saves-phase: "";
+    in-out property <bool> saves-busy: false;
+    in-out property <bool> saves-cancelling: false;
+    in-out property <[SaveWorldItem]> saves-worlds;
+    in-out property <[SaveBackupItem]> saves-backups;
+    in-out property <[string]> saves-warnings;
+    in-out property <string> saves-status: "";
+    in-out property <string> saves-error: "";
+    in-out property <string> saves-last-result: "";
+    in-out property <float> saves-progress: 0.0;
+    in-out property <bool> saves-indeterminate: true;
+    in-out property <string> saves-progress-text: "";
+    in-out property <string> saves-preview-title: "";
+    in-out property <string> saves-preview-source: "";
+    in-out property <string> saves-preview-target: "";
+    in-out property <string> saves-preview-size: "";
+    in-out property <string> saves-preview-existing: "";
+    in-out property <string> saves-preview-shared-note: "";
+    in-out property <string> saves-preview-preserve-note: "";
+    in-out property <string> saves-preview-confirm-label: "确认";
+    in-out property <bool> saves-preview-overwrite: false;
     // 删除账号确认
     in-out property <bool> show-acc-del: false;
     in-out property <string> acc-del-name: "";
@@ -640,6 +667,13 @@ export component AppWindow inherits Window {
     callback clone-toggle(string);
     callback clone-confirm();
     callback clone-cancel();
+    callback open-saves();
+    callback refresh-saves();
+    callback backup-save(int);
+    callback restore-save(int, bool);
+    callback confirm-save();
+    callback cancel-save();
+    callback close-saves();
     callback ms-login();
     /// 关闭账号弹窗：同时清掉设备码等待状态，下次打开回到初始界面
     callback close-account();
@@ -963,6 +997,7 @@ export component AppWindow inherits Window {
                     select-version(a) => { root.select-version(a); }
                     ver-reorder(a, b) => { root.ver-reorder(a, b); }
                     open-dir(a) => { root.open-dir(a); }
+                    open-saves() => { root.open-saves(); }
                     open-account() => { root.open-account(); }
                     launch() => { root.launch(); }
                     stop-game() => { root.stop-game(); }
@@ -2839,6 +2874,41 @@ export component AppWindow inherits Window {
         recheck => { root.recheck-pack-missing(); }
         open-link(key) => { root.open-pack-missing-link(key); }
         cancel-retry => { root.cancel-pack-missing-retry(); }
+    }
+
+    // ---------- 存档管理 ----------
+    SavesDialog {
+        open: root.show-saves;
+        instance-name: root.saves-instance;
+        isolated: root.saves-isolated;
+        phase: root.saves-phase;
+        busy: root.saves-busy;
+        cancelling: root.saves-cancelling;
+        worlds: root.saves-worlds;
+        backups: root.saves-backups;
+        warnings: root.saves-warnings;
+        status: root.saves-status;
+        error: root.saves-error;
+        last-result: root.saves-last-result;
+        progress: root.saves-progress;
+        indeterminate: root.saves-indeterminate;
+        progress-text: root.saves-progress-text;
+        preview-title: root.saves-preview-title;
+        preview-source: root.saves-preview-source;
+        preview-target: root.saves-preview-target;
+        preview-size: root.saves-preview-size;
+        preview-existing: root.saves-preview-existing;
+        preview-shared-note: root.saves-preview-shared-note;
+        preview-preserve-note: root.saves-preview-preserve-note;
+        preview-confirm-label: root.saves-preview-confirm-label;
+        preview-overwrite: root.saves-preview-overwrite;
+        open-dir => { root.open-dir(4); }
+        refresh => { root.refresh-saves(); }
+        backup(i) => { root.backup-save(i); }
+        restore(i, ov) => { root.restore-save(i, ov); }
+        confirm => { root.confirm-save(); }
+        cancel => { root.cancel-save(); }
+        close => { root.close-saves(); }
     }
 
     // ---------- 错误弹窗 ----------

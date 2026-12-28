@@ -139,13 +139,18 @@ pub fn ensure_dirs() -> std::io::Result<()> {
     Ok(())
 }
 
+/// 指定游戏根下的版本隔离目录；调用方已固定根与隔离状态时使用。
+pub fn instance_dir_at(root: &std::path::Path, version: &str, isolated: bool) -> PathBuf {
+    if isolated {
+        root.join("versions").join(version)
+    } else {
+        root.to_path_buf()
+    }
+}
+
 /// 版本隔离相关目录
 pub fn instance_dir(version: &str, isolated: bool) -> PathBuf {
-    if isolated {
-        versions_dir().join(version)
-    } else {
-        game_dir()
-    }
+    instance_dir_at(&game_dir(), version, isolated)
 }
 
 
