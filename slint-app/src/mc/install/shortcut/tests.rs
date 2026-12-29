@@ -480,20 +480,6 @@ fn parse_args_is_strict_and_never_falls_back() {
 }
 
 #[cfg(windows)]
-const READ_SHORTCUT_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
-$shell = New-Object -ComObject WScript.Shell
-$path = [System.IO.Path]::GetFullPath($env:GLAZE_G15_TEST_LNK)
-if (-not [System.IO.File]::Exists($path)) { throw 'Shortcut file is missing' }
-$shortcut = $shell.CreateShortcut($path)
-$data = @{
-  target = $shortcut.TargetPath
-  arguments = $shortcut.Arguments
-  workdir = $shortcut.WorkingDirectory
-} | ConvertTo-Json -Compress
-[System.IO.File]::WriteAllText($env:GLAZE_G15_TEST_OUT, $data, (New-Object System.Text.UTF8Encoding($false)))
-"#;
-
-#[cfg(windows)]
 fn run_powershell(script: &str, envs: &[(&str, &std::ffi::OsStr)]) -> bool {
     run_powershell_script(script, envs, "测试 PowerShell").is_ok()
 }
@@ -522,17 +508,21 @@ fn write_shortcut_creates_unicode_lnk_reads_back_and_never_overwrites() {
     assert_eq!(bytes.get(4..20), Some(&LNK_CLSID[..]));
     assert!(!String::from_utf8_lossy(&bytes).contains("SECRET"));
 
-    // The fixture intentionally contains a parent path component. Pass an
-    // unambiguous absolute path to Shell COM, independent of its working directory.
+    // The fixture intentionally contains a parent path component and a Unicode
+    // .lnk name. Read the final published file back explicitly through the native
+    // Unicode IShellLinkW/IPersistFile API, independent of the writer's staging read.
     let dest = normalize_abs_lexical(&dest).unwrap();
     assert!(dest.is_file());
     let out = normalize_abs_lexical(&fx.base.join("readback.json")).unwrap();
-    let script = READ_SHORTCUT_SCRIPT;
     let envs = [
-        ("GLAZE_G15_TEST_LNK", dest.as_os_str()),
-        ("GLAZE_G15_TEST_OUT", out.as_os_str()),
+        ("GLAZE_G15_SHORTCUT_OP", std::ffi::OsStr::new("read")),
+        ("GLAZE_G15_SHORTCUT_READ_LNK", dest.as_os_str()),
+        ("GLAZE_G15_SHORTCUT_READ_OUT", out.as_os_str()),
     ];
-    assert!(run_powershell(script, &envs), "读取临时 .lnk 失败");
+    assert!(
+        run_powershell(SHORTCUT_SCRIPT, &envs),
+        "读取已发布 .lnk 失败"
+    );
     let text = std::fs::read_to_string(&out).unwrap();
     let value: serde_json::Value = serde_json::from_str(&text).unwrap();
     let exe = std::env::current_exe().unwrap();

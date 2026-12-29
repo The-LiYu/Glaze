@@ -638,31 +638,199 @@ const LNK_HEADER_BYTES: usize = 76;
 #[cfg(windows)]
 const MAX_LNK_BYTES: u64 = 1024 * 1024;
 
+// Native Unicode IShellLinkW/IPersistFile helper. WScript.Shell's automation
+// wrapper can lose Unicode .lnk paths (e.g. non-ANSI names on English-locale
+// Windows); the COM interfaces below take and return UTF-16 directly.
 #[cfg(windows)]
-const WRITE_SHORTCUT_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
-$shell = New-Object -ComObject WScript.Shell
-$shortcut = $shell.CreateShortcut($env:GLAZE_G15_SHORTCUT_TMP)
-$shortcut.TargetPath = $env:GLAZE_G15_SHORTCUT_EXE
-$shortcut.Arguments = $env:GLAZE_G15_SHORTCUT_ARGS
-$shortcut.WorkingDirectory = $env:GLAZE_G15_SHORTCUT_WORKDIR
-$shortcut.WindowStyle = 1
-$shortcut.Save()
-"#;
+const SHORTCUT_SCRIPT: &str = r##"$ErrorActionPreference = 'Stop'
+$code = @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
 
-#[cfg(windows)]
-const READ_SHORTCUT_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
-$shell = New-Object -ComObject WScript.Shell
-# Shell COM can return an empty shortcut object for an unresolved path.
-$path = [System.IO.Path]::GetFullPath($env:GLAZE_G15_SHORTCUT_READ_LNK)
-if (-not [System.IO.File]::Exists($path)) { throw 'Shortcut file is missing' }
-$shortcut = $shell.CreateShortcut($path)
-$data = @{
-  target = $shortcut.TargetPath
-  arguments = $shortcut.Arguments
-  workdir = $shortcut.WorkingDirectory
-} | ConvertTo-Json -Compress
-[System.IO.File]::WriteAllText($env:GLAZE_G15_SHORTCUT_READ_OUT, $data, (New-Object System.Text.UTF8Encoding($false)))
-"#;
+[ComImport]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+[Guid("000214F9-0000-0000-C000-000000000046")]
+public interface IGlazeShellLinkW
+{
+    [PreserveSig] int GetPath(IntPtr pszFile, int cch, IntPtr pfd, uint fFlags);
+    [PreserveSig] int GetIDList(out IntPtr ppidl);
+    [PreserveSig] int SetIDList(IntPtr pidl);
+    [PreserveSig] int GetDescription(IntPtr pszName, int cch);
+    [PreserveSig] int SetDescription([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+    [PreserveSig] int GetWorkingDirectory(IntPtr pszDir, int cch);
+    [PreserveSig] int SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string pszDir);
+    [PreserveSig] int GetArguments(IntPtr pszArgs, int cch);
+    [PreserveSig] int SetArguments([MarshalAs(UnmanagedType.LPWStr)] string pszArgs);
+    [PreserveSig] int GetHotkey(out ushort pwHotkey);
+    [PreserveSig] int SetHotkey(ushort wHotkey);
+    [PreserveSig] int GetShowCmd(out int piShowCmd);
+    [PreserveSig] int SetShowCmd(int iShowCmd);
+    [PreserveSig] int GetIconLocation(IntPtr pszIconPath, int cchIconPath, out int piIcon);
+    [PreserveSig] int SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string pszIcon, int iIcon);
+    [PreserveSig] int SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string pszPathRel, uint dwReserved);
+    [PreserveSig] int Resolve(IntPtr hwnd, uint fFlags);
+    [PreserveSig] int SetPath([MarshalAs(UnmanagedType.LPWStr)] string pszFile);
+}
+
+[ComImport]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+[Guid("0000010b-0000-0000-C000-000000000046")]
+public interface IGlazePersistFile
+{
+    [PreserveSig] int GetClassID(out Guid pClassID);
+    [PreserveSig] int IsDirty();
+    [PreserveSig] int Load([MarshalAs(UnmanagedType.LPWStr)] string pszFileName, uint dwMode);
+    [PreserveSig] int Save([MarshalAs(UnmanagedType.LPWStr)] string pszFileName, [MarshalAs(UnmanagedType.Bool)] bool fRemember);
+    [PreserveSig] int SaveCompleted([MarshalAs(UnmanagedType.LPWStr)] string pszFileName);
+    [PreserveSig] int GetCurFile(out IntPtr ppszFileName);
+}
+
+public static class GlazeShortcutIo
+{
+    private const int MaxChars = 32768;
+    private const uint RawPath = 4;
+    private const int ShowNormal = 1;
+
+    public static void Write(string lnkPath, string targetPath, string arguments, string workingDirectory)
+    {
+        Require(lnkPath, "shortcut path");
+        Require(targetPath, "shortcut target");
+        Require(arguments, "shortcut arguments");
+        Require(workingDirectory, "shortcut workdir");
+        object instance = CreateShellLink();
+        IGlazeShellLinkW link = (IGlazeShellLinkW)instance;
+        Check("SetPath", link.SetPath(targetPath));
+        Check("SetArguments", link.SetArguments(arguments));
+        Check("SetWorkingDirectory", link.SetWorkingDirectory(workingDirectory));
+        Check("SetShowCmd", link.SetShowCmd(ShowNormal));
+        IGlazePersistFile file = (IGlazePersistFile)instance;
+        Check("IPersistFile.Save", file.Save(lnkPath, true));
+    }
+
+    public static void Read(string lnkPath, string outPath)
+    {
+        Require(lnkPath, "shortcut read path");
+        Require(outPath, "shortcut output path");
+        object instance = CreateShellLink();
+        IGlazePersistFile file = (IGlazePersistFile)instance;
+        Check("IPersistFile.Load", file.Load(lnkPath, 0));
+        IGlazeShellLinkW link = (IGlazeShellLinkW)instance;
+        string target = ReadField(link, 0);
+        string arguments = ReadField(link, 1);
+        string workdir = ReadField(link, 2);
+        string json = "{\"target\":" + JsonString(target) + ",\"arguments\":" + JsonString(arguments) + ",\"workdir\":" + JsonString(workdir) + "}";
+        using (FileStream stream = new FileStream(outPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        using (StreamWriter writer = new StreamWriter(stream, new UTF8Encoding(false)))
+        {
+            writer.Write(json);
+        }
+    }
+
+    private static object CreateShellLink()
+    {
+        Type type = Type.GetTypeFromCLSID(new Guid("00021401-0000-0000-C000-000000000046"));
+        return Activator.CreateInstance(type);
+    }
+
+    private static void Require(string value, string what)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            throw new Exception(what + " is missing");
+        }
+    }
+
+    private static void Check(string operation, int hr)
+    {
+        if (hr < 0)
+        {
+            throw new Exception(operation + " failed HRESULT=0x" + hr.ToString("X8"));
+        }
+    }
+
+    private static string ReadField(IGlazeShellLinkW link, int field)
+    {
+        IntPtr buffer = Marshal.AllocHGlobal(MaxChars * 2);
+        try
+        {
+            Marshal.Copy(new byte[MaxChars * 2], 0, buffer, MaxChars * 2);
+            int hr;
+            if (field == 0)
+            {
+                hr = link.GetPath(buffer, MaxChars, IntPtr.Zero, RawPath);
+            }
+            else if (field == 1)
+            {
+                hr = link.GetArguments(buffer, MaxChars);
+            }
+            else
+            {
+                hr = link.GetWorkingDirectory(buffer, MaxChars);
+            }
+            if (hr < 0)
+            {
+                throw new Exception(FieldName(field) + " read failed HRESULT=0x" + hr.ToString("X8"));
+            }
+            int len = 0;
+            while (len < MaxChars && Marshal.ReadInt16(buffer, len * 2) != 0) len++;
+            if (len == MaxChars) throw new Exception(FieldName(field) + " is not terminated");
+            string value = Marshal.PtrToStringUni(buffer, len);
+            return value == null ? "" : value;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    private static string FieldName(int field)
+    {
+        if (field == 0) return "target";
+        if (field == 1) return "arguments";
+        return "workdir";
+    }
+
+    private static string JsonString(string value)
+    {
+        StringBuilder builder = new StringBuilder(value.Length + 2);
+        builder.Append('"');
+        for (int i = 0; i < value.Length; i++)
+        {
+            char c = value[i];
+            if (c == '"') builder.Append("\\\"");
+            else if (c == '\\') builder.Append("\\\\");
+            else if (c == '\b') builder.Append("\\b");
+            else if (c == '\f') builder.Append("\\f");
+            else if (c == '\n') builder.Append("\\n");
+            else if (c == '\r') builder.Append("\\r");
+            else if (c == '\t') builder.Append("\\t");
+            else if (c < ' ' || c > '~')
+            {
+                builder.Append("\\u");
+                builder.Append(((int)c).ToString("x4"));
+            }
+            else
+            {
+                builder.Append(c);
+            }
+        }
+        builder.Append('"');
+        return builder.ToString();
+    }
+}
+'@
+Add-Type -TypeDefinition $code -Language CSharp
+$op = $env:GLAZE_G15_SHORTCUT_OP
+if ($op -eq 'write') {
+    [GlazeShortcutIo]::Write($env:GLAZE_G15_SHORTCUT_TMP, $env:GLAZE_G15_SHORTCUT_EXE, $env:GLAZE_G15_SHORTCUT_ARGS, $env:GLAZE_G15_SHORTCUT_WORKDIR)
+} elseif ($op -eq 'read') {
+    [GlazeShortcutIo]::Read($env:GLAZE_G15_SHORTCUT_READ_LNK, $env:GLAZE_G15_SHORTCUT_READ_OUT)
+} else {
+    throw 'Unknown shortcut operation'
+}
+"##;
 
 #[cfg(windows)]
 #[derive(Deserialize)]
@@ -682,8 +850,10 @@ const SHORTCUT_READBACK_FILE: &str = "readback.json";
 #[cfg(windows)]
 const MAX_READBACK_BYTES: u64 = 64 * 1024;
 
+// Add-Type compiles the fixed C# COM helper in-process; allow a little extra
+// startup time beyond the previous pure-PowerShell script.
 #[cfg(windows)]
-const CHILD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const CHILD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -745,6 +915,7 @@ fn run_powershell_script(
     command
         .arg("-NoLogo")
         .arg("-NoProfile")
+        .arg("-Sta")
         .arg("-NonInteractive")
         .arg("-ExecutionPolicy")
         .arg("Bypass")
@@ -984,12 +1155,26 @@ fn read_shortcut_back(
     }
     let rb: ShortcutReadback = serde_json::from_slice(&buf)
         .map_err(|_| "快捷方式回读结果格式无效".to_string())?;
-    if !same_path(Path::new(&rb.target), expected_exe)
-        || rb.arguments != expected_arguments
-        || !same_path(Path::new(&rb.workdir), expected_workdir)
-    {
-        return Err("创建的快捷方式内容与预期不一致，已拒绝发布".into());
+    if rb.target.is_empty() {
+        return Err("创建的快捷方式目标路径为空，已拒绝发布".into());
     }
+    if !same_path(Path::new(&rb.target), expected_exe) {
+        return Err("创建的快捷方式目标路径与预期不一致，已拒绝发布".into());
+    }
+    if rb.arguments.is_empty() {
+        return Err("创建的快捷方式参数为空，已拒绝发布".into());
+    }
+    if rb.arguments != expected_arguments {
+        return Err("创建的快捷方式参数与预期不一致，已拒绝发布".into());
+    }
+    if rb.workdir.is_empty() {
+        return Err("创建的快捷方式工作目录为空，已拒绝发布".into());
+    }
+    if !same_path(Path::new(&rb.workdir), expected_workdir) {
+        return Err("创建的快捷方式工作目录与预期不一致，已拒绝发布".into());
+    }
+    // Delete only a readback file whose contents have been verified. An invalid
+    // or externally replaced staging entry is not adopted for cleanup.
     let _ = mark_delete_handle(&file);
     Ok(())
 }
@@ -1082,12 +1267,13 @@ fn write_shortcut_windows(target: &ShortcutTarget, destination: &Path) -> Result
             Err(e) => return Err(format!("检查临时回读路径失败：{e}")),
         }
         let write_envs = [
+            ("GLAZE_G15_SHORTCUT_OP", OsStr::new("write")),
             ("GLAZE_G15_SHORTCUT_TMP", temp_lnk.as_os_str()),
             ("GLAZE_G15_SHORTCUT_EXE", exe.as_os_str()),
             ("GLAZE_G15_SHORTCUT_ARGS", OsStr::new(arguments.as_str())),
             ("GLAZE_G15_SHORTCUT_WORKDIR", workdir.as_os_str()),
         ];
-        run_powershell_script(WRITE_SHORTCUT_SCRIPT, &write_envs, "快捷方式创建组件")?;
+        run_powershell_script(SHORTCUT_SCRIPT, &write_envs, "快捷方式创建组件")?;
 
         parent_pin.verify("快捷方式保存目录")?;
         temp_dir_pin.verify("临时快捷方式目录")?;
@@ -1112,10 +1298,11 @@ fn write_shortcut_windows(target: &ShortcutTarget, destination: &Path) -> Result
         staged_id = Some(staged_identity);
 
         let read_envs = [
+            ("GLAZE_G15_SHORTCUT_OP", OsStr::new("read")),
             ("GLAZE_G15_SHORTCUT_READ_LNK", temp_lnk.as_os_str()),
             ("GLAZE_G15_SHORTCUT_READ_OUT", readback_path.as_os_str()),
         ];
-        run_powershell_script(READ_SHORTCUT_SCRIPT, &read_envs, "快捷方式回读组件")?;
+        run_powershell_script(SHORTCUT_SCRIPT, &read_envs, "快捷方式回读组件")?;
         temp_dir_pin.verify("临时快捷方式目录")?;
         read_shortcut_back(&readback_path, &exe, &arguments, &workdir)?;
 
@@ -1150,6 +1337,7 @@ fn write_shortcut_windows(target: &ShortcutTarget, destination: &Path) -> Result
         // staging directory: the Shell can resolve a link relative to its location.
         let final_readback_path = temp_dir_pin.path.join("published-readback.json");
         let final_read_envs = [
+            ("GLAZE_G15_SHORTCUT_OP", OsStr::new("read")),
             ("GLAZE_G15_SHORTCUT_READ_LNK", dest.as_os_str()),
             ("GLAZE_G15_SHORTCUT_READ_OUT", final_readback_path.as_os_str()),
         ];
@@ -1157,7 +1345,7 @@ fn write_shortcut_windows(target: &ShortcutTarget, destination: &Path) -> Result
             ensure_dest_absent(&final_readback_path)?;
             parent_pin.verify("快捷方式保存目录")?;
             temp_dir_pin.verify("临时快捷方式目录")?;
-            run_powershell_script(READ_SHORTCUT_SCRIPT, &final_read_envs, "已保存快捷方式回读组件")?;
+            run_powershell_script(SHORTCUT_SCRIPT, &final_read_envs, "已保存快捷方式回读组件")?;
             read_shortcut_back(&final_readback_path, &exe, &arguments, &workdir)
         })();
         if let Err(error) = published_check {
