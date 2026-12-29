@@ -113,6 +113,7 @@ pub(super) fn conflict(u: &AppWindow) -> Option<String> {
     }
     if u.get_del_busy()
         || version::missing::operation_active()
+        || u.get_exp_busy()
         || u.get_mod_batch_busy()
         || mods::batch_is_busy()
         || update::is_installing(u)
@@ -280,6 +281,13 @@ pub(in crate::ui::resource) fn running(weak: &slint::Weak<AppWindow>, prog: &net
     });
 }
 
+fn release_entry_handles(entry: &Entry) {
+    if let Some(Ok(work)) = entry.frozen.get() {
+        work.job.plan.release_handles();
+        work.job.proof.release_handles();
+    }
+}
+
 fn finish(u: &AppWindow, key: Key, owner: &Arc<AtomicBool>, result: Outcome) {
     if !owns(owner) {
         return;
@@ -293,6 +301,7 @@ fn finish(u: &AppWindow, key: Key, owner: &Arc<AtomicBool>, result: Outcome) {
             .get()
             .and_then(|v| v.as_ref().ok())
             .map(|w| w.job.clone());
+        release_entry_handles(e);
         e.owner = None;
         match &result {
             Ok(msg) => {
@@ -397,8 +406,12 @@ pub(super) fn retry(u: &AppWindow, key: Key, confirmed: bool) {
             if let Some(original) = work.job.old_name() {
                 let id = token();
                 if id == 0 {
+                    work.job.plan.release_handles();
+                    work.job.proof.release_handles();
                     return;
                 }
+                work.job.plan.release_handles();
+                work.job.proof.release_handles();
                 PENDING.set(Some(Confirmation::Retry(key.0, key.1)));
                 u.set_res_replace_token(id);
                 u.set_res_replace_tip(
@@ -419,6 +432,7 @@ pub(super) fn retry(u: &AppWindow, key: Key, confirmed: bool) {
     if let Err(e) = validation {
         entry.row.state = "failed".into();
         entry.row.message = e.into();
+        release_entry_handles(&entry);
     }
     append(u, entry);
 }

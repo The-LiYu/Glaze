@@ -1,4 +1,5 @@
 //! 资源页所选文件的必需依赖。浏览用的推荐版本不参与安装决策。
+use super::install::resource_target::{self, Stage, StrictFile};
 use crate::{curseforge, modrinth, net};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
@@ -613,21 +614,47 @@ impl Plan {
     ) -> Result<(), String> {
         prog.ensure_not_cancelled()?;
         self.check_snapshot()?;
-        let stage = self.dir.join(format!(".glaze-{}", uuid::Uuid::new_v4()));
         if main.is_none() {
             fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         }
         verify()?;
-        fs::create_dir(&stage).map_err(|e| e.to_string())?;
+        let stage =
+            Stage::create(&self.dir).map_err(|e| format!("创建暂存目录失败：{e}"))?;
+        let stage_path = stage.path().to_path_buf();
         let files: Vec<_> = self.missing.iter().chain([root]).collect();
         let mirror = net::Mirror::new("official", "");
-        let tasks = files.iter().map(|f| f.task(&stage, &mirror)).collect();
+        let tasks = files.iter().map(|f| f.task(&stage_path, &mirror)).collect();
         prog.set_label("下载模组与必需前置");
         let result = net::download_all(Some(emitter.clone()), tasks, prog, threads)
             .await
-            .and_then(|_| self.publish_checked(&stage, &files, prog, main, verify));
-        if result.is_ok() || matches!(stage.join("original").try_exists(), Ok(false)) {
-            let _ = fs::remove_dir_all(stage);
+            .and_then(|_| {
+                self.publish_checked(&stage_path, &files, prog, main, verify)
+            });
+        let backup = stage_path.join("original");
+        let backup_present = match fs::symlink_metadata(&backup) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        };
+        let mut stage_slot = Some(stage);
+        if result.is_ok() || !backup_present {
+            let expected = if result.is_ok() {
+                main.and_then(|plan| plan.original_identity())
+            } else {
+                None
+            };
+            let stems: Vec<String> = files.iter().map(|f| f.fname.clone()).collect();
+            if let Some(stage) = stage_slot.take() {
+                if let Err(e) = stage.cleanup(&stems, expected) {
+                    crate::log_warn!("暂存目录未清理 {}：{e}", stage_path.display());
+                }
+            }
+        } else {
+            crate::log_warn!(
+                "暂存目录已保留 {}：原文件备份仍在，未清理",
+                stage_path.display()
+            );
+            stage_slot.take();
         }
         result
     }
@@ -681,8 +708,19 @@ impl Plan {
                 prog.ensure_not_cancelled()?;
                 let dest = self.dir.join(&f.fname);
                 let incoming = stage.join(&f.fname);
-                let identity = super::install::resource_target::Original::open(&incoming)?;
-                super::mods::rename_without_overwrite(&incoming, &dest)
+                let identity = StrictFile::open(&incoming, "模组文件", None)
+                    .map_err(|e| format!("安装 {} 失败：{e}", f.fname))?;
+                let matched = identity
+                    .verify_checked(&incoming, |file| {
+                        resource_target::sha1_hex_handle(file)
+                            .is_ok_and(|sha| sha.eq_ignore_ascii_case(&f.sha1))
+                    })
+                    .map_err(|e| format!("安装 {} 失败：{e}", f.fname))?;
+                if !matched {
+                    return Err(format!("安装 {} 失败：文件摘要不符", f.fname));
+                }
+                identity
+                    .move_to(&incoming, &dest)
                     .map_err(|e| format!("安装 {} 失败：{e}", f.fname))?;
                 added.push((dest, identity));
             }
@@ -694,15 +732,19 @@ impl Plan {
                 verify()?;
                 main.publish(&incoming, &stage.join("original"), prog)?;
             } else if let Some(old) = &self.old {
-                fs::remove_file(self.dir.join(old))
+                let old_path = self.dir.join(old);
+                let mut old_file = StrictFile::open(&old_path, "旧模组", None)
+                    .map_err(|e| format!("移除旧版本 {old} 失败：{e}"))?;
+                old_file
+                    .remove_at(&old_path)
                     .map_err(|e| format!("移除旧版本 {old} 失败：{e}"))?;
             }
             Ok(())
         })();
         if let Err(e) = result {
             let mut errors = vec![e];
-            for (added, identity) in added.iter().rev() {
-                if let Err(err) = identity.verify(added).and_then(|()| fs::remove_file(added).map_err(|e| e.to_string())) {
+            for (added, identity) in added.iter_mut().rev() {
+                if let Err(err) = identity.remove_at(added) {
                     errors.push(format!("回滚 {} 失败：{err}", added.display()));
                 }
             }

@@ -160,6 +160,11 @@ fn g16_queue_callbacks() {
     assert_eq!(u.get_queue_count(), 0);
     assert!(owns(&foreign.cancel));
     DownloadSlot::Resource.finish_if_owner(&u, &foreign.cancel);
+    u.set_exp_busy(true);
+    select_resource(&u, "A", "export-blocked", &base);
+    assert_eq!(u.get_queue_count(), 0);
+    assert!(res_slot().lock().unwrap().is_none());
+    u.set_exp_busy(false);
     let missing = crate::ui::version::missing::try_begin_recheck_for_test(&game, "A");
     u.invoke_res_dl_ver(0);
     assert_eq!(u.get_queue_count(), 0);
@@ -218,6 +223,15 @@ fn g16_queue_callbacks() {
     assert_eq!(fs::read(a.join("one.zip")).unwrap(), b"new");
     assert_eq!(fs::read(b.join("three.zip")).unwrap(), b"new");
     assert!(!b.join("two.zip").exists() && !a.join("three.zip").exists());
+    for dir in [&a, &b] {
+        assert!(fs::read_dir(dir).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".glaze-")
+        }));
+    }
     assert!(u.get_install_busy() && !install.cancelled());
     assert!(DownloadSlot::Install.finish_if_owner(&u, &install.cancel));
 
@@ -345,6 +359,26 @@ fn g16_revalidates_waiting_targets_and_retry() {
     assert_eq!(fs::read(&original).unwrap(), b"old");
     assert_eq!(fs::read(dir.join("saved.zip")).unwrap(), b"old");
     assert!(!dir.join("new.zip").exists());
+    assert!(fs::read_dir(&dir).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".glaze-")
+    }));
+    // Failed history released its handles; retry still re-verifies and never adopts
+    // a same-name replacement of the target directory.
+    let moved_dir = instance.join("resourcepacks.failed-moved");
+    fs::rename(&dir, &moved_dir).unwrap();
+    fs::create_dir(&dir).unwrap();
+    u.invoke_queue_retry(replaced.task_id, replaced.attempt);
+    wait_idle(&u);
+    let retried = item(&u, 1);
+    assert_eq!(retried.state, "failed");
+    assert!(retried.message.contains("替换"));
+    assert!(!dir.join("new.zip").exists());
+    fs::remove_dir(&dir).unwrap();
+    fs::rename(&moved_dir, &dir).unwrap();
     u.set_show_error(false);
 
     // Use a separate instance so the retained failed replacement has no open files in this tree.

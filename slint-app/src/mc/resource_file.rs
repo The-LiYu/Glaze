@@ -1,11 +1,12 @@
 //! 普通资源单文件安装。只在同卷暂存、校验完毕后，短暂移走旧文件。
-use super::install::resource_target::{Original, ResourceTarget};
-use super::mods::rename_without_overwrite;
+use super::install::resource_target::{
+    self, Identity, Original, ResourceTarget, Stage, StrictFile,
+};
 use crate::{net, report, settings};
-use sha2::Digest;
-use std::fs;
+use std::fs::{self, File};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Spec {
@@ -21,7 +22,11 @@ impl Spec {
             name: file.filename.clone(),
             size: file.size,
             sha1: file.hashes.get("sha1").cloned().unwrap_or_default(),
-            sha512: file.hashes.get("sha512").cloned().filter(|s| !s.is_empty()),
+            sha512: file
+                .hashes
+                .get("sha512")
+                .cloned()
+                .filter(|s| !s.is_empty()),
         }
     }
 
@@ -69,25 +74,83 @@ impl Spec {
     }
 
     pub fn matches(&self, path: &Path) -> bool {
-        if self.validate().is_err()
-            || !fs::symlink_metadata(path)
-                .is_ok_and(|m| m.is_file() && (self.size == 0 || m.len() == self.size))
-        {
+        if self.validate().is_err() {
             return false;
         }
-        if !self.sha1.is_empty()
-            && !net::sha1_of(path).is_some_and(|h| h.eq_ignore_ascii_case(&self.sha1))
-        {
+        match resource_target::open_regular_file(path, "资源文件", false) {
+            Ok((file, _, _)) => self.matches_handle(&file),
+            Err(_) => false,
+        }
+    }
+
+    pub(crate) fn matches_handle(&self, file: &File) -> bool {
+        if self.validate().is_err() {
             return false;
+        }
+        let Ok(meta) = file.metadata() else {
+            return false;
+        };
+        if !meta.is_file() || resource_target::is_reparse(&meta) {
+            return false;
+        }
+        if self.size != 0 && meta.len() != self.size {
+            return false;
+        }
+        let Ok((identity_before, links_before)) = resource_target::open_regular_file_identity(file)
+        else {
+            return false;
+        };
+        if links_before != 1 {
+            return false;
+        }
+        let want_sha1 = !self.sha1.is_empty();
+        let wanted_sha512 = self.sha512.is_some();
+        let mut h1 = want_sha1.then(<sha1::Sha1 as sha1::Digest>::new);
+        let mut h512 =
+            wanted_sha512.then(<sha2::Sha512 as sha2::Digest>::new);
+        let mut buf = [0u8; 64 * 1024];
+        let mut offset = 0u64;
+        loop {
+            let n = match resource_target::read_at(file, &mut buf, offset) {
+                Ok(n) => n,
+                Err(_) => return false,
+            };
+            if n == 0 {
+                break;
+            }
+            if let Some(h) = h1.as_mut() {
+                sha1::Digest::update(h, &buf[..n]);
+            }
+            if let Some(h) = h512.as_mut() {
+                sha2::Digest::update(h, &buf[..n]);
+            }
+            offset = match offset.checked_add(n as u64) {
+                Some(v) => v,
+                None => return false,
+            };
+        }
+        if offset != meta.len() {
+            return false;
+        }
+        if let Some(expected) = &self.sha1 {
+            let Some(h) = h1 else { return false };
+            let got = format!("{:x}", sha1::Digest::finalize(h));
+            if !got.eq_ignore_ascii_case(expected) {
+                return false;
+            }
         }
         if let Some(expected) = &self.sha512 {
-            let mut hash = sha2::Sha512::new();
-            return fs::File::open(path)
-                .and_then(|mut f| std::io::copy(&mut f, &mut hash))
-                .is_ok()
-                && format!("{:x}", hash.finalize()).eq_ignore_ascii_case(expected);
+            let Some(h) = h512 else { return false };
+            let got = format!("{:x}", sha2::Digest::finalize(h));
+            if !got.eq_ignore_ascii_case(expected) {
+                return false;
+            }
         }
-        true
+        let Ok((identity_after, links_after)) = resource_target::open_regular_file_identity(file)
+        else {
+            return false;
+        };
+        identity_after == identity_before && links_after == 1
     }
 }
 
@@ -111,8 +174,9 @@ pub(crate) fn candidates(dir: &Path, names: &[String]) -> Result<Vec<PathBuf>, S
 
 #[derive(Clone)]
 pub(crate) struct Plan {
-    original: Option<std::sync::Arc<Original>>,
-    target: Option<std::sync::Arc<ResourceTarget>>,
+    original: Option<Arc<Original>>,
+    target: Option<Arc<ResourceTarget>>,
+    proof_identity: Arc<OnceLock<Identity>>,
     dir: PathBuf,
     pub new: Spec,
     pub old: Option<(PathBuf, Spec)>,
@@ -150,6 +214,7 @@ impl Plan {
         let plan = Self {
             original: None,
             target: None,
+            proof_identity: Arc::new(OnceLock::new()),
             dir,
             new,
             old,
@@ -169,14 +234,16 @@ impl Plan {
         Ok(())
     }
 
-    pub(crate) fn bind_target(&mut self, target: &std::sync::Arc<ResourceTarget>) -> Result<(), String> {
+    pub(crate) fn bind_target(&mut self, target: &Arc<ResourceTarget>) -> Result<(), String> {
         if target.path() != self.dir {
             return Err("资源目标目录不一致".into());
         }
         target.verify()?;
         self.target = Some(target.clone());
         if let Some((path, _)) = &self.old {
-            self.original = Some(std::sync::Arc::new(Original::open(path)?));
+            let original = Original::open(path)?;
+            let _ = self.proof_identity.set(original.identity());
+            self.original = Some(Arc::new(original));
         }
         self.check_old()
     }
@@ -185,16 +252,53 @@ impl Plan {
         self.check_paths()?;
         if let Some((path, spec)) = &self.old {
             if let Some(original) = &self.original {
-                original.verify(path)?;
-            }
-            if !spec.matches(path) {
-                return Err(format!(
-                    "旧文件无法核实或已被修改，已保留 {}",
-                    path.display()
-                ));
+                match original.verify_checked(path, |file| spec.matches_handle(file)) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(format!(
+                            "旧文件无法核实或已被修改，已保留 {}",
+                            path.display()
+                        ))
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                let (file, identity, links) =
+                    resource_target::open_regular_file(path, "旧文件", false)?;
+                if links != 1 {
+                    return Err("旧文件存在硬链接，已保留原件".into());
+                }
+                if let Some(expected) = self.proof_identity.get() {
+                    if *expected != identity {
+                        return Err("旧文件已被替换，已保留原件".into());
+                    }
+                }
+                if !spec.matches_handle(&file) {
+                    return Err(format!(
+                        "旧文件无法核实或已被修改，已保留 {}",
+                        path.display()
+                    ));
+                }
+                let _ = self.proof_identity.set(identity);
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn original_identity(&self) -> Option<Identity> {
+        self.original
+            .as_ref()
+            .map(|original| original.identity())
+            .or_else(|| self.proof_identity.get().copied())
+    }
+
+    pub(crate) fn release_handles(&self) {
+        if let Some(original) = &self.original {
+            original.release();
+        }
+        if let Some(target) = &self.target {
+            target.release_handles();
+        }
     }
 
     pub async fn install(
@@ -209,15 +313,23 @@ impl Plan {
             return Err("这个文件没有直链，请到项目页下载".into());
         }
         self.check_old()?;
-        if let Some(target) = &self.target {
-            target.verify()?;
+        let locks = if let Some(target) = &self.target {
+            target.for_write()?
         } else {
-            fs::create_dir_all(&self.dir).map_err(|e| format!("创建目录失败：{e}"))?;
-        }
-        let stage = self.dir.join(format!(".glaze-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&stage).map_err(|e| format!("创建暂存目录失败：{e}"))?;
-        let staged = stage.join("incoming");
-        let backup = stage.join("original");
+            if !self
+                .dir
+                .try_exists()
+                .map_err(|e| format!("检查目录失败：{e}"))?
+            {
+                fs::create_dir_all(&self.dir).map_err(|e| format!("创建目录失败：{e}"))?;
+            }
+            Vec::new()
+        };
+        let stage =
+            Stage::create(&self.dir).map_err(|e| format!("创建暂存目录失败：{e}"))?;
+        let stage_path = stage.path().to_path_buf();
+        let staged = stage_path.join("incoming");
+        let backup = stage_path.join("original");
         let result = async {
             prog.ensure_not_cancelled()?;
             prog.set_label("下载资源文件");
@@ -247,51 +359,132 @@ impl Plan {
             self.publish(&staged, &backup, prog)
         }
         .await;
+        let backup_present = match fs::symlink_metadata(&backup) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        };
+        let mut stage_slot = Some(stage);
         // 回退失败时原件是唯一副本，任何情况下都不能清掉。
-        if result.is_ok()
-            || fs::symlink_metadata(&backup)
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        {
-            if let Err(e) = fs::remove_dir_all(&stage) {
-                crate::log_warn!("暂存目录未清理 {}：{e}", stage.display());
+        if result.is_ok() || !backup_present {
+            let expected = if result.is_ok() {
+                self.original_identity()
+            } else {
+                None
+            };
+            let stems = vec!["incoming".to_string()];
+            if let Some(stage) = stage_slot.take() {
+                if let Err(e) = stage.cleanup(&stems, expected) {
+                    crate::log_warn!("暂存目录未清理 {}：{e}", stage_path.display());
+                }
             }
+        } else {
+            crate::log_warn!(
+                "暂存目录已保留 {}：原文件备份仍在，未清理",
+                stage_path.display()
+            );
+            stage_slot.take();
         }
+        drop(locks);
         result
     }
 
-    pub(super) fn publish(&self, staged: &Path, backup: &Path, prog: &net::Progress) -> Result<(), String> {
+    pub(super) fn publish(
+        &self,
+        staged: &Path,
+        backup: &Path,
+        prog: &net::Progress,
+    ) -> Result<(), String> {
         self.check_paths()?;
-        if let Some(target) = &self.target {
-            target.verify()?;
-        }
+        let _locks = if let Some(target) = &self.target {
+            target.for_write()?
+        } else {
+            Vec::new()
+        };
         prog.ensure_not_cancelled()?;
-        if let Some((path, _)) = &self.old {
-            rename_without_overwrite(path, backup)
-                .map_err(|e| format!("无法移走旧文件，请检查占用：{e}"))?;
-        }
-        let result = (|| {
-            if let Some((_, spec)) = &self.old {
-                if let Some(original) = &self.original {
-                    original.verify(backup)?;
+        let mut local_proof = None;
+        let old_strict = if let Some((path, spec)) = &self.old {
+            let proof: &Original = if let Some(original) = &self.original {
+                match original.verify_checked(path, |file| spec.matches_handle(file)) {
+                    Ok(true) => {}
+                    Ok(false) => return Err("旧文件在提交时已变化".into()),
+                    Err(e) => return Err(e),
                 }
-                if !spec.matches(backup) {
-                    return Err("旧文件在提交时已变化".into());
+                original
+            } else {
+                let opened = Original::open(path)
+                    .map_err(|e| format!("无法移走旧文件，请检查占用：{e}"))?;
+                if let Some(expected) = self.proof_identity.get() {
+                    if *expected != opened.identity() {
+                        return Err("旧文件已被替换，已保留原件".into());
+                    }
+                } else {
+                    let _ = self.proof_identity.set(opened.identity());
+                }
+                match opened.verify_checked(path, |file| spec.matches_handle(file)) {
+                    Ok(true) => {}
+                    Ok(false) => return Err("旧文件在提交时已变化".into()),
+                    Err(e) => return Err(e),
+                }
+                local_proof = Some(opened);
+                local_proof.as_ref().ok_or("旧文件保护句柄缺失")?
+            };
+            let strict = proof
+                .strict(path)
+                .map_err(|e| format!("无法移走旧文件，请检查占用：{e}"))?;
+            match strict.verify_checked(path, |file| spec.matches_handle(file)) {
+                Ok(true) => {}
+                Ok(false) => return Err("旧文件在提交时已变化".into()),
+                Err(e) => return Err(format!("无法移走旧文件，请检查占用：{e}")),
+            }
+            strict
+                .move_to(path, backup)
+                .map_err(|e| format!("无法移走旧文件，请检查占用：{e}"))?;
+            Some(strict)
+        } else {
+            None
+        };
+        let result = (|| {
+            if let (Some(strict), Some((_, spec))) = (&old_strict, &self.old) {
+                match strict.verify_checked(backup, |file| spec.matches_handle(file)) {
+                    Ok(true) => {}
+                    Ok(false) => return Err("旧文件在提交时已变化".into()),
+                    Err(e) => return Err(e),
                 }
             }
             if let Some(target) = &self.target {
                 target.verify()?;
             }
             prog.ensure_not_cancelled()?;
-            rename_without_overwrite(staged, &self.dest).map_err(|e| format!("放置新文件失败：{e}"))
+            let incoming = StrictFile::open(staged, "新文件", None)
+                .map_err(|e| format!("放置新文件失败：{e}"))?;
+            match incoming.verify_checked(staged, |file| self.new.matches_handle(file)) {
+                Ok(true) => {}
+                Ok(false) => return Err("新文件大小或摘要不符，已停止安装".into()),
+                Err(e) => return Err(format!("放置新文件失败：{e}")),
+            }
+            incoming
+                .move_to(staged, &self.dest)
+                .map_err(|e| format!("放置新文件失败：{e}"))
         })();
-        if let (Err(e), Some((path, _))) = (&result, &self.old) {
-            rename_without_overwrite(backup, path).map_err(|restore| {
-                format!(
-                    "{e}。恢复失败：{restore}，原文件保留在 {}",
-                    backup.display()
-                )
-            })?;
+        if let Err(e) = &result {
+            if let Some(strict) = &old_strict {
+                let (path, _) = self.old.as_ref().ok_or("旧文件路径缺失")?;
+                strict.move_to(backup, path).map_err(|restore| {
+                    format!(
+                        "{e}。恢复失败：{restore}，原文件保留在 {}",
+                        backup.display()
+                    )
+                })?;
+            }
         }
+        if result.is_ok() {
+            if let Some(original) = &self.original {
+                original.release();
+            }
+        }
+        drop(old_strict);
+        drop(local_proof);
         result
     }
 }
@@ -312,8 +505,10 @@ mod tests {
     }
 
     fn fixture(name: &str, new: &str) -> Plan {
-        let dir = std::env::temp_dir().join(format!("glaze-replace-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&dir).unwrap();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../Temp")
+            .join(format!("glaze-replace-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name);
         fs::write(&path, b"old").unwrap();
         let old = spec(
@@ -398,6 +593,13 @@ mod tests {
             .unwrap();
             assert!(p.new.matches(&p.dir.join(dest)));
             assert_eq!(fs::read_dir(&p.dir).unwrap().count(), 1);
+            assert!(fs::read_dir(&p.dir).unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".glaze-")
+            }));
         }
     }
 
@@ -477,11 +679,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn g16_shared_original_released_before_stage_cleanup_and_retry_reproves() {
+        let url = server().await;
+        let emitter = report::Emitter::new(|_, _| {});
+        let mut p = fixture("[中文] old.jar.disabled", "new.jar");
+        let old_path = p.old.as_ref().unwrap().0.clone();
+        let held = Arc::new(Original::open(&old_path).unwrap());
+        let _ = p.proof_identity.set(held.identity());
+        p.original = Some(held.clone());
+        p.install(&url, &net::Progress::default(), &emitter, async { Ok(()) })
+            .await
+            .unwrap();
+        assert!(!held.has_handle());
+        assert_eq!(fs::read_dir(&p.dir).unwrap().count(), 1);
+        assert!(fs::read_dir(&p.dir).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".glaze-")
+        }));
+
+        let mut failed = fixture("old.jar", "new.jar");
+        let failed_old = failed.old.as_ref().unwrap().0.clone();
+        let held = Arc::new(Original::open(&failed_old).unwrap());
+        let _ = failed.proof_identity.set(held.identity());
+        failed.original = Some(held.clone());
+        assert!(failed
+            .install("http://127.0.0.1:0/unreachable", &net::Progress::default(), &emitter, async {
+                Ok(())
+            })
+            .await
+            .is_err());
+        assert!(held.has_handle());
+        failed.release_handles();
+        assert!(!held.has_handle());
+
+        let moved = failed.dir.join("moved.jar");
+        fs::rename(&failed_old, &moved).unwrap();
+        fs::write(&failed_old, b"old").unwrap();
+        assert!(failed.check_old().is_err());
+        fs::remove_file(&failed_old).unwrap();
+        fs::rename(&moved, &failed_old).unwrap();
+        failed.check_old().unwrap();
+        failed.release_handles();
+        fs::write(&failed_old, b"changed").unwrap();
+        assert!(failed.check_old().is_err());
+        failed.release_handles();
+        fs::write(&failed_old, b"old").unwrap();
+        failed.check_old().unwrap();
+    }
+
+    #[tokio::test]
     #[ignore = "访问 Modrinth/CurseForge，下载公开样例到临时目录"]
     async fn live_both_sources_replace_verified_resources() {
-        let base =
-            std::env::temp_dir().join(format!("glaze-live-replace-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&base).unwrap();
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../Temp")
+            .join(format!("glaze-live-replace-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
         let mr = crate::modrinth::version_list("Glaze/1.3.2", "uXXizFIs", "1.21.1", "fabric", 0)
             .await
             .unwrap();
