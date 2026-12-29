@@ -336,9 +336,9 @@ pub(super) fn run_scan(
     }
 
     state.issues.sort_by(|a, b| {
-        a.group
-            .cmp(&b.group)
-            .then_with(|| a.level.cmp(&b.level))
+        a.level
+            .cmp(&b.level)
+            .then_with(|| a.group.cmp(&b.group))
             .then_with(|| a.key.cmp(&b.key))
     });
     let snapshot = PlanSnapshot {
@@ -1349,6 +1349,43 @@ pub(super) fn parse_https_url(url: &str) -> Option<ParsedHttpsUrl> {
 }
 
 #[allow(clippy::too_many_arguments)]
+// 无来源摘要时仅验证归档可读性和 CRC，不据此允许自动修复。
+fn check_jar_crc(path: &std::path::Path, prog: &Progress) -> Result<bool, HealthError> {
+    use std::io::Read;
+    let Ok((file, _)) = cloning::open_plain_file(path, "依赖库") else { return Ok(false) };
+    let Ok(mut zip) = zip::ZipArchive::new(file) else { return Ok(false) };
+    if zip.len() > 65_536 {
+        return Ok(false);
+    }
+    let mut budget = 256_u64 * 1024 * 1024;
+    let mut buf = [0; 32768];
+    let mut has_data = false;
+    for index in 0..zip.len() {
+        let Ok(mut entry) = zip.by_index(index) else { return Ok(false) };
+        let mut remaining = entry.size();
+        if remaining > budget {
+            return Ok(false);
+        }
+        loop {
+            if prog.cancelled() {
+                return Err(HealthError::Cancelled);
+            }
+            let Ok(n) = entry.read(&mut buf) else { return Ok(false) };
+            if n == 0 {
+                break;
+            }
+            let Some(left) = remaining.checked_sub(n as u64) else { return Ok(false) };
+            remaining = left;
+            budget -= n as u64;
+            has_data |= entry.is_file();
+        }
+        if remaining != 0 {
+            return Ok(false);
+        }
+    }
+    Ok(has_data)
+}
+
 fn check_file(
     state: &mut ScanState,
     prog: &Progress,
@@ -1554,7 +1591,26 @@ fn check_file(
             state.note_incomplete();
         }
         HashDecl::Absent => {
-            if declared_size.is_some() {
+            if rel.starts_with("libraries/") && rel.ends_with(".jar") {
+                let passed = check_jar_crc(&path, prog)?;
+                state.push_issue(HealthIssue {
+                    key: format!("file/unknown/{}", token12(&rel)),
+                    group: HealthGroup::GameFiles,
+                    level: if passed { HealthLevel::Info } else { HealthLevel::Unknown },
+                    kind: HealthKind::FileUnknown,
+                    title: if passed { "依赖库 CRC 校验通过" } else { "依赖库归档校验未通过" }.into(),
+                    files: vec![rel],
+                    evidence: if passed {
+                        format!("JAR 条目可读，解压大小与 CRC 一致（文件 {len} 字节）。版本未提供 SHA1，无法核对来源。")
+                    } else {
+                        "未提供 SHA1，归档为空、读取失败、校验异常或超出检查上限".into()
+                    },
+                    advice: if passed { "无需处理" } else { "请核对依赖库文件及来源" }.into(),
+                    action: HealthAction::None,
+                    bytes: Some(len),
+                    shared: expect.shared,
+                });
+            } else if declared_size.is_some() {
                 state.push_issue(HealthIssue {
                     key: format!("file/unknown/{}", token12(&rel)),
                     group: HealthGroup::GameFiles,

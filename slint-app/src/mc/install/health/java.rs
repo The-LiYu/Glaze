@@ -349,7 +349,7 @@ pub(super) fn check(
                             group: HealthGroup::Java,
                             level: HealthLevel::Info,
                             kind: HealthKind::JavaUnknown,
-                            title: title_for(HealthKind::JavaUnknown).into(),
+                            title: format!("{desc} 版本符合启动要求"),
                             files: vec![format!("runtime/{}", sanitize_text(name, 60))],
                             evidence: format!(
                                 "本地受控运行时的 release 声明为 {desc}，符合启动器选择规则；未执行 Java 探测，不证明可执行性"

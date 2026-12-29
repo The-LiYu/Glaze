@@ -71,6 +71,7 @@ pub(super) enum CmpOp {
 #[derive(Clone, Debug)]
 pub(super) enum VersionRange {
     Any,
+    Alternatives(Vec<VersionRange>),
     Preds(Vec<(CmpOp, Vec<u64>)>),
     Maven {
         low: Option<(Vec<u64>, bool)>,
@@ -252,6 +253,17 @@ pub(super) fn parse_range(raw: &str) -> VersionRange {
 
 pub(super) fn eval_range(range: &VersionRange, actual: Option<&str>) -> Verdict {
     match range {
+        VersionRange::Alternatives(items) => {
+            let mut result = Verdict::Mismatch;
+            for item in items {
+                match eval_range(item, actual) {
+                    Verdict::Match => return Verdict::Match,
+                    Verdict::Unknown => result = Verdict::Unknown,
+                    Verdict::Mismatch => {}
+                }
+            }
+            return result;
+        }
         VersionRange::Any => return Verdict::Match,
         VersionRange::Unknown => return Verdict::Unknown,
         _ => {}
@@ -1006,6 +1018,94 @@ fn physical_central_entry_count(
     }
 }
 
+fn fabric_version(version: Option<String>) -> Option<String> {
+    let mut version = version?;
+    if let Some((base, build)) = version.split_once('+') {
+        if parse_simple_ver(base).is_some() && build.split('.').all(|s| {
+            !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }) {
+            version.truncate(base.len());
+        }
+    }
+    Some(version)
+}
+
+fn fabric_requirement(value: &Value) -> VersionRange {
+    fn single(raw: &str) -> VersionRange {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return VersionRange::Unknown;
+        }
+        if let Some(prefix) = raw.strip_suffix(".x").or_else(|| raw.strip_suffix(".*")) {
+            let Some(low) = parse_simple_ver(prefix) else { return VersionRange::Unknown };
+            let mut high = low.clone();
+            *high.last_mut().unwrap() += 1;
+            return VersionRange::Preds(vec![(CmpOp::Ge, low), (CmpOp::Lt, high)]);
+        }
+        // 仅比较正式数字版本时，>=1.21- 和 <1.22- 可按正式版边界处理。
+        let normalized = raw.split_whitespace().map(|part| {
+            if part.starts_with(">=") || (part.starts_with('<') && !part.starts_with("<=")) {
+                part.strip_suffix('-').unwrap_or(part)
+            } else {
+                part
+            }
+        }).collect::<Vec<_>>().join(" ");
+        parse_range(&normalized)
+    }
+    match value {
+        Value::String(s) => single(s),
+        Value::Array(items) if !items.is_empty() && items.len() <= 64 => {
+            VersionRange::Alternatives(items.iter().map(|v| {
+                v.as_str().map(single).unwrap_or(VersionRange::Unknown)
+            }).collect())
+        }
+        _ => VersionRange::Unknown,
+    }
+}
+
+// 仅读取 Fabric 明确声明的一层内嵌包，不提取文件，不将其当作独立安装的 Mod。
+fn nested_providers(
+    zip: &mut zip::ZipArchive<fs::File>,
+    json: &Value,
+    prog: &Progress,
+) -> Option<Vec<ProvideDecl>> {
+    let jars = json.get("jars")?.as_array()?;
+    if jars.len() > 128 {
+        return None;
+    }
+    let mut budget = 32 * 1024 * 1024_u64;
+    let mut meta_budget = MAX_META_JAR;
+    let mut providers = Vec::new();
+    for jar in jars {
+        if prog.cancelled() {
+            return None;
+        }
+        let name = jar.get("file")?.as_str()?;
+        let entry = zip.by_name(name).ok()?;
+        let mut data = Vec::new();
+        entry.take(budget + 1).read_to_end(&mut data).ok()?;
+        budget = budget.checked_sub(data.len() as u64)?;
+        let mut inner = zip::ZipArchive::new(std::io::Cursor::new(data)).ok()?;
+        if inner.len() > MAX_ZIP_ENTRIES {
+            return None;
+        }
+        let meta = inner.by_name("fabric.mod.json").ok()?;
+        let mut text = String::new();
+        meta.take(meta_budget.min(MAX_META_FILE) + 1).read_to_string(&mut text).ok()?;
+        if text.len() as u64 > MAX_META_FILE {
+            return None;
+        }
+        meta_budget = meta_budget.checked_sub(text.len() as u64)?;
+        let decl = parse_fabric(&text).ok()?.pop()?;
+        if decl.nested {
+            return None;
+        }
+        providers.push(ProvideDecl { id: decl.id, version: fabric_version(decl.version) });
+        providers.extend(decl.provides);
+    }
+    Some(providers)
+}
+
 type ScannedModMetadata = (Vec<ModDecl>, Option<String>, Vec<ModFmt>);
 
 fn scan_metadata_file(
@@ -1013,6 +1113,7 @@ fn scan_metadata_file(
     name_display: &str,
     prog: &Progress,
     loader: Option<&str>,
+    health_scan: bool,
 ) -> Result<ScannedModMetadata, MetaReadErr> {
     let (file, _) = cloning::open_plain_file(path, "Mod 文件").map_err(|e| match e {
         cloning::FsErr::Cancelled => MetaReadErr::Cancelled,
@@ -1056,8 +1157,28 @@ fn scan_metadata_file(
         let Some(text) = texts.get(&fmt) else {
             continue;
         };
-        let decls = parse_format(fmt, text)
+        let mut decls = parse_format(fmt, text)
             .map_err(|e| MetaReadErr::Unknown(format!("{} 元数据无法解析：{e}", fmt.label())))?;
+        if health_scan && fmt == ModFmt::Fabric && loader.is_some_and(|l| l.eq_ignore_ascii_case("fabric")) {
+            let json: Value = serde_json::from_str(text).map_err(|e| MetaReadErr::Unknown(e.to_string()))?;
+            for decl in &mut decls {
+                decl.version = fabric_version(decl.version.take());
+                for dep in &mut decl.depends {
+                    if let Some(value) = json["depends"].get(dep.id.as_str()) {
+                        dep.range = fabric_requirement(value);
+                        if value.is_array() {
+                            dep.raw = sanitize_text(&value.to_string(), 120);
+                        }
+                    }
+                }
+                if decl.nested {
+                    if let Some(providers) = nested_providers(&mut zip, &json, prog) {
+                        decl.provides.extend(providers);
+                        decl.nested = false;
+                    }
+                }
+            }
+        }
         for decl in decls {
             if let Some(prev) = merged.get_mut(&decl.id) {
                 if prev.version != decl.version {
@@ -1099,7 +1220,7 @@ pub(crate) fn bisect_metadata_file(
     loader: Option<&str>,
 ) -> Result<BisectFileMeta, String> {
     let (decls, cross_format_issue, selected_formats) =
-        match scan_metadata_file(path, name_display, prog, loader) {
+        match scan_metadata_file(path, name_display, prog, loader, false) {
             Ok(v) => v,
             Err(MetaReadErr::Unknown(m)) => return Err(m),
             Err(MetaReadErr::Cancelled) => return Err("已取消".into()),
@@ -1148,7 +1269,7 @@ pub(crate) fn bisect_metadata_file(
 fn bisect_range_out(range: &VersionRange) -> BisectRange {
     match range {
         VersionRange::Any => BisectRange::Any,
-        VersionRange::Unknown => BisectRange::Unknown,
+        VersionRange::Unknown | VersionRange::Alternatives(_) => BisectRange::Unknown,
         VersionRange::Preds(preds) => BisectRange::Preds(
             preds
                 .iter()
@@ -1585,7 +1706,7 @@ pub(super) fn scan(state: &mut ScanState, prog: &Progress) -> Result<(), HealthE
             None
         };
         let loader = loader_owned.as_deref();
-        let result = scan_metadata_file(&path, &file_name, prog, loader);
+        let result = scan_metadata_file(&path, &file_name, prog, loader, true);
         let (decls, cross_format_issue, _formats) = match result {
             Ok(v) => v,
             Err(MetaReadErr::Cancelled) => return Err(HealthError::Cancelled),
@@ -1638,7 +1759,7 @@ pub(super) fn scan(state: &mut ScanState, prog: &Progress) -> Result<(), HealthE
                     title: title_for(HealthKind::MetadataUnknown).into(),
                     files: vec![file_rel.clone()],
                     evidence: format!(
-                        "Mod {} 声明了嵌套 JAR（Jar-in-Jar），健康检查不解析其内部提供者，依赖完整性保持未知",
+                        "Mod {} 的嵌套 JAR 未能完整解析，无法确认全部依赖提供者",
                         sanitize_text(&decl.id, 80)
                     ),
                     advice: "如依赖缺失，请确认嵌套 JAR 是否实际提供该 Mod".into(),
@@ -1912,6 +2033,16 @@ fn evaluate_relations(
         for dep in &src.depends {
             let dep_id_display = sanitize_text(&dep.id, 80);
             if let Some(builtin) = builtin_kind(&dep.id, Some(&loader)) {
+                // 游戏声明的 Java 下限已覆盖该 Mod 的最低要求时，无需推测最终选中的 JVM。
+                if matches!(builtin, Builtin::Java) && state.summary.java_requirement_explicit {
+                    if let (Some(required), VersionRange::Preds(preds)) = (state.summary.java_required, &dep.range) {
+                        if preds.iter().all(|(op, v)| {
+                            *op == CmpOp::Ge && v.len() == 1 && v[0] <= u64::from(required)
+                        }) {
+                            continue;
+                        }
+                    }
+                }
                 let verdict = builtin_verdict(builtin, &dep.range, state);
                 match verdict {
                     Verdict::Match => {}

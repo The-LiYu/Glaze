@@ -689,7 +689,12 @@ fn h08_h09_h10_h11_file_and_asset_diagnostics() {
     assert_eq!(invalid_issue.action, HealthAction::None);
     let damaged = issues_of(&plan, HealthKind::FileDamaged);
     assert!(damaged.iter().any(|i| i.files.iter().any(|f| f.contains("damaged-1.jar"))));
-    assert!(issues_of(&plan, HealthKind::FileUnknown).iter().any(|i| i.files.iter().any(|f| f.contains("unknown-1.jar"))));
+    assert!(issues_of(&plan, HealthKind::FileUnknown).iter().any(|i| i.level == HealthLevel::Unknown && i.files.iter().any(|f| f.contains("unknown-1.jar"))));
+    let jar = make_jar(&[("example.class", b"test")]);
+    f.write_rel(&format!("libraries/{rel_unknown}"), &jar);
+    let verified = super::scan(f.target(), &Progress::default()).unwrap();
+    assert!(verified.report().issues.iter().any(|i| i.level == HealthLevel::Info
+        && i.title.contains("CRC") && i.files.iter().any(|f| f.contains("unknown-1.jar"))));
 
     // 索引缺失：只报索引缺失 + 资源对象未检查，不虚构大批缺失对象
     let f = Fixture::new("h10", "1.20.1", true);
@@ -1052,6 +1057,21 @@ fn h21_version_range_three_state() {
     }
     assert_eq!(eval_range(&simp, Some("1.5.0-beta")), Verdict::Unknown);
     assert_eq!(eval_range(&parse_range("1.2.3"), Some("1.2.3")), Verdict::Match);
+}
+
+#[test]
+fn fabric_nested_provider_and_version_alternatives() {
+    let f = fabric_loader_fixture("fabric-nested-ok");
+    let a = fabric_mod("consumer", "1.0", json!({"depends": {
+        "inner": ">=4.2.0", "minecraft": ["1.19", "1.20.x"], "bundle": ">=2.0- <2.1-"
+    }}));
+    let b = fabric_mod("bundle", "2.0", json!({"jars": [{"file": "inner.jar"}]}));
+    let inner = make_jar(&[("fabric.mod.json", fabric_mod("inner", "4.2.1+build", json!({})))]);
+    f.add_mod("a.jar", &[("fabric.mod.json", &a)]);
+    f.add_mod("b.jar", &[("fabric.mod.json", &b), ("inner.jar", &inner)]);
+    let plan = super::scan(f.target(), &Progress::default()).unwrap();
+    assert_eq!(plan.report().summary.mods_checked, 2);
+    assert!(!plan.report().issues.iter().any(|i| i.key.starts_with("mods/nested/") || i.key.starts_with("deps/")));
 }
 
 #[test]
