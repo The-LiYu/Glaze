@@ -443,6 +443,122 @@ impl Drop for DeleteWorkerGuard {
     }
 }
 
+
+// Shared entry also lets the integration test exercise the actual guard while
+// Slint temporarily removes a callback handler during its own dispatch.
+fn create_instance_shortcut(u: &AppWindow, st: &Rc<RefCell<AppState>>) {
+    if !shortcut_platform_supported() {
+        shortcut_toast(u, "仅支持在 Windows 上创建实例快捷方式");
+        return;
+    }
+    let Some(_shortcut_guard) = ShortcutBusyGuard::try_acquire() else {
+        shortcut_toast(u, "正在创建实例快捷方式，请先完成当前操作");
+        return;
+    };
+    let frozen_root = paths::game_dir();
+    let ui_game_path = u.get_game_path().to_string();
+    if !ui_game_path.trim().is_empty()
+        && !super::cloning::path_eq(Path::new(ui_game_path.trim()), &frozen_root)
+    {
+        shortcut_toast(u, "当前游戏目录状态不一致，请刷新后再试");
+        return;
+    }
+    let frozen_name = match current_shortcut_selection(u, st) {
+        Ok(name) => name,
+        Err(msg) => {
+            shortcut_toast(u, msg);
+            return;
+        }
+    };
+    let frozen_sel_dir = u.get_sel_dir().to_string();
+    if let Some(msg) = shortcut_busy_reason(u, &frozen_root, &frozen_name) {
+        shortcut_toast(u, msg);
+        return;
+    }
+    let cfg_before = settings::Settings::load();
+    if let Some(err) = cfg_before.load_error.as_deref() {
+        show_error_brief(u, format!("无法创建快捷方式：{err}"));
+        return;
+    }
+    let target = match run_shortcut_capture(&cfg_before, &frozen_root, &frozen_name) {
+        Ok(target) => target,
+        Err(err) => {
+            push_log(
+                u,
+                &format!("[Glaze] 无法为实例「{frozen_name}」创建快捷方式：{err}"),
+            );
+            show_error_brief(u, format!("无法创建快捷方式：{err}"));
+            return;
+        }
+    };
+
+    let default_name = default_shortcut_filename(&frozen_name);
+    let Some(destination) = run_pick_shortcut_save_path(&default_name) else {
+        shortcut_toast(u, "已取消创建快捷方式");
+        return;
+    };
+
+    if !shortcut_platform_supported() {
+        shortcut_toast(u, "仅支持在 Windows 上创建实例快捷方式");
+        return;
+    }
+    let cur_root = paths::game_dir();
+    let cur_game_path = u.get_game_path().to_string();
+    let cur_sel = current_shortcut_selection(u, st);
+    let context_ok = super::cloning::path_eq(&cur_root, &frozen_root)
+        && (cur_game_path.trim().is_empty()
+            || super::cloning::path_eq(Path::new(cur_game_path.trim()), &frozen_root))
+        && cur_sel.as_deref() == Ok(frozen_name.as_str())
+        && u.get_sel_dir().as_str() == frozen_sel_dir.as_str();
+    if !context_ok {
+        shortcut_toast(
+            u,
+            "当前选中的实例或游戏目录已变更，已取消创建快捷方式，请重新操作",
+        );
+        return;
+    }
+    if let Some(msg) = shortcut_busy_reason(u, &cur_root, &frozen_name) {
+        shortcut_toast(u, msg);
+        return;
+    }
+    if let Err(msg) = validate_shortcut_destination(&destination) {
+        shortcut_toast(u, msg);
+        return;
+    }
+    let cfg_after = settings::Settings::load();
+    if let Some(err) = cfg_after.load_error.as_deref() {
+        show_error_brief(u, format!("创建快捷方式已中止：{err}"));
+        return;
+    }
+    if let Err(err) =
+        run_shortcut_verify_selected(&target, &cfg_after, &cur_root, &frozen_name)
+    {
+        push_log(
+            u,
+            &format!("[Glaze] 复核实例「{frozen_name}」快捷方式目标失败：{err}"),
+        );
+        show_error_brief(u, format!("创建快捷方式已中止：{err}"));
+        return;
+    }
+    match run_shortcut_write(&target, &destination) {
+        Ok(()) => {
+            let dest_text = destination.display().to_string();
+            push_log(
+                u,
+                &format!("[Glaze] 已为实例「{frozen_name}」创建快捷方式：{dest_text}"),
+            );
+            shortcut_toast(u, format!("已创建快捷方式：{dest_text}"));
+        }
+        Err(err) => {
+            push_log(
+                u,
+                &format!("[Glaze] 创建实例「{frozen_name}」快捷方式失败：{err}"),
+            );
+            show_error_brief(u, format!("创建快捷方式失败：{err}"));
+        }
+    }
+}
+
 pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
     EDIT_APP_STATE.set(Some(Rc::downgrade(&state)));
     // 版本管理：重命名 / 改备注（同一个输入弹窗，按 edit-note 分流）
@@ -1097,116 +1213,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let st = state;
         ui.on_create_instance_shortcut(move || {
             let Some(u) = u.upgrade() else { return };
-            if !shortcut_platform_supported() {
-                shortcut_toast(&u, "仅支持在 Windows 上创建实例快捷方式");
-                return;
-            }
-            let Some(_shortcut_guard) = ShortcutBusyGuard::try_acquire() else {
-                shortcut_toast(&u, "正在创建实例快捷方式，请先完成当前操作");
-                return;
-            };
-            let frozen_root = paths::game_dir();
-            let ui_game_path = u.get_game_path().to_string();
-            if !ui_game_path.trim().is_empty()
-                && !super::cloning::path_eq(Path::new(ui_game_path.trim()), &frozen_root)
-            {
-                shortcut_toast(&u, "当前游戏目录状态不一致，请刷新后再试");
-                return;
-            }
-            let frozen_name = match current_shortcut_selection(&u, &st) {
-                Ok(name) => name,
-                Err(msg) => {
-                    shortcut_toast(&u, msg);
-                    return;
-                }
-            };
-            let frozen_sel_dir = u.get_sel_dir().to_string();
-            if let Some(msg) = shortcut_busy_reason(&u, &frozen_root, &frozen_name) {
-                shortcut_toast(&u, msg);
-                return;
-            }
-            let cfg_before = settings::Settings::load();
-            if let Some(err) = cfg_before.load_error.as_deref() {
-                show_error_brief(&u, format!("无法创建快捷方式：{err}"));
-                return;
-            }
-            let target = match run_shortcut_capture(&cfg_before, &frozen_root, &frozen_name) {
-                Ok(target) => target,
-                Err(err) => {
-                    push_log(
-                        &u,
-                        &format!("[Glaze] 无法为实例「{frozen_name}」创建快捷方式：{err}"),
-                    );
-                    show_error_brief(&u, format!("无法创建快捷方式：{err}"));
-                    return;
-                }
-            };
-
-            let default_name = default_shortcut_filename(&frozen_name);
-            let Some(destination) = run_pick_shortcut_save_path(&default_name) else {
-                shortcut_toast(&u, "已取消创建快捷方式");
-                return;
-            };
-
-            if !shortcut_platform_supported() {
-                shortcut_toast(&u, "仅支持在 Windows 上创建实例快捷方式");
-                return;
-            }
-            let cur_root = paths::game_dir();
-            let cur_game_path = u.get_game_path().to_string();
-            let cur_sel = current_shortcut_selection(&u, &st);
-            let context_ok = super::cloning::path_eq(&cur_root, &frozen_root)
-                && (cur_game_path.trim().is_empty()
-                    || super::cloning::path_eq(Path::new(cur_game_path.trim()), &frozen_root))
-                && cur_sel.as_deref() == Ok(frozen_name.as_str())
-                && u.get_sel_dir().as_str() == frozen_sel_dir.as_str();
-            if !context_ok {
-                shortcut_toast(
-                    &u,
-                    "当前选中的实例或游戏目录已变更，已取消创建快捷方式，请重新操作",
-                );
-                return;
-            }
-            if let Some(msg) = shortcut_busy_reason(&u, &cur_root, &frozen_name) {
-                shortcut_toast(&u, msg);
-                return;
-            }
-            if let Err(msg) = validate_shortcut_destination(&destination) {
-                shortcut_toast(&u, msg);
-                return;
-            }
-            let cfg_after = settings::Settings::load();
-            if let Some(err) = cfg_after.load_error.as_deref() {
-                show_error_brief(&u, format!("创建快捷方式已中止：{err}"));
-                return;
-            }
-            if let Err(err) =
-                run_shortcut_verify_selected(&target, &cfg_after, &cur_root, &frozen_name)
-            {
-                push_log(
-                    &u,
-                    &format!("[Glaze] 复核实例「{frozen_name}」快捷方式目标失败：{err}"),
-                );
-                show_error_brief(&u, format!("创建快捷方式已中止：{err}"));
-                return;
-            }
-            match run_shortcut_write(&target, &destination) {
-                Ok(()) => {
-                    let dest_text = destination.display().to_string();
-                    push_log(
-                        &u,
-                        &format!("[Glaze] 已为实例「{frozen_name}」创建快捷方式：{dest_text}"),
-                    );
-                    shortcut_toast(&u, format!("已创建快捷方式：{dest_text}"));
-                }
-                Err(err) => {
-                    push_log(
-                        &u,
-                        &format!("[Glaze] 创建实例「{frozen_name}」快捷方式失败：{err}"),
-                    );
-                    show_error_brief(&u, format!("创建快捷方式失败：{err}"));
-                }
-            }
+            create_instance_shortcut(&u, &st);
         });
     }
 }
@@ -2226,9 +2233,15 @@ mod tests {
         let weak_reenter = ui.as_weak();
         let inner_rejected = Rc::new(std::cell::Cell::new(false));
         let inner_rejected_hook = Rc::clone(&inner_rejected);
+        let state_reenter = Rc::clone(&state);
         *dialog_action.borrow_mut() = Some(Box::new(move |_| {
             if let Some(u) = weak_reenter.upgrade() {
+                // Slint temporarily removes the callback handler during dispatch;
+                // this actual recursive callback must not open another dialog.
                 u.invoke_create_instance_shortcut();
+                // Also exercise the same Rust entry directly, proving the
+                // guard independently of Slint's callback suppression.
+                create_instance_shortcut(&u, &state_reenter);
                 inner_rejected_hook.set(u.get_toast_text().contains("正在创建"));
             }
             None

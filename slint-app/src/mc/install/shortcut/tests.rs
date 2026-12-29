@@ -507,10 +507,9 @@ fn assert_link_payload(bytes: &[u8], expected_args: &str, expected_workdir: &Pat
         }
         let len = usize::from(u16_at(at)) * 2;
         at += 2;
-        let units: Vec<u16> = bytes[at..at + len]
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
+        let (pairs, remainder) = bytes[at..at + len].as_chunks::<2>();
+        assert!(remainder.is_empty());
+        let units: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
         let value = String::from_utf16(&units).unwrap();
         if flag == 16 {
             assert!(same_path(Path::new(&value), expected_workdir));
