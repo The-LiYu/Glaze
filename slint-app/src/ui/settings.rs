@@ -88,6 +88,11 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let st = state.clone();
         ui.on_remove_root(move |id| {
             let Some(u) = u.upgrade() else { return };
+            if crate::ui::resource::context_busy(&u) {
+                u.set_toast_text("资源下载进行中，请完成或取消后再移除游戏目录".into());
+                u.set_show_toast(true);
+                return;
+            }
             if u.get_launching() {
                 u.set_toast_text(SharedString::from("游戏正在准备启动，请稍候再调整游戏目录"));
                 u.set_show_toast(true);
@@ -316,7 +321,10 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let want_isolation = u.get_cfg_isolation();
             let mut blocked_isolation: Option<&'static str> = None;
             if want_isolation != prev_isolation {
-                if crate::ui::version::cloning::busy() || u.get_clone_busy() {
+                if crate::ui::resource::context_busy(&u) {
+                    u.set_cfg_isolation(prev_isolation);
+                    blocked_isolation = Some("资源下载进行中，暂不可切换版本隔离");
+                } else if crate::ui::version::cloning::busy() || u.get_clone_busy() {
                     u.set_cfg_isolation(prev_isolation);
                     blocked_isolation = Some("正在克隆实例，暂不可切换版本隔离");
                 } else if crate::ui::version::saves::busy() || u.get_saves_busy() {

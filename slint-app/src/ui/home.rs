@@ -245,6 +245,11 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let st = state.clone();
         ui.on_switch_root(move |id| {
             let Some(u) = u.upgrade() else { return };
+            if crate::ui::resource::context_busy(&u) {
+                u.set_toast_text("资源下载进行中，请完成或取消后再切换游戏目录".into());
+                u.set_show_toast(true);
+                return;
+            }
             if u.get_launching() {
                 u.set_toast_text(SharedString::from("游戏正在准备启动，请稍候再调整游戏目录"));
                 u.set_show_toast(true);

@@ -172,7 +172,7 @@ component InstallDeliveryDialog inherits Rectangle {
     }
 }
 
-// G05 模组依赖确认弹窗：打开时冻结该次 token，所有按钮/开关/遮罩均传冻结 token，由 Rust 校验关闭。
+// G05 模组依赖确认弹窗：同一挂载中的前置重算产生新 revision token；关闭时销毁组件，避免跨任务复用。
 component ModPlanDialog inherits Rectangle {
     in property <int> source-token: 0;
     in property <string> title: "";
@@ -191,7 +191,9 @@ component ModPlanDialog inherits Rectangle {
         root.frozen-token = root.source-token;
     }
     changed source-token => {
-        if (root.frozen-token <= 0 && root.source-token > 0) {
+        // 同一弹窗切换可选前置后，Rust 会注册新 revision 令牌。
+        // 不更新会使所有按钮继续发送旧 token，导致无法确认或取消。
+        if (root.source-token > 0) {
             root.frozen-token = root.source-token;
         }
     }
@@ -3115,7 +3117,7 @@ export component AppWindow inherits Window {
         }
     }
 
-    if root.show-mod-plan : ModPlanDialog {
+    if root.show-mod-plan && root.mod-plan-token > 0 : ModPlanDialog {
         source-token: root.mod-plan-token;
         title: root.mod-plan-title;
         text: root.mod-plan-text;
@@ -3130,7 +3132,7 @@ export component AppWindow inherits Window {
     }
 
     // ---------- 确认资源替换 ----------
-    if root.show-res-replace : ResReplaceDialog {
+    if root.show-res-replace && root.res-replace-token > 0 : ResReplaceDialog {
         source-token: root.res-replace-token;
         tip: root.res-replace-tip;
         confirm(tok) => { root.res-replace-confirm(tok); }
