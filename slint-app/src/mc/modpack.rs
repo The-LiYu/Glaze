@@ -144,17 +144,10 @@ pub(crate) struct UpgradeStageOutcome {
 
 /// G10 升级导入：所有文件/目录必须在真正创建时由实现方记录身份，拒绝已有路径。
 pub(crate) trait UpgradeFileSink: Send + 'static {
-    fn ensure_dir(&mut self, rel: &str, prog: &Progress) -> Result<(), String>;
     fn create_file_from_reader(
         &mut self,
         rel: &str,
         reader: &mut dyn Read,
-        prog: &Progress,
-    ) -> Result<u64, String>;
-    fn create_file_bytes(
-        &mut self,
-        rel: &str,
-        bytes: &[u8],
         prog: &Progress,
     ) -> Result<u64, String>;
     /// G10 下载专用：在锁定的暂存根下创建受保护临时目录。

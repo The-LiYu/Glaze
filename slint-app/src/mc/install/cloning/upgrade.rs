@@ -1657,10 +1657,6 @@ impl StageWriter {
 }
 
 impl modpack::UpgradeFileSink for StageWriter {
-    fn ensure_dir(&mut self, rel: &str, prog: &Progress) -> Result<(), String> {
-        self.ensure_dir_impl(rel, prog)
-    }
-
     fn create_temp_stage(&mut self, dir_name: &str, prog: &Progress) -> Result<PathBuf, String> {
         if prog.cancelled() {
             return Err("已取消".into());
@@ -1783,16 +1779,6 @@ impl modpack::UpgradeFileSink for StageWriter {
             ExpectedEntry::File { size: total, sha },
         );
         Ok(total)
-    }
-
-    fn create_file_bytes(
-        &mut self,
-        rel: &str,
-        bytes: &[u8],
-        prog: &Progress,
-    ) -> Result<u64, String> {
-        let mut cursor = std::io::Cursor::new(bytes);
-        self.create_file_from_reader(rel, &mut cursor, prog)
     }
 }
 
