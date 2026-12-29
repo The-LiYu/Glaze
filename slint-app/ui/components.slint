@@ -1133,6 +1133,8 @@ export component ResVerRow inherits Rectangle {
     in property <string> state: "";
     // 当前实例里已经装了这个版本：行内显示浅绿框「已安装」，下载按钮置灰
     in property <bool> installed: false;
+    // 是否允许发起下载：空闲或队列占用中允许，非队列资源忙时禁用
+    in property <bool> can-download: true;
     callback download-clicked();
     in property <bool> decorative: false;
 
@@ -1227,7 +1229,7 @@ export component ResVerRow inherits Rectangle {
                 text: "下载";
                 width: 68px;
                 accent: true;
-                clickable: !root.installed && !root.decorative;
+                clickable: !root.installed && !root.decorative && root.can-download;
                 opacity: root.decorative ? 1 : (self.clickable ? 1 : 0.4);
                 clicked => { root.download-clicked(); }
             }

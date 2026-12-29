@@ -359,6 +359,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     // 下载页右上角的“下载源：…”要跟着立刻变，不用重启
                     u.set_mirror_tip(SharedString::from(mirror_tip_text(&cfg.mirror)));
                     if cfg.version_isolation != prev_isolation {
+                        paths::invalidate_resource_context();
                         crate::ui::servers::on_context_changed(&u);
                         crate::ui::version::cloning::on_context_changed(&u);
                         crate::ui::version::saves::on_context_changed(&u);

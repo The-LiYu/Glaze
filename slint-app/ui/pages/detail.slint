@@ -29,6 +29,8 @@ export component DetailPage inherits Rectangle {
     in property <string> back-label: "← 返回资源列表";
     // 这次加载失败了：状态行旁边给一个「重试」
     in property <bool> can-retry: false;
+    // 是否允许点击下载按钮入队（!res-dl-busy || queue-active）
+    in property <bool> can-download: true;
     // ---- 页面内可写（双向） ----
     in-out property <int> page;
     // ---- 动作（父级转发到 AppWindow） ----
@@ -217,6 +219,7 @@ export component DetailPage inherits Rectangle {
                                 file: v.file;
                                 state: v.state;
                                 installed: v.installed;
+                                can-download: root.can-download;
                                 opacity: root.delivering-index == index ? 0 : 1;
                                 decorative: root.delivering-index == index;
                                 download-clicked => {

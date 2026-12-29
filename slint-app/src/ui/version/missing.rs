@@ -87,6 +87,10 @@ fn current_panel() -> Option<PanelView> {
     PANEL.with_borrow(Clone::clone)
 }
 
+pub(crate) fn operation_active() -> bool {
+    TARGETS.with_borrow(|list| list.iter().any(|r| r.active_op.is_some()))
+}
+
 fn active_op_for(key: &InstanceKey) -> Option<ActiveOp> {
     TARGETS.with_borrow(|list| {
         list.iter()
@@ -865,6 +869,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let key = InstanceKey::of(&target);
             if let Some(msg) =
                 super::cloning::busy_conflict_for_instance(&u, &target.game_root, &target.name)
+                    .or_else(|| crate::ui::resource::busy_message(&u))
                     .or_else(|| super::saves::busy_message_if_busy(&u))
                     .or_else(|| super::upgrade::busy_message_if_busy(&u))
                     .or_else(|| super::health::busy_message_if_busy(&u))
@@ -1027,6 +1032,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let key = InstanceKey::of(&target);
             if let Some(msg) =
                 super::cloning::busy_conflict_for_instance(&u, &target.game_root, &target.name)
+                    .or_else(|| crate::ui::resource::busy_message(&u))
                     .or_else(|| super::saves::busy_message_if_busy(&u))
                     .or_else(|| super::upgrade::busy_message_if_busy(&u))
                     .or_else(|| super::health::busy_message_if_busy(&u))

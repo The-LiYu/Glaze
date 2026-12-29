@@ -38,6 +38,17 @@ export struct DownloadTask {
     warning: bool,
 }
 
+// 下载任务队列条目（G16）：按 (task-id, attempt) 定位任务，不按行号操作。
+export struct QueueItem {
+    task-id: int,
+    attempt: int,
+    name: string,
+    kind: string,
+    target: string,
+    state: string,
+    message: string,
+}
+
 export struct RootItem {
     id: string,
     name: string,

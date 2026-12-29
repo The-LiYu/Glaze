@@ -317,7 +317,9 @@ fn open_detail(u: &AppWindow, st: &Rc<RefCell<AppState>>, id: String, src: i32, 
                 }
                 match out.1 {
                     Ok(list) => {
-                        let rows: Vec<ResVer> = list.into_iter().filter_map(cf_ver_row).collect();
+                        let rows: Vec<ResVer> = list.into_iter()
+                            .filter(|f| f.mod_id.to_string() == u.get_res_detail().as_str())
+                            .filter_map(cf_ver_row).collect();
                         // 项目信息没拿到时别用版本数把错误盖掉
                         if project_ok {
                             u.set_res_d_state(SharedString::from(if rows.is_empty() {
@@ -427,6 +429,7 @@ fn open_detail(u: &AppWindow, st: &Rc<RefCell<AppState>>, id: String, src: i32, 
                 Ok(list) => {
                     let mut rows: Vec<ResVer> = Vec::new();
                     for v in list {
+                        if v.project_id != u.get_res_detail().as_str() { continue; }
                         let Some(f) = modrinth::file_of(&v) else { continue };
                         let name = f
                             .filename

@@ -1,4 +1,5 @@
 //! 普通资源单文件安装。只在同卷暂存、校验完毕后，短暂移走旧文件。
+use super::install::resource_target::{Original, ResourceTarget};
 use super::mods::rename_without_overwrite;
 use crate::{net, report, settings};
 use sha2::Digest;
@@ -108,7 +109,10 @@ pub(crate) fn candidates(dir: &Path, names: &[String]) -> Result<Vec<PathBuf>, S
     Ok(found)
 }
 
+#[derive(Clone)]
 pub(crate) struct Plan {
+    original: Option<std::sync::Arc<Original>>,
+    target: Option<std::sync::Arc<ResourceTarget>>,
     dir: PathBuf,
     pub new: Spec,
     pub old: Option<(PathBuf, Spec)>,
@@ -144,6 +148,8 @@ impl Plan {
         }
         let dest = dir.join(name);
         let plan = Self {
+            original: None,
+            target: None,
             dir,
             new,
             old,
@@ -163,9 +169,24 @@ impl Plan {
         Ok(())
     }
 
-    fn check_old(&self) -> Result<(), String> {
+    pub(crate) fn bind_target(&mut self, target: &std::sync::Arc<ResourceTarget>) -> Result<(), String> {
+        if target.path() != self.dir {
+            return Err("资源目标目录不一致".into());
+        }
+        target.verify()?;
+        self.target = Some(target.clone());
+        if let Some((path, _)) = &self.old {
+            self.original = Some(std::sync::Arc::new(Original::open(path)?));
+        }
+        self.check_old()
+    }
+
+    pub(crate) fn check_old(&self) -> Result<(), String> {
         self.check_paths()?;
         if let Some((path, spec)) = &self.old {
+            if let Some(original) = &self.original {
+                original.verify(path)?;
+            }
             if !spec.matches(path) {
                 return Err(format!(
                     "旧文件无法核实或已被修改，已保留 {}",
@@ -188,7 +209,11 @@ impl Plan {
             return Err("这个文件没有直链，请到项目页下载".into());
         }
         self.check_old()?;
-        fs::create_dir_all(&self.dir).map_err(|e| format!("创建目录失败：{e}"))?;
+        if let Some(target) = &self.target {
+            target.verify()?;
+        } else {
+            fs::create_dir_all(&self.dir).map_err(|e| format!("创建目录失败：{e}"))?;
+        }
         let stage = self.dir.join(format!(".glaze-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&stage).map_err(|e| format!("创建暂存目录失败：{e}"))?;
         let staged = stage.join("incoming");
@@ -234,8 +259,11 @@ impl Plan {
         result
     }
 
-    fn publish(&self, staged: &Path, backup: &Path, prog: &net::Progress) -> Result<(), String> {
+    pub(super) fn publish(&self, staged: &Path, backup: &Path, prog: &net::Progress) -> Result<(), String> {
         self.check_paths()?;
+        if let Some(target) = &self.target {
+            target.verify()?;
+        }
         prog.ensure_not_cancelled()?;
         if let Some((path, _)) = &self.old {
             rename_without_overwrite(path, backup)
@@ -243,9 +271,15 @@ impl Plan {
         }
         let result = (|| {
             if let Some((_, spec)) = &self.old {
+                if let Some(original) = &self.original {
+                    original.verify(backup)?;
+                }
                 if !spec.matches(backup) {
                     return Err("旧文件在提交时已变化".into());
                 }
+            }
+            if let Some(target) = &self.target {
+                target.verify()?;
             }
             prog.ensure_not_cancelled()?;
             rename_without_overwrite(staged, &self.dest).map_err(|e| format!("放置新文件失败：{e}"))

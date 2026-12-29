@@ -608,11 +608,16 @@ impl Plan {
         prog: &net::Progress,
         emitter: &crate::report::Emitter,
         threads: usize,
+        main: Option<&super::resource_file::Plan>,
+        verify: impl Fn() -> Result<(), String>,
     ) -> Result<(), String> {
         prog.ensure_not_cancelled()?;
         self.check_snapshot()?;
         let stage = self.dir.join(format!(".glaze-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        if main.is_none() {
+            fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        }
+        verify()?;
         fs::create_dir(&stage).map_err(|e| e.to_string())?;
         let files: Vec<_> = self.missing.iter().chain([root]).collect();
         let mirror = net::Mirror::new("official", "");
@@ -620,17 +625,27 @@ impl Plan {
         prog.set_label("下载模组与必需前置");
         let result = net::download_all(Some(emitter.clone()), tasks, prog, threads)
             .await
-            .and_then(|_| self.publish(&stage, &files, prog));
-        let _ = fs::remove_dir_all(stage);
+            .and_then(|_| self.publish_checked(&stage, &files, prog, main, verify));
+        if result.is_ok() || matches!(stage.join("original").try_exists(), Ok(false)) {
+            let _ = fs::remove_dir_all(stage);
+        }
         result
     }
 
-    fn publish(
+    #[cfg(test)]
+    fn publish(&self, stage: &Path, files: &[&ModFile], prog: &net::Progress) -> Result<(), String> {
+        self.publish_checked(stage, files, prog, None, || Ok(()))
+    }
+
+    fn publish_checked(
         &self,
         stage: &Path,
         files: &[&ModFile],
         prog: &net::Progress,
+        main: Option<&super::resource_file::Plan>,
+        verify: impl Fn() -> Result<(), String>,
     ) -> Result<(), String> {
+        verify()?;
         prog.set_label("核对本地模组");
         self.check_snapshot()?;
         // 同一 Mod 的另一来源或列表外旧版可能无法按哈希反查。落盘前再按 JAR 内声明的 ID 拦截。
@@ -657,16 +672,28 @@ impl Plan {
             }
         }
         self.check_snapshot()?;
+        verify()?;
         prog.ensure_not_cancelled()?;
         let mut added = Vec::new();
         let result = (|| {
-            for f in files {
+            let (primary, dependencies) = files.split_last().ok_or("缺少主模组")?;
+            for f in if main.is_some() { dependencies } else { files } {
+                prog.ensure_not_cancelled()?;
                 let dest = self.dir.join(&f.fname);
-                super::mods::rename_without_overwrite(&stage.join(&f.fname), &dest)
+                let incoming = stage.join(&f.fname);
+                let identity = super::install::resource_target::Original::open(&incoming)?;
+                super::mods::rename_without_overwrite(&incoming, &dest)
                     .map_err(|e| format!("安装 {} 失败：{e}", f.fname))?;
-                added.push(dest);
+                added.push((dest, identity));
             }
-            if let Some(old) = &self.old {
+            if let Some(main) = main {
+                let incoming = stage.join(&primary.fname);
+                if !main.new.matches(&incoming) {
+                    return Err("主模组摘要不符，已停止安装".to_string());
+                }
+                verify()?;
+                main.publish(&incoming, &stage.join("original"), prog)?;
+            } else if let Some(old) = &self.old {
                 fs::remove_file(self.dir.join(old))
                     .map_err(|e| format!("移除旧版本 {old} 失败：{e}"))?;
             }
@@ -674,8 +701,8 @@ impl Plan {
         })();
         if let Err(e) = result {
             let mut errors = vec![e];
-            for added in added.iter().rev() {
-                if let Err(err) = fs::remove_file(added) {
+            for (added, identity) in added.iter().rev() {
+                if let Err(err) = identity.verify(added).and_then(|()| fs::remove_file(added).map_err(|e| e.to_string())) {
                     errors.push(format!("回滚 {} 失败：{err}", added.display()));
                 }
             }
@@ -1481,7 +1508,7 @@ mod tests {
             ensure_url(dep).await.unwrap();
         }
         let emitter = crate::report::Emitter::new(|_, _| {});
-        plan.install(root, &prog, &emitter, 2).await.unwrap();
+        plan.install(root, &prog, &emitter, 2, None, || Ok(())).await.unwrap();
         for f in plan.missing.iter().chain([root]) {
             assert_eq!(net::sha1_of(&dir.join(&f.fname)).unwrap(), f.sha1);
         }

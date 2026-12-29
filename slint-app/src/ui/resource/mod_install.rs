@@ -1,5 +1,6 @@
 //! 在资源下载任务中检查前置，确认前不写入实例。
-use super::download::{Job, Session};
+use super::download::Job;
+use crate::mc::install::resource_target::ResourceTarget;
 use crate::mc::dependencies::{self, ModFile, Plan};
 use crate::prelude::*;
 use std::cell::Cell;
@@ -9,17 +10,41 @@ thread_local! {
     static ACTIVE_PLAN_GEN: Cell<u64> = const { Cell::new(0) };
 }
 
-pub(super) enum Source {
-    Row {
-        file: Box<ModFile>,
-        previous: Vec<ModFile>,
-        session: Session,
-        single: Box<Result<Job, String>>,
-    },
-    Quick {
-        project: String,
-        cf: bool,
-    },
+#[derive(Clone)]
+pub(super) struct Request {
+    pub(super) file: ModFile,
+    pub(super) previous: Vec<ModFile>,
+    pub(super) mc: String,
+    pub(super) loader: String,
+    pub(super) threads: usize,
+}
+
+impl Request {
+    pub(super) fn new(state: &AppState, file: ModFile, previous: Vec<ModFile>) -> Self {
+        Self {
+            file, previous,
+            mc: res_mc_of(state, false),
+            loader: state.sel.and_then(|i| state.versions.get(i))
+                .map(|v| v.loader_kind.to_ascii_lowercase()).unwrap_or_default(),
+            threads: settings::Settings::load().download_threads as usize,
+        }
+    }
+
+    pub(super) async fn run(self, job: Job, weak: &slint::Weak<AppWindow>, prog: &net::Progress,
+        emitter: &report::Emitter) -> Result<Option<String>, String> {
+        let target = Target::new(job.version().to_owned(), self.mc, self.loader,
+            job.isolation(), self.threads, job.proof());
+        let ua = modrinth_ua(&settings::Settings::load());
+        let cf = self.file.cf_id != 0;
+        let input = RunInput { root: self.file, previous: self.previous, single: Some(Ok(job)) };
+        match target.run_with(input, weak, prog, emitter,
+            async |id| dependencies::versions(cf, &ua, id, &target.mc, &target.loader).await).await {
+            RunOutcome::Single { job, result } => {
+                result.map_err(|error| format!("{}：{error}", job.plan.new.name))
+            }
+            RunOutcome::Batch(result) => result.map(Some),
+        }
+    }
 }
 
 enum PlanAction {
@@ -172,7 +197,7 @@ impl ResolveState {
         } else {
             &target.version
         };
-        let mut text = format!("安装位置  {target_label}\n主模组  {}", root.fname);
+        let mut text = format!("安装位置  {target_label} · {}\n主模组  {}", target.dir.display(), root.fname);
         if let Some(old) = old_name {
             text.push_str(&format!("\n将替换  {old}"));
         }
@@ -355,7 +380,13 @@ fn verify_detail_main_match(
     }
 }
 
+fn owns(cancel: &std::sync::Arc<AtomicBool>) -> bool {
+    !cancel.load(Ordering::Relaxed) && res_slot().lock().unwrap_or_else(|e| e.into_inner())
+        .as_ref().is_some_and(|p| std::sync::Arc::ptr_eq(&p.cancel, cancel))
+}
+
 fn reset_dialog(u: &AppWindow) {
+    u.set_mod_plan_token(0);
     u.set_show_mod_plan(false);
     u.set_mod_plan_busy(false);
     u.set_mod_plan_options(ModelRc::new(VecModel::from(
@@ -390,14 +421,13 @@ impl Drop for DialogGuard {
 #[derive(Clone)]
 struct Target {
     generation: u64,
-    root: PathBuf,
+    proof: std::sync::Arc<ResourceTarget>,
     version: String,
     mc: String,
     loader: String,
     isolation: bool,
     dir: PathBuf,
     threads: usize,
-    session: Option<Session>,
 }
 
 impl Target {
@@ -407,43 +437,24 @@ impl Target {
         loader: String,
         isolation: bool,
         threads: usize,
-        session: Option<Session>,
+        proof: std::sync::Arc<ResourceTarget>,
     ) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let dir = modrinth::dest_dir(0, &version, isolation);
+        let dir = proof.path().to_owned();
         Self {
             generation: NEXT.fetch_add(1, Ordering::Relaxed),
-            root: paths::game_dir(),
+            proof,
             version,
             mc,
             loader,
             isolation,
             dir,
             threads,
-            session,
         }
     }
 
-    fn current(&self, u: &AppWindow) -> bool {
-        let base = self.root == paths::game_dir()
-            && self.version == u.get_sel_name().as_str()
-            && self.isolation == settings::Settings::load().version_isolation
-            && self.dir == modrinth::dest_dir(0, &self.version, self.isolation);
-        base && self.session.as_ref().is_none_or(|s| s.current(u))
-    }
-
-    async fn ensure_current(&self, weak: &slint::Weak<AppWindow>) -> Result<(), String> {
-        let target = self.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        weak.upgrade_in_event_loop(move |u| {
-            let _ = tx.send(target.current(&u));
-        })
-        .map_err(|e| e.to_string())?;
-        if rx.await.unwrap_or(false) {
-            Ok(())
-        } else {
-            Err("目标实例已变化，已取消安装".into())
-        }
+    fn ensure_current(&self) -> Result<(), String> {
+        self.proof.verify().map_err(|e| format!("目标实例已变化：{e}"))
     }
 
     async fn confirm(
@@ -459,10 +470,13 @@ impl Target {
         let generation = self.generation;
         slint::invoke_from_event_loop(move || {
             let Some(u) = w.upgrade() else { return };
-            if !target.current(&u) {
+            if target.ensure_current().is_err() || !owns(&cancel) {
                 return;
             }
+            let token = super::download::token();
+            if token == 0 { return; }
             ACTIVE_PLAN_GEN.set(generation);
+            u.set_mod_plan_token(token);
             u.set_mod_plan_title(view.title.into());
             u.set_mod_plan_text(view.text.into());
             u.set_mod_plan_hint(view.hint.into());
@@ -477,8 +491,8 @@ impl Target {
                 let win = u.as_weak();
                 let target_check = target.clone();
                 let cancel = cancel.clone();
-                u.on_mod_plan_choice(move |choice| {
-                    if ACTIVE_PLAN_GEN.get() != generation {
+                u.on_mod_plan_choice(move |id, choice| {
+                    if id != token || ACTIVE_PLAN_GEN.get() != generation || !owns(&cancel) {
                         return;
                     }
                     if choice == 0 {
@@ -496,9 +510,10 @@ impl Target {
                         return;
                     };
                     let Some(win) = win.upgrade() else { return };
+                    let visible = win.get_show_mod_plan() && win.get_mod_plan_token() == token;
                     ACTIVE_PLAN_GEN.set(0);
                     reset_dialog(&win);
-                    if !target_check.current(&win) {
+                    if !visible || target_check.ensure_current().is_err() {
                         return;
                     }
                     let _ = tx.send(PlanAction::Choice(choice));
@@ -508,8 +523,8 @@ impl Target {
                 let win = u.as_weak();
                 let toggleable = view.toggleable;
                 let target_check = target;
-                u.on_mod_plan_toggle(move |id| {
-                    if ACTIVE_PLAN_GEN.get() != generation {
+                u.on_mod_plan_toggle(move |event, id| {
+                    if event != token || ACTIVE_PLAN_GEN.get() != generation || !owns(&cancel) {
                         return;
                     }
                     let id = id.to_string();
@@ -517,7 +532,7 @@ impl Target {
                         return;
                     }
                     let Some(win) = win.upgrade() else { return };
-                    if !target_check.current(&win) {
+                    if !win.get_show_mod_plan() || win.get_mod_plan_token() != token || target_check.ensure_current().is_err() {
                         ACTIVE_PLAN_GEN.set(0);
                         reset_dialog(&win);
                         sender.borrow_mut().take();
@@ -533,6 +548,7 @@ impl Target {
         })
         .map_err(|e| e.to_string())?;
         tokio::pin!(rx);
+        let mut last_check = std::time::Instant::now();
         loop {
             tokio::select! {
                 res = &mut rx => {
@@ -543,56 +559,13 @@ impl Target {
                         close_dialog_if_active(weak, generation);
                         return Err("已取消安装".into());
                     }
+                    if last_check.elapsed() >= Duration::from_millis(500) {
+                        self.ensure_current()?;
+                        last_check = std::time::Instant::now();
+                    }
                 }
             }
         }
-    }
-
-    async fn run(
-        &self,
-        source: Source,
-        weak: &slint::Weak<AppWindow>,
-        prog: &net::Progress,
-        emitter: &report::Emitter,
-    ) -> RunOutcome {
-        let cfg = settings::Settings::load();
-        let ua = modrinth_ua(&cfg);
-        let input = match source {
-            Source::Row {
-                file,
-                previous,
-                single,
-                ..
-            } => RunInput {
-                root: *file,
-                previous,
-                single: Some(*single),
-            },
-            Source::Quick { project, cf } => {
-                let files =
-                    match dependencies::versions(cf, &ua, &project, &self.mc, &self.loader).await {
-                        Ok(files) => files,
-                        Err(e) => return RunOutcome::Batch(Err(e)),
-                    };
-                let Some(file) = ModFile::preferred(&files) else {
-                    return RunOutcome::Batch(Err("没有适配当前实例的模组版本".into()));
-                };
-                RunInput {
-                    root: file,
-                    previous: files,
-                    single: None,
-                }
-            }
-        };
-        let cf = input.root.cf_id != 0;
-        self.run_with(
-            input,
-            weak,
-            prog,
-            emitter,
-            async |id| dependencies::versions(cf, &ua, id, &self.mc, &self.loader).await,
-        )
-        .await
     }
 
     async fn run_with(
@@ -620,7 +593,7 @@ impl Target {
         if let Err(e) = prog.ensure_not_cancelled() {
             return RunOutcome::Batch(Err(e));
         }
-        if let Err(e) = self.ensure_current(weak).await {
+        if let Err(e) = self.ensure_current() {
             return RunOutcome::Batch(Err(e));
         }
         // 详情行带有 G02 安全单文件替换计划：确认前先比对 G01 哈希识别与 G02 候选，
@@ -654,7 +627,7 @@ impl Target {
             if let Err(e) = prog.ensure_not_cancelled() {
                 return RunOutcome::Batch(Err(e));
             }
-            if let Err(e) = self.ensure_current(weak).await {
+            if let Err(e) = self.ensure_current() {
                 return RunOutcome::Batch(Err(e));
             }
             prog.set_label(if resolve_state.selected.is_empty() {
@@ -682,7 +655,7 @@ impl Target {
             if let Err(e) = prog.ensure_not_cancelled() {
                 return RunOutcome::Batch(Err(e));
             }
-            if let Err(e) = self.ensure_current(weak).await {
+            if let Err(e) = self.ensure_current() {
                 return RunOutcome::Batch(Err(e));
             }
 
@@ -702,6 +675,9 @@ impl Target {
 
             shown_dialog = true;
             prog.set_label("等待确认安装");
+            if let Some(Ok(job)) = &single {
+                if let Err(e) = job.check() { return RunOutcome::Batch(Err(e)); }
+            }
             let view = resolve_state.dialog_view(self, &plan, &root, old_name, result.err());
             let action = match self.confirm(weak, prog, view).await {
                 Ok(action) => action,
@@ -732,20 +708,21 @@ impl Target {
         if let Err(e) = prog.ensure_not_cancelled() {
             return RunOutcome::Batch(Err(e));
         }
-        if let Err(e) = self.ensure_current(weak).await {
+        if let Err(e) = self.ensure_current() {
             return RunOutcome::Batch(Err(e));
         }
 
         // 详情行最终无新增前置（含仅可选未选、前置均已复用或明确选择“仅安装主模组”）：
         // 复用 G02 原有安全单文件替换路径，保留禁用状态、中文前缀与下载后提交前目标复核。
-        if let Some(single_res) = single {
+        if let Some(single_res) = &single {
             if plan.missing.is_empty() {
-                let mut job = match single_res {
+                let mut job = match single_res.clone() {
                     Ok(job) => job,
                     Err(e) => return RunOutcome::Batch(Err(e)),
                 };
                 drop(report_guard);
-                let result = job.run(weak, prog, emitter).await;
+                super::download::running(weak, prog);
+                let result = job.run(prog, emitter).await;
                 let custom_ok = if manual {
                     Some("已安装主模组，请手动检查前置".to_owned())
                 } else if !plan.reused.is_empty() {
@@ -776,12 +753,29 @@ impl Target {
             if let Err(e) = prog.ensure_not_cancelled() {
                 return RunOutcome::Batch(Err(e));
             }
-            if let Err(e) = self.ensure_current(weak).await {
+            if let Err(e) = self.ensure_current() {
                 return RunOutcome::Batch(Err(e));
             }
         }
 
-        if let Err(e) = plan.install(&root, prog, emitter, self.threads).await {
+        let _guards = match self.proof.for_write() {
+            Ok(guards) => guards,
+            Err(e) => return RunOutcome::Batch(Err(e)),
+        };
+        let verify = || {
+            self.ensure_current()?;
+            if let Some(Ok(job)) = &single {
+                job.check()?;
+                verify_detail_main_match(&self.dir, &root, &previous, single_old.as_deref())?;
+            }
+            Ok(())
+        };
+        if let Err(e) = verify() {
+            return RunOutcome::Batch(Err(e));
+        }
+        super::download::running(weak, prog);
+        let main = single.as_ref().and_then(|s| s.as_ref().ok()).map(|job| &job.plan);
+        if let Err(e) = plan.install(&root, prog, emitter, self.threads, main, verify).await {
             return RunOutcome::Batch(Err(e));
         }
         RunOutcome::Batch(Ok(if manual {
@@ -796,97 +790,6 @@ impl Target {
             )
         }))
     }
-}
-
-pub(super) fn start(u: &AppWindow, state: &AppState, source: Source) {
-    let candidate = u.get_resource_delivery_candidate();
-    u.set_resource_delivery_candidate(Default::default());
-    if let Some(msg) = crate::ui::version::cloning::busy_message_if_busy(u)
-        .or_else(|| crate::ui::version::saves::busy_message_if_busy(u))
-        .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(u))
-        .or_else(|| crate::ui::version::health::busy_message_if_busy(u))
-        .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(u))
-    {
-        u.set_toast_text(msg.into());
-        u.set_show_toast(true);
-        return;
-    }
-    if u.get_res_dl_busy() {
-        u.set_toast_text("已有资源下载正在进行".into());
-        u.set_show_toast(true);
-        return;
-    }
-    let version = res_version_of(state);
-    let cfg = settings::Settings::load();
-    let isolation = cfg.version_isolation;
-    let loader = state
-        .sel
-        .and_then(|i| state.versions.get(i))
-        .map(|v| v.loader_kind.to_ascii_lowercase())
-        .unwrap_or_default();
-    let session = match &source {
-        Source::Row { session, .. } => Some(session.clone()),
-        Source::Quick { .. } => None,
-    };
-    let target = Target::new(
-        version,
-        res_mc_of(state, false),
-        loader,
-        isolation,
-        cfg.download_threads as usize,
-        session,
-    );
-    let list_gen = res_gen().load(Ordering::Relaxed);
-    let list_src = u.get_res_src();
-    let (project, name, quick) = match &source {
-        Source::Row { file, .. } => (file.project.clone(), file.fname.clone(), false),
-        Source::Quick { project, .. } => (project.clone(), res_title_of(project), true),
-    };
-    let (prog, emitter) = DownloadSlot::Resource.start(u, &name, "模组安装", "检查已安装的前置");
-    if !quick && candidate.project.as_str() == project && !project.is_empty() {
-        u.invoke_deliver_resource_row(candidate);
-    }
-    u.set_toast_text("正在检查已安装的前置…".into());
-    u.set_show_toast(true);
-    let weak = u.as_weak();
-    std::thread::spawn(move || {
-        let outcome = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt.block_on(target.run(source, &weak, &prog, &emitter)),
-            Err(e) => RunOutcome::Batch(Err(e.to_string())),
-        };
-        let _ = slint::invoke_from_event_loop(move || {
-            let Some(u) = weak.upgrade() else { return };
-            DownloadSlot::Resource.finish(&u);
-            match outcome {
-                RunOutcome::Single { job, result } => job.finish_ui(&u, result),
-                RunOutcome::Batch(result) => {
-                    if result.is_ok() && target.current(&u) && u.get_res_cat() == 0 {
-                        if u.get_res_detail().as_str() == project {
-                            refresh_installed(0, &target.version, target.isolation);
-                            u.set_res_d_vers(ModelRc::new(VecModel::from(res_ver_items())));
-                        }
-                        if quick
-                            && res_gen().load(Ordering::Relaxed) == list_gen
-                            && u.get_res_src() == list_src
-                        {
-                            set_res_state_of(&project, "已下载");
-                            u.set_res_items(ModelRc::new(VecModel::from(res_items())));
-                        }
-                    }
-                    let msg = match result {
-                        Ok(msg) => msg,
-                        Err(e) if e.contains("取消") && !e.contains("恢复失败") => e,
-                        Err(e) => return show_error_brief(&u, e),
-                    };
-                    u.set_toast_text(msg.into());
-                    u.set_show_toast(true);
-                }
-            }
-        });
-    });
 }
 
 #[cfg(test)]
@@ -1051,14 +954,13 @@ mod tests {
 
         let target = Target {
             generation: 1,
-            root: dir.clone(),
+            proof: Arc::new(ResourceTarget::synthetic(&dir)),
             version: "Fabric-1.21.1".into(),
             mc: "1.21.1".into(),
             loader: "fabric".into(),
             isolation: true,
             dir: dir.clone(),
             threads: 2,
-            session: None,
         };
         let root = mr_mod("main1", "1", b"main1", &[("opta", "optional")]);
         let opta = mr_mod("opta", "1", b"opta", &[("optb", "optional")]);
@@ -1203,6 +1105,7 @@ mod tests {
         let _ = paths::init();
         paths::set_game_root(&game_root.to_string_lossy());
         let mut cfg = settings::Settings::load();
+        cfg.game_roots[0].path = game_root.to_string_lossy().into_owned();
         cfg.version_isolation = true;
         cfg.save().unwrap();
 
@@ -1260,7 +1163,7 @@ mod tests {
             "fabric".into(),
             true,
             2,
-            None,
+            ResourceTarget::capture(&game_root, version, true, &mods_dir).unwrap(),
         );
         let outcome1 = spawn_plan_run(
             &ui,
@@ -1288,13 +1191,18 @@ mod tests {
         assert_eq!(snapshot_dir(&mods_dir), initial_files);
 
         // 勾选 opta -> 若后端暴露其可选子 optchild，勾选后再撤 opta 必须清除 optchild 且不误报已装
-        ui.invoke_mod_plan_toggle("opta".into());
+        let stale = ui.get_mod_plan_token();
+        ui.invoke_mod_plan_toggle(stale, "opta".into());
         wait_until(
             &ui,
             |u| !u.get_mod_plan_busy(),
             Duration::from_secs(15),
             "勾选 opta 重算超时",
         );
+        assert_ne!(stale, ui.get_mod_plan_token());
+        ui.invoke_mod_plan_choice(stale, 1);
+        ui.invoke_mod_plan_toggle(stale, "opta".into());
+        assert!(ui.get_show_mod_plan() && !ui.get_mod_plan_busy());
         assert!(ui.get_mod_plan_includes_deps());
         assert_eq!(ui.get_mod_plan_primary().as_str(), "一起安装");
         let text = ui.get_mod_plan_text().to_string();
@@ -1303,7 +1211,7 @@ mod tests {
             .iter()
             .any(|o| o.id.as_str() == "optchild" && !o.checked)
         {
-            ui.invoke_mod_plan_toggle("optchild".into());
+            ui.invoke_mod_plan_toggle(ui.get_mod_plan_token(), "optchild".into());
             wait_until(
                 &ui,
                 |u| !u.get_mod_plan_busy(),
@@ -1311,7 +1219,7 @@ mod tests {
                 "勾选可选子 optchild 重算超时",
             );
             assert!(ui.get_mod_plan_text().contains("optchild-1.jar"));
-            ui.invoke_mod_plan_toggle("opta".into());
+            ui.invoke_mod_plan_toggle(ui.get_mod_plan_token(), "opta".into());
             wait_until(
                 &ui,
                 |u| !u.get_mod_plan_busy(),
@@ -1325,7 +1233,7 @@ mod tests {
             );
             assert!(!ui.get_mod_plan_text().contains("optchild-1.jar"));
             // 再次勾选 opta，验证 optchild 回到未勾选状态
-            ui.invoke_mod_plan_toggle("opta".into());
+            ui.invoke_mod_plan_toggle(ui.get_mod_plan_token(), "opta".into());
             wait_until(
                 &ui,
                 |u| !u.get_mod_plan_busy(),
@@ -1339,7 +1247,7 @@ mod tests {
         assert_eq!(snapshot_dir(&mods_dir), initial_files);
 
         // 再勾选 optb -> 共用前置 shared1 只展示一次
-        ui.invoke_mod_plan_toggle("optb".into());
+        ui.invoke_mod_plan_toggle(ui.get_mod_plan_token(), "optb".into());
         wait_until(
             &ui,
             |u| !u.get_mod_plan_busy(),
@@ -1352,7 +1260,7 @@ mod tests {
         assert_eq!(snapshot_dir(&mods_dir), initial_files);
 
         // 勾选已安装的可选前置 optinst -> 复用原文件；再撤选 -> 不删除玩家已有文件
-        ui.invoke_mod_plan_toggle("optinst".into());
+        ui.invoke_mod_plan_toggle(ui.get_mod_plan_token(), "optinst".into());
         wait_until(
             &ui,
             |u| !u.get_mod_plan_busy(),
@@ -1362,7 +1270,7 @@ mod tests {
         let text = ui.get_mod_plan_text().to_string();
         assert!(text.contains("[已装]optinst-renamed.jar"));
         assert!(!text.contains("optinst-1.jar"));
-        ui.invoke_mod_plan_toggle("optinst".into());
+        ui.invoke_mod_plan_toggle(ui.get_mod_plan_token(), "optinst".into());
         wait_until(
             &ui,
             |u| !u.get_mod_plan_busy(),
@@ -1372,7 +1280,7 @@ mod tests {
         assert_eq!(snapshot_dir(&mods_dir), initial_files);
 
         // 勾选解析失败的可选前置 optbad -> 进入 blocked，仍可撤选恢复
-        ui.invoke_mod_plan_toggle("optbad".into());
+        ui.invoke_mod_plan_toggle(ui.get_mod_plan_token(), "optbad".into());
         wait_until(
             &ui,
             |u| !u.get_mod_plan_busy(),
@@ -1387,7 +1295,7 @@ mod tests {
             .any(|o| o.id.as_str() == "optbad" && o.checked && !o.locked));
         assert_eq!(snapshot_dir(&mods_dir), initial_files);
 
-        ui.invoke_mod_plan_toggle("optbad".into());
+        ui.invoke_mod_plan_toggle(ui.get_mod_plan_token(), "optbad".into());
         wait_until(
             &ui,
             |u| !u.get_mod_plan_busy(),
@@ -1402,7 +1310,7 @@ mod tests {
         assert_eq!(snapshot_dir(&mods_dir), initial_files);
 
         // 取消安装 -> 关闭弹窗、释放下载槽、不写盘不删旧文件
-        ui.invoke_mod_plan_choice(0);
+        ui.invoke_mod_plan_choice(ui.get_mod_plan_token(), 0);
         wait_until(
             &ui,
             |u| !u.get_res_dl_busy(),
@@ -1422,7 +1330,7 @@ mod tests {
             "fabric".into(),
             true,
             2,
-            None,
+            ResourceTarget::capture(&game_root, version, true, &mods_dir).unwrap(),
         );
         let outcome2 = spawn_plan_run(
             &ui,
@@ -1440,7 +1348,7 @@ mod tests {
             Duration::from_secs(15),
             "第二轮确认框打开超时",
         );
-        ui.invoke_mod_plan_toggle("optbad".into());
+        ui.invoke_mod_plan_toggle(ui.get_mod_plan_token(), "optbad".into());
         wait_until(
             &ui,
             |u| !u.get_mod_plan_busy(),
@@ -1448,7 +1356,7 @@ mod tests {
             "第二轮失败重算超时",
         );
         assert!(ui.get_mod_plan_blocked());
-        ui.invoke_mod_plan_choice(2);
+        ui.invoke_mod_plan_choice(ui.get_mod_plan_token(), 2);
         wait_until(
             &ui,
             |u| !u.get_res_dl_busy(),
@@ -1477,7 +1385,7 @@ mod tests {
             "fabric".into(),
             true,
             2,
-            None,
+            ResourceTarget::capture(&game_root, version, true, &mods_dir).unwrap(),
         );
         let outcome3 = spawn_plan_run(
             &ui,
@@ -1504,11 +1412,12 @@ mod tests {
         assert!(opts3
             .iter()
             .any(|o| o.id.as_str() == "opta" && !o.checked && !o.locked));
-        ui.invoke_mod_plan_toggle("shared1".into());
+        ui.invoke_mod_plan_toggle(ui.get_mod_plan_token(), "shared1".into());
         assert!(!ui.get_mod_plan_busy());
 
         ui.set_sel_name("Other-Instance".into());
-        ui.invoke_mod_plan_choice(2);
+        paths::set_game_root("");
+        ui.invoke_mod_plan_choice(ui.get_mod_plan_token(), 2);
         wait_until(
             &ui,
             |u| !u.get_res_dl_busy(),
@@ -1538,6 +1447,7 @@ mod tests {
         let _ = paths::init();
         paths::set_game_root(&game_root.to_string_lossy());
         let mut cfg = settings::Settings::load();
+        cfg.game_roots[0].path = game_root.to_string_lossy().into_owned();
         cfg.version_isolation = true;
         cfg.save().unwrap();
 
@@ -1585,7 +1495,7 @@ mod tests {
         catalog.insert("opta".into(), Ok(vec![mr_mod("opta", "1", b"opta", &[])]));
         catalog.insert("reqfail".into(), Err("模拟必需前置解析失败".into()));
 
-        // 1. 下载中切走详情项目：下载后提交前必须由 G02 目标复核拦截，旧禁用文件完好
+        // 1. 下载中切走详情项目并切换根目录：下载后提交前必须由 G02 目标复核拦截，旧禁用文件完好
         let session1 = super::super::download::open(&ui, 0, "optmod", 0, version, true);
         ui.set_res_detail("optmod".into());
         let job1 = {
@@ -1610,7 +1520,7 @@ mod tests {
             "fabric".into(),
             true,
             2,
-            Some(session1),
+            ResourceTarget::capture(&game_root, version, true, &mods_dir).unwrap(),
         );
         let outcome1 = spawn_plan_run(
             &ui,
@@ -1630,7 +1540,7 @@ mod tests {
         );
         assert!(ui.get_mod_plan_text().contains("[中文] optmod-1.jar.disabled"));
         assert_eq!(ui.get_mod_plan_primary().as_str(), "确认替换");
-        ui.invoke_mod_plan_choice(2);
+        ui.invoke_mod_plan_choice(ui.get_mod_plan_token(), 2);
         let hit_check = Arc::clone(&hit);
         wait_until(
             &ui,
@@ -1641,6 +1551,7 @@ mod tests {
         // 下载进行中切换到另一项目，随后放行响应
         let _ = super::super::download::open(&ui, 0, "other-mod", 0, version, true);
         ui.set_res_detail("other-mod".into());
+        paths::set_game_root("");
         let _ = release_tx.send(());
         wait_until(
             &ui,
@@ -1648,6 +1559,7 @@ mod tests {
             Duration::from_secs(15),
             "下载中切项目后应退出并释放槽位",
         );
+        paths::set_game_root(&game_root.to_string_lossy());
         assert!(outcome1.lock().unwrap().take().unwrap().is_err());
         assert_eq!(
             std::fs::read(mods_dir.join("[中文] optmod-1.jar.disabled")).unwrap(),
@@ -1681,7 +1593,7 @@ mod tests {
             "fabric".into(),
             true,
             2,
-            Some(session2),
+            ResourceTarget::capture(&game_root, version, true, &mods_dir).unwrap(),
         );
         let outcome2 = spawn_plan_run(
             &ui,
@@ -1699,7 +1611,7 @@ mod tests {
             Duration::from_secs(15),
             "第二轮仅可选替换确认框打开超时",
         );
-        ui.invoke_mod_plan_choice(2);
+        ui.invoke_mod_plan_choice(ui.get_mod_plan_token(), 2);
         wait_until(
             &ui,
             |u| !u.get_res_dl_busy(),
@@ -1740,7 +1652,7 @@ mod tests {
             "fabric".into(),
             true,
             2,
-            Some(session3),
+            ResourceTarget::capture(&game_root, version, true, &mods_dir).unwrap(),
         );
         let outcome3 = spawn_plan_run(
             &ui,
@@ -1759,7 +1671,7 @@ mod tests {
             "受阻仅主模组确认框打开超时",
         );
         assert!(ui.get_mod_plan_blocked());
-        ui.invoke_mod_plan_choice(1);
+        ui.invoke_mod_plan_choice(ui.get_mod_plan_token(), 1);
         wait_until(
             &ui,
             |u| !u.get_res_dl_busy(),
@@ -1806,7 +1718,7 @@ mod tests {
             "fabric".into(),
             true,
             2,
-            Some(session4),
+            ResourceTarget::capture(&game_root, version, true, &mods_dir).unwrap(),
         );
         let outcome4 = spawn_plan_run(
             &ui,
@@ -1857,7 +1769,7 @@ mod tests {
             "fabric".into(),
             true,
             2,
-            Some(session5),
+            ResourceTarget::capture(&game_root, version, true, &mods_dir).unwrap(),
         );
         let outcome5 = spawn_plan_run(
             &ui,

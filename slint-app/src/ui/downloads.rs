@@ -102,7 +102,7 @@ impl DownloadSlot {
         true
     }
 
-    fn cancel(self, ui: &AppWindow) {
+    pub(crate) fn cancel(self, ui: &AppWindow) {
         let slot = self.slot().lock().unwrap_or_else(|e| e.into_inner());
         let Some(prog) = slot.as_ref() else { return };
         prog.cancel.store(true, Ordering::Relaxed);
@@ -155,7 +155,9 @@ pub(crate) fn bind(ui: &AppWindow) {
     let weak = ui.as_weak();
     ui.on_res_dl_cancel(move || {
         if let Some(ui) = weak.upgrade() {
-            DownloadSlot::Resource.cancel(&ui);
+            if !ui.get_queue_active() {
+                DownloadSlot::Resource.cancel(&ui);
+            }
         }
     });
 }

@@ -1,5 +1,6 @@
-//! 下载管理：安装和资源下载各占一个任务位，两者可以同时进行。
-import { DownloadTask } from "../types.slint";
+//! 下载管理：安装任务、非队列资源任务与资源下载队列统一展示。
+import { ScrollView } from "std-widgets.slint";
+import { DownloadTask, QueueItem } from "../types.slint";
 import { Theme } from "../theme.slint";
 import { Panel, GhostButton, Ico } from "../components.slint";
 
@@ -7,13 +8,55 @@ component Metric inherits VerticalLayout {
     in property <string> label;
     in property <string> value;
     spacing: 4px;
-    Text { text: root.label; color: Theme.text-muted; font-size: Theme.font-caption; }
+    Text { text: root.label; color: Theme.text-muted; font-size: Theme.font-caption; overflow: elide; }
     Text {
         text: root.value == "" ? "—" : root.value;
         color: Theme.text-primary;
         font-size: Theme.font-section;
         font-weight: 600;
         overflow: elide;
+    }
+}
+
+component QueueStateBadge inherits Rectangle {
+    in property <string> state: "";
+    private property <string> label: root.state == "waiting" ? "等待中"
+        : (root.state == "preparing" ? "准备中"
+        : (root.state == "running" ? "下载中"
+        : (root.state == "cancelling" ? "取消中"
+        : (root.state == "failed" ? "失败"
+        : (root.state == "done" ? "已完成"
+        : (root.state == "cancelled" ? "已取消" : root.state))))));
+    height: 20px;
+    border-radius: Theme.radius-sm;
+    border-width: 1px;
+    background: root.state == "running" ? Theme.accent-soft
+        : (root.state == "preparing" ? Theme.info-soft
+        : (root.state == "cancelling" ? Theme.warning-soft
+        : (root.state == "failed" ? Theme.danger-soft
+        : (root.state == "done" ? Theme.success-text.transparentize(86%)
+        : Theme.neutral-soft))));
+    border-color: root.state == "running" ? Theme.accent-border
+        : (root.state == "preparing" ? Theme.info-border
+        : (root.state == "cancelling" ? Theme.warning-border
+        : (root.state == "failed" ? Theme.danger-border
+        : (root.state == "done" ? Theme.success-text.transparentize(65%)
+        : Theme.neutral-border))));
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        Text {
+            text: root.label;
+            color: root.state == "running" ? Theme.accent-text
+                : (root.state == "preparing" ? Theme.info-text
+                : (root.state == "cancelling" ? Theme.warning-text
+                : (root.state == "failed" ? Theme.danger-text
+                : (root.state == "done" ? Theme.success-text
+                : (root.state == "cancelled" ? Theme.text-muted : Theme.neutral-text)))));
+            font-size: Theme.font-micro;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
     }
 }
 
@@ -54,6 +97,7 @@ component TaskPanel inherits Panel {
                 color: Theme.text-primary;
                 font-size: Theme.font-section;
                 font-weight: 600;
+                min-width: 0px;
                 overflow: elide;
                 vertical-alignment: center;
             }
@@ -62,8 +106,9 @@ component TaskPanel inherits Panel {
                 color: Theme.text-muted;
                 font-size: Theme.font-caption;
                 vertical-alignment: center;
+                horizontal-stretch: 0;
             }
-            Rectangle { horizontal-stretch: 1; }
+            Rectangle { horizontal-stretch: 1; min-width: 0px; }
             if root.show-log : GhostButton {
                 text: "查看日志";
                 width: 90px;
@@ -97,18 +142,20 @@ component TaskPanel inherits Panel {
                 font-size: Theme.font-body;
                 font-weight: 600;
                 vertical-alignment: center;
+                horizontal-stretch: 0;
             }
         }
         Rectangle {
             height: 6px;
             border-radius: 3px;
             background: Theme.control-bg-hover;
+            clip: true;
             Rectangle {
                 height: 100%;
                 border-radius: 3px;
                 background: @linear-gradient(90deg, Theme.accent-hover 0%, Theme.accent-press 100%);
                 x: root.task.indeterminate && root.phase ? parent.width - self.width : 0px;
-                width: parent.width * (root.task.indeterminate ? 0.24 : root.task.progress);
+                width: parent.width * (root.task.indeterminate ? 0.24 : max(0, min(1, root.task.progress)));
                 animate x { duration: root.task.indeterminate ? 700ms : 0ms; easing: ease-in-out; }
                 animate width { duration: Theme.motion-base; easing: ease-out; }
             }
@@ -120,7 +167,7 @@ component TaskPanel inherits Panel {
             Rectangle { width: 1px; background: Theme.border-subtle; }
             Metric { width: 36%; label: "已下载 / 总大小"; value: root.task.volume; }
             Rectangle { width: 1px; background: Theme.border-subtle; }
-            Metric { horizontal-stretch: 1; label: "剩余文件"; value: root.task.remaining; }
+            Metric { horizontal-stretch: 1; min-width: 0px; label: "剩余文件"; value: root.task.remaining; }
         }
         if root.task.recent != "" : HorizontalLayout {
             height: 26px;
@@ -137,8 +184,323 @@ component TaskPanel inherits Panel {
                 font-size: Theme.font-caption;
                 vertical-alignment: center;
                 horizontal-stretch: 1;
+                min-width: 0px;
                 overflow: elide;
             }
+        }
+    }
+}
+
+// 队列活动项（preparing / running / cancelling）：原地展开原 resource-task 阶段与进度，不重复建卡。
+component QueueActiveCard inherits Panel {
+    in property <QueueItem> item;
+    in property <DownloadTask> resource;
+    in property <bool> queue-active: false;
+    callback cancel-item(int, int);
+
+    private property <bool> has-live: root.queue-active && root.resource.name != "";
+    private property <bool> item-cancelling: root.item.state == "cancelling";
+    private property <bool> can-cancel: root.item.state == "preparing" || root.item.state == "running";
+    private property <string> title: root.item.name != "" ? root.item.name : root.resource.name;
+    private property <string> kind-text: root.item.kind != "" ? root.item.kind : root.resource.kind;
+    private property <string> stage-text: root.has-live && root.resource.stage != ""
+        ? root.resource.stage
+        : (root.item.message != ""
+            ? root.item.message
+            : (root.item-cancelling ? "正在取消…" : (root.item.state == "preparing" ? "正在准备…" : "正在下载…")));
+    private property <bool> indeterminate: root.has-live ? root.resource.indeterminate : true;
+    private property <float> progress: root.has-live ? root.resource.progress : 0.0;
+    private property <bool> warning: root.has-live && root.resource.warning;
+    private property <string> speed: root.has-live ? root.resource.speed : "";
+    private property <string> volume: root.has-live ? root.resource.volume : "";
+    private property <string> remaining: root.has-live ? root.resource.remaining : "";
+    private property <string> recent: root.has-live ? root.resource.recent : "";
+    private property <bool> phase: false;
+
+    border-color: root.item-cancelling ? Theme.warning-border : Theme.accent-border;
+    Timer {
+        interval: 800ms;
+        running: root.indeterminate && !root.item-cancelling;
+        triggered => { root.phase = !root.phase; }
+    }
+
+    VerticalLayout {
+        padding: 20px;
+        spacing: 12px;
+        HorizontalLayout {
+            spacing: 12px;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                Rectangle {
+                    width: 36px;
+                    height: 36px;
+                    border-radius: Theme.radius-card;
+                    background: root.item-cancelling ? Theme.warning-soft : Theme.accent-soft;
+                    Ico {
+                        kind: 2;
+                        size: 20px;
+                        tint: root.item-cancelling ? Theme.warning-text : Theme.accent-text;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                    }
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                spacing: 4px;
+                alignment: center;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: root.title;
+                        color: Theme.text-primary;
+                        font-size: Theme.font-section;
+                        font-weight: 600;
+                        min-width: 0px;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        QueueStateBadge { state: root.item.state; }
+                    }
+                    if root.kind-text != "" : Text {
+                        text: root.kind-text;
+                        color: Theme.text-muted;
+                        font-size: Theme.font-caption;
+                        vertical-alignment: center;
+                        horizontal-stretch: 0;
+                    }
+                    Rectangle { horizontal-stretch: 1; min-width: 0px; }
+                }
+                if root.item.target != "" : Text {
+                    text: "目标：" + root.item.target;
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-caption;
+                    wrap: word-wrap;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                if root.can-cancel : GhostButton {
+                    text: "取消任务";
+                    width: 90px;
+                    height: 34px;
+                    clicked => { root.cancel-item(root.item.task-id, root.item.attempt); }
+                }
+                if root.item-cancelling : GhostButton {
+                    text: "取消中…";
+                    clickable: false;
+                    width: 90px;
+                    height: 34px;
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 12px;
+            Text {
+                text: root.stage-text;
+                color: root.warning ? Theme.warning-text : Theme.text-secondary;
+                font-size: Theme.font-body;
+                overflow: elide;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                vertical-alignment: center;
+            }
+            Text {
+                text: root.item-cancelling ? "" : root.indeterminate ?
+                    (root.warning ? "疑似无响应" : "处理中") :
+                    "阶段进度   " + Math.round(root.progress * 1000) / 10 + "%";
+                color: root.warning ? Theme.warning-text : Theme.accent-text;
+                font-size: Theme.font-body;
+                font-weight: 600;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+            }
+        }
+        Rectangle {
+            height: 6px;
+            border-radius: 3px;
+            background: Theme.control-bg-hover;
+            clip: true;
+            Rectangle {
+                height: 100%;
+                border-radius: 3px;
+                background: @linear-gradient(90deg, Theme.accent-hover 0%, Theme.accent-press 100%);
+                x: root.indeterminate && root.phase ? parent.width - self.width : 0px;
+                width: parent.width * (root.indeterminate ? 0.24 : max(0, min(1, root.progress)));
+                animate x { duration: root.indeterminate ? 700ms : 0ms; easing: ease-in-out; }
+                animate width { duration: Theme.motion-base; easing: ease-out; }
+            }
+        }
+        HorizontalLayout {
+            height: 46px;
+            spacing: 20px;
+            Metric { width: 26%; label: "下载速度"; value: root.speed; }
+            Rectangle { width: 1px; background: Theme.border-subtle; }
+            Metric { width: 36%; label: "已下载 / 总大小"; value: root.volume; }
+            Rectangle { width: 1px; background: Theme.border-subtle; }
+            Metric { horizontal-stretch: 1; min-width: 0px; label: "剩余文件"; value: root.remaining; }
+        }
+        if root.item.message != "" && root.item.message != root.stage-text : Text {
+            text: root.item.message;
+            color: root.item-cancelling ? Theme.warning-text : Theme.text-muted;
+            font-size: Theme.font-caption;
+            wrap: word-wrap;
+        }
+        if root.recent != "" : HorizontalLayout {
+            height: 26px;
+            spacing: 14px;
+            Text {
+                text: "此前阶段";
+                color: Theme.text-muted;
+                font-size: Theme.font-caption;
+                vertical-alignment: center;
+            }
+            Text {
+                text: root.recent;
+                color: Theme.text-secondary;
+                font-size: Theme.font-caption;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+// 队列非活动项（waiting / failed / done / cancelled）
+component QueueRow inherits Panel {
+    in property <QueueItem> item;
+    in property <bool> can-retry: true;
+    callback cancel-item(int, int);
+    callback retry-item(int, int);
+
+    border-color: root.item.state == "failed" ? Theme.danger-border : Theme.border-subtle;
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 12px;
+        padding-bottom: 12px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Rectangle {
+                width: 32px;
+                height: 32px;
+                border-radius: Theme.radius-control;
+                background: root.item.state == "failed" ? Theme.danger-soft
+                    : (root.item.state == "done" ? Theme.success-text.transparentize(86%)
+                    : Theme.neutral-soft);
+                Ico {
+                    kind: 2;
+                    size: 16px;
+                    tint: root.item.state == "failed" ? Theme.danger-text
+                        : (root.item.state == "done" ? Theme.success-text
+                        : Theme.text-muted);
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            spacing: 4px;
+            alignment: center;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.item.name;
+                    color: root.item.state == "cancelled" ? Theme.text-secondary : Theme.text-primary;
+                    font-size: Theme.font-body;
+                    font-weight: 600;
+                    min-width: 0px;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    QueueStateBadge { state: root.item.state; }
+                }
+                if root.item.kind != "" : Text {
+                    text: root.item.kind;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-caption;
+                    vertical-alignment: center;
+                    horizontal-stretch: 0;
+                }
+                Rectangle { horizontal-stretch: 1; min-width: 0px; }
+            }
+            if root.item.target != "" : Text {
+                text: "目标：" + root.item.target;
+                color: Theme.text-secondary;
+                font-size: Theme.font-caption;
+                wrap: word-wrap;
+            }
+            if root.item.message != "" : Text {
+                text: root.item.message;
+                color: root.item.state == "failed" ? Theme.danger-text : Theme.text-muted;
+                font-size: root.item.state == "failed" ? Theme.font-small : Theme.font-caption;
+                wrap: char-wrap;
+            }
+        }
+        if root.item.state == "waiting" || root.item.state == "failed" : VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            if root.item.state == "waiting" : GhostButton {
+                text: "取消";
+                width: 76px;
+                height: 32px;
+                clicked => { root.cancel-item(root.item.task-id, root.item.attempt); }
+            }
+            if root.item.state == "failed" : GhostButton {
+                text: "重试";
+                accent: true;
+                width: 76px;
+                height: 32px;
+                clickable: root.can-retry;
+                clicked => { root.retry-item(root.item.task-id, root.item.attempt); }
+            }
+        }
+    }
+}
+
+component QueueEntry inherits Rectangle {
+    in property <QueueItem> item;
+    in property <DownloadTask> resource;
+    in property <bool> queue-active: false;
+    in property <bool> can-retry: true;
+    callback cancel-item(int, int);
+    callback retry-item(int, int);
+
+    private property <bool> active-entry: root.item.state == "preparing"
+        || root.item.state == "running"
+        || root.item.state == "cancelling";
+
+    background: transparent;
+    VerticalLayout {
+        spacing: 0px;
+        padding: 0px;
+        if root.active-entry : QueueActiveCard {
+            item: root.item;
+            resource: root.resource;
+            queue-active: root.queue-active;
+            cancel-item(id, att) => { root.cancel-item(id, att); }
+        }
+        if !root.active-entry : QueueRow {
+            item: root.item;
+            can-retry: root.can-retry;
+            cancel-item(id, att) => { root.cancel-item(id, att); }
+            retry-item(id, att) => { root.retry-item(id, att); }
         }
     }
 }
@@ -146,12 +508,21 @@ component TaskPanel inherits Panel {
 export component DownloadsPage inherits Rectangle {
     in property <DownloadTask> install;
     in property <DownloadTask> resource;
+    in property <[QueueItem]> queue-items;
+    in property <int> queue-count: 0;
+    in property <bool> queue-active: false;
+    in property <bool> can-retry: true;
     in property <int> count;
     callback cancel-install();
     callback cancel-resource();
+    callback queue-cancel(int, int);
+    callback queue-retry(int, int);
     callback view-log();
     callback back();
     callback nav(int);
+
+    private property <bool> has-non-queue-resource: !root.queue-active && root.resource.name != "";
+    private property <bool> has-any-content: root.install.name != "" || root.has-non-queue-resource || root.queue-items.length > 0;
 
     VerticalLayout {
         padding: Theme.page-pad;
@@ -172,23 +543,69 @@ export component DownloadsPage inherits Rectangle {
                 font-size: Theme.font-caption;
                 vertical-alignment: center;
             }
-            Rectangle { }
+            if root.count == 0 && root.queue-items.length > 0 : Text {
+                text: "暂无进行中任务 · 共 " + root.queue-items.length + " 条记录";
+                color: Theme.text-muted;
+                font-size: Theme.font-caption;
+                vertical-alignment: center;
+            }
+            Rectangle { horizontal-stretch: 1; min-width: 0px; }
             GhostButton { text: "返回上一页"; width: 102px; clicked => { root.back(); } }
         }
-        if root.install.name != "" : TaskPanel {
-            task: root.install;
-            icon: 1;
-            show-log: true;
-            cancel => { root.cancel-install(); }
-            view-log => { root.view-log(); }
+        if root.has-any-content : ScrollView {
+            width: 100%;
+            vertical-stretch: 1;
+            min-height: 0px;
+            VerticalLayout {
+                spacing: Theme.gap-md;
+                padding-right: 4px;
+                alignment: start;
+                if root.install.name != "" : TaskPanel {
+                    task: root.install;
+                    icon: 1;
+                    show-log: true;
+                    cancel => { root.cancel-install(); }
+                    view-log => { root.view-log(); }
+                }
+                if root.has-non-queue-resource : TaskPanel {
+                    task: root.resource;
+                    icon: 2;
+                    cancel => { root.cancel-resource(); }
+                }
+                if root.queue-items.length > 0 : VerticalLayout {
+                    spacing: Theme.gap-sm;
+                    HorizontalLayout {
+                        height: 22px;
+                        spacing: 8px;
+                        Text {
+                            text: root.queue-count > 0 ? "资源下载队列" : "资源下载记录";
+                            color: Theme.text-secondary;
+                            font-size: Theme.font-small;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: root.queue-count > 0
+                                ? "未结束 " + root.queue-count + " 项 · 共 " + root.queue-items.length + " 项"
+                                : "共 " + root.queue-items.length + " 项";
+                            color: Theme.text-muted;
+                            font-size: Theme.font-caption;
+                            vertical-alignment: center;
+                        }
+                        Rectangle { horizontal-stretch: 1; min-width: 0px; }
+                    }
+                    for item in root.queue-items : QueueEntry {
+                        item: item;
+                        resource: root.resource;
+                        queue-active: root.queue-active;
+                        can-retry: root.can-retry;
+                        cancel-item(id, att) => { root.queue-cancel(id, att); }
+                        retry-item(id, att) => { root.queue-retry(id, att); }
+                    }
+                }
+            }
         }
-        if root.resource.name != "" : TaskPanel {
-            task: root.resource;
-            icon: 2;
-            cancel => { root.cancel-resource(); }
-        }
-        if root.count > 0 : Rectangle { vertical-stretch: 1; }
-        if root.count == 0 : Panel {
+        if !root.has-any-content : Panel {
             vertical-stretch: 1;
             VerticalLayout {
                 alignment: center;

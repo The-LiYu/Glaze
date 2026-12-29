@@ -214,6 +214,11 @@ pub(crate) fn capture(win: &slint::Window) {
 }
 
 pub(crate) fn handle_close_request(u: &AppWindow) -> slint::CloseRequestResponse {
+    if let Some(msg) = crate::ui::resource::busy_message(u) {
+        u.set_toast_text(msg.into());
+        u.set_show_toast(true);
+        return slint::CloseRequestResponse::KeepWindowShown;
+    }
     if u.get_del_busy() {
         u.set_toast_text(SharedString::from(
             "正在备份并删除版本，请等待完成后再关闭启动器",

@@ -111,6 +111,7 @@ pub fn bind(ui: &AppWindow) {
         ui.on_install_update(move || {
             let Some(u) = weak.upgrade() else { return };
             if let Some(msg) = crate::ui::version::cloning::busy_message_if_busy(&u)
+                .or_else(|| crate::ui::resource::busy_message(&u))
                 .or_else(|| crate::ui::version::saves::busy_message_if_busy(&u))
                 .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(&u))
                 .or_else(|| crate::ui::version::health::busy_message_if_busy(&u))

@@ -27,6 +27,11 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
         let u = ui.as_weak();
         ui.on_quit(move || {
             if let Some(u) = u.upgrade() {
+                if let Some(msg) = crate::ui::resource::busy_message(&u) {
+                    u.set_toast_text(msg.into());
+                    u.set_show_toast(true);
+                    return;
+                }
                 if u.get_del_busy() {
                     u.set_toast_text(SharedString::from(
                         "正在备份并删除版本，请等待完成后再关闭启动器",

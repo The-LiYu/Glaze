@@ -50,6 +50,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $callbacks = @(
+            'g16_queue_callbacks',
+            'g16_revalidates_waiting_targets_and_retry',
             'shortcut_callbacks',
             'servers_callbacks',
             'playtime_callbacks',

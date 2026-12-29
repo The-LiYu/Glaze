@@ -4,6 +4,17 @@ use std::sync::RwLock;
 
 static ROOT: OnceCell<PathBuf> = OnceCell::new();
 static CACHE_OVERRIDE: OnceCell<RwLock<Option<PathBuf>>> = OnceCell::new();
+// Changing back to the same path must not resurrect a queued write.
+static RESOURCE_CONTEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn resource_context() -> u64 {
+    RESOURCE_CONTEXT.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn invalidate_resource_context() {
+    RESOURCE_CONTEXT.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
 static GAME_ROOT: OnceCell<RwLock<Option<PathBuf>>> = OnceCell::new();
 
 /// 启动器根目录：正式版取 exe 所在目录；开发时（target/debug）回退到工程根。
@@ -52,7 +63,10 @@ pub fn set_game_root(dir: &str) {
         Some(if p.is_absolute() { p } else { root().join(p) })
     };
     if let Ok(mut guard) = game_root_override().write() {
-        *guard = value;
+        if *guard != value {
+            invalidate_resource_context();
+            *guard = value;
+        }
     }
 }
 

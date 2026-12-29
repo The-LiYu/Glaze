@@ -277,6 +277,7 @@ pub async fn fetch_icon(url: &str, project_id: &str) -> Option<PathBuf> {
 }
 
 /// 按当前版本 / 加载器挑一个能用的文件。优先正式版，没有再退到测试版
+#[cfg(test)]
 pub async fn pick_file(ua: &str, project_id: &str, mc: &str, loader: &str, cat: i32) -> Result<File, String> {
     let mut req = crate::net::client()
         .get(format!("{API}/project/{project_id}/version"))

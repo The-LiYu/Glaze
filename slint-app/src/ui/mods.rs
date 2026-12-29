@@ -353,7 +353,7 @@ fn clear_active_batch(op_gen: u64) {
     }
 }
 
-fn batch_is_busy() -> bool {
+pub(crate) fn batch_is_busy() -> bool {
     ACTIVE_BATCH
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -401,6 +401,7 @@ pub(crate) fn busy_conflict_for_launch(
     game_root: &Path,
     version_name: &str,
 ) -> Option<String> {
+    if let Some(msg) = crate::ui::resource::busy_message(u) { return Some(msg); }
     let isolated = settings::Settings::load().version_isolation;
     if let Some(msg) = busy_conflict_for_mods(game_root, version_name, isolated) {
         return Some(msg);
@@ -417,6 +418,7 @@ pub(crate) fn busy_conflict_for_instance(
     game_root: &Path,
     version_name: &str,
 ) -> Option<String> {
+    if let Some(msg) = crate::ui::resource::busy_message(u) { return Some(msg); }
     let isolated = settings::Settings::load().version_isolation;
     if let Some(msg) = busy_conflict_for_mods(game_root, version_name, isolated) {
         return Some(msg);
@@ -441,6 +443,7 @@ fn mods_dir_is_busy(mods_dir: &Path) -> Option<String> {
 }
 
 fn current_mods_busy_msg(u: &AppWindow) -> Option<String> {
+    if let Some(msg) = crate::ui::resource::busy_message(u) { return Some(msg); }
     if let Some(msg) = bisect::busy_message_if_busy(u) {
         return Some(msg);
     }
@@ -2081,7 +2084,8 @@ pub(crate) fn bind(ui: &AppWindow) {
                 let Some(path) = picked else { return };
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(u) = weak.upgrade() else { return };
-                    if let Some(msg) = mods_dir_is_busy(&dir)
+                    if let Some(msg) = crate::ui::resource::busy_message(&u)
+                        .or_else(|| mods_dir_is_busy(&dir))
                         .or_else(|| {
                             crate::ui::version::cloning::busy_conflict_for_mods(
                                 &u, &game_root, &name, &dir,

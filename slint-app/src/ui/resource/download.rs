@@ -1,11 +1,20 @@
 //! 资源详情只在点击时读取行号。确认、解析直链和提交都绑定同一个项目和安装位置。
-use super::mod_install::{self, Source};
+mod queue;
+pub(super) use queue::running;
+use super::mod_install;
+use crate::mc::install::resource_target::ResourceTarget;
+use std::sync::Arc;
 use crate::mc::resource_file::{self, Plan, Spec};
 use crate::prelude::*;
 
 thread_local! {
     static DETAIL: RefCell<Option<Session>> = const { RefCell::new(None) };
-    static PENDING: RefCell<Option<(Job, crate::ResDeliveryRow)>> = const { RefCell::new(None) };
+    static PENDING: RefCell<Option<Confirmation>> = const { RefCell::new(None) };
+}
+
+enum Confirmation {
+    New(Box<(Job, crate::ResDeliveryRow)>),
+    Retry(i32, i32),
 }
 
 #[derive(Clone)]
@@ -56,6 +65,7 @@ impl Session {
 pub(super) fn close(u: &AppWindow) {
     DETAIL.take();
     PENDING.take();
+    u.set_res_replace_token(0);
     u.set_show_res_replace(false);
     u.set_resource_delivery_candidate(Default::default());
 }
@@ -74,9 +84,11 @@ pub(super) fn open(
     session
 }
 
+#[derive(Clone)]
 pub(super) struct Job {
+    proof: Arc<ResourceTarget>,
     session: Session,
-    plan: Plan,
+    pub(super) plan: Plan,
     file_id: String,
     url: String,
     quick: bool,
@@ -88,23 +100,23 @@ fn toast(u: &AppWindow, text: impl Into<SharedString>) {
 }
 
 fn busy(u: &AppWindow) -> bool {
-    if let Some(msg) = crate::ui::version::cloning::busy_message_if_busy(u)
-        .or_else(|| crate::ui::version::saves::busy_message_if_busy(u))
-        .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(u))
-        .or_else(|| crate::ui::version::health::busy_message_if_busy(u))
-        .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(u))
-    {
+    if let Some(msg) = queue::conflict(u) {
         toast(u, msg);
-        return true;
-    }
-    if u.get_res_dl_busy() {
-        toast(u, "已有资源下载正在进行");
         return true;
     }
     false
 }
 
+pub(super) fn token() -> i32 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    i32::try_from(NEXT.fetch_add(1, Ordering::Relaxed)).unwrap_or_default()
+}
+
 impl Job {
+    pub(super) fn version(&self) -> &str { &self.session.version }
+    pub(super) fn isolation(&self) -> bool { self.session.isolation }
+    pub(super) fn proof(&self) -> Arc<ResourceTarget> { self.proof.clone() }
+
     pub(super) fn old_name(&self) -> Option<String> {
         self.plan
             .old
@@ -145,31 +157,14 @@ impl Job {
         }
     }
 
-    async fn check(&self, weak: &slint::Weak<AppWindow>) -> Result<(), String> {
-        let session = self.session.clone();
-        let quick = self.quick;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        weak.upgrade_in_event_loop(move |u| {
-            let ok = if quick {
-                session.target_current(&u)
-                    && session.src == u.get_res_src()
-                    && session.generation == res_gen().load(Ordering::Relaxed)
-            } else {
-                session.current(&u)
-            };
-            let _ = tx.send(ok);
-        })
-        .map_err(|e| e.to_string())?;
-        if rx.await.unwrap_or(false) {
-            Ok(())
-        } else {
-            Err("资源详情或目标已变化，已取消下载，请重新选择".into())
-        }
+    pub(super) fn check(&self) -> Result<(), String> {
+        self.proof.verify()?;
+        self.plan.check_old()?;
+        self.proof.verify()
     }
 
     pub(super) async fn run(
         &mut self,
-        weak: &slint::Weak<AppWindow>,
         prog: &net::Progress,
         emitter: &report::Emitter,
     ) -> Result<(), String> {
@@ -182,9 +177,10 @@ impl Job {
             }
         }
         prog.ensure_not_cancelled()?;
-        self.check(weak).await?;
+        self.check()?;
+        let _guards = self.proof.for_write()?;
         self.plan
-            .install(&self.url, prog, emitter, self.check(weak))
+            .install(&self.url, prog, emitter, async { self.check() })
             .await
     }
 
@@ -216,7 +212,7 @@ impl Job {
                 self.update(u, "");
                 toast(u, e);
             }
-            Err(e) if self.url.trim().is_empty() && s.src == 1 && s.current(u) => {
+            Err(e) if e.contains("没有直链") && self.url.trim().is_empty() && s.src == 1 && s.current(u) => {
                 self.update(u, "无直链");
                 if let Some(ResDetail::Cf { m, .. }) =
                     &*res_detail_cur().lock().unwrap_or_else(|e| e.into_inner())
@@ -232,34 +228,15 @@ impl Job {
         }
     }
 
-    fn start(mut self, u: &AppWindow, candidate: crate::ResDeliveryRow) {
-        if busy(u) {
-            return;
-        }
-        if !self.visible(u) || !self.session.target_current(u) {
+    fn start(self, u: &AppWindow, candidate: crate::ResDeliveryRow) {
+        if busy(u) { return; }
+        if !self.visible(u) {
             toast(u, "目标已变化，请重新打开资源详情");
             return;
         }
-        let (prog, emitter) =
-            DownloadSlot::Resource.start(u, &self.plan.new.name, "资源下载", "检查资源文件");
-        self.update(u, "下载中…");
-        if !self.quick && candidate.project.as_str() == self.session.project {
-            u.invoke_deliver_resource_row(candidate);
+        if let Err(e) = queue::enqueue(u, self, None, candidate) {
+            show_error_brief(u, e);
         }
-        toast(u, format!("开始下载 {}", self.plan.new.name));
-        let weak = u.as_weak();
-        std::thread::spawn(move || {
-            let result = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())
-                .and_then(|rt| rt.block_on(self.run(&weak, &prog, &emitter)));
-            let _ = slint::invoke_from_event_loop(move || {
-                let Some(u) = weak.upgrade() else { return };
-                DownloadSlot::Resource.finish(&u);
-                self.finish_ui(&u, result.map(|()| None));
-            });
-        });
     }
 }
 
@@ -268,6 +245,7 @@ pub(super) fn build_row_job(
     rows: &[ResVer],
     idx: usize,
 ) -> Result<(Job, String, String), String> {
+    let proof = ResourceTarget::capture(&session.root, &session.version, session.isolation, &session.dir)?;
     let row = rows.get(idx).ok_or("请刷新版本列表")?;
     let names: Vec<_> = rows
         .iter()
@@ -284,8 +262,10 @@ pub(super) fn build_row_job(
             return Err("旧文件有变化、身份不明或存在多个候选，已保留原件，请手动核对并刷新".into())
         }
     };
-    let plan = Plan::new(session.dir.clone(), row.spec.clone(), old, names)?;
+    let mut plan = Plan::new(session.dir.clone(), row.spec.clone(), old, names)?;
+    plan.bind_target(&proof)?;
     let job = Job {
+        proof,
         session,
         plan,
         file_id: row.file_id.clone(),
@@ -296,8 +276,7 @@ pub(super) fn build_row_job(
 }
 
 fn select(u: &AppWindow, state: &AppState, idx: usize) -> Result<(), String> {
-    PENDING.take();
-    if busy(u) {
+    if u.get_show_res_replace() || busy(u) {
         return Ok(());
     }
     let session = DETAIL
@@ -313,29 +292,47 @@ fn select(u: &AppWindow, state: &AppState, idx: usize) -> Result<(), String> {
         toast(u, "这个版本已经安装过了，不用重复安装");
         return Ok(());
     }
-    if session.cat == 0 {
-        if let Some(file) = row.mod_file.as_ref().filter(|f| f.has_deps()) {
-            let single = build_row_job(session.clone(), &rows, idx).map(|(job, _, _)| job);
-            let source = Source::Row {
-                file: Box::new(file.clone()),
-                previous: rows.iter().filter_map(|v| v.mod_file.clone()).collect(),
-                session,
-                single: Box::new(single),
-            };
-            drop(rows);
-            mod_install::start(u, state, source);
-            return Ok(());
-        }
-    }
     let candidate = u.get_resource_delivery_candidate();
     u.set_resource_delivery_candidate(Default::default());
+    if !candidate.project.is_empty() && (candidate.project.as_str() != session.project
+        || candidate.index != idx as i32 || candidate.item.num.as_str() != row.number
+        || candidate.item.file.as_str() != format!("{} · {:.1} MB", row.spec.name, row.spec.size as f64 / 1_048_576.0)) {
+        return Err("资源行已变化，请重新选择".into());
+    }
+    if queue::duplicate(&session) {
+        toast(u, "该项目已在目标目录的下载队列中");
+        return Ok(());
+    }
     let (job, number, new_number) = build_row_job(session, &rows, idx)?;
+    if job.session.cat == 0 {
+        if let Some(file) = &row.mod_file {
+            if file.project != job.session.project || file.version != job.file_id
+                || (file.cf_id != 0) != (job.session.src == 1)
+                || file.fname != job.plan.new.name || file.sha1 != job.plan.new.sha1
+                || file.size != job.plan.new.size || file.url != job.url
+            {
+                return Err("模组文件与所选项目不一致，请刷新".into());
+            }
+            if file.has_deps() {
+                if res_version_of(state) != job.session.version {
+                    return Err("目标实例已变化，请重新打开详情".into());
+                }
+                let request = mod_install::Request::new(state, file.clone(),
+                    rows.iter().filter_map(|v| v.mod_file.clone()).collect());
+                drop(rows);
+                return queue::enqueue(u, job, Some(request), candidate);
+            }
+        }
+    }
     drop(rows);
     if let Some((path, _)) = &job.plan.old {
+        let id = token();
+        if id == 0 { return Err("确认次数超限，请重启启动器".into()); }
+        u.set_res_replace_token(id);
         u.set_res_replace_tip(format!("旧版  {number}（{}）\n新版  {new_number}（{}）\n目标  {}\n\n新文件下载并校验通过后才会替换旧版。",
             path.file_name().unwrap_or_default().to_string_lossy(),
             job.plan.dest.file_name().unwrap_or_default().to_string_lossy(),job.session.dir.display()).into());
-        PENDING.set(Some((job, candidate)));
+        PENDING.set(Some(Confirmation::New(Box::new((job, candidate)))));
         u.set_show_res_replace(true);
     } else {
         job.start(u, candidate);
@@ -351,71 +348,11 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         if id.is_empty() || busy(&u) {
             return;
         }
-        let id = id.to_string();
-        let s = st.borrow();
-        if s.res_cat == 0 {
-            mod_install::start(
-                &u,
-                &s,
-                Source::Quick {
-                    project: id,
-                    cf: s.res_src == 1,
-                },
-            );
-            return;
+        if let Err(e) = queue::quick(&u, &st.borrow(), id.to_string()) {
+            show_error_brief(&u, e);
         }
-        let cfg = settings::Settings::load();
-        let mut session = Session::new(
-            s.res_src,
-            &id,
-            s.res_cat,
-            &res_version_of(&s),
-            cfg.version_isolation,
-        );
-        session.generation = res_gen().load(Ordering::Relaxed);
-        let mc = res_mc_of(&s, s.res_all_mc);
-        let loader = res_loader_of(&s);
-        let weak = u.as_weak();
-        std::thread::spawn(move || {
-            let picked = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())
-                .and_then(|rt| {
-                    rt.block_on(modrinth::pick_file(
-                        &modrinth_ua(&cfg),
-                        &id,
-                        &mc,
-                        &loader,
-                        session.cat,
-                    ))
-                });
-            let _ = slint::invoke_from_event_loop(move || {
-                let Some(u) = weak.upgrade() else { return };
-                if !session.target_current(&u)
-                    || session.generation != res_gen().load(Ordering::Relaxed)
-                {
-                    return;
-                }
-                let result = picked.and_then(|file| {
-                    let spec = Spec::mr(&file);
-                    let names = vec![spec.name.to_ascii_lowercase()];
-                    let plan = Plan::new(session.dir.clone(), spec, None, names)?;
-                    Ok(Job {
-                        session,
-                        plan,
-                        url: file.url,
-                        file_id: String::new(),
-                        quick: true,
-                    })
-                });
-                match result {
-                    Ok(job) => job.start(&u, Default::default()),
-                    Err(e) => show_error_brief(&u, format!("下载失败：{e}")),
-                }
-            });
-        });
     });
+    queue::bind(ui);
     let u = ui.as_weak();
     ui.on_res_dl_ver(move |idx| {
         let Some(u) = u.upgrade() else { return };
@@ -427,18 +364,26 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         u.set_resource_delivery_candidate(Default::default());
     });
     let u = ui.as_weak();
-    ui.on_res_replace_cancel(move || {
+    ui.on_res_replace_cancel(move |id| {
+        let Some(u) = u.upgrade() else { return };
+        if id == 0 || id != u.get_res_replace_token() { return; }
         PENDING.take();
-        if let Some(u) = u.upgrade() {
-            u.set_show_res_replace(false);
-        }
+        u.set_res_replace_token(0);
+        u.set_show_res_replace(false);
     });
     let u = ui.as_weak();
-    ui.on_res_replace_confirm(move || {
+    ui.on_res_replace_confirm(move |id| {
         let Some(u) = u.upgrade() else { return };
+        if id == 0 || id != u.get_res_replace_token() || !u.get_show_res_replace() { return; }
+        u.set_res_replace_token(0);
         u.set_show_res_replace(false);
-        if let Some((job, candidate)) = PENDING.take() {
-            job.start(&u, candidate);
+        match PENDING.take() {
+            Some(Confirmation::New(pending)) => {
+                let (job, candidate) = *pending;
+                job.start(&u, candidate);
+            }
+            Some(Confirmation::Retry(id, attempt)) => queue::retry(&u, (id, attempt), true),
+            None => {}
         }
     });
 }
@@ -447,10 +392,11 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
 mod tests {
     use super::*;
     use sha1::{Digest, Sha1};
+    use slint::Model;
     use std::io::{Read, Write};
     use std::time::{Duration, Instant};
 
-    fn row(name: &str, id: &str, data: &[u8], url: &str, installed: bool) -> ResVer {
+    pub(super) fn row(name: &str, id: &str, data: &[u8], url: &str, installed: bool) -> ResVer {
         ResVer {
             mod_file: None,
             number: id.into(),
@@ -489,7 +435,7 @@ mod tests {
         url
     }
 
-    fn wait_idle(ui: &AppWindow) {
+    pub(super) fn wait_idle(ui: &AppWindow) {
         let deadline = Instant::now() + Duration::from_secs(45);
         let timer = slint::Timer::default();
         let weak = ui.as_weak();
@@ -506,8 +452,8 @@ mod tests {
     #[test]
     #[ignore = "单独运行 Slint 真实回调和本地 HTTP，使用临时游戏根"]
     fn replacement_callbacks_preserve_files_and_release_slot() {
-        let root = std::env::temp_dir().join(format!("glaze-callback-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&root).unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../Temp").join(format!("glaze-callback-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
         std::env::set_var("GLAZE_ROOT", &root);
         assert_eq!(paths::init(), root);
         paths::set_game_root("");
@@ -543,7 +489,8 @@ mod tests {
             assert!(ui.get_show_res_replace());
             assert!(ui.get_res_replace_tip().contains("old.zip"));
             assert!(ui.get_res_replace_tip().contains("new.zip"));
-            ui.invoke_res_replace_cancel();
+            let stale = ui.get_res_replace_token();
+            ui.invoke_res_replace_cancel(stale);
             assert!(!ui.get_show_res_replace());
             assert!(!ui.get_res_dl_busy());
             assert_eq!(std::fs::read(&path).unwrap(), b"old");
@@ -556,25 +503,39 @@ mod tests {
             DownloadSlot::Resource.finish(&ui);
 
             ui.invoke_res_dl_ver(1);
+            ui.invoke_res_replace_confirm(stale);
+            ui.invoke_res_replace_cancel(stale);
+            assert!(ui.get_show_res_replace());
+            assert!(!ui.get_res_dl_busy());
             ui.set_sel_name("other".into());
-            ui.invoke_res_replace_confirm();
+            ui.invoke_res_replace_confirm(ui.get_res_replace_token());
             assert!(!ui.get_res_dl_busy());
             assert_eq!(std::fs::read(&path).unwrap(), b"old");
             ui.set_sel_name(version.into());
 
             ui.invoke_res_dl_ver(1);
-            ui.invoke_res_replace_confirm();
+            ui.invoke_res_replace_confirm(ui.get_res_replace_token());
             assert!(ui.get_res_dl_busy());
             wait_idle(&ui);
             assert!(ui.get_show_error());
             assert_eq!(std::fs::read(&path).unwrap(), b"old");
             ui.set_show_error(false);
+            let rows = ui.get_queue_items();
+            let failed = rows.row_data(rows.row_count() - 1).unwrap();
+            assert_eq!(failed.state, "failed");
+            ui.invoke_queue_retry(failed.task_id, failed.attempt);
+            assert!(ui.get_show_res_replace());
+            assert!(!ui.get_res_dl_busy());
+            ui.invoke_res_replace_confirm(stale);
+            assert!(ui.get_show_res_replace());
+            ui.invoke_res_replace_cancel(ui.get_res_replace_token());
+            assert!(!ui.get_res_dl_busy());
 
             // 同一个详情页的旧异步返回不能确认新实例、游戏根或隔离配置。
             let alternate_root = session.dir.join("other-root");
             ui.invoke_res_dl_ver(1);
             paths::set_game_root(&alternate_root.to_string_lossy());
-            ui.invoke_res_replace_confirm();
+            ui.invoke_res_replace_confirm(ui.get_res_replace_token());
             assert!(!ui.get_res_dl_busy());
             assert!(!alternate_root.exists());
             paths::set_game_root("");
@@ -582,15 +543,17 @@ mod tests {
 
             res_vers().lock().unwrap()[1].url = format!("{server}/success");
             ui.invoke_res_dl_ver(1);
-            ui.invoke_res_replace_confirm();
+            ui.invoke_res_replace_confirm(ui.get_res_replace_token());
             assert!(ui.get_res_dl_busy());
             // 异步工作已启动，切到另一个项目（即使行下标相同）。
             open(&ui, 1, "other-project", 3, version, isolation);
             ui.set_res_detail("other-project".into());
             *res_vers().lock().unwrap() = vec![row("unrelated.zip", "other-row", b"x", "", false)];
             wait_idle(&ui);
-            assert_eq!(std::fs::read(&path).unwrap(), b"old");
-            assert!(!session.dir.join("new.zip").exists());
+            assert!(!path.exists());
+            assert_eq!(std::fs::read(session.dir.join("new.zip")).unwrap(), b"new");
+            std::fs::write(&path, b"old").unwrap();
+            std::fs::remove_file(session.dir.join("new.zip")).unwrap();
             assert_eq!(res_vers().lock().unwrap()[0].file_id, "other-row");
             assert!(res_vers().lock().unwrap()[0].state.is_empty());
             open(&ui, 0, "fixture", 3, version, isolation);
@@ -600,13 +563,15 @@ mod tests {
                 row("new.zip", "new-version", b"new", &format!("{server}/success"), false),
             ];
             ui.invoke_res_dl_ver(1);
-            ui.invoke_res_replace_confirm();
-            ui.invoke_res_dl_cancel();
+            ui.invoke_res_replace_confirm(ui.get_res_replace_token());
+            let rows = ui.get_queue_items();
+            let item = rows.row_data(rows.row_count() - 1).unwrap();
+            ui.invoke_queue_cancel(item.task_id, item.attempt);
             wait_idle(&ui);
             assert_eq!(std::fs::read(&path).unwrap(), b"old");
 
             ui.invoke_res_dl_ver(1);
-            ui.invoke_res_replace_confirm();
+            ui.invoke_res_replace_confirm(ui.get_res_replace_token());
             wait_idle(&ui);
             assert!(!path.exists());
             assert_eq!(std::fs::read(session.dir.join("new.zip")).unwrap(), b"new");
