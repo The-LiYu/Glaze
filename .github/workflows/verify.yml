@@ -57,7 +57,6 @@ jobs:
             'servers_callbacks',
             'playtime_callbacks',
             'bisect_callbacks',
-            'health_callbacks',
             'pack_upgrade_callbacks',
             'save_manager_callbacks',
             'clone_version_callbacks',
@@ -66,7 +65,6 @@ jobs:
             'optional_dependencies_callbacks',
             'optional_detail_single_replace_uses_g02_safely',
             'delete_saves_callbacks',
-            'pack_missing_callbacks',
             'replacement_callbacks_preserve_files_and_release_slot'
           )
           foreach ($test in $callbacks) {

@@ -25,7 +25,6 @@ pub(crate) fn start(u: &AppWindow, path: PathBuf) {
     if let Some(msg) = crate::ui::version::cloning::busy_message_if_busy(u)
         .or_else(|| crate::ui::version::saves::busy_message_if_busy(u))
         .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(u))
-        .or_else(|| crate::ui::version::health::busy_message_if_busy(u))
         .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(u))
     {
         u.set_toast_text(SharedString::from(msg));
@@ -46,12 +45,10 @@ pub(crate) fn start(u: &AppWindow, path: PathBuf) {
     u.set_toast_text(SharedString::from(format!("开始导入 {file_name}")));
     u.set_show_toast(true);
 
-    let game_root = paths::game_dir();
     let weak = u.as_weak();
 
     std::thread::spawn(move || {
         let cfg = settings::Settings::load();
-        let isolated = cfg.version_isolation;
 
         let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
             Ok(rt) => rt,
@@ -81,16 +78,6 @@ pub(crate) fn start(u: &AppWindow, path: PathBuf) {
                     u.invoke_rescan();
                     u.set_toast_text(SharedString::from(text));
                     u.set_show_toast(true);
-                    if !r.files_missing.is_empty() {
-                        crate::ui::version::missing::open_target(
-                            &u,
-                            mc::modpack::missing::Target {
-                                game_root,
-                                name: r.name,
-                                isolated,
-                            },
-                        );
-                    }
                 }
                 Err(e) => {
                     let cancelled = e.contains("取消");

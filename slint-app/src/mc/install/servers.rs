@@ -404,7 +404,7 @@ impl PlainParentPin {
             cloning::open_plain_dir_locked(&abs, "服务器列表目录")?;
         verify_normalized_equiv(&raw_abs, &abs, "服务器列表目录")
             .map_err(cloning::DirErr::Other)?;
-        let ancestors = super::health::local_dir_pins(&abs).ok_or_else(|| {
+        let ancestors = super::safe_fs::local_dir_pins(&abs).ok_or_else(|| {
             cloning::DirErr::Other(format!("服务器列表目录路径不安全：{}", abs.display()))
         })?;
         Ok(Self {
@@ -677,7 +677,7 @@ fn publish_owned_temp_no_replace(
     _tmp: &Path,
     target: &Path,
 ) -> std::io::Result<()> {
-    super::health::rename_handle_noreplace(file, target)
+    super::safe_fs::rename_handle_noreplace(file, target)
 }
 
 #[cfg(not(windows))]
@@ -1770,7 +1770,7 @@ pub(crate) fn resolve_support(
     let root_path = normalize_abs_lexical(&raw_root)
         .map_err(|e| format!("游戏根目录路径无效：{e}"))?;
     verify_normalized_equiv(&raw_root, &root_path, "游戏根目录")?;
-    let _pins = super::health::local_dir_pins(&root_path)
+    let _pins = super::safe_fs::local_dir_pins(&root_path)
         .ok_or_else(|| format!("游戏根目录路径不安全：{}", root_path.display()))?;
     let (_root_handle, root_id, root_canonical) =
         cloning::open_plain_dir_locked(&root_path, "游戏根目录").map_err(dir_err_msg)?;

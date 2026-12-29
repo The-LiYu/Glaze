@@ -618,7 +618,6 @@ fn reverse_conflict(
 ) -> Option<String> {
     super::cloning::busy_message_if_busy(u)
         .or_else(|| super::saves::busy_message_if_busy(u))
-        .or_else(|| super::health::busy_message_if_busy(u))
         .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(u))
         .or_else(|| reverse_conflict_base(u, game_root, source, target, isolated, "升级整合包"))
 }
@@ -682,7 +681,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let st = state.clone();
         ui.on_open_upgrade(move || {
             let Some(u) = u.upgrade() else { return };
-            if let Some(msg) = super::health::busy_message_if_busy(&u).or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u)) {
+            if let Some(msg) = crate::ui::mods::bisect::busy_message_if_busy(&u) {
                 toast(&u, &msg);
                 return;
             }
@@ -1463,7 +1462,6 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mc::modpack::missing::Target as MissingTarget;
     use slint::Model;
     use std::collections::BTreeMap;
     use std::io::Write as _;
@@ -1750,7 +1748,7 @@ mod tests {
         reset_test_state();
         super::super::cloning::reset_test_state();
         super::super::saves::reset_test_state();
-        super::super::missing::reset_test_state();
+        super::super::edit::reset_delete_locks_for_test();
         crate::ui::mods::reset_test_state();
 
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2367,24 +2365,6 @@ mod tests {
         ui.invoke_prepare_delete();
         assert!(!ui.get_show_del(), "升级忙态必须阻断 G04 删除");
 
-        // 正向互斥 G03（缺件重检 / 重试）
-        super::super::missing::open_target(
-            &ui,
-            MissingTarget {
-                game_root: game_root_a.clone(),
-                name: "PackOld".into(),
-                isolated: true,
-            },
-        );
-        clear_toast(&ui);
-        ui.invoke_recheck_pack_missing();
-        assert!(ui.get_show_toast() && ui.get_toast_text().as_str().contains("升级整合包"));
-        clear_toast(&ui);
-        ui.invoke_retry_pack_missing();
-        assert!(ui.get_show_toast() && ui.get_toast_text().as_str().contains("升级整合包"));
-        assert!(!ui.get_install_busy());
-        ui.set_show_pack_missing(false);
-
         // 正向互斥 G07（启禁用 / 锁定）
         clear_toast(&ui);
         ui.invoke_mod_toggle(0);
@@ -2407,14 +2387,6 @@ mod tests {
         clear_active(lock_gen);
         ui.set_upgrade_busy(false);
 
-        // 反向互斥 G03（缺件处理中阻断打开整合包升级）
-        clear_toast(&ui);
-        let mis_gen = super::super::missing::try_begin_recheck_for_test(&game_root_a, "PackOld");
-        ui.invoke_open_upgrade();
-        assert!(!ui.get_show_upgrade(), "G03 缺件处理中必须阻断打开升级");
-        assert!(ui.get_show_toast() && ui.get_toast_text().as_str().contains("缺失文件"));
-        super::super::missing::end_test_op(&game_root_a, "PackOld", mis_gen);
-
         // 反向互斥 G07（批量更新 / 撤销 / 恢复阶段阻断打开整合包升级）
         for phase in [0u8, 1u8, 2u8] {
             clear_toast(&ui);
@@ -2435,7 +2407,7 @@ mod tests {
 
         drop(_mods_recover_init);
         reset_test_state();
-        super::super::missing::reset_test_state();
+        super::super::edit::reset_delete_locks_for_test();
         crate::ui::mods::reset_test_state();
 
         let _ = std::fs::remove_dir_all(&root);

@@ -13,7 +13,6 @@ use crate::mc::install::saves::{
 use crate::prelude::*;
 use std::sync::Arc;
 use super::cloning::{format_progress_text, name_eq, path_eq};
-use super::missing::BusyReason;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ActivePhase {
@@ -283,7 +282,7 @@ pub(crate) fn validated_existing_saves_dir(
     isolated: bool,
 ) -> Result<PathBuf, String> {
     if isolated {
-        crate::mc::modpack::missing::validate_segment(version)
+        crate::mc::install::safe_fs::validate_segment(version)
             .map_err(|e| format!("版本名非法，已拒绝打开存档目录：{e}"))?;
     }
     let check_real_dir = |path: &Path, missing_msg: &str| -> Result<(), String> {
@@ -652,7 +651,6 @@ fn reverse_conflict(
     // 1. G08 实例克隆 / G10 整合包升级
     if let Some(msg) = super::cloning::busy_message_if_busy(u)
         .or_else(|| super::upgrade::busy_message_if_busy(u))
-        .or_else(|| super::health::busy_message_if_busy(u))
         .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(u))
     {
         return Some(msg);
@@ -661,20 +659,9 @@ fn reverse_conflict(
     if u.get_del_busy() {
         return Some("正在备份并删除版本，请等待完成后再管理存档".to_string());
     }
-    // 3. G03 缺失文件补全 / 删除（含共享目录兄弟实例）
-    let mods_dir = if isolated {
-        game_root.join("versions").join(version).join("mods")
-    } else {
-        game_root.join("mods")
-    };
-    if let Some(reason) = super::missing::busy_reason_sharing_mods(game_root, version, &mods_dir) {
-        return Some(match reason {
-            BusyReason::Delete => format!("「{version}」正在删除，无法管理存档"),
-            BusyReason::Missing => {
-                "当前实例或共享目录正在补全或检测缺失文件，请等待完成或取消后再管理存档"
-                    .to_string()
-            }
-        });
+    // 3. G04 删除占用
+    if super::edit::is_deleting(game_root, version) {
+        return Some(format!("「{version}」正在删除，无法管理存档"));
     }
     // 4. G07 Mod 批量更新 / 撤销 / 恢复（覆盖隔离与共享兄弟实例）
     if let Some(msg) = crate::ui::mods::busy_conflict_for_mods(game_root, version, isolated)
@@ -1801,7 +1788,6 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mc::modpack::missing::Target as MissingTarget;
     use slint::Model;
     use std::io::Write as _;
     use std::sync::atomic::AtomicUsize;
@@ -2009,7 +1995,7 @@ mod tests {
     fn save_manager_callbacks() {
         reset_test_state();
         super::super::cloning::reset_test_state();
-        super::super::missing::reset_test_state();
+        super::super::edit::reset_delete_locks_for_test();
         crate::ui::mods::reset_test_state();
 
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2053,7 +2039,6 @@ mod tests {
         crate::ui::settings::bind(&ui, state.clone());
         crate::ui::update::bind(&ui);
         crate::ui::resource::bind(&ui, state.clone());
-        super::super::missing::bind(&ui, state.clone());
         super::super::edit::bind(&ui, state.clone());
         super::super::instance::bind(&ui, state.clone());
         super::super::loader::bind(&ui, state.clone());
@@ -2991,23 +2976,6 @@ mod tests {
             assert!(!ui.get_show_edit());
             assert!(ui.get_show_toast() && ui.get_toast_text().contains("存档"));
 
-            // 正向互斥 G03
-            super::super::missing::open_target(
-                &ui,
-                MissingTarget {
-                    game_root: game_root_a.clone(),
-                    name: "InstSrc".into(),
-                    isolated: true,
-                },
-            );
-            clear_toast(&ui);
-            ui.invoke_recheck_pack_missing();
-            assert!(ui.get_show_toast() && ui.get_toast_text().contains("存档"));
-            clear_toast(&ui);
-            ui.invoke_retry_pack_missing();
-            assert!(ui.get_show_toast() && ui.get_toast_text().contains("存档"));
-            ui.set_show_pack_missing(false);
-
             // 正向互斥 G07 自动恢复
             let recover_calls = Arc::new(AtomicUsize::new(0));
             let recover_bg = Arc::clone(&recover_calls);
@@ -3151,32 +3119,14 @@ mod tests {
 
         // 6b. G04 删除占用
         clear_toast(&ui);
-        let del_gen = super::super::missing::try_begin_delete(&game_root_a, "InstSrc").unwrap();
+        let del_gen = super::super::edit::try_begin_delete(&game_root_a, "InstSrc").unwrap();
         ui.invoke_open_saves();
         assert!(!ui.get_show_saves());
         assert!(ui.get_show_toast() && ui.get_toast_text().contains("删除"));
-        super::super::missing::end_delete(Some(&ui), &game_root_a, "InstSrc", del_gen);
-
-        // 6c. G03 缺件（同实例 + 共享兄弟实例）
-        clear_toast(&ui);
-        let mis_gen = super::super::missing::try_begin_recheck_for_test(&game_root_a, "InstSrc");
-        ui.invoke_open_saves();
-        assert!(!ui.get_show_saves());
-        assert!(ui.get_show_toast() && ui.get_toast_text().contains("缺失文件"));
-        super::super::missing::end_test_op(&game_root_a, "InstSrc", mis_gen);
+        super::super::edit::end_delete(&game_root_a, "InstSrc", del_gen);
 
         ui.set_cfg_isolation(false);
         ui.invoke_cfg_changed();
-        clear_toast(&ui);
-        let sib_mis_gen =
-            super::super::missing::try_begin_recheck_for_test(&game_root_a, "InstSibling");
-        ui.invoke_open_saves();
-        assert!(
-            !ui.get_show_saves(),
-            "共享模式下兄弟实例 G03 缺件处理必须阻止存档管理"
-        );
-        assert!(ui.get_show_toast() && ui.get_toast_text().contains("缺失文件"));
-        super::super::missing::end_test_op(&game_root_a, "InstSibling", sib_mis_gen);
 
         // 6d. G07 更新 / 撤销 / 恢复（共享兄弟实例）
         for phase in [0u8, 1u8, 2u8] {
@@ -3284,7 +3234,7 @@ mod tests {
 
         reset_test_state();
         super::super::cloning::reset_test_state();
-        super::super::missing::reset_test_state();
+        super::super::edit::reset_delete_locks_for_test();
         crate::ui::mods::reset_test_state();
         paths::set_game_root("");
         let _ = std::fs::remove_dir_all(&root);

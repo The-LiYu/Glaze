@@ -147,17 +147,6 @@ export struct ExportItem {
     checked: bool,
 }
 
-// 整合包缺失文件条目（由后端快照映射，仅保留稳定 key 与展示字段）
-export struct PackMissingItem {
-    key: string,
-    source: string,
-    ids: string,
-    path: string,
-    reason: string,
-    retryable: bool,
-    has-link: bool,
-}
-
 // 克隆实例弹窗里可单独勾选的可选内容条目
 export struct CloneOptionItem {
     key: string,
@@ -189,21 +178,6 @@ export struct SaveBackupItem {
 export struct UpgradeConfigItem {
     path: string,
     keep-old: bool,
-}
-
-// 实例健康检查弹窗：单条诊断条目（由后端构造稳定 key 与展示文本）
-export struct HealthIssueItem {
-    key: string,
-    group: string,
-    level: string,
-    title: string,
-    files: [string],
-    evidence: string,
-    advice: string,
-    repairable: bool,
-    selected: bool,
-    size-text: string,
-    shared: bool,
 }
 
 // 辅助二分排错弹窗（G12）：依赖分组条目（仅展示后端提供的分组标签与文件清单）

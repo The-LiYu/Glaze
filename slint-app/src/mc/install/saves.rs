@@ -237,7 +237,7 @@ fn valid_component(name: &str) -> bool {
 }
 
 fn validate_segment(seg: &str) -> Result<(), String> {
-    crate::mc::modpack::missing::validate_segment(seg)
+    super::safe_fs::validate_segment(seg)
 }
 
 fn rel_key(rel: &Path) -> Result<String, String> {

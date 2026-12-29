@@ -15,7 +15,6 @@ use crate::mc::install::bisect::{
     Session, Target, View,
 };
 use crate::prelude::*;
-use crate::ui::version::missing::BusyReason;
 use crate::BisectGroupItem;
 use std::sync::Arc;
 
@@ -657,26 +656,8 @@ fn forward_conflict(u: &AppWindow, target: &Target, action: &str) -> Option<Stri
     if u.get_del_busy() {
         return Some(format!("正在备份并删除版本，请等待完成后再{action}"));
     }
-    let mods_dir = if target.isolated {
-        target
-            .game_root
-            .join("versions")
-            .join(&target.version)
-            .join("mods")
-    } else {
-        target.game_root.join("mods")
-    };
-    if let Some(reason) = crate::ui::version::missing::busy_reason_sharing_mods(
-        &target.game_root,
-        &target.version,
-        &mods_dir,
-    ) {
-        return Some(match reason {
-            BusyReason::Delete => format!("「{}」正在删除，无法{action}", target.version),
-            BusyReason::Missing => format!(
-                "当前实例或共享目录正在补全或检测缺失文件，请等待完成或取消后再{action}"
-            ),
-        });
+    if crate::ui::version::edit::is_deleting(&target.game_root, &target.version) {
+        return Some(format!("「{}」正在删除，无法{action}", target.version));
     }
     if let Some(msg) = super::busy_conflict_for_mods(&target.game_root, &target.version, target.isolated)
         .or_else(|| super::busy_conflict_for_instance(u, &target.game_root, &target.version))
@@ -692,7 +673,6 @@ fn forward_conflict(u: &AppWindow, target: &Target, action: &str) -> Option<Stri
     if let Some(msg) = crate::ui::version::cloning::busy_message_if_busy(u)
         .or_else(|| crate::ui::version::saves::busy_message_if_busy(u))
         .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(u))
-        .or_else(|| crate::ui::version::health::busy_message_if_busy(u))
     {
         return Some(msg);
     }
@@ -3604,8 +3584,7 @@ mod tests {
         crate::ui::version::cloning::reset_test_state();
         crate::ui::version::saves::reset_test_state();
         crate::ui::version::upgrade::reset_test_state();
-        crate::ui::version::health::reset_test_state();
-        crate::ui::version::missing::reset_test_state();
+        crate::ui::version::edit::reset_delete_locks_for_test();
         crate::ui::mods::reset_test_state();
 
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3732,7 +3711,6 @@ mod tests {
         ui.invoke_switch_root("r_b".into());
         assert_eq!(settings::Settings::load().active_root, "r_a"); assert_reverse("switch_root");
         ui.invoke_launch(); assert!(!ui.get_launching()); assert_reverse("launch");
-        ui.invoke_open_health(); assert!(!ui.get_show_health()); assert_reverse("health");
         ui.invoke_open_clone(); assert!(!ui.get_show_clone()); assert_reverse("clone");
         ui.invoke_open_saves(); assert!(!ui.get_show_saves()); assert_reverse("saves");
         ui.invoke_open_upgrade(); assert!(!ui.get_show_upgrade()); assert_reverse("upgrade");
@@ -4517,12 +4495,6 @@ mod tests {
         ui.invoke_bisect_open();
         assert!(!ui.get_show_bisect() && ui.get_show_toast());
         ui.set_upgrade_busy(false);
-
-        ui.set_health_busy(true);
-        clear_toast(&ui);
-        ui.invoke_bisect_open();
-        assert!(!ui.get_show_bisect() && ui.get_show_toast());
-        ui.set_health_busy(false);
 
         ui.set_exp_busy(true);
         clear_toast(&ui);

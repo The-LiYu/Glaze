@@ -619,7 +619,7 @@ fn validate_origin_shape(record: &JournalRecord) -> Result<(), Error> {
     if !std::path::Path::new(&record.origin.root_path).is_absolute() {
         return Err(Error::UnsafePath("事务日志游戏根路径不是绝对路径".into()));
     }
-    crate::mc::modpack::missing::validate_segment(&record.target.version)
+    crate::mc::install::safe_fs::validate_segment(&record.target.version)
         .map_err(|e| Error::UnsafePath(format!("事务日志版本名无效：{e}")))?;
     crate::mc::install::validate_name(&record.target.version)
         .map_err(|e| Error::UnsafePath(format!("事务日志版本名无效：{e}")))?;

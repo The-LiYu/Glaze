@@ -6,10 +6,10 @@ use super::journal::{
     JournalGroup, JournalRecord, JournalRound, JournalTestResult, MAX_BISECT_ROUNDS,
 };
 use super::Error;
-use crate::mc::install::health::{
-    bisect_eval_range, sanitize_text, BisectFileMeta, BisectLoaderEvidence, BisectRange,
-    BisectVerdict,
+use super::inspect::{
+    bisect_eval_range, BisectFileMeta, BisectLoaderEvidence, BisectRange, BisectVerdict,
 };
+use crate::mc::install::safe_fs::sanitize_text;
 
 pub(crate) struct ModInput {
     pub(crate) name: String,

@@ -12,7 +12,6 @@
 
 use crate::mc::install::servers::{self as backend, ServerAddress, ServerEntry, SupportProof};
 use crate::prelude::*;
-use crate::ui::version::missing::BusyReason;
 use crate::ServerItem;
 use std::collections::BTreeMap;
 #[cfg(test)]
@@ -252,9 +251,7 @@ fn launch_busy_reason(u: &AppWindow, game_root: &Path, version: &str) -> Option<
     if u.get_del_busy() {
         return Some("正在备份并删除版本，请等待完成后再直连服务器".to_string());
     }
-    if !version.is_empty()
-        && crate::ui::version::missing::busy_reason(game_root, version) == Some(BusyReason::Delete)
-    {
+    if !version.is_empty() && crate::ui::version::edit::is_deleting(game_root, version) {
         return Some("正在备份并删除版本，请等待完成后再直连服务器".to_string());
     }
     if !version.is_empty() {
@@ -267,7 +264,6 @@ fn launch_busy_reason(u: &AppWindow, game_root: &Path, version: &str) -> Option<
     if let Some(msg) = crate::ui::version::cloning::busy_conflict_for_launch(u, game_root, version)
         .or_else(|| crate::ui::version::saves::busy_message_if_busy(u))
         .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(u))
-        .or_else(|| crate::ui::version::health::busy_message_if_busy(u))
         .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(u))
     {
         return Some(msg);

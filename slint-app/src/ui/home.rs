@@ -122,7 +122,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let st = state.clone();
         ui.on_select_version(move |name| {
             let Some(u) = u.upgrade() else { return };
-            if let Some(msg) = crate::ui::version::health::busy_message_if_busy(&u).or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u)) {
+            if let Some(msg) = crate::ui::mods::bisect::busy_message_if_busy(&u) {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);
                 return;
@@ -153,7 +153,6 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             crate::ui::version::cloning::on_context_changed(&u);
             crate::ui::version::saves::on_context_changed(&u);
             crate::ui::version::upgrade::on_context_changed(&u);
-            crate::ui::version::health::on_context_changed(&u);
         });
     }
     // 搜索
@@ -221,7 +220,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let st = state.clone();
         ui.on_rescan(move || {
             let Some(u) = u.upgrade() else { return };
-            if let Some(msg) = crate::ui::version::health::busy_message_if_busy(&u).or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u)) {
+            if let Some(msg) = crate::ui::mods::bisect::busy_message_if_busy(&u) {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);
                 return;
@@ -234,7 +233,6 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 u.set_toast_text(SharedString::from(format!("已扫描到 {n} 个版本，正在更新版本表")));
                 u.set_show_toast(true);
             }
-            crate::ui::version::health::on_context_changed(&u);
             // 顺带强制拉一次官方清单：换了位置 / 清过缓存后也能把下载页填回来
             fetch_manifest_async(&u, true);
         });
@@ -258,7 +256,6 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             if let Some(msg) = crate::ui::version::cloning::busy_message_if_busy(&u)
                 .or_else(|| crate::ui::version::saves::busy_message_if_busy(&u))
                 .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(&u))
-                .or_else(|| crate::ui::version::health::busy_message_if_busy(&u))
                 .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u))
             {
                 u.set_toast_text(SharedString::from(msg));
@@ -303,7 +300,6 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             crate::ui::version::cloning::on_context_changed(&u);
             crate::ui::version::saves::on_context_changed(&u);
             crate::ui::version::upgrade::on_context_changed(&u);
-            crate::ui::version::health::on_context_changed(&u);
             u.set_toast_text(SharedString::from(format!("已切换到 {label}")));
             u.set_show_toast(true);
         });
@@ -349,7 +345,6 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     if let Some(msg) = crate::ui::version::saves::busy_message_if_busy(&u)
                         .or_else(|| crate::ui::version::cloning::busy_message_if_busy(&u))
                         .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(&u))
-                        .or_else(|| crate::ui::version::health::busy_message_if_busy(&u))
                         .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u))
                     {
                         u.set_toast_text(SharedString::from(msg));

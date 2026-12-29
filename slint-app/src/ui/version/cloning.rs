@@ -8,7 +8,6 @@
 
 use crate::mc::install::cloning::{self as backend, CloneError, CloneItem, ClonePlan};
 use crate::prelude::*;
-use super::missing::BusyReason;
 #[cfg(test)]
 use std::sync::Arc;
 
@@ -511,29 +510,12 @@ pub(super) fn reverse_conflict_base(
     if u.get_del_busy() {
         return Some(format!("正在备份并删除版本，请等待完成后再{action}"));
     }
-    // 2. G03 缺失文件补全 / 删除（含共享目录兄弟实例）
-    let mods_dir = if isolated {
-        game_root.join("versions").join(source).join("mods")
-    } else {
-        game_root.join("mods")
-    };
-    if let Some(reason) = super::missing::busy_reason_sharing_mods(game_root, source, &mods_dir) {
-        return Some(match reason {
-            BusyReason::Delete => format!("「{source}」正在删除，无法{action}"),
-            BusyReason::Missing => format!(
-                "当前实例或共享目录正在补全或检测缺失文件，请等待完成或取消后再{action}"
-            ),
-        });
+    // 2. G04 删除占用
+    if super::edit::is_deleting(game_root, source) {
+        return Some(format!("「{source}」正在删除，无法{action}"));
     }
-    if let Some((tgt, reason)) =
-        target.and_then(|tgt| super::missing::busy_reason(game_root, tgt).map(|r| (tgt, r)))
-    {
-        return Some(match reason {
-            BusyReason::Delete => format!("「{tgt}」正在删除，无法{action}到此名称"),
-            BusyReason::Missing => format!(
-                "「{tgt}」正在补全或检测缺失文件，请等待完成后再{action}"
-            ),
-        });
+    if let Some(tgt) = target.filter(|tgt| super::edit::is_deleting(game_root, tgt)) {
+        return Some(format!("「{tgt}」正在删除，无法{action}到此名称"));
     }
     // 3. G07 Mod 批量更新 / 撤销 / 恢复（覆盖隔离与共享模式）
     if let Some(msg) = crate::ui::mods::busy_conflict_for_mods(game_root, source, isolated)
@@ -586,7 +568,7 @@ fn reverse_conflict(
     target: Option<&str>,
     isolated: bool,
 ) -> Option<String> {
-    super::health::busy_message_if_busy(u).or_else(|| crate::ui::mods::bisect::busy_message_if_busy(u))
+    crate::ui::mods::bisect::busy_message_if_busy(u)
         .or_else(|| reverse_conflict_base(u, game_root, source, target, isolated, "克隆实例"))
         .or_else(|| super::saves::busy_message_if_busy(u))
         .or_else(|| super::upgrade::busy_message_if_busy(u))
@@ -1301,7 +1283,6 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mc::modpack::missing::Target as MissingTarget;
     use slint::Model;
     use std::io::Write as _;
     use std::sync::atomic::AtomicUsize;
@@ -1486,7 +1467,7 @@ mod tests {
     fn clone_version_callbacks() {
         reset_test_state();
         super::super::saves::reset_test_state();
-        super::super::missing::reset_test_state();
+        super::super::edit::reset_delete_locks_for_test();
         crate::ui::mods::reset_test_state();
 
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1530,7 +1511,6 @@ mod tests {
         crate::ui::settings::bind(&ui, state.clone());
         crate::ui::update::bind(&ui);
         crate::ui::resource::bind(&ui, state.clone());
-        super::super::missing::bind(&ui, state.clone());
         super::super::edit::bind(&ui, state.clone());
         super::super::instance::bind(&ui, state.clone());
         super::super::loader::bind(&ui, state.clone());
@@ -2160,25 +2140,6 @@ mod tests {
             assert!(!ui.get_show_edit());
             assert!(ui.get_show_toast() && ui.get_toast_text().contains("克隆"));
 
-            // 正向互斥 G03（缺件重检 / 重试，每次分别清空 toast 防止沿用旧文案）
-            super::super::missing::open_target(
-                &ui,
-                MissingTarget {
-                    game_root: game_root_a.clone(),
-                    name: "InstSrc".into(),
-                    isolated: true,
-                },
-            );
-            clear_toast(&ui);
-            ui.invoke_recheck_pack_missing();
-            assert!(ui.get_show_toast() && ui.get_toast_text().contains("克隆"));
-
-            clear_toast(&ui);
-            ui.invoke_retry_pack_missing();
-            assert!(ui.get_show_toast() && ui.get_toast_text().contains("克隆"));
-            assert!(!ui.get_install_busy());
-            ui.set_show_pack_missing(false);
-
             // 正向互斥 G07：先在无 recover_pending 且具备可更新候选时验证真实 mod_batch_update / toggle / lock 被克隆互斥拒绝
             clear_toast(&ui);
             ui.invoke_mod_batch_update();
@@ -2429,32 +2390,14 @@ mod tests {
         // ===== 8. 反向互斥：G03 / G04 / G07 / 运行与启动中游戏 / 安装与资源槽 / 启动器自更新 =====
         // 8a. G04 Delete 占用
         clear_toast(&ui);
-        let del_gen = super::super::missing::try_begin_delete(&game_root_a, "InstSrc").unwrap();
+        let del_gen = super::super::edit::try_begin_delete(&game_root_a, "InstSrc").unwrap();
         ui.invoke_open_clone();
         assert!(!ui.get_show_clone(), "G04 删除中应阻止打开克隆");
         assert!(ui.get_show_toast() && ui.get_toast_text().contains("删除"));
-        super::super::missing::end_delete(Some(&ui), &game_root_a, "InstSrc", del_gen);
-
-        // 8b. G03 Missing 占用（同实例 + 共享模式兄弟实例）
-        clear_toast(&ui);
-        let mis_gen = super::super::missing::try_begin_recheck_for_test(&game_root_a, "InstSrc");
-        ui.invoke_open_clone();
-        assert!(!ui.get_show_clone(), "G03 缺件处理中应阻止克隆同实例");
-        assert!(ui.get_show_toast() && ui.get_toast_text().contains("缺失文件"));
-        super::super::missing::end_test_op(&game_root_a, "InstSrc", mis_gen);
+        super::super::edit::end_delete(&game_root_a, "InstSrc", del_gen);
 
         ui.set_cfg_isolation(false);
         ui.invoke_cfg_changed();
-        clear_toast(&ui);
-        let sib_mis_gen =
-            super::super::missing::try_begin_recheck_for_test(&game_root_a, "InstSibling");
-        ui.invoke_open_clone();
-        assert!(
-            !ui.get_show_clone(),
-            "共享模式下兄弟实例 G03 缺件处理必须通过 busy_reason_sharing_mods 阻止克隆"
-        );
-        assert!(ui.get_show_toast() && ui.get_toast_text().contains("缺失文件"));
-        super::super::missing::end_test_op(&game_root_a, "InstSibling", sib_mis_gen);
 
         // 8c. G07 更新 / 撤销 / 恢复（共享模式兄弟实例）
         for phase in [0u8, 1u8, 2u8] {
@@ -2563,7 +2506,7 @@ mod tests {
 
         reset_test_state();
         super::super::saves::reset_test_state();
-        super::super::missing::reset_test_state();
+        super::super::edit::reset_delete_locks_for_test();
         crate::ui::mods::reset_test_state();
         paths::set_game_root("");
         let _ = std::fs::remove_dir_all(&root);

@@ -479,7 +479,6 @@ fn current_mods_busy_msg(u: &AppWindow) -> Option<String> {
         )
         .or_else(|| crate::ui::version::saves::busy_message_if_busy(u))
         .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(u))
-        .or_else(|| crate::ui::version::health::busy_message_if_busy(u))
         .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(u))
         {
             return Some(msg);
@@ -556,22 +555,12 @@ fn cross_module_conflict(
         crate::ui::version::cloning::busy_conflict_for_mods(u, game_root, version_name, mods_dir)
             .or_else(|| crate::ui::version::saves::busy_message_if_busy(u))
             .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(u))
-            .or_else(|| crate::ui::version::health::busy_message_if_busy(u))
             .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(u))
     {
         return Some(msg);
     }
-    if let Some(reason) =
-        crate::ui::version::missing::busy_reason_sharing_mods(game_root, version_name, mods_dir)
-    {
-        return Some(match reason {
-            crate::ui::version::missing::BusyReason::Delete => {
-                format!("「{version_name}」正在删除，无法执行 Mod 批量操作")
-            }
-            crate::ui::version::missing::BusyReason::Missing => {
-                "当前实例或共享 mods 目录正在补全缺失文件，请等待完成或取消后再操作".to_string()
-            }
-        });
+    if crate::ui::version::edit::is_deleting(game_root, version_name) {
+        return Some(format!("「{version_name}」正在删除，无法执行 Mod 批量操作"));
     }
     game_busy_conflict(u, game_root, version_name, mods_dir)
 }
@@ -2068,7 +2057,6 @@ pub(crate) fn bind(ui: &AppWindow) {
                 })
                 .or_else(|| crate::ui::version::saves::busy_message_if_busy(&u))
                 .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(&u))
-                .or_else(|| crate::ui::version::health::busy_message_if_busy(&u))
                 .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u))
                 .or_else(|| current_mods_busy_msg(&u))
             {
@@ -2093,7 +2081,6 @@ pub(crate) fn bind(ui: &AppWindow) {
                         })
                         .or_else(|| crate::ui::version::saves::busy_message_if_busy(&u))
                         .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(&u))
-                        .or_else(|| crate::ui::version::health::busy_message_if_busy(&u))
                         .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u))
                     {
                         toast(&u, &msg);
@@ -2378,7 +2365,7 @@ pub(crate) fn bind(ui: &AppWindow) {
         let u = ui.as_weak();
         ui.on_mod_batch_update(move || {
             let Some(u) = u.upgrade() else { return };
-            if let Some(msg) = crate::ui::version::health::busy_message_if_busy(&u).or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u)) {
+            if let Some(msg) = crate::ui::mods::bisect::busy_message_if_busy(&u) {
                 toast(&u, &msg);
                 return;
             }
@@ -2619,7 +2606,7 @@ pub(crate) fn bind(ui: &AppWindow) {
         let u = ui.as_weak();
         ui.on_mod_batch_confirm(move || {
             let Some(u) = u.upgrade() else { return };
-            if let Some(msg) = crate::ui::version::health::busy_message_if_busy(&u).or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u)) {
+            if let Some(msg) = crate::ui::mods::bisect::busy_message_if_busy(&u) {
                 toast(&u, &msg);
                 return;
             }
@@ -2857,7 +2844,7 @@ pub(crate) fn bind(ui: &AppWindow) {
         let u = ui.as_weak();
         ui.on_mod_batch_undo(move || {
             let Some(u) = u.upgrade() else { return };
-            if let Some(msg) = crate::ui::version::health::busy_message_if_busy(&u).or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u)) {
+            if let Some(msg) = crate::ui::mods::bisect::busy_message_if_busy(&u) {
                 toast(&u, &msg);
                 return;
             }
@@ -3147,7 +3134,7 @@ pub(crate) fn reset_test_state() {
     *TEST_CHECK_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *TEST_BATCH_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *res_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
-    crate::ui::version::missing::reset_test_state();
+    crate::ui::version::edit::reset_delete_locks_for_test();
 }
 
 #[cfg(test)]
@@ -4486,14 +4473,14 @@ mod tests {
 
             // 同实例删除占用期间同样跳过自动 recover、保持 recover_pending 并拒绝撤销
             let del_gen =
-                crate::ui::version::missing::try_begin_delete(&game_root_a, "FabricA").unwrap();
+                crate::ui::version::edit::try_begin_delete(&game_root_a, "FabricA").unwrap();
             enter(&ui);
             wait_scan_done(&ui, "1c 删除冲突扫描超时");
             assert_eq!(recover_calls.load(Ordering::SeqCst), 1, "删除占用期间不得自动执行 recover");
             assert!(lock().as_ref().is_some_and(|st| st.recover_pending));
             ui.invoke_mod_batch_undo();
             assert_eq!(undo_calls.load(Ordering::SeqCst), 0, "删除占用后的待恢复状态禁止撤销");
-            crate::ui::version::missing::end_delete(Some(&ui), &game_root_a, "FabricA", del_gen);
+            crate::ui::version::edit::end_delete(&game_root_a, "FabricA", del_gen);
 
             ui.invoke_mod_refresh();
             wait_scan_done(&ui, "1c 释放删除后刷新恢复超时");

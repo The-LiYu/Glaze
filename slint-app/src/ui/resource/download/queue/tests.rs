@@ -165,10 +165,10 @@ fn g16_queue_callbacks() {
     assert_eq!(u.get_queue_count(), 0);
     assert!(res_slot().lock().unwrap().is_none());
     u.set_exp_busy(false);
-    let missing = crate::ui::version::missing::try_begin_recheck_for_test(&game, "A");
+    let del = crate::ui::version::edit::try_begin_delete(&game, "A").unwrap();
     u.invoke_res_dl_ver(0);
     assert_eq!(u.get_queue_count(), 0);
-    crate::ui::version::missing::end_test_op(&game, "A", missing);
+    crate::ui::version::edit::end_delete(&game, "A", del);
     let batch = crate::ui::mods::begin_batch_for_test(&game, "A", &a, 2);
     u.invoke_res_dl_ver(0);
     assert_eq!(u.get_queue_count(), 0);
@@ -176,7 +176,6 @@ fn g16_queue_callbacks() {
     for blocked in [
         AppWindow::set_clone_busy,
         AppWindow::set_saves_busy,
-        AppWindow::set_health_busy,
         AppWindow::set_upgrade_busy,
         AppWindow::set_bisect_busy,
         AppWindow::set_del_busy,

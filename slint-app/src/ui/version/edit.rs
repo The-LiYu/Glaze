@@ -1,7 +1,6 @@
 //! 版本设置页 - edit
 
 use crate::prelude::*;
-use super::missing::BusyReason;
 
 struct DeleteUiState {
     plan_gen: u64,
@@ -23,8 +22,44 @@ impl DeleteUiState {
 
 thread_local! {
     static DELETE_STATE: RefCell<DeleteUiState> = const { RefCell::new(DeleteUiState::new()) };
+    static DELETE_LOCKS: RefCell<Vec<(PathBuf, String, u64)>> = const { RefCell::new(Vec::new()) };
     static EDIT_APP_STATE: RefCell<Option<std::rc::Weak<RefCell<AppState>>>> = const { RefCell::new(None) };
     static SHORTCUT_BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+static NEXT_DELETE_GEN: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn delete_active() -> bool {
+    DELETE_LOCKS.with_borrow(|list| !list.is_empty())
+}
+
+pub(crate) fn is_deleting(game_root: &Path, name: &str) -> bool {
+    DELETE_LOCKS.with_borrow(|list| {
+        list.iter()
+            .any(|(root, ver, _)| root == game_root && ver == name)
+    })
+}
+
+pub(crate) fn try_begin_delete(game_root: &Path, name: &str) -> Result<u64, ()> {
+    if is_deleting(game_root, name) {
+        return Err(());
+    }
+    let op_gen = NEXT_DELETE_GEN.fetch_add(1, Ordering::Relaxed);
+    DELETE_LOCKS.with_borrow_mut(|list| {
+        list.push((game_root.to_path_buf(), name.to_owned(), op_gen));
+    });
+    Ok(op_gen)
+}
+
+pub(crate) fn end_delete(game_root: &Path, name: &str, op_gen: u64) {
+    DELETE_LOCKS.with_borrow_mut(|list| {
+        list.retain(|(root, ver, g)| !(root == game_root && ver == name && *g == op_gen));
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn reset_delete_locks_for_test() {
+    DELETE_LOCKS.with_borrow_mut(Vec::clear);
 }
 
 struct ShortcutBusyGuard;
@@ -193,19 +228,13 @@ fn shortcut_busy_reason(u: &AppWindow, game_root: &Path, name: &str) -> Option<S
     if let Some(msg) = super::cloning::busy_conflict_for_instance(u, game_root, name)
         .or_else(|| super::saves::busy_message_if_busy(u))
         .or_else(|| super::upgrade::busy_message_if_busy(u))
-        .or_else(|| super::health::busy_message_if_busy(u))
         .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(u))
         .or_else(|| crate::ui::mods::busy_conflict_for_instance(u, game_root, name))
     {
         return Some(msg);
     }
-    if let Some(reason) = super::missing::busy_reason(game_root, name) {
-        return Some(match reason {
-            BusyReason::Delete => format!("「{name}」正在删除，无法创建快捷方式"),
-            BusyReason::Missing => {
-                format!("「{name}」正在补全或检测缺失文件，请等待完成或取消后再创建快捷方式")
-            }
-        });
+    if is_deleting(game_root, name) {
+        return Some(format!("「{name}」正在删除，无法创建快捷方式"));
     }
     if u.get_install_busy()
         || install_slot()
@@ -379,13 +408,8 @@ fn target_game_state(u: &AppWindow, game_root: &Path, id: &str) -> Option<&'stat
     None
 }
 
-fn busy_delete_msg(name: &str, reason: BusyReason) -> String {
-    match reason {
-        BusyReason::Missing => {
-            format!("「{name}」正在补全或检测缺失文件，请等待完成或取消后再删除")
-        }
-        BusyReason::Delete => format!("「{name}」正在删除，请稍候"),
-    }
+fn busy_delete_msg(name: &str) -> String {
+    format!("「{name}」正在删除，请稍候")
 }
 
 struct DeleteWorkerGuard {
@@ -428,7 +452,7 @@ impl Drop for DeleteWorkerGuard {
         let op_gen = self.op_gen;
         let _ = slint::invoke_from_event_loop(move || {
             let u = weak.upgrade();
-            super::missing::end_delete(u.as_ref(), &game_root, &id, op_gen);
+            end_delete(&game_root, &id, op_gen);
             DELETE_STATE.with_borrow_mut(|ds| {
                 if ds.active_op_gen == Some(op_gen) {
                     ds.active_op_gen = None;
@@ -589,7 +613,6 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     .or_else(|| super::cloning::busy_conflict_for_instance(&u, &game_root, &val))
                     .or_else(|| super::saves::busy_message_if_busy(&u))
                     .or_else(|| super::upgrade::busy_message_if_busy(&u))
-                    .or_else(|| super::health::busy_message_if_busy(&u))
                     .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u))
                 {
                     u.set_show_edit(false);
@@ -605,17 +628,9 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     u.set_show_toast(true);
                     return;
                 }
-                if let Some(reason) = super::missing::busy_reason(&game_root, &name)
-                    .or_else(|| super::missing::busy_reason(&game_root, &val))
-                {
+                if is_deleting(&game_root, &name) || is_deleting(&game_root, &val) {
                     u.set_show_edit(false);
-                    let msg = match reason {
-                        BusyReason::Delete => format!("「{name}」正在删除，无法重命名"),
-                        BusyReason::Missing => format!(
-                            "「{name}」正在补全或检测缺失文件，请等待完成或取消后再重命名"
-                        ),
-                    };
-                    u.set_toast_text(SharedString::from(msg));
+                    u.set_toast_text(SharedString::from(format!("「{name}」正在删除，无法重命名")));
                     u.set_show_toast(true);
                     return;
                 }
@@ -653,7 +668,6 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     super::cloning::busy_conflict_for_instance(&u, &paths::game_dir(), &name)
                         .or_else(|| super::saves::busy_message_if_busy(&u))
                         .or_else(|| super::upgrade::busy_message_if_busy(&u))
-                        .or_else(|| super::health::busy_message_if_busy(&u))
                         .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u))
                 {
                     u.set_show_edit(false);
@@ -661,9 +675,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     u.set_show_toast(true);
                     return;
                 }
-                if super::missing::busy_reason(&paths::game_dir(), &name)
-                    == Some(BusyReason::Delete)
-                {
+                if is_deleting(&paths::game_dir(), &name) {
                     u.set_show_edit(false);
                     u.set_toast_text(SharedString::from(format!("「{name}」正在删除，无法保存备注")));
                     u.set_show_toast(true);
@@ -745,7 +757,6 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             if let Some(msg) = super::cloning::busy_conflict_for_instance(&u, &game_root, &name)
                 .or_else(|| super::saves::busy_message_if_busy(&u))
                 .or_else(|| super::upgrade::busy_message_if_busy(&u))
-                .or_else(|| super::health::busy_message_if_busy(&u))
                 .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u))
             {
                 cancel_pending_plan(&u);
@@ -761,10 +772,10 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 u.set_show_toast(true);
                 return;
             }
-            if let Some(reason) = super::missing::busy_reason(&game_root, &name) {
+            if is_deleting(&game_root, &name) {
                 cancel_pending_plan(&u);
                 u.set_show_del(false);
-                u.set_toast_text(SharedString::from(busy_delete_msg(&name, reason)));
+                u.set_toast_text(SharedString::from(busy_delete_msg(&name)));
                 u.set_show_toast(true);
                 return;
             }
@@ -914,7 +925,6 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             if let Some(msg) = super::cloning::busy_conflict_for_instance(&u, &game_root, &name)
                 .or_else(|| super::saves::busy_message_if_busy(&u))
                 .or_else(|| super::upgrade::busy_message_if_busy(&u))
-                .or_else(|| super::health::busy_message_if_busy(&u))
                 .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u))
             {
                 cancel_pending_plan(&u);
@@ -930,10 +940,10 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 u.set_show_toast(true);
                 return;
             }
-            if let Some(reason) = super::missing::busy_reason(&game_root, &name) {
+            if is_deleting(&game_root, &name) {
                 cancel_pending_plan(&u);
                 u.set_show_del(false);
-                u.set_toast_text(SharedString::from(busy_delete_msg(&name, reason)));
+                u.set_toast_text(SharedString::from(busy_delete_msg(&name)));
                 u.set_show_toast(true);
                 return;
             }
@@ -970,13 +980,13 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             }
             let backup_saves = u.get_del_backup_saves();
             let skipped_backup = !backup_saves && !plan.saves().is_empty();
-            let op_gen = match super::missing::try_begin_delete(&game_root, &name) {
+            let op_gen = match try_begin_delete(&game_root, &name) {
                 Ok(g) => g,
-                Err(reason) => {
+                Err(()) => {
                     drop(plan);
                     cancel_pending_plan(&u);
                     u.set_show_del(false);
-                    u.set_toast_text(SharedString::from(busy_delete_msg(&name, reason)));
+                    u.set_toast_text(SharedString::from(busy_delete_msg(&name)));
                     u.set_show_toast(true);
                     return;
                 }
@@ -1009,7 +1019,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 let _ = slint::invoke_from_event_loop(move || {
                     guard.disarm();
                     let u = weak.upgrade();
-                    super::missing::end_delete(u.as_ref(), &game_root_bg, &name_bg, op_gen);
+                    end_delete(&game_root_bg, &name_bg, op_gen);
                     DELETE_STATE.with_borrow_mut(|ds| {
                         if ds.active_op_gen == Some(op_gen) {
                             ds.active_op_gen = None;
@@ -1076,7 +1086,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 });
             });
             if let Err(e) = spawned {
-                super::missing::end_delete(Some(&u), &game_root, &name, op_gen);
+                end_delete(&game_root, &name, op_gen);
                 DELETE_STATE.with_borrow_mut(|ds| {
                     if ds.active_op_gen == Some(op_gen) {
                         ds.active_op_gen = None;
@@ -1098,7 +1108,6 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             if let Some(msg) = super::cloning::busy_message_if_busy(&u)
                 .or_else(|| super::saves::busy_message_if_busy(&u))
                 .or_else(|| super::upgrade::busy_message_if_busy(&u))
-                .or_else(|| super::health::busy_message_if_busy(&u))
                 .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u))
             {
                 u.set_toast_text(SharedString::from(msg));
@@ -1184,7 +1193,6 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             if let Some(msg) = super::cloning::busy_message_if_busy(&u)
                 .or_else(|| super::saves::busy_message_if_busy(&u))
                 .or_else(|| super::upgrade::busy_message_if_busy(&u))
-                .or_else(|| super::health::busy_message_if_busy(&u))
                 .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u))
             {
                 u.set_toast_text(SharedString::from(msg));
@@ -1221,7 +1229,6 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mc::modpack::missing::Target;
     use slint::Model;
     use std::time::Instant;
 
@@ -1232,7 +1239,7 @@ mod tests {
             ds.active_op_gen = None;
             ds.skip_next_show_prepare = false;
         });
-        super::super::missing::reset_test_state();
+        reset_delete_locks_for_test();
         super::super::cloning::reset_test_state();
         super::super::saves::reset_test_state();
     }
@@ -1368,7 +1375,6 @@ mod tests {
                 fill_sel(&u, &st.borrow());
             });
         }
-        super::super::missing::bind(&ui, state.clone());
         bind(&ui, state.clone());
         crate::ui::downloads::bind(&ui);
         crate::ui::shell::bind(&ui, state.clone());
@@ -1401,7 +1407,7 @@ mod tests {
         assert!(!ui.get_show_del());
         assert!(!ui.get_del_ready());
         assert!(!game_root_a.join("versions").join("InstWithSaves").exists());
-        assert!(!super::super::missing::instance_busy(&game_root_a, "InstWithSaves"));
+        assert!(!is_deleting(&game_root_a, "InstWithSaves"));
         assert!(install_slot().lock().unwrap().is_none());
         let toast = ui.get_toast_text().to_string();
         let backup_str = toast
@@ -1478,7 +1484,7 @@ mod tests {
         assert!(!ui.get_del_ready(), "后台扫描完成前 del-ready 必须为 false");
         ui.invoke_delete_version();
         assert!(!ui.get_del_busy(), "扫描未完成时不得进入删除");
-        assert!(!super::super::missing::instance_busy(&game_root_a, "InstCancel"));
+        assert!(!is_deleting(&game_root_a, "InstCancel"));
 
         wait_until(
             &ui,
@@ -1523,8 +1529,8 @@ mod tests {
         ui.invoke_delete_version();
         assert!(ui.get_del_busy());
         assert!(ui.get_show_del());
-        assert!(super::super::missing::instance_busy(&game_root_a, "InstBusy"));
-        assert!(!super::super::missing::instance_busy(&game_root_b, "InstBusy"));
+        assert!(is_deleting(&game_root_a, "InstBusy"));
+        assert!(!is_deleting(&game_root_b, "InstBusy"));
         assert!(install_slot().lock().unwrap().is_none(), "删除不得占用全局安装槽");
 
         // 重复确认与关闭取消在忙时均被阻止
@@ -1571,23 +1577,6 @@ mod tests {
         assert!(ui.get_toast_text().contains("正在删除"));
         assert!(!game_root_a.join("versions").join("InstBusyRenamed").exists());
 
-        // 反向互斥：删除期间阻止缺失文件重检与重试
-        super::super::missing::open_target(
-            &ui,
-            Target {
-                game_root: game_root_a.clone(),
-                name: "InstBusy".into(),
-                isolated: true,
-            },
-        );
-        assert!(ui.get_pack_missing_busy());
-        assert!(!ui.get_pack_missing_can_cancel());
-        ui.invoke_recheck_pack_missing();
-        assert!(ui.get_toast_text().contains("正在删除"));
-        ui.invoke_retry_pack_missing();
-        assert!(ui.get_toast_text().contains("正在删除"));
-        assert!(!ui.get_install_busy());
-
         // 在后台删除结果回传前切换到其他实例：迟到结果不得清空新选择
         ui.invoke_select_version("InstKeep".into());
         assert_eq!(ui.get_sel_name().as_str(), "InstKeep");
@@ -1599,26 +1588,24 @@ mod tests {
             "InstBusy 删除完成超时",
         );
         assert!(!ui.get_show_del());
-        assert!(!super::super::missing::instance_busy(&game_root_a, "InstBusy"));
-        assert!(!ui.get_pack_missing_busy());
+        assert!(!is_deleting(&game_root_a, "InstBusy"));
         assert!(!game_root_a.join("versions").join("InstBusy").exists());
         assert_eq!(
             ui.get_sel_name().as_str(),
             "InstKeep",
             "迟到的删除结果不得清空当前选中的其他版本"
         );
-        ui.set_show_pack_missing(false);
 
-        // 单独验证同目标 OpKind::Delete 占用（即使 del-busy=false）同样阻止反向启动，且非忙时恢复正常关闭语义
-        let held_gen = super::super::missing::try_begin_delete(&game_root_a, "InstKeep").unwrap();
+        // 单独验证同目标 Delete 占用（即使 del-busy=false）同样阻止反向启动，且非忙时恢复正常关闭语义
+        let held_gen = try_begin_delete(&game_root_a, "InstKeep").unwrap();
         ui.set_log_text(SharedString::from("steady-log-2"));
         ui.set_launching(false);
         ui.invoke_launch();
         assert!(!ui.get_launching(), "同目标存在 Delete 占用时不得启动游戏线程");
         assert_eq!(ui.get_log_text().as_str(), "steady-log-2");
         assert!(ui.get_toast_text().contains("删除"));
-        super::super::missing::end_delete(Some(&ui), &game_root_a, "InstKeep", held_gen);
-        assert!(!super::super::missing::instance_busy(&game_root_a, "InstKeep"));
+        end_delete(&game_root_a, "InstKeep", held_gen);
+        assert!(!is_deleting(&game_root_a, "InstKeep"));
 
         assert!(matches!(
             crate::window_state::handle_close_request(&ui),
@@ -1684,7 +1671,7 @@ mod tests {
         assert!(!ui.get_show_del());
         assert!(ui.get_toast_text().contains("正在启动"));
         assert!(game_root_a.join("versions").join("InstRunning").is_dir());
-        assert!(!super::super::missing::instance_busy(&game_root_a, "InstRunning"));
+        assert!(!is_deleting(&game_root_a, "InstRunning"));
         ui.set_launching(false);
 
         // 8. 删除/备份失败：原实例与存档不被删除、保留当前选择、释放占用后可恢复重命名
@@ -1740,7 +1727,7 @@ mod tests {
         );
         assert!(state.borrow().sel.is_some());
         assert!(
-            !super::super::missing::instance_busy(&game_root_a, "InstFail"),
+            !is_deleting(&game_root_a, "InstFail"),
             "删除失败后必须按原代次释放目标占用"
         );
 
@@ -2005,7 +1992,6 @@ mod tests {
                 fill_sel(&u, &st.borrow());
             });
         }
-        super::super::missing::bind(&ui, state.clone());
         bind(&ui, state.clone());
 
         ui.set_game_path(SharedString::from(root_a_str.as_str()));
@@ -2094,12 +2080,12 @@ mod tests {
         ui.set_install_task(DownloadTask::default());
 
         reset_case(&ui, &counters);
-        let held_gen = super::super::missing::try_begin_delete(&game_root_a, "InstValid").unwrap();
+        let held_gen = try_begin_delete(&game_root_a, "InstValid").unwrap();
         ui.invoke_create_instance_shortcut();
         assert!(ui.get_show_toast());
         assert!(counters.borrow().capture_calls.is_empty());
         assert!(counters.borrow().dialog_calls.is_empty());
-        super::super::missing::end_delete(Some(&ui), &game_root_a, "InstValid", held_gen);
+        end_delete(&game_root_a, "InstValid", held_gen);
         assert_eq!(launch_calls.get(), 0);
 
         // 4. 无效/缺失实例（capture 报错）：不弹保存框、不写文件

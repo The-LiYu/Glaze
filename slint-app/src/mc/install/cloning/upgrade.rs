@@ -219,7 +219,7 @@ fn scan_tree(
     let mut lower: HashSet<String> = HashSet::new();
     for rel in scan.entries.keys() {
         for seg in rel.split('/') {
-            modpack::missing::validate_segment(seg)
+            crate::mc::install::safe_fs::validate_segment(seg)
                 .map_err(|e| failed(format!("{what}路径 {rel} 不安全：{e}")))?;
         }
         if !lower.insert(rel.to_lowercase()) {
@@ -458,7 +458,7 @@ fn probe_candidate(
     versions_path: &Path,
     id: &str,
 ) -> Option<(String, Option<(loader::Kind, String)>)> {
-    if !safe_component(id) || modpack::missing::validate_segment(id).is_err() {
+    if !safe_component(id) || crate::mc::install::safe_fs::validate_segment(id).is_err() {
         return None;
     }
     let json_path = versions_path.join(id).join(format!("{id}.json"));
@@ -478,7 +478,7 @@ fn probe_candidate(
         if chain.len() > 128 || !safe_component(&parent_id) {
             return None;
         }
-        if modpack::missing::validate_segment(&parent_id).is_err()
+        if crate::mc::install::safe_fs::validate_segment(&parent_id).is_err()
             || !visited.insert(parent_id.to_lowercase())
         {
             return None;
@@ -949,7 +949,7 @@ fn analyze_trees(
                     return Err(failed(format!("无法为旧存档 {name} 生成安全的副本名")));
                 }
             }
-            modpack::missing::validate_segment(&copy_name)
+            crate::mc::install::safe_fs::validate_segment(&copy_name)
                 .map_err(|e| failed(format!("旧存档副本名不安全：{e}")))?;
             out.warnings.push(format!(
                 "旧存档 {name} 与新版同名，将作为新副本 {copy_name} 保留双方。"
@@ -1328,7 +1328,7 @@ fn validate_expected_paths(map: &BTreeMap<String, ExpectedEntry>) -> Result<(), 
     let mut lower: BTreeMap<String, String> = BTreeMap::new();
     for rel in map.keys() {
         for seg in rel.split('/') {
-            modpack::missing::validate_segment(seg)
+            crate::mc::install::safe_fs::validate_segment(seg)
                 .map_err(|e| failed(format!("期望路径 {rel} 不安全：{e}")))?;
         }
         let key = fold_case(rel);
@@ -1571,7 +1571,7 @@ impl StageWriter {
         let mut cur_full = format!("versions/{}", self.target);
         let mut cur_rel = String::new();
         for seg in rel.split('/') {
-            modpack::missing::validate_segment(seg)?;
+            crate::mc::install::safe_fs::validate_segment(seg)?;
             if !cur_rel.is_empty() {
                 cur_rel.push('/');
             }
@@ -1668,7 +1668,7 @@ impl modpack::UpgradeFileSink for StageWriter {
         if !dir_name.starts_with(".glaze-missing-") {
             return Err("下载暂存目录名不符合私有前缀".into());
         }
-        modpack::missing::validate_segment(dir_name)?;
+        crate::mc::install::safe_fs::validate_segment(dir_name)?;
         self.verify_dir_handle("")?;
         let path = self.stage_path.join(dir_name);
         match fs::create_dir(&path) {
@@ -1718,7 +1718,7 @@ impl modpack::UpgradeFileSink for StageWriter {
             return Err("目标文件路径为空".into());
         }
         let leaf = rel.rsplit('/').next().unwrap_or(rel);
-        modpack::missing::validate_segment(leaf)?;
+        crate::mc::install::safe_fs::validate_segment(leaf)?;
         let parent = rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
         if !parent.is_empty() {
             self.ensure_dir_impl(parent, prog)?;

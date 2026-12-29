@@ -831,7 +831,7 @@ impl StrictFile {
         let target = absolute_target(to)?;
         #[cfg(windows)]
         {
-            super::health::rename_handle_noreplace(file, &target).map_err(|e| e.to_string())?;
+            super::safe_fs::rename_handle_noreplace(file, &target).map_err(|e| e.to_string())?;
         }
         #[cfg(not(windows))]
         {

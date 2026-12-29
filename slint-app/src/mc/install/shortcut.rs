@@ -588,7 +588,7 @@ impl PinnedDir {
         let path = normalize_abs_lexical(&absolute)
             .map_err(|e| format!("{what}路径无效：{e}"))?;
         verify_normalized_equiv(&absolute, &path, what)?;
-        let ancestors = super::health::local_dir_pins(&path)
+        let ancestors = super::safe_fs::local_dir_pins(&path)
             .ok_or_else(|| format!("{what}路径不安全：{}", path.display()))?;
         let (handle, id, canonical) =
             cloning::open_plain_dir_locked(&path, what).map_err(dir_err_msg)?;
@@ -977,7 +977,7 @@ fn validate_destination_name(name: &str) -> Result<(), String> {
     if !stem_ok {
         return Err("快捷方式文件名无效".into());
     }
-    crate::mc::modpack::missing::validate_segment(name)
+    super::safe_fs::validate_segment(name)
         .map_err(|e| format!("快捷方式文件名无效：{e}"))?;
     Ok(())
 }
@@ -1322,7 +1322,7 @@ fn write_shortcut_windows(target: &ShortcutTarget, destination: &Path) -> Result
         ensure_dest_absent(&dest)?;
         parent_pin.verify("快捷方式保存目录")?;
         temp_dir_pin.verify("临时快捷方式目录")?;
-        super::health::rename_handle_noreplace(&file, &dest).map_err(|e| {
+        super::safe_fs::rename_handle_noreplace(&file, &dest).map_err(|e| {
             if cloning::is_already_exists_error(&e)
                 || std::fs::symlink_metadata(&dest).is_ok()
             {

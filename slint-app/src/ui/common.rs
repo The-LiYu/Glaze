@@ -276,9 +276,6 @@ pub(crate) fn rescan_into(ui: &AppWindow, st: &mut AppState) {
     ))));
     ui.set_ver_count(st.versions.len() as i32);
     fill_sel(ui, st);
-    if ui.get_show_health() {
-        crate::ui::version::health::on_context_changed(ui);
-    }
 }
 
 fn selection_or_first(selection: Option<usize>, version_count: usize) -> Option<usize> {
@@ -321,7 +318,6 @@ pub(crate) fn fill_sel(ui: &AppWindow, st: &AppState) {
         badges.push(SharedString::from("版本隔离"));
     }
     ui.set_sel_badges(ModelRc::new(VecModel::from(badges)));
-    crate::ui::version::missing::refresh_selected_count(ui, &v.name, isolated);
 
     // 版本 JSON 详情
     match mc::install::detail(&v.name) {
@@ -366,7 +362,6 @@ pub(crate) fn clear_sel(ui: &AppWindow) {
     ui.set_sel_libs(SharedString::default());
     ui.set_sel_base(SharedString::default());
     ui.set_sel_badges(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
-    ui.set_pack_missing_count(0);
 }
 
 #[cfg(test)]

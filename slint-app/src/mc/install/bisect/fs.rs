@@ -40,7 +40,7 @@ impl From<cloning::FileId> for DirId {
 }
 
 pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
-    crate::mc::install::health::same_path(a, b)
+    crate::mc::install::safe_fs::same_path(a, b)
 }
 
 pub(crate) fn path_to_string(path: &Path, what: &str) -> Result<String, Error> {
@@ -64,14 +64,14 @@ pub(crate) fn absolutize(path: &Path) -> Result<PathBuf, Error> {
 
 pub(crate) fn pin_local(path: &Path) -> Result<Vec<fs::File>, Error> {
     let abs = absolutize(path)?;
-    crate::mc::install::health::local_dir_pins(&abs)
+    crate::mc::install::safe_fs::local_dir_pins(&abs)
         .ok_or_else(|| Error::UnsafePath(format!("路径或上级目录不安全：{}", abs.display())))
 }
 
 pub(crate) fn map_dir_err(err: DirErr, what: &str) -> Error {
     match err {
         DirErr::Link(m) | DirErr::Gone(m) | DirErr::Other(m) => {
-            Error::UnsafePath(format!("{what}：{}", crate::mc::install::health::sanitize_text(&m, 180)))
+            Error::UnsafePath(format!("{what}：{}", crate::mc::install::safe_fs::sanitize_text(&m, 180)))
         }
     }
 }
@@ -385,7 +385,7 @@ pub(crate) fn ensure_target_absent(path: &Path, what: &str) -> Result<(), Error>
 }
 
 fn rename_handle(file: &fs::File, target_abs: &Path) -> Result<(), Error> {
-    let io = crate::mc::install::health::rename_handle_noreplace(file, target_abs);
+    let io = crate::mc::install::safe_fs::rename_handle_noreplace(file, target_abs);
     match io {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -542,7 +542,7 @@ pub(crate) fn create_dir_atomic(
         FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
     use windows_sys::Win32::System::IO::{IO_STATUS_BLOCK, IO_STATUS_BLOCK_0};
-    crate::mc::modpack::missing::validate_segment(name)
+    crate::mc::install::safe_fs::validate_segment(name)
         .map_err(|e| Error::UnsafePath(format!("目录名不安全：{e}")))?;
     let mut wide: Vec<u16> = std::ffi::OsStr::new(name).encode_wide().collect();
     let len = u16::try_from(
@@ -1009,7 +1009,7 @@ pub(crate) fn list_txn_record_names(txn: &TxnDir) -> Result<Vec<(u64, String)>, 
         {
             return Err(Error::UnsafePath(format!(
                 "事务目录包含未知条目：{}",
-                crate::mc::install::health::sanitize_text(&name, 80)
+                crate::mc::install::safe_fs::sanitize_text(&name, 80)
             )));
         }
         let seq: u64 = name[..8]

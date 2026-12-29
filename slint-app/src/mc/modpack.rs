@@ -26,7 +26,7 @@ use crate::net::Progress;
 use crate::paths;
 use crate::settings::Settings;
 
-pub(crate) mod missing;
+pub(crate) mod files;
 
 const COPY_BUFFER_SIZE: usize = 256 * 1024;
 
@@ -507,7 +507,7 @@ fn parse_cf_manifest_upgrade<R: Read + Seek>(
     Ok((m, mc, loader))
 }
 
-fn mrpack_entries(index: &PackIndex) -> Vec<missing::ImportEntry> {
+fn mrpack_entries(index: &PackIndex) -> Vec<files::ImportEntry> {
     let mut entries = Vec::new();
     for f in &index.files {
         if let Some(env) = &f.env {
@@ -515,7 +515,7 @@ fn mrpack_entries(index: &PackIndex) -> Vec<missing::ImportEntry> {
                 continue;
             }
         }
-        entries.push(missing::ImportEntry::Modrinth {
+        entries.push(files::ImportEntry::Modrinth {
             path: f.path.clone(),
             downloads: f.downloads.clone(),
             size: f.file_size,
@@ -530,7 +530,7 @@ async fn cfpack_entries(
     m: &CfManifest,
     settings: &Settings,
     prog: &Progress,
-) -> Result<Vec<missing::ImportEntry>, String> {
+) -> Result<Vec<files::ImportEntry>, String> {
     prog.set_label(&format!("查询整合包文件（0/{}）", m.files.len()));
     prog.clear_percent();
     let mut seen = HashSet::new();
@@ -541,9 +541,9 @@ async fn cfpack_entries(
         .cloned()
         .collect();
     let ids: Vec<_> = files.iter().map(|f| (f.project_id, f.file_id)).collect();
-    let results = missing::cancellable(
+    let results = files::cancellable(
         prog,
-        missing::lookup_cf_meta(ids, settings.download_threads as usize),
+        files::lookup_cf_meta(ids, settings.download_threads as usize),
     )
     .await?;
     let mut result_map: HashMap<(u64, u64), Result<crate::curseforge::FileMeta, String>> =
@@ -555,11 +555,7 @@ async fn cfpack_entries(
             let meta = result_map
                 .remove(&key)
                 .unwrap_or_else(|| Err("CurseForge 查询无结果".into()));
-            missing::ImportEntry::CurseForge {
-                project_id: f.project_id,
-                file_id: f.file_id,
-                meta,
-            }
+            files::ImportEntry::CurseForge { meta }
         })
         .collect())
 }
@@ -680,7 +676,7 @@ fn is_plain_dir(path: &Path) -> bool {
 
 /// 升级包路径只能落在目标实例的普通游戏内容里，不能注入启动器管理文件。
 pub(crate) fn validate_upgrade_pack_rel(_target: &str, rel: &str) -> Result<String, String> {
-    let norm = missing::validate_relative(rel)?;
+    let norm = crate::mc::install::safe_fs::validate_relative(rel)?;
     let lower = norm.to_ascii_lowercase();
     let first = lower.split('/').next().unwrap_or("");
     if matches!(
@@ -743,12 +739,12 @@ fn validate_upgrade_mr_files(index: &PackIndex, target: &str) -> Result<Vec<Stri
 }
 
 fn validate_upgrade_cf_files(
-    entries: &[missing::ImportEntry],
+    entries: &[files::ImportEntry],
     target: &str,
 ) -> Result<Vec<String>, String> {
     let mut paths = Vec::new();
     for entry in entries {
-        if let missing::ImportEntry::CurseForge { meta: Ok(m), .. } = entry {
+        if let files::ImportEntry::CurseForge { meta: Ok(m) } = entry {
             let name = sanitize_file_name(&m.file_name);
             if !name.is_empty() {
                 let rel = format!("{}/{}", cf_subdir(m.class_id), name);
@@ -925,23 +921,15 @@ async fn import_upgrade_zip<R: Read + Seek>(
             prog.set_label("解压整合包配置");
             extract_dirs_upgrade(zip, &["client-overrides/", "overrides/"], prog, &mut *sink)?;
             let entries = mrpack_entries(&index);
-            let target_spec = missing::Target {
+            let target_spec = files::Target {
                 game_root: stage_root.to_path_buf(),
                 name: target.to_string(),
                 isolated: true,
             };
-            let pack_meta = PackMeta {
-                pack: index.name.clone(),
-                pack_version: index.version_id.clone(),
-                mc,
-                loader: loader_label,
-                loader_version: loader_ver,
-            };
+            let _ = (mc, loader_label, loader_ver);
             prog.set_label("下载整合包文件");
-            let outcome = missing::process_import_owned(
+            let outcome = files::process_import_owned(
                 &target_spec,
-                &pack_meta,
-                "modrinth",
                 entries,
                 app,
                 settings,
@@ -1011,23 +999,15 @@ async fn import_upgrade_zip<R: Read + Seek>(
             let entries = cfpack_entries(&m, settings, prog).await?;
             let entry_paths = validate_upgrade_cf_files(&entries, target)?;
             validate_no_case_collisions(&[override_paths, entry_paths])?;
-            let target_spec = missing::Target {
+            let target_spec = files::Target {
                 game_root: stage_root.to_path_buf(),
                 name: target.to_string(),
                 isolated: true,
             };
-            let pack_meta = PackMeta {
-                pack: m.name.clone(),
-                pack_version: m.version.clone(),
-                mc,
-                loader: loader_label,
-                loader_version: loader_ver,
-            };
+            let _ = (mc, loader_label, loader_ver);
             prog.set_label("查询并下载整合包文件");
-            let outcome = missing::process_import_owned(
+            let outcome = files::process_import_owned(
                 &target_spec,
-                &pack_meta,
-                "curseforge",
                 entries,
                 app,
                 settings,
@@ -1094,7 +1074,7 @@ async fn import_mrpack<R: Read + Seek>(
 
     let name = pick_name(name_hint, &index.name);
     install::validate_name(&name)?;
-    missing::check_new_instance(&paths::game_dir(), &name)?;
+    files::check_new_instance(&paths::game_dir(), &name)?;
 
     // 安装加载器前先按包内文件总大小预检磁盘空间，空间不够就别把底座装一半
     let pack_bytes: u64 = index
@@ -1149,7 +1129,7 @@ async fn import_mrpack<R: Read + Seek>(
     // 3. 资源文件：统一走暂存、校验、二次检查与无覆盖提交
     let entries = mrpack_entries(&index);
 
-    let target = missing::Target {
+    let target = files::Target {
         game_root: paths::game_dir(),
         name: name.clone(),
         isolated: settings.version_isolation,
@@ -1163,16 +1143,7 @@ async fn import_mrpack<R: Read + Seek>(
     };
     prog.set_label("下载整合包文件");
     let t_dl = Instant::now();
-    let outcome = missing::process_import(
-        &target,
-        &pack_meta,
-        "modrinth",
-        entries,
-        app,
-        settings,
-        prog,
-    )
-    .await?;
+    let outcome = files::process_import(&target, entries, app, settings, prog).await?;
     log_timing(format!(
         "[import] 下载 {} 个文件（成功 {}，缺失 {}）：{:.1}s",
         outcome.total,
@@ -1200,7 +1171,7 @@ async fn import_curseforge<R: Read + Seek>(
 
     let name = pick_name(name_hint, &m.name);
     install::validate_name(&name)?;
-    missing::check_new_instance(&paths::game_dir(), &name)?;
+    files::check_new_instance(&paths::game_dir(), &name)?;
 
     let (loader_label, loader_ver);
     match loader_parsed {
@@ -1233,7 +1204,7 @@ async fn import_curseforge<R: Read + Seek>(
 
     // 逐文件问 CF 要元数据（保留批量查询 + 单文件回退），再统一走缺件与暂存管线
     let entries = cfpack_entries(&m, settings, prog).await?;
-    let target = missing::Target {
+    let target = files::Target {
         game_root: paths::game_dir(),
         name: name.clone(),
         isolated: settings.version_isolation,
@@ -1246,16 +1217,7 @@ async fn import_curseforge<R: Read + Seek>(
         loader_version: loader_ver,
     };
     prog.set_label("查询并下载整合包文件");
-    let outcome = missing::process_import(
-        &target,
-        &pack_meta,
-        "curseforge",
-        entries,
-        app,
-        settings,
-        prog,
-    )
-    .await?;
+    let outcome = files::process_import(&target, entries, app, settings, prog).await?;
 
     prog.ensure_not_cancelled()?;
     finish_pack(&name, &pack_meta, outcome, overrides)
@@ -1328,7 +1290,7 @@ fn import_game_body<R: Read + Seek>(
         .unwrap_or_default();
     let name = pick_name(name_hint, if orig_id.is_empty() { &stem } else { &orig_id });
     install::validate_name(&name)?;
-    missing::check_new_instance(&paths::game_dir(), &name)?;
+    files::check_new_instance(&paths::game_dir(), &name)?;
 
     let inst_root = paths::versions_dir().join(&name);
     std::fs::create_dir(&inst_root).map_err(|e| format!("创建游戏实例失败：{e}"))?;
@@ -1451,11 +1413,9 @@ struct PackMeta {
 fn finish_pack(
     name: &str,
     meta: &PackMeta,
-    outcome: missing::ImportOutcome,
+    outcome: files::ImportOutcome,
     overrides: usize,
 ) -> Result<PackReport, String> {
-    // 缺件记录（JSON 主数据 + TXT 兼容镜像）已由 missing::process_import 落盘。
-
     // 回写 install.json：source 记成 modpack，包名与版本一并留下
     let mut m = manifest::load(name).unwrap_or_default();
     m.schema = 1;
@@ -1519,10 +1479,10 @@ fn extract_one_no_overwrite<R: Read>(
     copy_buf: &mut [u8],
 ) -> Result<Option<u64>, String> {
     // 拒绝不安全的包内路径，真实文件系统错误则向上传递。
-    if missing::validate_relative(rel).is_err() {
+    if crate::mc::install::safe_fs::validate_relative(rel).is_err() {
         return Ok(None);
     }
-    let dest = missing::safe_join_checked(root, rel)?;
+    let dest = files::safe_join_checked(root, rel)?;
     match std::fs::symlink_metadata(&dest) {
         Ok(_) => return Ok(None),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1530,13 +1490,13 @@ fn extract_one_no_overwrite<R: Read>(
     }
     let dir = dest.parent().ok_or_else(|| "缺少解压目录".to_string())?;
     std::fs::create_dir_all(dir).map_err(|e| format!("创建解压目录失败：{e}"))?;
-    missing::safe_join_checked(root, rel)?;
+    files::safe_join_checked(root, rel)?;
     let tmp = dir.join(format!(".glaze-extract-{}", uuid::Uuid::new_v4()));
     let mut out = std::fs::File::create_new(&tmp).map_err(|e| format!("创建解压临时文件失败：{e}"))?;
     let copied = copy_with_buffer(entry, &mut out, copy_buf)
         .and_then(|n| out.flush().map(|_| n));
     drop(out);
-    missing::safe_join_checked(root, rel)?;
+    files::safe_join_checked(root, rel)?;
     let result = match copied {
         Ok(n) => match mods::rename_without_overwrite(&tmp, &dest) {
             Ok(()) => return Ok(Some(n)),
@@ -1744,8 +1704,8 @@ mod tests {
         let mut zip = make_zip(&[
             ("overrides/config/test.bin", b"new"),
             ("overrides/../escape.txt", b"bad"),
-            ("overrides/GLAZE/missing-files.json", b"bad"),
-            ("overrides/Versions/Other/glaze/missing-files.txt", b"bad"),
+            ("overrides/GLAZE/install.json", b"bad"),
+            ("overrides/Versions/Other/glaze/install.json", b"bad"),
         ]);
         let root = crate::util::temp_test_dir(&format!(
             "modpack-extract-no-overwrite-{}",

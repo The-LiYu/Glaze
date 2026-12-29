@@ -65,7 +65,6 @@ export component VersionPage inherits Rectangle {
     in property <string> game-path;
     in property <string> sel-dir;
     in property <bool> has-sel;
-    in property <int> pack-missing-count: 0;
     // ---- 页面内可写（双向） ----
     in-out property <int> page;
     in-out property <string> sel-loader;
@@ -84,11 +83,9 @@ export component VersionPage inherits Rectangle {
     callback select-version(string);
     callback open-dir(int);
     callback repair-version();
-    callback open-pack-missing();
     callback open-ins();
     callback open-clone();
     callback open-upgrade();
-    callback open-health();
     callback export-pack();
     callback create-instance-shortcut();
 
@@ -213,50 +210,6 @@ export component VersionPage inherits Rectangle {
                                 Text { text: root.sel-sub; color: Theme.text-muted; font-size: Theme.font-caption; overflow: elide; }
                             }
 
-                            if root.pack-missing-count > 0 : Rectangle {
-                                width: 100%;
-                                border-radius: Theme.radius-card;
-                                background: Theme.warning-soft;
-                                border-width: 1px;
-                                border-color: Theme.warning-border;
-                                HorizontalLayout {
-                                    padding-left: 14px;
-                                    padding-right: 12px;
-                                    padding-top: 10px;
-                                    padding-bottom: 10px;
-                                    spacing: 12px;
-                                    VerticalLayout {
-                                        horizontal-stretch: 1;
-                                        alignment: center;
-                                        spacing: 2px;
-                                        Text {
-                                            text: "检测到 " + root.pack-missing-count + " 个整合包缺失文件";
-                                            color: Theme.warning-text;
-                                            font-size: Theme.font-body;
-                                            font-weight: 600;
-                                            overflow: elide;
-                                        }
-                                        Text {
-                                            text: "可重试自动下载，或前往官方页面手动补齐后重新检测";
-                                            color: Theme.text-secondary;
-                                            font-size: Theme.font-caption;
-                                            overflow: elide;
-                                        }
-                                    }
-                                    VerticalLayout {
-                                        alignment: center;
-                                        GhostButton {
-                                            text: "查看缺件";
-                                            accent: true;
-                                            height: 28px;
-                                            min-width: 80px;
-                                            clickable: root.has-sel;
-                                            clicked => { root.open-pack-missing(); }
-                                        }
-                                    }
-                                }
-                            }
-
                             // 分区标题
                             HorizontalLayout {
                                 spacing: 8px;
@@ -332,24 +285,14 @@ export component VersionPage inherits Rectangle {
                             width: 100%;
                             spacing: 8px;
                             GhostButton { text: "重装修复"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.repair-version(); } }
-                            GhostButton {
-                                text: root.pack-missing-count > 0 ? "缺失文件 (" + root.pack-missing-count + ")" : "缺失文件";
-                                accent: root.pack-missing-count > 0;
-                                horizontal-stretch: 1;
-                                min-width: 0px;
-                                preferred-width: 0px;
-                                clickable: root.has-sel;
-                                clicked => { root.open-pack-missing(); }
-                            }
-                            GhostButton { text: "实例设置"; accent: root.pack-missing-count == 0; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.open-ins(); } }
                             GhostButton { text: "导出整合包"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.export-pack(); } }
+                            GhostButton { text: "升级整合包"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.open-upgrade(); } }
+                            GhostButton { text: "创建快捷方式"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.create-instance-shortcut(); } }
                         }
                         HorizontalLayout {
                             width: 100%;
                             spacing: 8px;
-                            GhostButton { text: "健康检查"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.open-health(); } }
-                            GhostButton { text: "升级整合包"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.open-upgrade(); } }
-                            GhostButton { text: "创建快捷方式"; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.create-instance-shortcut(); } }
+                            GhostButton { text: "实例设置"; accent: true; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.open-ins(); } }
                             GhostButton { text: "删除版本"; danger: true; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; clickable: root.has-sel; clicked => { root.show-del = true; } }
                         }
                     }

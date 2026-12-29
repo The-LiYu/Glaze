@@ -615,7 +615,7 @@ fn validate_target_name(name: &str) -> Result<(), String> {
         return Err("目标实例名不能包含首尾空白".into());
     }
     validate_name(name)?;
-    crate::mc::modpack::missing::validate_segment(name)?;
+    super::safe_fs::validate_segment(name)?;
     Ok(())
 }
 
@@ -1132,7 +1132,7 @@ pub(crate) fn plan_clone(
         if !safe_component(&parent_id) {
             return Err(failed(format!("版本继承路径无效：{parent_id}")));
         }
-        if let Err(e) = crate::mc::modpack::missing::validate_segment(&parent_id) {
+        if let Err(e) = super::safe_fs::validate_segment(&parent_id) {
             return Err(failed(format!("版本继承路径无效（{parent_id}）：{e}")));
         }
         if !visited.insert(parent_id.to_lowercase()) {
@@ -1293,7 +1293,7 @@ pub(crate) fn plan_clone(
         if !safe_component(&jar_id) {
             return Err(failed(format!("客户端 JAR 引用路径无效：{jar_id}")));
         }
-        if let Err(e) = crate::mc::modpack::missing::validate_segment(&jar_id) {
+        if let Err(e) = super::safe_fs::validate_segment(&jar_id) {
             return Err(failed(format!(
                 "客户端 JAR 引用路径无效（{jar_id}）：{e}"
             )));
@@ -1450,101 +1450,6 @@ pub(crate) fn plan_clone(
         None
     };
 
-    let missing_json_path = glaze_path.join("missing-files.json");
-    let missing_txt_path = glaze_path.join("missing-files.txt");
-    let missing_json_exists = if glaze_exists {
-        optional_plain_file_info(&missing_json_path, "缺件记录")?.is_some()
-    } else {
-        false
-    };
-    let missing_txt_exists = if glaze_exists {
-        optional_plain_file_info(&missing_txt_path, "缺件清单")?.is_some()
-    } else {
-        false
-    };
-    if missing_json_exists || missing_txt_exists {
-        if !isolated {
-            warnings.push("缺件记录指向共享游戏目录，无法安全迁移，已排除".to_string());
-        } else if missing_json_exists {
-            let (raw, raw_snap) =
-                read_plain_file_with_snap(&missing_json_path, "缺件记录")
-                    .map_err(map_plan_fs)?;
-            let mut migrated: Option<Value> = None;
-            if let Ok(Value::Object(mut obj)) = serde_json::from_slice::<Value>(&raw) {
-                let schema_ok = obj.get("schema").and_then(Value::as_u64) == Some(1);
-                let iso_ok = matches!(
-                    obj.get("isolated"),
-                    None | Some(Value::Bool(true))
-                );
-                let mut items_ok = true;
-                match obj.get("items") {
-                    None => {}
-                    Some(Value::Array(items)) => {
-                        for item in items {
-                            match item.get("relative_path") {
-                                None | Some(Value::Null) => {}
-                                Some(Value::String(rel)) => {
-                                    if crate::mc::modpack::missing::validate_relative(rel).is_err() {
-                                        items_ok = false;
-                                    }
-                                }
-                                Some(_) => items_ok = false,
-                            }
-                        }
-                    }
-                    Some(_) => items_ok = false,
-                }
-                if schema_ok && iso_ok && items_ok {
-                    obj.insert("name".to_string(), Value::String(target.clone()));
-                    obj.insert("isolated".to_string(), Value::Bool(true));
-                    obj.insert("schema".to_string(), Value::Number(1.into()));
-                    migrated = Some(Value::Object(obj));
-                }
-            }
-            if let Some(value) = migrated {
-                inputs.push(InputSnap {
-                    path: missing_json_path.clone(),
-                    snap: raw_snap,
-                    what: "缺件记录",
-                });
-                let bytes = serde_json::to_vec_pretty(&value)
-                    .map_err(|e| failed(format!("序列化缺件记录失败：{e}")))?;
-                push_generated(
-                    &mut outputs,
-                    "glaze/missing-files.json".to_string(),
-                    None,
-                    bytes,
-                );
-                let txt_size = if missing_txt_exists {
-                    optional_plain_file_info(&missing_txt_path, "缺件清单")?
-                } else {
-                    None
-                };
-                if let Some(size) = txt_size {
-                    pending_files.push(PendingCopy {
-                        rel: "glaze/missing-files.txt".to_string(),
-                        group: None,
-                        path: missing_txt_path.clone(),
-                        size,
-                        what: "缺件清单",
-                    });
-                }
-            } else {
-                warnings.push(
-                    "缺件记录无法安全迁移（隔离归属或路径无效），已排除".to_string(),
-                );
-            }
-        } else if let Some(size) = optional_plain_file_info(&missing_txt_path, "缺件清单")? {
-            pending_files.push(PendingCopy {
-                rel: "glaze/missing-files.txt".to_string(),
-                group: None,
-                path: missing_txt_path.clone(),
-                size,
-                what: "缺件清单",
-            });
-        }
-    }
-
     // ---- PCL ----
     let pcl_path = source_path.join("PCL");
     let pcl_ref = optional_plain_dir_ref(&pcl_path, "PCL 目录")?;
@@ -1691,8 +1596,6 @@ pub(crate) fn plan_clone(
             "install.json",
             "config.json",
             "mod-locks.json",
-            "missing-files.json",
-            "missing-files.txt",
             "mod-batches",
         ];
         let mut unknown = Vec::new();
@@ -3813,95 +3716,6 @@ mod tests {
         let long = "版".repeat(65);
         let err = plan_clone(&root, "源", &long, true, &prog()).err().unwrap();
         assert!(matches!(err, CloneError::Failed(_)));
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn missing_record_migrates_only_when_isolated_owned() {
-        let root = fixture("missing");
-        let src = make_vanilla(&root, "源", b"jar");
-        let rec = json!({
-            "schema": 1,
-            "name": "源",
-            "isolated": true,
-            "source": "modrinth",
-            "pack": "包",
-            "pack_version": "1",
-            "mc": "1.20.1",
-            "loader": "fabric",
-            "loader_version": "0.16",
-            "updated_at": "2026-01-01T00:00:00Z",
-            "items": [{
-                "key": "k",
-                "source": "modrinth",
-                "relative_path": "mods/a.jar",
-                "reason": "缺失",
-                "retryable": true
-            }],
-            "future": [1, 2]
-        });
-        write_json(&src.join("glaze/missing-files.json"), &rec);
-        write(
-            &src.join("glaze/missing-files.txt"),
-            "以下文件没能自动下载，需要自己下载后放到对应位置：\n\nmods/a.jar\n".as_bytes(),
-        );
-        let plan = plan_clone(&root, "源", "副本", true, &prog()).unwrap();
-        clone_version(plan, &[], &prog()).unwrap();
-        let dst = root.join("versions/副本");
-        let out: Value =
-            serde_json::from_slice(&fs::read(dst.join("glaze/missing-files.json")).unwrap())
-                .unwrap();
-        assert_eq!(out["name"], "副本");
-        assert_eq!(out["isolated"].as_bool(), Some(true));
-        assert_eq!(out["schema"], 1);
-        assert_eq!(out["pack"], "包");
-        assert_eq!(out["future"][0], 1);
-        assert_eq!(out["items"][0]["relative_path"], "mods/a.jar");
-        assert!(dst.join("glaze/missing-files.txt").is_file());
-
-        let src2 = make_vanilla(&root, "源2", b"jar2");
-        write_json(
-            &src2.join("glaze/missing-files.json"),
-            &json!({"schema": 1, "name": "源2", "isolated": false, "items": []}),
-        );
-        let plan = plan_clone(&root, "源2", "副本2", true, &prog()).unwrap();
-        assert!(
-            plan.warnings().iter().any(|w| w.contains("缺件记录")),
-            "{:?}",
-            plan.warnings()
-        );
-        clone_version(plan, &[], &prog()).unwrap();
-        assert!(!root.join("versions/副本2/glaze/missing-files.json").exists());
-
-        let src3 = make_vanilla(&root, "源3", b"jar3");
-        write_json(
-            &src3.join("glaze/missing-files.json"),
-            &json!({
-                "schema": 1,
-                "name": "源3",
-                "isolated": true,
-                "items": [{
-                    "key": "k",
-                    "relative_path": "../escape.jar",
-                    "reason": "x",
-                    "retryable": false
-                }]
-            }),
-        );
-        let plan = plan_clone(&root, "源3", "副本3", true, &prog()).unwrap();
-        assert!(plan.warnings().iter().any(|w| w.contains("缺件记录")));
-        clone_version(plan, &[], &prog()).unwrap();
-        assert!(!root.join("versions/副本3/glaze/missing-files.json").exists());
-
-        let src4 = make_vanilla(&root, "源4", b"jar4");
-        write_json(
-            &src4.join("glaze/missing-files.json"),
-            &json!({"schema": 1, "name": "源4", "isolated": true, "items": []}),
-        );
-        let plan = plan_clone(&root, "源4", "副本4", false, &prog()).unwrap();
-        assert!(plan.warnings().iter().any(|w| w.contains("缺件记录")));
-        clone_version(plan, &[], &prog()).unwrap();
-        assert!(!root.join("versions/副本4/glaze/missing-files.json").exists());
         let _ = fs::remove_dir_all(&root);
     }
 

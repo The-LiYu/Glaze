@@ -3,14 +3,12 @@
 
 import { ListView, ScrollView } from "std-widgets.slint";
 
-import { BisectGroupItem, ChangelogBlock, CloneOptionItem, HealthIssueItem, SaveWorldItem, SaveBackupItem, ServerItem, UpgradeConfigItem, VersionItem, DlItem, DownloadTask, QueueItem, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ResDepItem, ModItem, ExportItem, PackMissingItem, ResDeliveryRow } from "types.slint";
+import { BisectGroupItem, ChangelogBlock, CloneOptionItem, SaveWorldItem, SaveBackupItem, ServerItem, UpgradeConfigItem, VersionItem, DlItem, DownloadTask, QueueItem, RootItem, AccountItem, JavaItem, ResItem, ResVerItem, ResDepItem, ModItem, ExportItem, ResDeliveryRow } from "types.slint";
 
 import { CapeItem } from "types.slint";
-import { PackMissingDialog } from "pack_missing.slint";
 import { SavesDialog } from "saves_dialog.slint";
 import { ServersDialog } from "servers_dialog.slint";
 import { UpgradeDialog } from "upgrade_dialog.slint";
-import { HealthDialog } from "health_dialog.slint";
 import { BisectDialog } from "bisect_dialog.slint";
 import { SkinPage } from "pages/skin.slint";
 import { ModsPage } from "pages/mods.slint";
@@ -644,36 +642,6 @@ export component AppWindow inherits Window {
     changed upgrade-package => {
         root.upgrade-package-edited(root.upgrade-package);
     }
-    // 实例健康检查弹窗（G11）
-    in-out property <bool> show-health: false;
-    in-out property <bool> health-busy: false;
-    in-out property <bool> health-cancelling: false;
-    // idle | scanning | ready | confirm | repairing | rechecking | error
-    in-out property <string> health-phase: "idle";
-    in-out property <string> health-instance: "";
-    in-out property <string> health-root: "";
-    in-out property <bool> health-isolated: true;
-    in-out property <string> health-mc: "";
-    in-out property <string> health-loader: "";
-    in-out property <string> health-java: "";
-    in-out property <[HealthIssueItem]> health-items;
-    in-out property <int> health-error-count: 0;
-    in-out property <int> health-warning-count: 0;
-    in-out property <int> health-unknown-count: 0;
-    in-out property <int> health-repairable-count: 0;
-    in-out property <int> health-selected-count: 0;
-    in-out property <bool> health-incomplete: false;
-    in-out property <bool> health-can-confirm: false;
-    in-out property <string> health-summary: "";
-    in-out property <string> health-status: "";
-    in-out property <string> health-error: "";
-    in-out property <string> health-last-result: "";
-    in-out property <float> health-progress: 0;
-    in-out property <bool> health-indeterminate: true;
-    in-out property <string> health-progress-text: "";
-    in-out property <[string]> health-confirm-files;
-    in-out property <string> health-confirm-size: "";
-    in-out property <string> health-confirm-risk: "";
     // 辅助二分排错弹窗（G12）
     in-out property <bool> show-bisect: false;
     in-out property <bool> bisect-busy: false;
@@ -814,16 +782,6 @@ export component AppWindow inherits Window {
     out property <length> dbg-body: content-rect.width;
     out property <length> dbg-root: root-layout.width;
     out property <length> dbg-tb: toolbar.width;
-
-    // ---- 整合包缺失文件补全 ----
-    in-out property <bool> show-pack-missing: false;
-    in-out property <string> pack-missing-name: "";
-    in-out property <[PackMissingItem]> pack-missing-items;
-    in-out property <int> pack-missing-count: 0;
-    in-out property <bool> pack-missing-busy: false;
-    in-out property <bool> pack-missing-can-cancel: false;
-    in-out property <int> pack-missing-retryable: 0;
-    in-out property <string> pack-missing-error: "";
 
     // ---- 导出整合包 ----
     in-out property <bool> exp-open: false;
@@ -1007,11 +965,6 @@ export component AppWindow inherits Window {
     callback edit-confirm();
     callback confirm-root-edit();
     callback repair-version();
-    callback open-pack-missing();
-    callback retry-pack-missing();
-    callback recheck-pack-missing();
-    callback open-pack-missing-link(string);
-    callback cancel-pack-missing-retry();
     callback prepare-delete();
     callback cancel-delete();
     callback delete-version();
@@ -1037,15 +990,6 @@ export component AppWindow inherits Window {
     callback upgrade-toggle-config(string);
     callback upgrade-confirm();
     callback upgrade-cancel();
-    callback open-health();
-    callback health-rescan();
-    callback health-toggle(string);
-    callback health-select-all(bool);
-    callback health-preview();
-    callback health-back();
-    callback health-confirm();
-    callback health-cancel();
-    callback health-close();
     callback bisect-open();
     callback bisect-begin();
     callback bisect-apply();
@@ -1523,7 +1467,6 @@ export component AppWindow inherits Window {
                     game-path: root.game-path;
                     sel-dir: root.sel-dir;
                     has-sel: root.has-sel;
-                    pack-missing-count: root.pack-missing-count;
                     page <=> root.page;
                     sel-loader <=> root.sel-loader;
                     sel-note <=> root.sel-note;
@@ -1540,11 +1483,9 @@ export component AppWindow inherits Window {
                     select-version(a) => { root.select-version(a); }
                     open-dir(a) => { root.open-dir(a); }
                     repair-version() => { root.repair-version(); }
-                    open-pack-missing() => { root.open-pack-missing(); }
                     open-ins() => { root.open-ins(); }
                     open-clone() => { root.open-clone(); }
                     open-upgrade() => { root.open-upgrade(); }
-                    open-health() => { root.open-health(); }
                     export-pack() => { root.open-export(); }
                     create-instance-shortcut() => { root.create-instance-shortcut(); }
                 }
@@ -3139,22 +3080,6 @@ export component AppWindow inherits Window {
         cancel(tok) => { root.res-replace-cancel(tok); }
     }
 
-    // ---------- 整合包缺失文件补全 ----------
-    PackMissingDialog {
-        open: root.show-pack-missing;
-        name: root.pack-missing-name;
-        items: root.pack-missing-items;
-        busy: root.pack-missing-busy;
-        can-cancel: root.pack-missing-can-cancel;
-        retryable-count: root.pack-missing-retryable;
-        load-error: root.pack-missing-error;
-        close => { root.show-pack-missing = false; }
-        retry => { root.retry-pack-missing(); }
-        recheck => { root.recheck-pack-missing(); }
-        open-link(key) => { root.open-pack-missing-link(key); }
-        cancel-retry => { root.cancel-pack-missing-retry(); }
-    }
-
     // ---------- 存档管理 ----------
     SavesDialog {
         open: root.show-saves;
@@ -3230,46 +3155,6 @@ export component AppWindow inherits Window {
         toggle-config(path) => { root.upgrade-toggle-config(path); }
         confirm => { root.upgrade-confirm(); }
         cancel => { root.upgrade-cancel(); }
-    }
-
-    // ---------- 实例健康检查 ----------
-    HealthDialog {
-        open: root.show-health;
-        busy: root.health-busy;
-        cancelling: root.health-cancelling;
-        phase: root.health-phase;
-        instance-name: root.health-instance;
-        game-root: root.health-root;
-        isolated: root.health-isolated;
-        mc: root.health-mc;
-        loader: root.health-loader;
-        java: root.health-java;
-        items: root.health-items;
-        error-count: root.health-error-count;
-        warning-count: root.health-warning-count;
-        unknown-count: root.health-unknown-count;
-        repairable-count: root.health-repairable-count;
-        selected-count: root.health-selected-count;
-        incomplete: root.health-incomplete;
-        can-confirm: root.health-can-confirm;
-        summary: root.health-summary;
-        status: root.health-status;
-        error: root.health-error;
-        last-result: root.health-last-result;
-        progress: root.health-progress;
-        indeterminate: root.health-indeterminate;
-        progress-text: root.health-progress-text;
-        confirm-files: root.health-confirm-files;
-        confirm-size: root.health-confirm-size;
-        confirm-risk: root.health-confirm-risk;
-        rescan => { root.health-rescan(); }
-        toggle(key) => { root.health-toggle(key); }
-        select-all(val) => { root.health-select-all(val); }
-        preview => { root.health-preview(); }
-        back => { root.health-back(); }
-        confirm => { root.health-confirm(); }
-        cancel => { root.health-cancel(); }
-        close => { root.health-close(); }
     }
 
     // ---------- 辅助二分排错（G12） ----------

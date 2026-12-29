@@ -16,14 +16,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::mc::install::cloning;
-use crate::mc::install::health::{self, BisectLoaderEvidence, HealthError, HealthTarget};
+use crate::mc::install::safe_fs;
 use crate::net::Progress;
 
 mod fs;
 mod group;
+mod inspect;
 mod journal;
 #[cfg(test)]
 mod tests;
+
+use inspect::{
+    bisect_environment_snapshot, bisect_loader_evidence, bisect_metadata_file,
+    BisectLoaderEvidence, BisectWindow,
+};
 
 use journal::{
     JournalAlgo, JournalChain, JournalFile, JournalLoader, JournalOp, JournalOrigin,
@@ -325,38 +331,17 @@ fn test_take_cancel_after_first_applied() -> bool {
 }
 
 fn sanitize_short(text: &str, max: usize) -> String {
-    health::sanitize_text(text, max)
-}
-
-fn map_health_error(err: HealthError) -> Error {
-    match err {
-        HealthError::Cancelled => Error::Cancelled,
-        HealthError::InvalidTarget(m) => Error::InvalidState(format!("实例目标无效：{m}")),
-        HealthError::InvalidSelection(m) => Error::InvalidState(m),
-        HealthError::Changed(m) => Error::PlanStale(m),
-        HealthError::Busy(m) => Error::Busy(m),
-        HealthError::Unsafe(m) => Error::UnsafePath(m),
-        HealthError::Failed(m) => Error::Failed(m),
-    }
+    safe_fs::sanitize_text(text, max)
 }
 
 fn current_loader_evidence(
     game_root: &Path,
     version: &str,
     isolated: bool,
-    window: &health::BisectWindow,
+    window: &BisectWindow,
     progress: &Progress,
 ) -> Result<BisectLoaderEvidence, Error> {
-    let target = HealthTarget {
-        game_root: game_root.to_path_buf(),
-        version: version.to_string(),
-        isolated,
-        java_path: String::new(),
-        window_mode: window.window_mode.clone(),
-        width: window.width,
-        height: window.height,
-    };
-    health::bisect_loader_evidence(&target, progress).map_err(map_health_error)
+    bisect_loader_evidence(game_root, version, isolated, window, progress)
 }
 
 fn check_unfinished_batch(instance_path: &Path) -> Result<(), String> {
@@ -565,7 +550,7 @@ impl PinnedOrigin {
         {
             return Err(Error::UnsafePath("版本目录身份或解析路径已变化".into()));
         }
-        crate::mc::modpack::missing::validate_segment(&record.target.version)
+        safe_fs::validate_segment(&record.target.version)
             .map_err(|e| Error::UnsafePath(format!("记录中的版本名无效：{e}")))?;
         crate::mc::install::validate_name(&record.target.version)
             .map_err(|e| Error::UnsafePath(format!("记录中的版本名无效：{e}")))?;
@@ -856,7 +841,7 @@ fn verify_context(
 ) -> Result<(), Error> {
     let root_path = PathBuf::from(&record.origin.root_path);
     let (present, digest, window) =
-        health::bisect_environment_snapshot(&root_path, &record.target.version).map_err(|e| {
+        bisect_environment_snapshot(&root_path, &record.target.version).map_err(|e| {
             Error::MetadataUnknown(format!(
                 "实例/全局配置无法严格确定：{}",
                 sanitize_short(&e, 180)
@@ -890,7 +875,7 @@ pub(crate) fn preview(target: Target, progress: &Progress) -> Result<Plan, Error
     if target.game_root.as_os_str().is_empty() {
         return Err(Error::InvalidState("游戏根目录为空".into()));
     }
-    crate::mc::modpack::missing::validate_segment(&target.version)
+    safe_fs::validate_segment(&target.version)
         .map_err(|e| Error::InvalidState(format!("版本名不安全：{e}")))?;
     crate::mc::install::validate_name(&target.version)
         .map_err(|e| Error::InvalidState(format!("版本名无效：{e}")))?;
@@ -974,7 +959,7 @@ pub(crate) fn preview(target: Target, progress: &Progress) -> Result<Plan, Error
     };
 
     let (config_present, config_digest, window) =
-        health::bisect_environment_snapshot(&root_path, &target.version).map_err(|e| {
+        bisect_environment_snapshot(&root_path, &target.version).map_err(|e| {
             Error::MetadataUnknown(format!(
                 "实例/全局配置不可信或无法严格确定：{}",
                 sanitize_short(&e, 180)
@@ -1078,7 +1063,7 @@ pub(crate) fn preview(target: Target, progress: &Progress) -> Result<Plan, Error
                     None
                 };
                 let metadata =
-                    health::bisect_metadata_file(path, name, progress, loader_arg);
+                    bisect_metadata_file(path, name, progress, loader_arg);
                 if progress.cancelled() {
                     return Err(Error::Cancelled);
                 }

@@ -106,13 +106,12 @@ pub(super) fn conflict(u: &AppWindow) -> Option<String> {
     if let Some(msg) = version::cloning::busy_message_if_busy(u)
         .or_else(|| version::saves::busy_message_if_busy(u))
         .or_else(|| version::upgrade::busy_message_if_busy(u))
-        .or_else(|| version::health::busy_message_if_busy(u))
         .or_else(|| mods::bisect::busy_message_if_busy(u))
     {
         return Some(msg);
     }
     if u.get_del_busy()
-        || version::missing::operation_active()
+        || version::edit::delete_active()
         || u.get_exp_busy()
         || u.get_mod_batch_busy()
         || mods::batch_is_busy()

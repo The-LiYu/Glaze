@@ -36,7 +36,6 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             if let Some(msg) = crate::ui::version::cloning::busy_message_if_busy(&u)
                 .or_else(|| crate::ui::version::saves::busy_message_if_busy(&u))
                 .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(&u))
-                .or_else(|| crate::ui::version::health::busy_message_if_busy(&u))
                 .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u))
             {
                 u.set_toast_text(SharedString::from(msg));
@@ -101,7 +100,6 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             if let Some(msg) = crate::ui::version::cloning::busy_message_if_busy(&u)
                 .or_else(|| crate::ui::version::saves::busy_message_if_busy(&u))
                 .or_else(|| crate::ui::version::upgrade::busy_message_if_busy(&u))
-                .or_else(|| crate::ui::version::health::busy_message_if_busy(&u))
                 .or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u))
             {
                 u.set_toast_text(SharedString::from(msg));
@@ -144,7 +142,6 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     crate::ui::version::cloning::on_context_changed(&u);
                     crate::ui::version::saves::on_context_changed(&u);
                     crate::ui::version::upgrade::on_context_changed(&u);
-                    crate::ui::version::health::on_context_changed(&u);
                     push_log(&u, &format!("[Glaze] 已移除游戏目录 {removed}"));
                     u.set_toast_text(SharedString::from(format!("已移除目录 {removed}")));
                     u.set_show_toast(true);
@@ -230,7 +227,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let u = ui.as_weak();
         ui.on_pick_java(move || {
             let Some(u) = u.upgrade() else { return };
-            if let Some(msg) = crate::ui::version::health::busy_message_if_busy(&u).or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u)) {
+            if let Some(msg) = crate::ui::mods::bisect::busy_message_if_busy(&u) {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);
                 return;
@@ -240,7 +237,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 .add_filter("Java 可执行文件", &["exe"])
                 .pick_file();
             let Some(p) = picked else { return };
-            if let Some(msg) = crate::ui::version::health::busy_message_if_busy(&u).or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u)) {
+            if let Some(msg) = crate::ui::mods::bisect::busy_message_if_busy(&u) {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);
                 return;
@@ -251,7 +248,6 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             match cfg.save() {
                 Ok(_) => {
                     u.set_cfg_java(SharedString::from(raw.as_str()));
-                    crate::ui::version::health::on_context_changed(&u);
                     let javas = java::detect(&raw);
                     u.set_java_items(ModelRc::new(VecModel::from(java_rows(&javas))));
                     u.set_java_hint(SharedString::from("已手动指定 Java，启动时会优先用它。"));
@@ -268,7 +264,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
         let u = ui.as_weak();
         ui.on_reset_java(move || {
             let Some(u) = u.upgrade() else { return };
-            if let Some(msg) = crate::ui::version::health::busy_message_if_busy(&u).or_else(|| crate::ui::mods::bisect::busy_message_if_busy(&u)) {
+            if let Some(msg) = crate::ui::mods::bisect::busy_message_if_busy(&u) {
                 u.set_toast_text(SharedString::from(msg));
                 u.set_show_toast(true);
                 return;
@@ -277,7 +273,6 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             cfg.java_path = String::new();
             let _ = cfg.save();
             u.set_cfg_java(SharedString::default());
-            crate::ui::version::health::on_context_changed(&u);
             let javas = java::detect("");
             u.set_java_items(ModelRc::new(VecModel::from(java_rows(&javas))));
             u.set_java_hint(SharedString::from(if javas.is_empty() {
@@ -300,7 +295,6 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 return;
             }
             let mut cfg = settings::Settings::load();
-            let old_health_policy = (cfg.mirror.clone(), cfg.download_threads, cfg.window_mode.clone(), cfg.width, cfg.height);
             let thread_text = u.get_cfg_threads();
             let (threads, empty_threads, invalid_threads) =
                 match settings::parse_download_threads(&thread_text) {
@@ -330,9 +324,6 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 } else if crate::ui::version::saves::busy() || u.get_saves_busy() {
                     u.set_cfg_isolation(prev_isolation);
                     blocked_isolation = Some("正在执行存档操作，暂不可切换版本隔离");
-                } else if crate::ui::version::health::busy() || u.get_health_busy() {
-                    u.set_cfg_isolation(prev_isolation);
-                    blocked_isolation = Some("正在检查或修复实例，暂不可切换版本隔离");
                 } else if crate::ui::version::upgrade::busy() || u.get_upgrade_busy() {
                     u.set_cfg_isolation(prev_isolation);
                     blocked_isolation = Some("正在升级整合包，暂不可切换版本隔离");
@@ -372,10 +363,6 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                         crate::ui::version::cloning::on_context_changed(&u);
                         crate::ui::version::saves::on_context_changed(&u);
                         crate::ui::version::upgrade::on_context_changed(&u);
-                        crate::ui::version::health::on_context_changed(&u);
-                    }
-                    if old_health_policy != (cfg.mirror.clone(), cfg.download_threads, cfg.window_mode.clone(), cfg.width, cfg.height) {
-                        crate::ui::version::health::on_context_changed(&u);
                     }
                     if let Some(msg) = blocked_isolation {
                         u.set_toast_text(SharedString::from(msg));

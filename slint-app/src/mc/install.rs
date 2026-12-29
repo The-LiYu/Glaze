@@ -13,7 +13,7 @@ pub(crate) use delete::{delete_version, delete_version_without_backup, plan_dele
 pub(crate) mod cloning;
 pub(crate) mod resource_target;
 pub(crate) use cloning::upgrade;
-pub(crate) mod health;
+pub(crate) mod safe_fs;
 pub(crate) mod bisect;
 pub(crate) mod saves;
 pub(crate) mod playtime;
