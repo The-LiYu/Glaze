@@ -132,10 +132,10 @@ impl Spec {
         if offset != meta.len() {
             return false;
         }
-        if let Some(expected) = &self.sha1 {
+        if want_sha1 {
             let Some(h) = h1 else { return false };
             let got = format!("{:x}", sha1::Digest::finalize(h));
-            if !got.eq_ignore_ascii_case(expected) {
+            if !got.eq_ignore_ascii_case(&self.sha1) {
                 return false;
             }
         }

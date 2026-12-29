@@ -113,7 +113,7 @@ fn open_regular_file_mode(
 ) -> Result<(File, Identity, u32), String> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
     };
     const GENERIC_READ: u32 = 0x8000_0000;
     const ACCESS_DELETE: u32 = 0x0001_0000;
@@ -414,14 +414,10 @@ impl Stage {
             #[cfg(windows)]
             let created = create_locked_directory(&parent, &name, &path);
             #[cfg(not(windows))]
-            let created = {
-                fs::create_dir(&path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|()| {
-                        cloning::open_plain_dir_locked(&path, "暂存目录").map_err(reason)
-                    })
-                    .map(|(handle, id, canonical)| (handle, id, canonical))
-            };
+            let created = fs::create_dir(&path).and_then(|()| {
+                cloning::open_plain_dir_locked(&path, "暂存目录")
+                    .map_err(|e| std::io::Error::other(reason(e)))
+            });
             match created {
                 Ok((handle, id, canonical)) => {
                     if canonical != expected {
@@ -1077,9 +1073,10 @@ mod tests {
         fs::write(&target, b"data").unwrap();
         let hard = root.join("hard.jar");
         fs::hard_link(&target, &hard).unwrap();
-        assert!(Original::open(&hard)
-            .unwrap_err()
-            .contains("硬链接"));
+        let Err(err) = Original::open(&hard) else {
+            panic!("硬链接不应通过身份核验");
+        };
+        assert!(err.contains("硬链接"));
         assert!(StrictFile::open(&hard, "测试文件", None).is_err());
 
         #[cfg(windows)]
