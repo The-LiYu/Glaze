@@ -37,7 +37,8 @@
   `Glaze.exe` 同级目录。
 - 启动 `Glaze.exe`，在账号面板添加微软账号；在线游玩需要已购买 Java 版的账号。
 - 选择 Minecraft 版本并安装；缺少对应 Java 运行时时启动器会自动下载。
-- Modrinth 无需 API Key；CurseForge 需要在设置页填写自己的 Key，并由客户端直连发送给 CurseForge。
+- Modrinth 无需 API Key；CurseForge 默认使用 Glaze 托管代理（无需自行申请 Key），也可以在设置页
+  主动切换为个人 Key，直连 CurseForge 官方 API。
 
 升级可等启动器检查到新版后按弹窗提示更新（可在设置页关闭「启动时发现新版本」），也可退出程序后
 下载新版 ZIP 覆盖 `Glaze.exe`；保留 `config.json`、游戏目录、存档及其他用户文件。
@@ -68,8 +69,11 @@ Minecraft Services 会话。
 - **资源页**：模组 / 资源包 / 光影 / 数据包 / 整合包 的搜索、筛选与下载，中文名分层显示，版本
   列表按所选实例的 MC 版本与加载器过滤。
   - **Modrinth** 直连官方 v2 API。
-  - **CurseForge** 直连官方 API。需要在设置里填写自己的 API Key；它保存在本机 `config.json`
-    并发送给 CurseForge，不会编译进启动器。
+  - **CurseForge** 默认通过 Glaze 的 HTTPS 托管代理 `cf.glazerain.icu:8443/v1` 请求资源元数据，
+    由服务端使用托管 Key，启动器不携带该 Key。若在「设置 → CurseForge 接口」主动选择个人 Key，
+    它以明文保存在本机 `config.json` 并通过 `x-api-key` 头直连官方 `api.curseforge.com/v1`。
+    两种模式失败时均不会自动切换到另一模式；资源文件仍从接口返回的下载地址获取，
+    不表示所有文件都经过 Glaze 代理。详见 [PRIVACY.md](PRIVACY.md)。
 - **整合包导入**：解析 `.zip` 整合包并装成新实例。
 - **缓存目录可自定义**（默认启动器目录下 `cache`）。
 - **自动更新**：启动时检查 GitHub 最新 Release，按 gh-proxy.com、ghproxy.net、ghfast.top 顺序下载并校验 SHA-256，失败时回退到 GitHub 直连后替换并重启。
@@ -169,7 +173,7 @@ Glaze（仓库根目录）
       ├─ skin.rs           # 皮肤解析与账号头像
       ├─ skin3d.rs         # 3D 皮肤预览的 CPU 光栅化
       ├─ modrinth.rs       # Modrinth v2 客户端、图标缓存
-      ├─ curseforge.rs     # CurseForge 客户端（官方 API，用户自备 Key）
+      ├─ curseforge.rs     # CurseForge 客户端（默认托管代理，可选个人 Key 直连）
       ├─ localize.rs       # 中文名表、分类翻译、中文搜索提示
       ├─ mcmod.rs          # MC百科 页面解析
       ├─ report.rs         # 工作线程 → 界面的进度事件
