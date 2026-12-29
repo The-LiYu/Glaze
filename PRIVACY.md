@@ -3,7 +3,7 @@
 Last updated: 2026-12-29
 
 Glaze is an unofficial, non-commercial Minecraft: Java Edition launcher. It is a local desktop
-application (Windows 10/11 x64) built with Rust + Slint. This document explains what data the
+application (Windows 10/11 x64, x86 and ARM64) built with Rust + Slint. This document explains what data the
 launcher handles and where it goes.
 
 ## Summary
@@ -25,6 +25,9 @@ launcher handles and where it goes.
 | Settings (mirror, memory, JVM args, window size, paths, custom version names, CurseForge key mode) | `config.json` | Remember your preferences |
 | Optional personal CurseForge API key (only if you enter one) | `config.json` (plain text) | Sent directly to the official CurseForge API in personal-key mode, not to the hosted proxy |
 | Game files and cache | Configured game/cache folders; launcher logs in `logs\` next to the executable | Installing and running the game |
+| Per-instance accumulated playtime and local directory identifiers | `playtime.json` next to `Glaze.exe` | Local playtime statistics; not uploaded |
+| Saved server names, addresses and local entry IDs | `servers.json` next to `Glaze.exe` | User-managed local server favourites |
+| Instance shortcut target (launcher path, instance name, registered root and directory identifiers; no account tokens) | Windows `.lnk` file at the location you select | Open the specified instance |
 | Game-session output log | Logs folder inside the configured game instance | Local debugging |
 | Last launch command | `logs\latest-command.txt` next to the executable; auth token/session arguments are redacted | Local debugging |
 
@@ -56,6 +59,9 @@ contain them, so delete an existing `logs\latest-command.txt` when upgrading.
 - `authlib-injector.yushi.moe` or its BMCLAPI mirror — only if Yggdrasil login needs to download
   the injector
 - The Yggdrasil server URL you enter — only when you use that optional account type
+- Minecraft server addresses you select — DNS lookup (when a hostname is used) and TCP status
+  queries only when you explicitly request a status check; a server can see the connecting IP
+  address. A confirmed direct connection is passed to Minecraft for the game to connect.
 
 Requests carry only the data needed by the selected feature. CurseForge metadata requests are
 made through the selected mode only; failures do not automatically switch to the other mode.
@@ -69,7 +75,9 @@ Settings and account tokens live in `config.json` next to the executable; game f
 in the configured folders; launcher logs live in `logs\` next to the executable. Deleting
 `config.json` removes saved accounts and settings; deleting the configured game folder removes game
 installations and data. Uninstalling the portable launcher means deleting its folder and any
-separately configured game/cache folders.
+separately configured game/cache folders. Local playtime and favourites can be removed by deleting
+`playtime.json` and `servers.json` respectively while the launcher is closed; links saved outside
+the launcher folder can be removed separately.
 
 Note: tokens are stored as plain text in `config.json`, protected only by your Windows user
 account. Do not copy this file to a shared or untrusted location. Revoke access at any time from
@@ -104,7 +112,7 @@ GitHub Issues — <https://github.com/The-LiYu/Glaze/issues>
 
 最后更新：2026-12-29
 
-Glaze 是**非官方、非商业**的 Minecraft: Java Edition 启动器，本地桌面程序（Windows 10/11 x64，
+Glaze 是**非官方、非商业**的 Minecraft: Java Edition 启动器，本地桌面程序（Windows 10/11 x64、x86 和 ARM64，
 Rust + Slint）。本文说明它处理哪些数据、数据去了哪里。
 
 ## 一句话
@@ -125,6 +133,9 @@ Rust + Slint）。本文说明它处理哪些数据、数据去了哪里。
 | 设置项（镜像源、内存、JVM 参数、窗口尺寸、路径、自定义版本名、CurseForge Key 来源） | `config.json` | 记住偏好 |
 | CurseForge 个人 API Key（仅在你主动填写时） | `config.json`（明文） | 个人 Key 模式直发官方 API，不发送给托管代理 |
 | 游戏文件、缓存 | 配置的游戏/缓存目录；启动器日志在 exe 同目录 `logs\` | 安装与运行游戏 |
+| 实例累计游玩时长及本地目录身份 | `Glaze.exe` 同目录 `playtime.json` | 本地游玩统计，不上传 |
+| 收藏的服务器名称、地址和本地条目标识 | `Glaze.exe` 同目录 `servers.json` | 用户主动管理的本地收藏 |
+| 实例快捷方式目标（启动器路径、实例名、注册根与目录身份，不含账号令牌） | 用户选择位置的 Windows `.lnk` 文件 | 打开指定实例 |
 | 游戏输出日志 | 配置的游戏实例目录下的 `logs\` | 本地排查 |
 | 最近一次启动命令 | exe 同目录 `logs\latest-command.txt`；认证 token/session 参数会脱敏 | 本地排查 |
 
@@ -152,6 +163,8 @@ Minecraft 的 `--accessToken` 和 `--session` 参数；旧版本生成的 `logs\
 - `search.mcmod.cn`：可选的中文资源名查询
 - `authlib-injector.yushi.moe` 或 BMCLAPI 镜像：仅 Yggdrasil 登录需要下载 injector 时访问
 - 用户填写的 Yggdrasil 认证服务器：仅使用该登录方式时访问
+- 你选择的 Minecraft 服务器：仅主动查询状态时进行 DNS 解析（使用域名时）和 TCP 状态请求；
+  服务器可看到连接来源 IP。确认直连时，由启动器把地址交给 Minecraft 游戏进行连接。
 
 请求只携带该功能必需的数据。CurseForge 元数据请求只使用选定的模式，失败时不会自动换模式。
 托管代理处理资源元数据请求并限流，不是账号服务。启动器不发送遥测或分析数据。
@@ -161,7 +174,8 @@ Minecraft 的 `--accessToken` 和 `--session` 参数；旧版本生成的 `logs\
 
 账号和设置在 exe 同目录的 `config.json`；游戏和缓存位于用户配置的目录；启动器日志在 exe
 同目录的 `logs\`。删除 `config.json` 会移除保存的账号和设置；删除配置的游戏目录会移除游戏和
-存档。卸载便携版启动器时删除其目录，以及单独配置的游戏/缓存目录。
+存档。卸载便携版启动器时删除其目录，以及单独配置的游戏/缓存目录。关闭启动器后，可分别删除
+`playtime.json` 和 `servers.json` 清除本地累计游玩记录与收藏；保存在启动器目录之外的快捷方式可单独删除。
 
 注意：令牌以明文存放在 `config.json`，仅受你的 Windows 用户账户保护。不要把该文件拷到共享或
 不可信位置。你也可以随时在微软账号的隐私页面（"可以访问你的数据的应用和服务"）吊销授权。
