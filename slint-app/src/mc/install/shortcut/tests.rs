@@ -484,18 +484,66 @@ fn run_powershell(script: &str, envs: &[(&str, &std::ffi::OsStr)]) -> bool {
     run_powershell_script(script, envs, "测试 PowerShell").is_ok()
 }
 
+// Independent MS-SHLLINK StringData check: not the writer's COM reader.
+#[cfg(windows)]
+fn assert_link_payload(bytes: &[u8], expected_args: &str, expected_workdir: &Path) {
+    let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let u16_at = |at: usize| u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap());
+    let flags = u32_at(0x14);
+    assert_eq!(u32_at(0x3c), 1, "Shell link must use SW_SHOWNORMAL");
+    assert_eq!(flags & 0xb0, 0xb0, "Unicode, working directory and arguments required");
+    let mut at = 76;
+    if flags & 1 != 0 {
+        at += 2 + usize::from(u16_at(at)); // LinkTargetIDList
+    }
+    if flags & 2 != 0 {
+        let size = u32_at(at) as usize; // LinkInfoSize includes this field.
+        assert!(size >= 0x1c);
+        at += size;
+    }
+    for flag in [4, 8, 16, 32, 64] {
+        if flags & flag == 0 {
+            continue;
+        }
+        let len = usize::from(u16_at(at)) * 2;
+        at += 2;
+        let units: Vec<u16> = bytes[at..at + len]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        let value = String::from_utf16(&units).unwrap();
+        if flag == 16 {
+            assert!(same_path(Path::new(&value), expected_workdir));
+        } else if flag == 32 {
+            assert_eq!(value, expected_args);
+        }
+        at += len;
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn write_shortcut_creates_unicode_lnk_reads_back_and_never_overwrites() {
-    let fx = Fixture::new("write-lnk");
+    let mut fx = Fixture::new("write-lnk");
+    fx.cfg.accounts.push(crate::settings::Account {
+        kind: "microsoft".into(),
+        name: "fixture".into(),
+        access_token: "SECRET_ACCESS_TOKEN".into(),
+        refresh_token: "SECRET_REFRESH_TOKEN".into(),
+        ..crate::settings::Account::offline("fixture")
+    });
     let target = ShortcutTarget::capture(&fx.cfg, &fx.root, VERSION).unwrap();
     let token = target.encode_token().unwrap();
     let expected_args = format!("--launch-instance {token}");
-    let dest = fx.base.join("快捷方式 测试.lnk");
+    // Exercise all native Save/Load and JSON paths with a Unicode parent, not
+    // only the final filename on an English-locale CI runner.
+    let parent = fx.base.join("快捷方式 目录");
+    std::fs::create_dir(&parent).unwrap();
+    let dest = parent.join("快捷方式 测试.lnk");
 
     write_shortcut(&target, &dest).unwrap();
     assert!(dest.is_file());
-    let leftovers: Vec<String> = std::fs::read_dir(&fx.base)
+    let leftovers: Vec<String> = std::fs::read_dir(&parent)
         .unwrap()
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.file_name().to_string_lossy().to_string())
@@ -506,14 +554,19 @@ fn write_shortcut_creates_unicode_lnk_reads_back_and_never_overwrites() {
     let bytes = std::fs::read(&dest).unwrap();
     assert_eq!(bytes.get(0..4), Some(&[0x4C, 0, 0, 0][..]));
     assert_eq!(bytes.get(4..20), Some(&LNK_CLSID[..]));
-    assert!(!String::from_utf8_lossy(&bytes).contains("SECRET"));
+    for secret in ["SECRET_ACCESS_TOKEN", "SECRET_REFRESH_TOKEN"] {
+        assert!(!bytes.windows(secret.len()).any(|part| part == secret.as_bytes()));
+        let utf16: Vec<u8> = secret.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert!(!bytes.windows(utf16.len()).any(|part| part == utf16.as_slice()));
+    }
+    let exe = std::env::current_exe().unwrap();
+    assert_link_payload(&bytes, &expected_args, exe.parent().unwrap());
 
-    // The fixture intentionally contains a parent path component and a Unicode
-    // .lnk name. Read the final published file back explicitly through the native
-    // Unicode IShellLinkW/IPersistFile API, independent of the writer's staging read.
+    // Read the final published file explicitly using native Unicode COM, in
+    // addition to the independent binary payload/ShowCommand assertions above.
     let dest = normalize_abs_lexical(&dest).unwrap();
     assert!(dest.is_file());
-    let out = normalize_abs_lexical(&fx.base.join("readback.json")).unwrap();
+    let out = normalize_abs_lexical(&parent.join("回读结果.json")).unwrap();
     let envs = [
         ("GLAZE_G15_SHORTCUT_OP", std::ffi::OsStr::new("read")),
         ("GLAZE_G15_SHORTCUT_READ_LNK", dest.as_os_str()),
@@ -525,7 +578,6 @@ fn write_shortcut_creates_unicode_lnk_reads_back_and_never_overwrites() {
     );
     let text = std::fs::read_to_string(&out).unwrap();
     let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-    let exe = std::env::current_exe().unwrap();
     let target_path = Path::new(value["target"].as_str().unwrap());
     assert!(same_path(target_path, &exe), "{}", value["target"]);
     assert_eq!(value["arguments"].as_str(), Some(expected_args.as_str()));
@@ -546,7 +598,7 @@ fn write_shortcut_creates_unicode_lnk_reads_back_and_never_overwrites() {
     assert!(write_shortcut(&target, &dest).is_err());
     assert_eq!(std::fs::read(&dest).unwrap(), before);
 
-    let existing = fx.base.join("existing.lnk");
+    let existing = parent.join("已有快捷方式.lnk");
     std::fs::write(&existing, b"keep-me").unwrap();
     assert!(write_shortcut(&target, &existing).is_err());
     assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me");
