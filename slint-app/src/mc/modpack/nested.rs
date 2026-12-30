@@ -10,12 +10,50 @@ struct OwnedTemp {
     id: resource_target::Identity,
 }
 
+impl OwnedTemp {
+    fn remove_owned(&self) -> Result<(), String> {
+        resource_target::StrictFile::open(&self.path, "嵌套包临时文件", Some(self.id))?
+            .remove_at(&self.path)
+    }
+
+    #[cfg(windows)]
+    fn listed(&self) -> Result<bool, String> {
+        let parent = self.path.parent().ok_or("缺少缓存目录")?;
+        for entry in std::fs::read_dir(parent).map_err(|e| e.to_string())? {
+            if entry.map_err(|e| e.to_string())?.path() == self.path {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    #[cfg(windows)]
+    fn cleanup(&self, mut wait: impl FnMut(std::time::Duration)) -> Result<(), String> {
+        // 标记删除后，最后一个共享句柄关闭前目录仍可能列出该文件。
+        // 成功标记后只等待目录项消失，绝不对同名新文件再次发起删除。
+        let mut removal = self.remove_owned();
+        let mut delays = [5, 10, 20, 40, 80, 160].into_iter();
+        while self.listed()? {
+            let Some(delay) = delays.next() else {
+                return removal.and(Err("等待目录项消失超时".into()));
+            };
+            wait(std::time::Duration::from_millis(delay));
+            if removal.is_err() {
+                removal = self.remove_owned();
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Drop for OwnedTemp {
     fn drop(&mut self) {
-        let result = resource_target::StrictFile::open(&self.path, "嵌套包临时文件", Some(self.id))
-            .and_then(|mut file| file.remove_at(&self.path));
+        #[cfg(windows)]
+        let result = self.cleanup(std::thread::sleep);
+        #[cfg(not(windows))]
+        let result = self.remove_owned();
         if let Err(e) = result {
-            crate::log_warn!("嵌套包临时文件已保留 {}：{e}", self.path.display());
+            crate::log_warn!("未能确认嵌套包临时文件已清理 {}：{e}", self.path.display());
         }
     }
 }
@@ -132,6 +170,47 @@ mod tests {
         assert!(result.err().unwrap().contains("取消"));
         assert_eq!(left, 1);
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn nested_cleanup_waits_for_blocking_and_shared_handles() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+
+        let root = crate::util::temp_test_dir("nested-pending");
+        let other = root.join("unrelated.mrpack");
+        fs::write(&other, b"keep").unwrap();
+        for share in [FILE_SHARE_READ, FILE_SHARE_READ | FILE_SHARE_DELETE] {
+            let path = root.join(format!("inner-{share}.mrpack"));
+            let file = File::create_new(&path).unwrap();
+            let (id, _) = resource_target::open_regular_file_identity(&file).unwrap();
+            drop(file);
+            let mut pin = Some(
+                File::options()
+                    .read(true)
+                    .share_mode(share)
+                    .open(&path)
+                    .unwrap(),
+            );
+            let guard = OwnedTemp { path, id };
+            guard
+                .cleanup(|delay| {
+                    if pin.is_some() {
+                        drop(pin.take());
+                    } else {
+                        std::thread::sleep(delay);
+                    }
+                })
+                .unwrap();
+            // Windows 可能在共享读句柄关闭前就移除目录项，独占删除权的冲突则必须重试。
+            if share == FILE_SHARE_READ {
+                assert!(pin.is_none());
+            }
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+            assert_eq!(fs::read(&other).unwrap(), b"keep");
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
