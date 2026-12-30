@@ -161,7 +161,7 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                                 auth_server: String::new(),
                             };
                             if let Some(png) = &skin {
-                                if let Some((path, variant)) = save_synced_skin(&p.name, png) {
+                                if let Some((path, variant)) = save_synced_skin(&acc, png) {
                                     acc.skin_path = path;
                                     acc.skin_variant = variant;
                                 }
@@ -270,7 +270,7 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                             );
                             // 顺手把皮肤落成本地 png，头像/皮肤页立刻就能用
                             if let Some(png) = &skin {
-                                if let Some((path, variant)) = save_synced_skin(&p.name, png) {
+                                if let Some((path, variant)) = save_synced_skin(&acc, png) {
                                     acc.skin_path = path;
                                     acc.skin_variant = variant;
                                 }

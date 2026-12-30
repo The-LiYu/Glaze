@@ -3,6 +3,30 @@
 use crate::prelude::*;
 use slint::Model;
 
+fn sync_account<'a>(
+    accounts: &'a mut [settings::Account],
+    original: &settings::Account,
+) -> Option<&'a mut settings::Account> {
+    accounts.iter_mut().find(|a| {
+        a.kind == "authlib" && a.uuid == original.uuid
+            && a.auth_server == original.auth_server && a.access_token == original.access_token
+    })
+}
+
+#[test]
+fn sync_tracks_account_across_removal_and_relogin() {
+    let a = settings::Account::authlib("same", "1", "token", "server-a");
+    let b = settings::Account::authlib("same", "1", "token", "server-b");
+    let mut accounts = vec![b.clone(), a.clone(), b];
+    accounts.remove(0);
+    sync_account(&mut accounts, &a).unwrap().skin_path = "new".into();
+    assert_eq!(accounts[0].skin_path, "new");
+    accounts[0].access_token = "changed".into();
+    assert!(sync_account(&mut accounts, &a).is_none());
+    accounts.remove(0);
+    assert!(sync_account(&mut accounts, &a).is_none());
+}
+
 enum CapeAction {
     Refresh,
     Apply(Option<String>),
@@ -197,7 +221,7 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                     }
                     let dir = paths::root().join("skins");
                     let _ = std::fs::create_dir_all(&dir);
-                    let fname = format!("{}.png", sanitize_name(&cfg.accounts[idx as usize].name));
+                    let fname = skin_filename(&cfg.accounts[idx as usize]);
                     let dst = dir.join(fname);
                     if let Err(e) = std::fs::write(&dst, &bytes) {
                         show_error_brief(&u, format!("写入皮肤失败：{e}"));
@@ -242,7 +266,6 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
             }
             u.set_toast_text(SharedString::from("正在从皮肤站同步皮肤…"));
             u.set_show_toast(true);
-            let idx = cfg.selected_account;
             let weak = u.as_weak();
             std::thread::spawn(move || {
                 let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
@@ -268,17 +291,21 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                     let Some(u) = weak.upgrade() else { return };
                     match res {
                         Ok(Some(png)) => {
-                            let Some((path, variant)) = save_synced_skin(&acc.name, &png) else {
+                            let mut cfg = settings::Settings::load();
+                            let Some(a) = sync_account(&mut cfg.accounts, &acc) else {
+                                show_error_brief(&u, "账号已移除或重新登录，已取消同步");
+                                return;
+                            };
+                            let Some((path, variant)) = save_synced_skin(a, &png) else {
                                 show_error_brief(&u, "皮肤图写入失败");
                                 return;
                             };
-                            let mut cfg = settings::Settings::load();
-                            if idx >= 0 && (idx as usize) < cfg.accounts.len() {
-                                let a = &mut cfg.accounts[idx as usize];
-                                a.skin_path = path;
-                                a.skin_variant = variant;
+                            a.skin_path = path;
+                            a.skin_variant = variant;
+                            if let Err(e) = cfg.save() {
+                                show_error_brief(&u, format!("保存账号失败：{e}"));
+                                return;
                             }
-                            let _ = cfg.save();
                             refresh_accounts(&u, &cfg);
                             refresh_skin(&u, &cfg);
                             u.set_toast_text(SharedString::from("皮肤已从皮肤站同步"));

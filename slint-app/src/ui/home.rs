@@ -280,12 +280,12 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 .root_by_id(&pid)
                 .map(|r| r.name.clone())
                 .unwrap_or_default();
-            if let Err(e) = cfg.save() {
-                show_error_brief(&u, format!("保存配置失败：{e}"));
+            if let Err(e) = super::settings::save_root_change(&cfg, true, |path| {
+                paths::set_game_root(&path.to_string_lossy());
+            }) {
+                show_error_brief(&u, format!("切换游戏目录失败：{e}"));
                 return;
             }
-            paths::set_game_root(&cfg.active_root_path().to_string_lossy());
-            let _ = paths::ensure_dirs();
             {
                 let mut s = st.borrow_mut();
                 s.sel = None;

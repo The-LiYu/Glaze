@@ -4,14 +4,20 @@ use crate::prelude::*;
 
 use crate::cache;
 
-fn save_root_removal(
+pub(crate) fn save_root_change(
     cfg: &settings::Settings,
     switch: bool,
     apply: impl FnOnce(&std::path::Path),
 ) -> Result<(), String> {
+    let path = cfg.active_root_path();
+    if switch && cfg.load_error.is_none() {
+        let game = paths::resolve_game_root(&path.to_string_lossy()).unwrap_or_else(paths::default_game_root);
+        paths::ensure_game_dirs(&game)
+            .map_err(|e| format!("无法初始化游戏目录：{e}"))?;
+    }
     cfg.save()?;
     if switch {
-        apply(&cfg.active_root_path());
+        apply(&path);
     }
     Ok(())
 }
@@ -22,7 +28,14 @@ fn failed_root_save_does_not_switch_runtime_path() {
         load_error: Some("fixture".into()),
         ..Default::default()
     };
-    assert!(save_root_removal(&cfg, true, |_| panic!("unexpected switch")).is_err());
+    assert!(save_root_change(&cfg, true, |_| panic!("unexpected switch")).is_err());
+}
+
+#[test]
+fn directory_preparation_rejects_files() {
+    let file = std::env::current_exe().unwrap();
+    assert!(paths::ensure_game_dirs(&file).is_err());
+    assert!(paths::prepare_cache(file.to_str().unwrap()).is_err());
 }
 
 fn busy(u: &AppWindow) {
@@ -145,9 +158,8 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             if switch {
                 cfg.active_root = cfg.game_roots[0].id.clone();
             }
-            match save_root_removal(&cfg, switch, |path| {
+            match save_root_change(&cfg, switch, |path| {
                 paths::set_game_root(&path.to_string_lossy());
-                let _ = paths::ensure_dirs();
             }) {
                 Ok(_) => {
                     let gr = paths::game_dir();
@@ -190,10 +202,9 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let mut cfg = settings::Settings::load();
             let Ok(_guard) = cache::GATE.try_write() else { return busy(&u) };
             cfg.cache_dir = raw.clone();
-            match cfg.save() {
+            match paths::prepare_cache(&raw).and_then(|_| cfg.save()) {
                 Ok(_) => {
                     paths::set_cache_dir(&raw);
-                    let _ = paths::ensure_dirs();
                     u.set_cfg_cache(SharedString::from(raw.as_str()));
                     drop(_guard);
                     cache::refresh();
@@ -218,12 +229,11 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let mut cfg = settings::Settings::load();
             let Ok(_guard) = cache::GATE.try_write() else { return busy(&u) };
             cfg.cache_dir = String::new();
-            if let Err(e) = cfg.save() {
+            if let Err(e) = paths::prepare_cache("").and_then(|_| cfg.save()) {
                 show_error_brief(&u, format!("保存失败：{e}"));
                 return;
             }
             paths::set_cache_dir("");
-            let _ = paths::ensure_dirs();
             u.set_cfg_cache(SharedString::default());
             drop(_guard);
             cache::refresh();

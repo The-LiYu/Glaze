@@ -471,16 +471,34 @@ pub(crate) fn refresh_accounts(ui: &AppWindow, cfg: &settings::Settings) {
     refresh_skin(ui, cfg);
 }
 
+pub(crate) fn skin_filename(acc: &settings::Account) -> String {
+    use sha2::{Digest, Sha256};
+    let id = if acc.uuid.is_empty() { &acc.name } else { &acc.uuid };
+    let key = format!("{}\0{}\0{}", acc.kind, acc.auth_server, id);
+    format!("{}-{:x}.png", sanitize_name(&acc.kind), Sha256::digest(key))
+}
+
+#[test]
+fn skin_files_isolate_same_named_accounts() {
+    let a = settings::Account::authlib("same", "1", "token", "server-a");
+    let mut b = a.clone();
+    b.auth_server = "server-b".into();
+    assert_ne!(skin_filename(&a), skin_filename(&b));
+    b = a.clone();
+    b.uuid = "2".into();
+    assert_ne!(skin_filename(&a), skin_filename(&b));
+}
+
 /// 登录时从服务器拉到的皮肤图落到本地 skins 目录，返回 (路径, 模型)
 ///
 /// 头像、皮肤页三维预览都读本地文件，所以在线皮肤必须先存一份下来才能显示。
-pub(crate) fn save_synced_skin(name: &str, png: &[u8]) -> Option<(String, String)> {
+pub(crate) fn save_synced_skin(acc: &settings::Account, png: &[u8]) -> Option<(String, String)> {
     if png.len() < 8 || &png[1..4] != b"PNG" {
         return None;
     }
     let dir = paths::root().join("skins");
     let _ = std::fs::create_dir_all(&dir);
-    let dst = dir.join(format!("{}.png", sanitize_name(name)));
+    let dst = dir.join(skin_filename(acc));
     std::fs::write(&dst, png).ok()?;
     let variant = auth::skin_variant(png).unwrap_or("").to_string();
     Some((dst.to_string_lossy().to_string(), variant))

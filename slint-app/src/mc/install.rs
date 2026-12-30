@@ -83,9 +83,28 @@ pub fn version_json_path(id: &str) -> PathBuf {
 }
 
 pub fn read_local_version(id: &str) -> Result<VersionJson, String> {
-    let path = version_json_path(id);
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("读取版本 JSON 失败：{e}"))?;
-    serde_json::from_str::<VersionJson>(&text).map_err(|e| format!("解析版本 JSON 失败：{e}"))
+    read_version_json(&version_json_path(id))
+}
+
+fn read_version_json(path: &Path) -> Result<VersionJson, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("读取版本 JSON 失败 {}：{e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("解析版本 JSON 失败 {}：{e}", path.display()))
+}
+
+#[derive(Default)]
+struct VersionChain(std::collections::HashSet<String>);
+
+impl VersionChain {
+    fn enter(&mut self, id: &str) -> Result<(), String> {
+        if !self.0.insert(id.to_owned()) {
+            return Err(format!("版本继承存在循环：{id}"));
+        }
+        if self.0.len() > 128 {
+            return Err("版本继承层数过多".into());
+        }
+        Ok(())
+    }
 }
 
 /// 沿 inheritsFrom 链向上合并
@@ -94,16 +113,11 @@ pub fn load_merged(id: &str) -> Result<VersionJson, String> {
 }
 
 fn load_merged_with(id: &str, mut read: impl FnMut(&str) -> Result<VersionJson, String>) -> Result<VersionJson, String> {
-    let mut visited = std::collections::HashSet::new();
+    let mut visited = VersionChain::default();
     let mut chain = Vec::new();
     let mut current = id.to_string();
     loop {
-        if !visited.insert(current.clone()) {
-            return Err(format!("版本继承存在循环：{current}"));
-        }
-        if chain.len() >= 128 {
-            return Err("版本继承层数过多".into());
-        }
+        visited.enter(&current)?;
         let child = read(&current)?;
         let parent = child.inherits_from.clone().filter(|id| !id.is_empty());
         chain.push(child);
@@ -421,36 +435,64 @@ async fn install_inner(
     let _keep = prog.keep_reporting(app.cloned(), "install-progress");
     prog.ensure_not_cancelled()?;
     let target = if target.trim().is_empty() { id } else { target.trim() };
-    crate::log_info!("安装版本：{id} -> {target}");
+    let mirror = Mirror::from_settings(settings);
+    let mut visited = VersionChain::default();
+    let mut chain = Vec::new();
+    let (mut source, mut name) = (id.to_owned(), target.to_owned());
+    loop {
+        prog.ensure_not_cancelled()?;
+        visited.enter(&name)?;
+        crate::log_info!("安装版本：{source} -> {name}");
+        // 1. 版本 JSON（自定义命名时文件名跟目录一致，内容保留原 id）
+        let path = version_json_path(&name);
+        if !path.try_exists().map_err(|e| format!("检查版本 JSON 失败：{e}"))? {
+            prog.set_label("获取版本信息");
+            let manifest = fetch_manifest(&mirror, false).await?;
+            let summary = manifest.versions.iter().find(|v| v.id == source)
+                .ok_or_else(|| format!("版本列表中找不到 {source}"))?;
+            let json: VersionJson = net::get_json(&mirror, &summary.url).await?;
+            std::fs::create_dir_all(paths::versions_dir().join(&name)).map_err(|e| e.to_string())?;
+            write_version_json(&path, &json)?;
+        }
+        let parent = read_version_json(&path)?.inherits_from.filter(|p| !p.is_empty());
+        chain.push((source, name));
+        let Some(parent) = parent else { break };
+        source = parent.clone();
+        name = parent;
+    }
+    // 继承版本先装父版本
+    for (source, name) in chain.into_iter().rev() {
+        prog.ensure_not_cancelled()?;
+        install_one(app, settings, &source, &name, prog, deep, allow_new_manifest).await?;
+    }
+    Ok(())
+}
+
+fn write_version_json(path: &Path, json: &VersionJson) -> Result<(), String> {
+    use std::io::Write;
+    let data = serde_json::to_vec_pretty(json).map_err(|e| e.to_string())?;
+    let mut file = std::fs::File::create_new(path).map_err(|e| format!("创建版本 JSON 失败：{e}"))?;
+    if let Err(e) = file.write_all(&data) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(format!("写入版本 JSON 失败：{e}"));
+    }
+    Ok(())
+}
+
+async fn install_one(
+    app: Option<&Emitter>,
+    settings: &crate::settings::Settings,
+    id: &str,
+    target: &str,
+    prog: &Progress,
+    deep: bool,
+    allow_new_manifest: bool,
+) -> Result<(), String> {
     let mirror = Mirror::from_settings(settings);
     let vdir = paths::versions_dir().join(target);
-    std::fs::create_dir_all(&vdir).map_err(|e| e.to_string())?;
-
-    // 1. 版本 JSON（自定义命名时文件名跟目录一致，内容保留原 id）
-    let json_path = vdir.join(format!("{target}.json"));
-    let vjson: VersionJson = if json_path.exists() {
-        read_local_version(target).unwrap_or_default()
-    } else {
-        prog.set_label("获取版本信息");
-        let manifest = fetch_manifest(&mirror, false).await?;
-        let summary = manifest
-            .versions
-            .iter()
-            .find(|v| v.id == id)
-            .ok_or_else(|| format!("版本列表中找不到 {id}"))?;
-        let json: VersionJson = net::get_json(&mirror, &summary.url).await?;
-        let _ = std::fs::write(&json_path, serde_json::to_string_pretty(&json).unwrap_or_default());
-        json
-    };
-
-    // 继承版本先装父版本
-    if let Some(parent) = vjson.inherits_from.clone() {
-        if !parent.is_empty() {
-            Box::pin(install_inner(app, settings, &parent, &parent, prog, deep, allow_new_manifest)).await?;
-        }
-    }
-
-    let merged = load_merged(target).unwrap_or_else(|_| vjson.clone());
+    let vjson = read_local_version(target)?;
+    let merged = load_merged(target)?;
     let features: HashMap<String, bool> = HashMap::new();
 
     let mut tasks: Vec<DlTask> = Vec::new();
@@ -851,7 +893,23 @@ mod tests {
     }
 
     #[test]
+    fn version_json_rejects_corruption_and_never_overwrites_existing_files() {
+        let path = std::env::temp_dir().join(format!("{}.json", uuid::Uuid::new_v4()));
+        assert!(super::read_version_json(&path).is_err());
+        super::write_version_json(&path, &Default::default()).unwrap();
+        super::read_version_json(&path).unwrap();
+        std::fs::write(&path, b"{").unwrap();
+        assert!(super::read_version_json(&path).unwrap_err().contains("解析"));
+        assert!(super::write_version_json(&path, &Default::default()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn version_inheritance_rejects_cycles_and_excessive_depth() {
+        let mut chain = super::VersionChain::default();
+        chain.enter("self").unwrap();
+        assert!(chain.enter("self").unwrap_err().contains("循环"));
         let cycle = super::load_merged_with("a", |id| Ok(super::VersionJson {
             inherits_from: Some(if id == "a" { "b" } else { "a" }.into()),
             ..Default::default()

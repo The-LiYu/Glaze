@@ -56,18 +56,18 @@ fn game_root_override() -> &'static RwLock<Option<PathBuf>> {
 
 /// 切换当前生效的游戏根目录；传空则回到启动器目录下的 `.minecraft`
 pub fn set_game_root(dir: &str) {
-    let value = if dir.trim().is_empty() {
-        None
-    } else {
-        let p = PathBuf::from(dir.trim());
-        Some(if p.is_absolute() { p } else { root().join(p) })
-    };
+    let value = resolve_game_root(dir);
     if let Ok(mut guard) = game_root_override().write() {
         if *guard != value {
             invalidate_resource_context();
             *guard = value;
         }
     }
+}
+
+pub(crate) fn resolve_game_root(dir: &str) -> Option<PathBuf> {
+    let dir = dir.trim();
+    (!dir.is_empty()).then(|| root().join(dir))
 }
 
 pub fn game_dir() -> PathBuf {
@@ -138,17 +138,23 @@ pub fn config_path() -> PathBuf {
 }
 
 pub fn ensure_dirs() -> std::io::Result<()> {
-    for d in [
-        game_dir(),
-        versions_dir(),
-        libraries_dir(),
-        assets_dir().join("indexes"),
-        assets_dir().join("objects"),
-        runtimes_dir(),
-        cache_dir(),
-        logs_dir(),
-    ] {
-        std::fs::create_dir_all(d)?;
+    ensure_game_dirs(&game_dir())?;
+    std::fs::create_dir_all(cache_dir())?;
+    std::fs::create_dir_all(logs_dir())
+}
+
+pub(crate) fn prepare_cache(dir: &str) -> Result<(), String> {
+    let path = if dir.trim().is_empty() {
+        default_cache_dir()
+    } else {
+        custom_cache_dir(std::path::Path::new(dir.trim()))
+    };
+    std::fs::create_dir_all(&path).map_err(|e| format!("无法初始化缓存目录 {}：{e}", path.display()))
+}
+
+pub(crate) fn ensure_game_dirs(game: &std::path::Path) -> std::io::Result<()> {
+    for sub in ["versions", "libraries", "assets/indexes", "assets/objects", "runtime"] {
+        std::fs::create_dir_all(game.join(sub))?;
     }
     Ok(())
 }
