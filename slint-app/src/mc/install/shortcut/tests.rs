@@ -522,6 +522,68 @@ fn assert_link_payload(bytes: &[u8], expected_args: &str, expected_workdir: &Pat
 
 #[cfg(windows)]
 #[test]
+fn shortcut_creation_retries_only_one_clean_timeout() {
+    let fx = Fixture::new("retry-lnk");
+    let staged = fx.base.join("stage.lnk");
+    let dest = fx.base.join("dest.lnk");
+    for succeeds in [true, false] {
+        let mut calls = 0;
+        let result = create_with_retry(
+            || {
+                calls += 1;
+                if calls == 2 && succeeds {
+                    Ok(ScriptOutcome::Completed)
+                } else {
+                    Ok(ScriptOutcome::TimedOut)
+                }
+            },
+            || Ok(()),
+            &staged,
+            &dest,
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(result.is_ok(), succeeds);
+    }
+    let failed = create_with_retry(
+        || Err("启动失败".into()),
+        || panic!("非超时错误不应重试"),
+        &staged,
+        &dest,
+    );
+    assert_eq!(failed.unwrap_err(), "启动失败");
+}
+
+#[cfg(windows)]
+#[test]
+fn shortcut_timeout_preserves_partial_output_and_rejects_changed_dirs() {
+    let fx = Fixture::new("retry-guard");
+    let staged = fx.base.join("stage.lnk");
+    let dest = fx.base.join("dest.lnk");
+    for output in [None, Some(&staged), Some(&dest)] {
+        let mut calls = 0;
+        let result = create_with_retry(
+            || {
+                calls += 1;
+                if let Some(path) = output {
+                    std::fs::write(path, b"partial").unwrap();
+                }
+                Ok(ScriptOutcome::TimedOut)
+            },
+            || output.map(|_| ()).ok_or_else(|| "目录已替换".to_string()),
+            &staged,
+            &dest,
+        );
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+        if let Some(path) = output {
+            assert_eq!(std::fs::read(path).unwrap(), b"partial");
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn write_shortcut_creates_unicode_lnk_reads_back_and_never_overwrites() {
     let mut fx = Fixture::new("write-lnk");
     fx.cfg.accounts.push(crate::settings::Account {

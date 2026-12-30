@@ -900,11 +900,50 @@ fn powershell_path() -> Result<PathBuf, String> {
 }
 
 #[cfg(windows)]
+enum ScriptOutcome {
+    Completed,
+    TimedOut,
+}
+
+#[cfg(windows)]
 fn run_powershell_script(
     script: &str,
     envs: &[(&str, &OsStr)],
     what: &str,
 ) -> Result<(), String> {
+    match run_script_once(script, envs, what)? {
+        ScriptOutcome::Completed => Ok(()),
+        ScriptOutcome::TimedOut => Err(format!("{what}超时，已终止")),
+    }
+}
+
+#[cfg(windows)]
+fn create_with_retry(
+    mut create: impl FnMut() -> Result<ScriptOutcome, String>,
+    verify_dirs: impl FnOnce() -> Result<(), String>,
+    staged: &Path,
+    dest: &Path,
+) -> Result<(), String> {
+    if matches!(create()?, ScriptOutcome::Completed) {
+        return Ok(());
+    }
+    // 只有已回收的超时进程可以重试。即使只留下部分文件，也不覆盖。
+    verify_dirs()?;
+    ensure_dest_absent(dest)?;
+    ensure_dest_absent(staged).map_err(|e| format!("快捷方式创建超时，跳过重试：{e}"))?;
+    crate::log_warn!("快捷方式创建超时，未生成文件，重试一次");
+    match create()? {
+        ScriptOutcome::Completed => Ok(()),
+        ScriptOutcome::TimedOut => Err("快捷方式创建组件重试仍超时，已终止".into()),
+    }
+}
+
+#[cfg(windows)]
+fn run_script_once(
+    script: &str,
+    envs: &[(&str, &OsStr)],
+    what: &str,
+) -> Result<ScriptOutcome, String> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     let powershell = powershell_path()?;
@@ -934,20 +973,25 @@ fn run_powershell_script(
     let mut child = command
         .spawn()
         .map_err(|e| format!("无法启动{what}：{e}"))?;
-    let deadline = std::time::Instant::now() + CHILD_TIMEOUT;
+    let started = std::time::Instant::now();
+    let deadline = started + CHILD_TIMEOUT;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 if status.success() {
-                    return Ok(());
+                    return Ok(ScriptOutcome::Completed);
                 }
                 return Err(format!("{what}失败"));
             }
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("{what}超时，已终止"));
+                    crate::log_warn!(
+                        "{what}超时，PowerShell PID={}，耗时={}ms，限时={}ms",
+                        child.id(), started.elapsed().as_millis(), CHILD_TIMEOUT.as_millis()
+                    );
+                    child.kill().map_err(|e| format!("{what}超时，终止失败：{e}"))?;
+                    child.wait().map_err(|e| format!("{what}超时，无法确认进程退出：{e}"))?;
+                    return Ok(ScriptOutcome::TimedOut);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
@@ -1273,7 +1317,16 @@ fn write_shortcut_windows(target: &ShortcutTarget, destination: &Path) -> Result
             ("GLAZE_G15_SHORTCUT_ARGS", OsStr::new(arguments.as_str())),
             ("GLAZE_G15_SHORTCUT_WORKDIR", workdir.as_os_str()),
         ];
-        run_powershell_script(SHORTCUT_SCRIPT, &write_envs, "快捷方式创建组件")?;
+        create_with_retry(
+            || run_script_once(SHORTCUT_SCRIPT, &write_envs, "快捷方式创建组件"),
+            || {
+                parent_pin.verify("快捷方式保存目录")?;
+                temp_dir_pin.verify("临时快捷方式目录")?;
+                ensure_dest_absent(&readback_path)
+            },
+            &temp_lnk,
+            &dest,
+        )?;
 
         parent_pin.verify("快捷方式保存目录")?;
         temp_dir_pin.verify("临时快捷方式目录")?;
