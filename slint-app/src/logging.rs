@@ -261,18 +261,7 @@ pub(crate) fn scrub(text: &str) -> String {
     for marker in ["\\Users\\", "/Users/", "/home/"] {
         s = mask_after_marker(&s, marker);
     }
-    // 先处理 Bearer，否则 "Authorization: Bearer xxx" 会先被键值打码吃掉 Bearer
-    s = mask_bearer(&s);
-    for key in [
-        "access_token",
-        "refresh_token",
-        "client_secret",
-        "device_code",
-        "authorization",
-    ] {
-        s = mask_key_value(&s, key);
-    }
-    s
+    mask_credentials(&s)
 }
 
 /// `C:\Users\alice\...` → `C:\Users\***\...`
@@ -293,68 +282,82 @@ fn mask_after_marker(text: &str, marker: &str) -> String {
     out
 }
 
-/// 把 `key=value` / `"key":"value"` 里的 value 换成 `***`。
-fn mask_key_value(text: &str, key: &str) -> String {
+/// 同时处理 JSON、查询字符串、HTTP 头和游戏参数。只在 ASCII 分隔符处切片。
+fn mask_credentials(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
-    let mut search = 0;
-    while let Some(pos) = lower[search..].find(key) {
-        let abs = search + pos;
-        let key_end = abs + key.len();
-        let mut i = key_end;
-        while i < text.len() && matches!(text.as_bytes()[i], b'"' | b'\'' | b' ' | b'\t') {
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_alphabetic() {
             i += 1;
-        }
-        if i >= text.len() || !matches!(text.as_bytes()[i], b':' | b'=') {
-            out.push_str(&text[last..key_end]);
-            last = key_end;
-            search = key_end;
             continue;
         }
-        i += 1;
-        while i < text.len() && matches!(text.as_bytes()[i], b' ' | b'"' | b'\'') {
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-')) {
             i += 1;
+        }
+        let key = &lower[start..i];
+        let flag = lower[..start].ends_with("--");
+        match key {
+            "access_token" | "accesstoken" | "access-token"
+            | "refresh_token" | "refreshtoken" | "refresh-token"
+            | "client_secret" | "clientsecret" | "client_token" | "clienttoken"
+            | "device_code" | "devicecode" | "authorization" | "bearer"
+            | "token" | "auth_session" | "curseforge_key" | "curseforgekey"
+            | "x-api-key" | "api_key" | "apikey" => {}
+            _ if key.ends_with("_access_token") || key.ends_with("_refresh_token") => {}
+            "session" if flag => {}
+            _ => continue,
+        }
+
+        let rest = &lower[i..];
+        let after_key = rest.strip_prefix(['"', '\'']).unwrap_or(rest);
+        let sep = after_key.trim_start_matches([' ', '\t']);
+        let value = if let Some(v) = sep.strip_prefix([':', '=']) {
+            v.trim_start_matches([' ', '\t'])
+        } else if flag && sep.starts_with(',') {
+            sep[1..].trim_start_matches([' ', '\t'])
+        } else if (flag || key == "bearer") && sep.len() < after_key.len() {
+            sep
+        } else {
+            continue;
+        };
+
+        let mut quoted = value.as_bytes().first().copied().filter(|c| matches!(c, b'"' | b'\''));
+        i = text.len() - value.len() + usize::from(quoted.is_some());
+        if key == "authorization" && quoted.is_none() {
+            for scheme in ["bearer", "basic"] {
+                if let Some(rest) = lower[i..].strip_prefix(scheme) {
+                    if rest.starts_with([' ', '\t']) {
+                        let value = rest.trim_start_matches([' ', '\t']);
+                        quoted = value.as_bytes().first().copied().filter(|c| matches!(c, b'"' | b'\''));
+                        i = text.len() - value.len() + usize::from(quoted.is_some());
+                    }
+                    break;
+                }
+            }
         }
         let value_start = i;
-        while i < text.len()
-            && !matches!(
-                text.as_bytes()[i],
-                b'&' | b'"' | b'\'' | b' ' | b',' | b'}' | b'\n' | b'\r'
-            )
-        {
+        while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+            if let Some(quote) = quoted {
+                if bytes[i] == quote {
+                    break;
+                }
+                if bytes[i] == b'\\' && matches!(bytes.get(i + 1), Some(b'"' | b'\'' | b'\\')) {
+                    i += 1;
+                }
+            } else if matches!(bytes[i], b'&' | b'"' | b'\'' | b' ' | b'\t' | b',' | b'}' | b']') {
+                break;
+            }
             i += 1;
         }
-        out.push_str(&text[last..value_start]);
-        out.push_str("***");
-        last = i;
-        search = i;
-    }
-    out.push_str(&text[last..]);
-    out
-}
-
-fn mask_bearer(text: &str) -> String {
-    let lower = text.to_ascii_lowercase();
-    let mut out = String::with_capacity(text.len());
-    let mut last = 0;
-    let mut search = 0;
-    while let Some(pos) = lower[search..].find("bearer ") {
-        let abs = search + pos;
-        let value_start = abs + "bearer ".len();
-        let mut i = value_start;
-        while i < text.len()
-            && !matches!(
-                text.as_bytes()[i],
-                b'&' | b'"' | b'\'' | b' ' | b',' | b'}' | b'\n' | b'\r'
-            )
-        {
-            i += 1;
+        if i > value_start {
+            out.push_str(&text[last..value_start]);
+            out.push_str("***");
+            last = i;
         }
-        out.push_str(&text[last..value_start]);
-        out.push_str("***");
-        last = i;
-        search = i;
     }
     out.push_str(&text[last..]);
     out
@@ -401,6 +404,30 @@ mod tests {
         assert!(!out.contains("xyz.789"), "{out}");
         assert!(out.contains("access_token=***"));
         assert!(out.contains("refresh_token=***"));
+    }
+
+    #[test]
+    fn scrub_covers_game_credentials_and_keeps_context() {
+        for sample in [
+            r#"{"accessToken":"mock-a","refreshToken":"mock-b","clientToken":"mock-c"}"#,
+            "access_token=mock-a&refresh_token=mock-b&client_secret=mock-c",
+            "ms_refresh_token=mock-a AUTH_ACCESS_TOKEN=mock-b deviceCode: mock-c",
+            "--accessToken mock-a --session=token:mock-b:uuid",
+            r#"["--accessToken", "mock-a", "--session", "token:mock-b:id"]"#,
+            "--accessToken='mock-a' --session \"mock-b\"",
+            "token:mock-a:uuid Bearer\tmock-b",
+            "Authorization: BeArEr   mock-a\nAuthorization:\tBasic mock-b",
+            "Authorization: Bearer \"mock-a\" X-API-Key: mock-b",
+            "curseforge_key=mock-a apiKey: mock-b",
+            r#"{"clientSecret":"mock-a \"mock-b\" mock-c"}"#,
+        ] {
+            let out = scrub(&format!("前文 {sample} 后文"));
+            assert!(!out.contains("mock-"), "{out}");
+            assert!(out.starts_with("前文 ") && out.ends_with(" 后文"), "{out}");
+            assert_eq!(scrub(&out), out);
+        }
+        let normal = "session started, token count=12, curseforge_key_mode=personal --gameDir 世界";
+        assert_eq!(scrub(normal), normal);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! 导出内容：诊断信息、本次会话日志、crash.log、游戏日志 / 崩溃报告。
 //! 所有文本写进 zip 前都过一遍 `logging::scrub`，用户名与令牌不会带出去。
 
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -155,8 +155,42 @@ fn add_text(
     text: &str,
 ) -> Result<(), String> {
     zw.start_file(name, opt).map_err(|e| format!("写入 {name} 失败：{e}"))?;
-    zw.write_all(logging::scrub(text).as_bytes())
-        .map_err(|e| format!("写入 {name} 失败：{e}"))
+    let clean = logging::scrub(text);
+    // 非 UTF-8 替换字符和掩码可能增加字节数，最终条目也要遵守上限。
+    if clean.len() > MAX_ENTRY_BYTES {
+        let marker = "\n…（后续内容已省略）…\n";
+        let mut end = MAX_ENTRY_BYTES - marker.len();
+        while !clean.is_char_boundary(end) {
+            end -= 1;
+        }
+        zw.write_all(&clean.as_bytes()[..end]).and_then(|_| zw.write_all(marker.as_bytes()))
+    } else {
+        zw.write_all(clean.as_bytes())
+    }.map_err(|e| format!("写入 {name} 失败：{e}"))
+}
+
+/// 不读取超限文件的中间部分。丢弃切口所在行，避免尾部出现失去字段名的凭据片段。
+fn read_log(reader: &mut (impl Read + Seek), budget: usize) -> std::io::Result<String> {
+    let len = reader.seek(SeekFrom::End(0))?;
+    reader.rewind()?;
+    if len <= budget as u64 {
+        let mut bytes = vec![0; len as usize];
+        reader.read_exact(&mut bytes)?;
+        return Ok(String::from_utf8_lossy(&bytes).into_owned());
+    }
+
+    let window = budget / 8;
+    let mut head = vec![0; window];
+    reader.read_exact(&mut head)?;
+    reader.seek(SeekFrom::Start(len - window as u64))?;
+    let mut tail = vec![0; window];
+    reader.read_exact(&mut tail)?;
+    let head_end = head.iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1);
+    let tail_start = tail.iter().position(|&c| c == b'\n').map_or(window, |i| i + 1);
+    let omitted = len - (head_end + window - tail_start) as u64;
+    Ok(format!("{}\n…（中间 {omitted} 字节已省略）…\n\n{}",
+        String::from_utf8_lossy(&head[..head_end]),
+        String::from_utf8_lossy(&tail[tail_start..])))
 }
 
 /// 读文件、打码、写进 zip；文件不存在就跳过，同一路径只收一次。
@@ -170,27 +204,15 @@ fn add_file(
     if added.iter().any(|p| p == path) || !path.is_file() {
         return Ok(());
     }
-    let Ok(bytes) = std::fs::read(path) else {
+    let Ok(mut file) = std::fs::File::open(path) else {
         return Ok(());
     };
-    if bytes.is_empty() {
+    let Ok(text) = read_log(&mut file, MAX_ENTRY_BYTES) else {
+        return Ok(());
+    };
+    if text.is_empty() {
         return Ok(());
     }
-    let text = String::from_utf8_lossy(&bytes);
-    let text = if text.len() > MAX_ENTRY_BYTES {
-        let head: String = text.chars().take(MAX_ENTRY_BYTES / 8).collect();
-        let tail: String = text
-            .chars()
-            .rev()
-            .take(MAX_ENTRY_BYTES / 8)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        format!("{head}\n\n…（中间约 {} MiB 已省略）…\n\n{tail}", (text.len() - MAX_ENTRY_BYTES / 4) / 1024 / 1024)
-    } else {
-        text.into_owned()
-    };
     add_text(zw, opt, name, &text)?;
     added.push(path.to_path_buf());
     Ok(())
@@ -222,6 +244,58 @@ pub(crate) fn memory_text() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+
+    struct Counted {
+        inner: Cursor<Vec<u8>>,
+        bytes: usize,
+    }
+
+    impl Read for Counted {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.bytes += n;
+            Ok(n)
+        }
+    }
+
+    impl Seek for Counted {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn log_budget_skips_middle_and_partial_utf8_lines() {
+        let mut data = "开头\n".as_bytes().to_vec();
+        data.resize(63, b'a');
+        data.extend_from_slice("界".as_bytes());
+        data.resize(4095, b'b');
+        data.extend_from_slice("界".as_bytes());
+        data.resize(4150, b'c');
+        data.extend_from_slice("\n尾部\n".as_bytes());
+        data.resize(4160, b'!');
+        let mut reader = Counted { inner: Cursor::new(data), bytes: 0 };
+        let text = read_log(&mut reader, 512).unwrap();
+        assert_eq!(reader.bytes, 128);
+        assert!(text.starts_with("开头\n") && text.ends_with("尾部\n!!"), "{text}");
+        assert!(text.contains("已省略") && !text.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn log_budget_handles_empty_exact_and_oversized_single_line() {
+        for n in [0, 127, 128, 129, 32768] {
+            let mut reader = Counted { inner: Cursor::new(vec![b'x'; n]), bytes: 0 };
+            let text = read_log(&mut reader, 128).unwrap();
+            if n <= 128 {
+                assert_eq!(reader.bytes, n);
+                assert_eq!(text, "x".repeat(n));
+            } else {
+                assert_eq!(reader.bytes, 32);
+                assert!(text.contains("已省略") && !text.contains('x'));
+            }
+        }
+    }
 
     #[test]
     fn report_contains_error_and_diagnostics() {
@@ -249,11 +323,25 @@ mod tests {
             "C:\\Users\\alice\\minecraft\\log access_token=abc123\n",
         )
         .unwrap();
-        std::fs::write(dir.join("game").join("crash-reports").join("crash-1.txt"), "boom")
+        std::fs::write(dir.join("game").join("crash-reports").join("crash-1.txt"), "boom --session token:mock-old:uuid")
             .unwrap();
+        let output = dir.join("game/logs/launcher-output.log");
+        let mut file = std::fs::File::create(&output).unwrap();
+        let size = MAX_ENTRY_BYTES as u64 + 1024;
+        let window = MAX_ENTRY_BYTES as u64 / 8;
+        file.write_all(b"start --accessToken mock-game\n").unwrap();
+        file.seek(SeekFrom::Start(window - 23)).unwrap();
+        file.write_all(b"access_token=mock-head-fragment").unwrap();
+        file.seek(SeekFrom::Start(size - window - 13)).unwrap();
+        file.write_all(b"access_token=mock-tail-fragment\n").unwrap();
+        let end = b"\nend Authorization: Bearer mock-header\n";
+        file.seek(SeekFrom::Start(size - end.len() as u64)).unwrap();
+        file.write_all(end).unwrap();
+        drop(file);
         remember(ErrorContext {
             title: "出错了".into(),
             brief: "access_token=abc123".into(),
+            detail: r#"{"refreshToken":"mock-refresh","accessToken":"mock-access"}"#.into(),
             game_dir: Some(dir.join("game")),
             ..Default::default()
         });
@@ -263,7 +351,6 @@ mod tests {
         let f = std::fs::File::open(&zip_path).unwrap();
         let mut z = zip::ZipArchive::new(f).unwrap();
         let mut info = String::new();
-        use std::io::Read;
         z.by_name("诊断信息.txt").unwrap().read_to_string(&mut info).unwrap();
         assert!(info.contains("初步报错：access_token=***"), "{info}");
         assert!(!info.contains("abc123"), "{info}");
@@ -273,6 +360,21 @@ mod tests {
         assert!(!game.contains("alice"), "{game}");
         assert!(!game.contains("abc123"), "{game}");
         assert!(z.by_name("游戏崩溃报告.txt").is_ok());
+        let mut saw_output = false;
+        for i in 0..z.len() {
+            let mut entry = z.by_index(i).unwrap();
+            assert!(entry.size() <= MAX_ENTRY_BYTES as u64);
+            let mut text = String::new();
+            entry.read_to_string(&mut text).unwrap();
+            assert!(!text.contains("mock-") && !text.contains("abc123"), "{}", entry.name());
+            if entry.name() == "游戏输出.txt" {
+                saw_output = true;
+                assert!(text.contains("start --accessToken ***"));
+                assert!(text.contains("已省略") && text.contains("end Authorization: Bearer ***"));
+            }
+        }
+        assert!(saw_output);
+        drop(z);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
