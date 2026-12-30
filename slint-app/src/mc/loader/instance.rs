@@ -166,23 +166,37 @@ pub(crate) fn merge_json(child: &serde_json::Value, parent: &serde_json::Value, 
 
 /// 还有别的实例靠 `inheritsFrom` 指向这份底座吗
 pub(crate) fn base_referenced(mc: &str) -> bool {
-    let Ok(entries) = std::fs::read_dir(paths::versions_dir()) else {
+    base_referenced_in(&paths::versions_dir(), mc)
+}
+
+fn base_referenced_in(versions: &Path, mc: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(versions) else {
         return true;
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name == mc {
+    for entry in entries {
+        let Ok(entry) = entry else { return true };
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { return true };
+        if install::resource_target::is_reparse(&meta) {
+            return true;
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else { return true };
+        if install::safe_fs::same_path(Path::new(&name), Path::new(mc)) {
             continue;
         }
         let json_path = entry.path().join(format!("{name}.json"));
-        let Ok(text) = std::fs::read_to_string(&json_path) else { continue };
-        let Ok(json) = serde_json::from_str::<VersionJson>(&text) else { continue };
+        let Ok(text) = std::fs::read_to_string(&json_path) else { return true };
+        let Ok(json) = serde_json::from_str::<VersionJson>(&text) else { return true };
+        if json.id.trim().is_empty() {
+            return true;
+        }
         if json
             .inherits_from
             .as_deref()
             .map(str::trim)
-            .map(|base| base == mc)
-            .unwrap_or(false)
+            .is_some_and(|base| install::safe_fs::same_path(Path::new(base), Path::new(mc)))
         {
             return true;
         }
@@ -322,6 +336,27 @@ mod tests {
         assert_eq!(std::fs::read(recovered.join("external")).unwrap(), b"keep");
         assert!(recovered.join("fresh.json").is_file());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn uncertain_and_case_variant_references_keep_base() {
+        let versions = temp_dir("base-refs");
+        std::fs::create_dir(versions.join("base")).unwrap();
+        std::fs::write(versions.join("notes.txt"), b"ignore").unwrap();
+        assert!(!base_referenced_in(&versions, "base"));
+        let child = versions.join("child");
+        std::fs::create_dir(&child).unwrap();
+        assert!(base_referenced_in(&versions, "base"));
+        let path = child.join("child.json");
+        for text in ["{", "{}", r#"{"id":"child","inheritsFrom":"base"}"#] {
+            std::fs::write(&path, text).unwrap();
+            assert!(base_referenced_in(&versions, "base"));
+        }
+        std::fs::write(&path, r#"{"id":"child","inheritsFrom":"BASE"}"#).unwrap();
+        assert_eq!(base_referenced_in(&versions, "base"), cfg!(windows));
+        std::fs::write(&path, r#"{"id":"child","inheritsFrom":"other"}"#).unwrap();
+        assert!(!base_referenced_in(&versions, "base"));
+        std::fs::remove_dir_all(versions).unwrap();
     }
 
     #[test]
