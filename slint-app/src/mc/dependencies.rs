@@ -708,7 +708,7 @@ impl Plan {
                 prog.ensure_not_cancelled()?;
                 let dest = self.dir.join(&f.fname);
                 let incoming = stage.join(&f.fname);
-                let identity = StrictFile::open(&incoming, "模组文件", None)
+                let mut identity = StrictFile::open(&incoming, "模组文件", None)
                     .map_err(|e| format!("安装 {} 失败：{e}", f.fname))?;
                 let matched = identity
                     .verify_checked(&incoming, |file| {

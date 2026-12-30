@@ -824,7 +824,7 @@ impl StrictFile {
         Ok(ok)
     }
 
-    pub(crate) fn move_to(&self, from: &Path, to: &Path) -> Result<(), String> {
+    pub(crate) fn move_to(&mut self, from: &Path, to: &Path) -> Result<(), String> {
         let file = self.file()?;
         self.check_live(file)?;
         self.check_path(from)?;
@@ -832,12 +832,16 @@ impl StrictFile {
         #[cfg(windows)]
         {
             super::safe_fs::rename_handle_noreplace(file, &target).map_err(|e| e.to_string())?;
+            // NTFS 同名替换可能继承旧文件的创建时间。仅从仍持有的原句柄刷新时间，
+            // 卷号、文件编号、链接数以及目标路径指向的身份仍须一致。
+            let (after, _) = handle_identity(file).map_err(|e| e.to_string())?;
+            self.identity.creation_time = after.creation_time;
         }
         #[cfg(not(windows))]
         {
             crate::mc::mods::rename_without_overwrite(from, to).map_err(|e| e.to_string())?;
         }
-        self.check_live(file)?;
+        self.check_live(self.file()?)?;
         self.check_path(to)?;
         Ok(())
     }

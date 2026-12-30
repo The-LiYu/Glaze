@@ -403,7 +403,7 @@ impl Plan {
         };
         prog.ensure_not_cancelled()?;
         let mut local_proof = None;
-        let old_strict = if let Some((path, spec)) = &self.old {
+        let mut old_strict = if let Some((path, spec)) = &self.old {
             let proof: &Original = if let Some(original) = &self.original {
                 match original.verify_checked(path, |file| spec.matches_handle(file)) {
                     Ok(true) => {}
@@ -429,7 +429,7 @@ impl Plan {
                 local_proof = Some(opened);
                 local_proof.as_ref().ok_or("旧文件保护句柄缺失")?
             };
-            let strict = proof
+            let mut strict = proof
                 .strict(path)
                 .map_err(|e| format!("无法移走旧文件，请检查占用：{e}"))?;
             match strict.verify_checked(path, |file| spec.matches_handle(file)) {
@@ -456,7 +456,7 @@ impl Plan {
                 target.verify()?;
             }
             prog.ensure_not_cancelled()?;
-            let incoming = StrictFile::open(staged, "新文件", None)
+            let mut incoming = StrictFile::open(staged, "新文件", None)
                 .map_err(|e| format!("放置新文件失败：{e}"))?;
             match incoming.verify_checked(staged, |file| self.new.matches_handle(file)) {
                 Ok(true) => {}
@@ -468,7 +468,7 @@ impl Plan {
                 .map_err(|e| format!("放置新文件失败：{e}"))
         })();
         if let Err(e) = &result {
-            if let Some(strict) = &old_strict {
+            if let Some(strict) = &mut old_strict {
                 let (path, _) = self.old.as_ref().ok_or("旧文件路径缺失")?;
                 strict.move_to(backup, path).map_err(|restore| {
                     format!(

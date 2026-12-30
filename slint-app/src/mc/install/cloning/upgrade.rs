@@ -180,7 +180,7 @@ impl UpgradePlan {
 impl Drop for UpgradePlan {
     fn drop(&mut self) {
         if let Some(mut guard) = self.guard.take() {
-            if let Some(residual) = guard.cleanup_owned() {
+            if let Some(residual) = cleanup_guard(&mut guard) {
                 crate::log_warn!(
                     "升级计划已释放，但暂存目录清理失败，残留路径：{}",
                     residual.display()
@@ -1950,7 +1950,33 @@ impl modpack::UpgradeNestedScratch for StageNestedScratch {
 }
 
 fn cleanup_guard(guard: &mut StagingGuard) -> Option<PathBuf> {
-    guard.cleanup_owned()
+    #[cfg(not(windows))]
+    return guard.cleanup_owned();
+
+    #[cfg(windows)]
+    {
+        if !guard.armed {
+            return None;
+        }
+        let mut residual = guard.cleanup_owned();
+        // Windows 上短暂占用会阻止删除，标记删除后也可能尚未关闭最后一个句柄。
+        // 只对原事务重试，仍由同一套目录、文件身份检查决定哪些条目可删。
+        for delay in [5, 10, 20, 40, 80, 160] {
+            if matches!(fs::symlink_metadata(&guard.path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            if residual.is_some() {
+                residual = super::cleanup_stage_owned(
+                    &guard.path, &guard.canonical, &guard.owned, None,
+                );
+            }
+        }
+        match fs::symlink_metadata(&guard.path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            _ => Some(guard.path.clone()),
+        }
+    }
 }
 
 fn attach_residual(err: UpgradeError, residual: Option<PathBuf>) -> UpgradeError {
@@ -4083,6 +4109,25 @@ mod tests {
         assert_eq!(fs::read(target.join("config/new_zero.bin")).unwrap(), b"");
         assert!(hidden_upgrade_dirs(&root).is_empty());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn upgrade_cleanup_retries_briefly_locked_root() {
+        let root = fixture("locked-root");
+        let stage = root.join(".glaze-upgrade-locked");
+        fs::create_dir(&stage).unwrap();
+        let (lock, id, canonical) = open_plain_dir_locked(&stage, "暂存目录").unwrap();
+        let mut guard = StagingGuard::new(stage.clone(), canonical, id);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            drop(lock);
+        });
+        let residual = cleanup_guard(&mut guard);
+        release.join().unwrap();
+        assert!(residual.is_none());
+        assert!(!stage.exists());
+        fs::remove_dir(root).unwrap();
     }
 
     #[tokio::test]
