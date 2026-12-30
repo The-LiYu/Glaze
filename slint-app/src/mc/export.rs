@@ -16,7 +16,7 @@ use zip::{CompressionMethod, ZipWriter};
 #[cfg(test)]
 use zip::ZipArchive;
 
-use super::manifest;
+use super::{install::resource_target, manifest};
 use crate::net;
 use crate::prelude::*;
 
@@ -400,6 +400,57 @@ pub(crate) async fn sha1_parallel(items: Vec<(String, PathBuf, u64)>) -> Vec<(St
     slots.into_iter().map(|v| v.unwrap_or_default()).collect()
 }
 
+struct ExportTemp {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+    identity: Option<resource_target::Identity>,
+}
+
+impl ExportTemp {
+    fn create(destination: &Path) -> Result<Self, String> {
+        let path = destination.with_file_name(format!(".glaze-export-{}.part", uuid::Uuid::new_v4()));
+        let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true)
+            .open(&path).map_err(|e| format!("创建导出临时文件失败：{e}"))?;
+        Ok(Self { path, file: Some(file), identity: None })
+    }
+
+    fn writer(&mut self) -> &mut std::fs::File {
+        self.file.as_mut().expect("导出文件尚未提交")
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        if let Some(file) = self.file.take() {
+            let (id, _) = resource_target::open_regular_file_identity(&file)
+                .map_err(|e| format!("读取导出文件身份失败：{e}"))?;
+            self.identity = Some(id);
+        }
+        Ok(())
+    }
+
+    fn publish(mut self, destination: &Path) -> Result<(), String> {
+        self.writer().sync_all().map_err(|e| format!("同步导出文件失败：{e}"))?;
+        self.close()?;
+        let (_pin, id, links) = resource_target::open_regular_file(&self.path, "导出文件", false)?;
+        if self.identity != Some(id) || links != 1 {
+            return Err("导出临时文件已变化，已停止保存".into());
+        }
+        std::fs::rename(&self.path, destination).map_err(|e| format!("保存失败：{e}"))?;
+        self.identity = None;
+        Ok(())
+    }
+}
+
+impl Drop for ExportTemp {
+    fn drop(&mut self) {
+        let _ = self.close();
+        if let Some(id) = self.identity {
+            if let Ok(mut file) = resource_target::StrictFile::open(&self.path, "导出临时文件", Some(id)) {
+                let _ = file.remove_at(&self.path);
+            }
+        }
+    }
+}
+
 /// 导出。`dir` 是实例目录（隔离时 versions/<id>），`mf` 是 install.json。
 pub async fn run_at(dir: &Path, mf: &manifest::InstallManifest, opts: &Options, prog: &net::Progress) -> Result<Report, String> {
     if !dir.is_dir() {
@@ -582,7 +633,6 @@ pub async fn run_at(dir: &Path, mf: &manifest::InstallManifest, opts: &Options, 
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "整合包".to_string());
-    let tmp = final_path.with_extension("part");
 
     let total_bytes: u64 = over.iter().map(|(_, _, s)| *s).sum::<u64>() + launcher_size;
     let total_files = over.len() + if outer { 3 } else { 0 };
@@ -592,13 +642,8 @@ pub async fn run_at(dir: &Path, mf: &manifest::InstallManifest, opts: &Options, 
     prog.bytes_done.store(0, Ordering::Relaxed);
     prog.set_label("正在写整合包…");
 
-    let bail = |tmp: &Path| -> Result<Report, String> {
-        let _ = std::fs::remove_file(tmp);
-        Err("已取消".to_string())
-    };
-
-    let zip_file = std::fs::File::create(&tmp).map_err(|e| format!("创建导出文件失败：{e}"))?;
-    let mut zip = ZipWriter::new(zip_file);
+    let mut tmp = ExportTemp::create(&final_path)?;
+    let mut zip = ZipWriter::new(tmp.writer());
     let opt = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
     zip.start_file("modrinth.index.json", opt).map_err(|e| format!("写 index 失败：{e}"))?;
@@ -606,7 +651,7 @@ pub async fn run_at(dir: &Path, mf: &manifest::InstallManifest, opts: &Options, 
 
     for (rel, src, size) in &over {
         if prog.cancel.load(Ordering::Relaxed) {
-            return bail(&tmp);
+            return Err("已取消".into());
         }
         zip.start_file(format!("overrides/{rel}"), opt)
             .map_err(|e| format!("写 {rel} 失败：{e}"))?;
@@ -621,23 +666,22 @@ pub async fn run_at(dir: &Path, mf: &manifest::InstallManifest, opts: &Options, 
         // 内层 .mrpack 已经写完，再把它和 Glaze.exe 一起装进外层 zip
         let exe = launcher_path.clone().unwrap_or_default();
         if prog.cancel.load(Ordering::Relaxed) {
-            return bail(&tmp);
+            return Err("已取消".into());
         }
         prog.set_label("正在打包 Glaze.exe…");
-        let pack_bytes = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+        let pack_bytes = tmp.writer().metadata().map_err(|e| e.to_string())?.len();
         prog.bytes_total.fetch_add(pack_bytes, Ordering::Relaxed);
 
-        let wrapped = final_path.with_extension("zip.part");
-        let _ = std::fs::remove_file(&wrapped);
-        let wf = std::fs::File::create(&wrapped).map_err(|e| format!("创建导出文件失败：{e}"))?;
-        let mut wz = ZipWriter::new(wf);
+        let mut wrapped = ExportTemp::create(&final_path)?;
+        let mut wz = ZipWriter::new(wrapped.writer());
         let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
 
         wz.start_file(format!("{pack_name}.mrpack"), stored)
             .map_err(|e| format!("写内层整合包失败：{e}"))?;
         {
-            use std::io::Read;
-            let mut src = std::fs::File::open(&tmp).map_err(|e| format!("读内层整合包失败：{e}"))?;
+            use std::io::{Read, Seek};
+            let src = tmp.writer();
+            src.rewind().map_err(|e| format!("定位内层整合包失败：{e}"))?;
             let mut buf = vec![0u8; 1 << 20];
             loop {
                 let n = src.read(&mut buf).map_err(|e| format!("读内层整合包失败：{e}"))?;
@@ -650,8 +694,7 @@ pub async fn run_at(dir: &Path, mf: &manifest::InstallManifest, opts: &Options, 
         }
 
         if prog.cancel.load(Ordering::Relaxed) {
-            let _ = std::fs::remove_file(&wrapped);
-            return bail(&tmp);
+            return Err("已取消".into());
         }
         wz.start_file("Glaze.exe", stored).map_err(|e| format!("写 Glaze.exe 失败：{e}"))?;
         let bytes = std::fs::read(&exe).map_err(|e| format!("读 Glaze.exe 失败：{e}"))?;
@@ -676,10 +719,11 @@ pub async fn run_at(dir: &Path, mf: &manifest::InstallManifest, opts: &Options, 
         prog.files_done.fetch_add(1, Ordering::Relaxed);
 
         wz.finish().map_err(|e| format!("收尾失败：{e}"))?;
-        let _ = std::fs::remove_file(&tmp);
-        std::fs::rename(&wrapped, &final_path).map_err(|e| format!("保存失败：{e}"))?;
+        prog.ensure_not_cancelled()?;
+        wrapped.publish(&final_path)?;
     } else {
-        std::fs::rename(&tmp, &final_path).map_err(|e| format!("保存失败：{e}"))?;
+        prog.ensure_not_cancelled()?;
+        tmp.publish(&final_path)?;
     }
 
     let bytes = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
@@ -937,9 +981,30 @@ mod tests {
     }
 
     #[test]
+    fn export_temp_cleanup_preserves_replacement() {
+        let root = temp_dir("replacement");
+        let dest = root.join("pack.zip");
+        let tmp = ExportTemp::create(&dest).unwrap();
+        let path = tmp.path.clone();
+        std::fs::rename(&path, root.join("moved")).unwrap();
+        std::fs::write(&path, b"external").unwrap();
+        assert!(tmp.publish(&dest).is_err());
+        assert!(!dest.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), b"external");
+        let other = ExportTemp::create(&dest).unwrap();
+        let owned = other.path.clone();
+        drop(other);
+        assert!(!owned.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn launcher_flag_wraps_zip_with_exe_and_mrpack() {
         let root = temp_dir("launcher");
         let mf = fake_instance(&root);
+        for file in ["pack.part", "pack.zip.part"] {
+            std::fs::write(root.join(file), b"keep").unwrap();
+        }
         let out = root.join("pack.mrpack");
         let mut o = opts(out.clone());
         o.launcher = true;
@@ -947,6 +1012,9 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let rep = rt.block_on(run_at(&root, &mf, &o, &prog)).unwrap();
         assert_eq!(rep.path.extension().and_then(|e| e.to_str()), Some("zip"), "带启动器时应输出 zip");
+        for file in ["pack.part", "pack.zip.part"] {
+            assert_eq!(std::fs::read(root.join(file)).unwrap(), b"keep");
+        }
         let names = list_zip(&rep.path).unwrap();
         assert!(names.contains(&"Glaze.exe".to_string()), "外层应带 Glaze.exe");
         assert!(names.contains(&"使用说明.txt".to_string()), "外层应带使用说明");
