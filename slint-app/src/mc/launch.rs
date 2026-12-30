@@ -1415,12 +1415,25 @@ mod tests {
         status: std::io::Result<std::process::ExitStatus>,
     }
 
+    #[test]
+    fn wait_exit_worker() {
+        if let Ok(code) = std::env::var("GLAZE_TEST_WAIT_EXIT_CODE") {
+            std::process::exit(code.parse().unwrap());
+        }
+    }
+
     fn spawn_and_wait(code: i32) -> Waited {
-        let script = format!("exit {code}");
-        let mut child = Command::new("cmd")
-            .args(["/C", script.as_str()])
-            .spawn()
-            .expect("启动等待测试进程");
+        // 直接等待测试子进程，避免命令解释器初始化失败干扰退出码断言。
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "mc::launch::tests::wait_exit_worker"])
+            .env("GLAZE_TEST_WAIT_EXIT_CODE", code.to_string())
+            .stdout(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        let mut child = command.spawn().expect("启动等待测试进程");
         let pid = child.id();
         let status = child.wait();
         Waited { pid, status }
