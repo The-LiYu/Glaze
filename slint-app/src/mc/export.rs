@@ -20,6 +20,8 @@ use super::{install::resource_target, manifest};
 use crate::net;
 use crate::prelude::*;
 
+const RESOURCE_GUIDE: &str = "纯资源包仅供手动解压，不能作为整合包导入。\n请用压缩软件打开 .mrpack，将 overrides 目录内的文件复制到匹配的游戏实例目录。覆盖前请备份原文件。\n";
+
 /// 一个可勾选的文件/目录条目（UI 列表用）
 #[derive(Clone, Debug)]
 pub struct Item {
@@ -326,6 +328,8 @@ struct Index {
     summary: String,
     files: Vec<OutFile>,
     dependencies: BTreeMap<String, String>,
+    #[serde(rename = "glazeResourcesOnly", skip_serializing_if = "std::ops::Not::not")]
+    resources_only: bool,
 }
 
 /// 单批（最多 200 个 sha1）向 Modrinth 反查版本信息。
@@ -483,9 +487,15 @@ pub async fn run_at(dir: &Path, mf: &manifest::InstallManifest, opts: &Options, 
     }
     if !opts.mods && !opts.packs && !opts.shaders && !opts.game_body && !opts.saves
         && !opts.screenshots && !opts.schematics && !opts.servers && !opts.game_options
-        && !opts.mod_cfg && !opts.shader_cfg
+        && !opts.mod_cfg && !opts.shader_cfg && !opts.game_personal && !opts.pack_cfg
     {
         return Err("什么都没选，至少勾一项再导出".to_string());
+    }
+
+    // 没清单的老实例从本地版本 JSON 识别游戏版本与加载器。
+    let (mc, kind, ver) = game_meta(dir, mf);
+    if opts.game_body && mc.trim().is_empty() {
+        return Err("无法识别 Minecraft 版本，请补全版本信息或取消勾选「游戏本体」后导出纯资源包".into());
     }
 
     // ---- 1. 收集要写进包里的东西 ----
@@ -495,7 +505,7 @@ pub async fn run_at(dir: &Path, mf: &manifest::InstallManifest, opts: &Options, 
 
     if opts.mods {
         let only_jars = plain_paths(&dir.join("mods"), &["jar"])?;
-        if opts.bundle {
+        if opts.bundle || !opts.game_body {
             for (name, path, size) in only_jars {
                 over.push((format!("mods/{name}"), path, size));
             }
@@ -548,7 +558,10 @@ pub async fn run_at(dir: &Path, mf: &manifest::InstallManifest, opts: &Options, 
         }
         if config {
             for (name, path, size) in plain_paths(&dir.join(folder), &["txt"])? {
-                if want(only, &name) {
+                let selected = only.is_none_or(|names| names.iter().any(|archive| {
+                    name == format!("{archive}.txt") || Path::new(archive).with_extension("txt") == Path::new(&name)
+                }));
+                if selected {
                     over.push((format!("{folder}/{name}"), path, size));
                 }
             }
@@ -581,13 +594,12 @@ pub async fn run_at(dir: &Path, mf: &manifest::InstallManifest, opts: &Options, 
     }
 
     // ---- 2. 组装 index ----
-    // 没清单的实例（PCL 装的老版本）从版本 json 里认游戏版本与加载器，否则导回去没人知道该装什么
-    let (mc, kind, ver) = game_meta(dir, mf);
+    if !opts.game_body && over.is_empty() {
+        return Err("没有可打包的资源文件，请检查导出选项".into());
+    }
     let mut deps = BTreeMap::new();
     if opts.game_body {
-        if !mc.trim().is_empty() {
-            deps.insert("minecraft".to_string(), mc.trim().to_string());
-        }
+        deps.insert("minecraft".to_string(), mc.trim().to_string());
         let key = match kind.as_str() {
             "fabric" => "fabric-loader",
             "quilt" => "quilt-loader",
@@ -607,6 +619,7 @@ pub async fn run_at(dir: &Path, mf: &manifest::InstallManifest, opts: &Options, 
         summary: opts.summary.trim().to_string(),
         files,
         dependencies: deps,
+        resources_only: !opts.game_body,
     };
     let index_text = serde_json::to_string_pretty(&index).map_err(|e| format!("生成 index 失败：{e}"))?;
 
@@ -641,6 +654,10 @@ pub async fn run_at(dir: &Path, mf: &manifest::InstallManifest, opts: &Options, 
 
     zip.start_file("modrinth.index.json", opt).map_err(|e| format!("写 index 失败：{e}"))?;
     zip.write_all(index_text.as_bytes()).map_err(|e| format!("写 index 失败：{e}"))?;
+    if !opts.game_body {
+        zip.start_file("使用说明.txt", opt).map_err(|e| format!("写说明失败：{e}"))?;
+        zip.write_all(RESOURCE_GUIDE.as_bytes()).map_err(|e| format!("写说明失败：{e}"))?;
+    }
 
     for (rel, src, size) in &over {
         if prog.cancel.load(Ordering::Relaxed) {
@@ -699,19 +716,12 @@ pub async fn run_at(dir: &Path, mf: &manifest::InstallManifest, opts: &Options, 
         prog.files_done.fetch_add(1, Ordering::Relaxed);
 
         wz.start_file("使用说明.txt", opt).map_err(|e| format!("写说明失败：{e}"))?;
-        wz.write_all(
-            format!(
-                "本包由 Glaze 导出。\n\
-                 \n\
-                 用法一：解压后双击 Glaze.exe，在左侧「资源下载」页点「导入整合包」，选同目录的 {pack_name}.mrpack。\n\
-                 用法二：不想用包里带的启动器，也可以直接把这个 zip 拖进 Glaze（或 PCL）的导入器，会自动认出里面的整合包。\n\
-                 用法三：只想手动装，就用压缩软件打开这个 zip，把 overrides 里的内容拷进对应的游戏目录。\n\
-                 \n\
-                 包内结构：Glaze.exe（启动器）、{pack_name}.mrpack（标准 Modrinth 整合包）、使用说明.txt（本文件）。\n"
-            )
-            .as_bytes(),
-        )
-        .map_err(|e| format!("写说明失败：{e}"))?;
+        let guide = if opts.game_body {
+            format!("可直接将此 ZIP 拖入 Glaze 导入整合包。也可解压后运行 Glaze.exe，在「资源下载」中选择「导入整合包」，打开 {pack_name}.mrpack。\n")
+        } else {
+            format!("请先解压外层 ZIP，找到 {pack_name}.mrpack。\n{RESOURCE_GUIDE}")
+        };
+        wz.write_all(guide.as_bytes()).map_err(|e| format!("写说明失败：{e}"))?;
         prog.files_done.fetch_add(1, Ordering::Relaxed);
 
         wz.finish().map_err(|e| format!("收尾失败：{e}"))?;
@@ -996,7 +1006,69 @@ mod tests {
         assert_eq!(v["dependencies"]["minecraft"], "26.3");
         assert_eq!(v["dependencies"]["fabric-loader"], "0.20.1");
         assert_eq!(v["files"].as_array().unwrap().len(), 0);
+        assert_eq!(mc::modpack::exported_minecraft_version(&rep.path, &root.join("cache")).unwrap(), "26.3");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resources_only_bundles_selected_files_and_explains_manual_extraction() {
+        use std::io::{Cursor, Read};
+        let root = temp_dir("manual");
+        fake_instance(&root);
+        touch(&root.join("shaderpacks/other.zip"), 10);
+        touch(&root.join("shaderpacks/other.txt"), 10);
+        touch(&root.join("shaderpacks/photon.zip.txt"), 10);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for launcher in [false, true] {
+            let mut options = opts(root.join("manual.mrpack"));
+            options.game_body = false;
+            options.launcher = launcher;
+            options.bundle = false;
+            options.saves = false;
+            options.shader_only = Some(vec!["photon.zip".into()]);
+            let report = rt.block_on(run_at(&root, &InstallManifest::default(), &options, &net::Progress::default())).unwrap();
+            assert_eq!(report.files, 0);
+            let error = mc::modpack::exported_minecraft_version(&report.path, &root.join("cache")).unwrap_err();
+            assert!(error.contains("手动解压") && error.contains("overrides"), "{error}");
+            let bytes = if launcher {
+                let mut outer = ZipArchive::new(std::fs::File::open(&report.path).unwrap()).unwrap();
+                let mut guide = String::new();
+                outer.by_name("使用说明.txt").unwrap().read_to_string(&mut guide).unwrap();
+                assert!(guide.contains("仅供手动解压") && !guide.contains("拖入"));
+                let mut bytes = Vec::new();
+                outer.by_name("manual.mrpack").unwrap().read_to_end(&mut bytes).unwrap();
+                bytes
+            } else {
+                std::fs::read(&report.path).unwrap()
+            };
+            let mut zip = ZipArchive::new(Cursor::new(bytes)).unwrap();
+            let mut guide = String::new();
+            zip.by_name("使用说明.txt").unwrap().read_to_string(&mut guide).unwrap();
+            assert_eq!(guide, RESOURCE_GUIDE);
+            assert_eq!(zip.by_name("overrides/mods/sodium.jar").unwrap().size(), 2048);
+            for name in ["photon.zip", "photon.txt", "photon.zip.txt"] {
+                assert!(zip.by_name(&format!("overrides/shaderpacks/{name}")).is_ok());
+            }
+            assert!(!zip.file_names().any(|n| n.contains("other.") || n.starts_with("overrides/saves/")));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn export_refuses_unknown_game_version_or_empty_resources_before_publish() {
+        let root = temp_dir("unknown-game");
+        let out = root.join("pack.mrpack");
+        std::fs::write(&out, b"keep").unwrap();
+        let mut options = opts(out.clone());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let export = |o: &Options| rt.block_on(run_at(&root, &InstallManifest::default(), o, &net::Progress::default()));
+        assert!(export(&options).unwrap_err().contains("Minecraft"));
+        options.game_body = false;
+        options.servers = false;
+        options.game_options = false;
+        assert!(export(&options).unwrap_err().contains("没有可打包"));
+        assert_eq!(std::fs::read(out).unwrap(), b"keep");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1079,6 +1151,7 @@ mod tests {
         };
         let mut inner = zip::ZipArchive::new(std::io::Cursor::new(nested)).unwrap();
         assert!(inner.by_name("modrinth.index.json").is_ok());
+        assert_eq!(mc::modpack::exported_minecraft_version(&rep.path, &root.join("cache")).unwrap(), "26.3");
         let _ = std::fs::remove_dir_all(&root);
     }
 

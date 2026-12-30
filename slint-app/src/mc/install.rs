@@ -104,6 +104,8 @@ fn read_version_json(path: &Path) -> Result<VersionJson, String> {
     serde_json::from_str(&text).map_err(|e| format!("解析版本 JSON 失败 {}：{e}", path.display()))
 }
 
+const MAX_VERSION_DEPTH: usize = 128;
+
 #[derive(Default)]
 struct VersionChain(std::collections::HashSet<String>);
 
@@ -112,7 +114,7 @@ impl VersionChain {
         if !self.0.insert(id.to_owned()) {
             return Err(format!("版本继承存在循环：{id}"));
         }
-        if self.0.len() > 128 {
+        if self.0.len() > MAX_VERSION_DEPTH {
             return Err("版本继承层数过多".into());
         }
         Ok(())
@@ -124,7 +126,14 @@ pub fn load_merged(id: &str) -> Result<VersionJson, String> {
     load_merged_with(id, read_local_version)
 }
 
-fn load_merged_with(id: &str, mut read: impl FnMut(&str) -> Result<VersionJson, String>) -> Result<VersionJson, String> {
+fn load_merged_with(id: &str, read: impl FnMut(&str) -> Result<VersionJson, String>) -> Result<VersionJson, String> {
+    Ok(merge_chain(read_chain(id, read)?))
+}
+
+// 自定义实例的目录名可能与 JSON 内的 id 不同，查找本地 JAR 必须保留目录名。
+type VersionLayers = Vec<(String, VersionJson)>;
+
+fn read_chain(id: &str, mut read: impl FnMut(&str) -> Result<VersionJson, String>) -> Result<VersionLayers, String> {
     let mut visited = VersionChain::default();
     let mut chain = Vec::new();
     let mut current = id.to_string();
@@ -132,17 +141,53 @@ fn load_merged_with(id: &str, mut read: impl FnMut(&str) -> Result<VersionJson, 
         visited.enter(&current)?;
         let child = read(&current)?;
         let parent = child.inherits_from.clone().filter(|id| !id.is_empty());
-        chain.push(child);
+        chain.push((current, child));
         match parent {
             Some(id) => current = id,
             None => break,
         }
     }
-    let mut merged = chain.pop().expect("至少读取了一个版本");
-    while let Some(child) = chain.pop() {
+    Ok(chain)
+}
+
+fn merge_chain(mut chain: VersionLayers) -> VersionJson {
+    let (_, mut merged) = chain.pop().expect("至少读取了一个版本");
+    while let Some((_, child)) = chain.pop() {
         merged = VersionJson::merge(child, merged);
     }
-    Ok(merged)
+    merged
+}
+
+fn local_chain(versions: &Path, id: &str) -> Result<VersionLayers, String> {
+    read_chain(id, |name| read_version_json(&versions.join(name).join(format!("{name}.json"))))
+}
+
+fn resolve_client_jar(versions: &Path, chain: &[(String, VersionJson)]) -> Result<PathBuf, String> {
+    for (name, version) in chain {
+        let jar = versions.join(name).join(format!("{name}.jar"));
+        let client = version.downloads.as_ref().and_then(|d| d.client.as_ref());
+        match std::fs::metadata(&jar) {
+            Ok(meta) => {
+                let size = client.and_then(|c| c.size).filter(|&n| n > 0);
+                if !meta.is_file() || meta.len() == 0 || size.is_some_and(|n| n != meta.len()) {
+                    return Err(format!("客户端 JAR 无效或大小不符：{}", jar.display()));
+                }
+                return Ok(jar);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // 本层声明了独立下载时，不能用父版本 JAR 掩盖文件缺失。
+                if client.is_some_and(|c| !c.url.is_empty()) {
+                    return Err(format!("缺少客户端 JAR：{}", jar.display()));
+                }
+            }
+            Err(e) => return Err(format!("检查客户端 JAR 失败 {}：{e}", jar.display())),
+        }
+    }
+    Err("继承链中找不到客户端 JAR，请修复游戏文件".into())
+}
+
+pub(super) fn client_jar(versions: &Path, id: &str) -> Result<PathBuf, String> {
+    resolve_client_jar(versions, &local_chain(versions, id)?)
 }
 
 /// 已装版本在共享目录里缺多少文件（依赖库 / 客户端 jar / 资源索引与资源对象 / log4j 配置）。
@@ -150,11 +195,16 @@ fn load_merged_with(id: &str, mut read: impl FnMut(&str) -> Result<VersionJson, 
 /// 只看「在不在」，不校验哈希：调用方拿它判断要不要补一遍 `install`（`install` 会对
 /// 已存在的文件做 sha1 比对并跳过，所以重跑是幂等的）。返回 0 表示齐全。
 pub fn missing_files(id: &str) -> usize {
-    let Ok(merged) = load_merged(id) else {
+    missing_files_in(&paths::versions_dir(), id)
+}
+
+pub(super) fn missing_files_in(versions: &Path, id: &str) -> usize {
+    let Ok(chain) = local_chain(versions, id) else {
         return 1;
     };
+    let mut missing = usize::from(resolve_client_jar(versions, &chain).is_err());
+    let merged = merge_chain(chain);
     let features: HashMap<String, bool> = HashMap::new();
-    let mut missing = 0usize;
 
     for lib in &merged.libraries {
         if !rules_allow(&lib.rules, &features) {
@@ -167,29 +217,6 @@ pub fn missing_files(id: &str) -> usize {
         {
             missing += 1;
         }
-    }
-
-    let mut current = id.to_string();
-    let mut client_ok = false;
-    // load_merged 已检查继承循环和层数。按启动器实际使用顺序找到第一个 jar。
-    for _ in 0..128 {
-        let Ok(version) = read_local_version(&current) else { break };
-        let jar = paths::versions_dir().join(&current).join(format!("{current}.jar"));
-        let parent = version.inherits_from.filter(|parent| !parent.is_empty());
-        let client = version.downloads.and_then(|d| d.client);
-        if let Ok(meta) = std::fs::metadata(&jar) {
-            let size = client.and_then(|c| c.size).filter(|&n| n > 0);
-            client_ok = meta.is_file() && size.is_none_or(|n| meta.len() == n);
-            break;
-        }
-        if client.is_some_and(|c| !c.url.is_empty()) {
-            break;
-        }
-        let Some(parent) = parent else { break };
-        current = parent;
-    }
-    if !client_ok {
-        missing += 1;
     }
 
     if !merged.assets.is_empty() {
@@ -1060,6 +1087,66 @@ mod tests {
         assert!(super::write_version_json(&path, &Default::default()).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"{");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn client_jar_and_preflight_agree_at_inheritance_boundaries() {
+        let root = crate::util::temp_test_dir("client-depth");
+        for i in 1..=129 {
+            let dir = root.join(i.to_string());
+            std::fs::create_dir(&dir).unwrap();
+            let json = VersionJson {
+                id: format!("original-{i}"),
+                inherits_from: (i > 1).then(|| (i - 1).to_string()),
+                ..Default::default()
+            };
+            write_version_json(&dir.join(format!("{i}.json")), &json).unwrap();
+        }
+        let jar = root.join("1/1.jar");
+        std::fs::write(&jar, b"client").unwrap();
+        for id in ["8", "9", "128"] {
+            assert_eq!(missing_files_in(&root, id), 0);
+            assert_eq!(client_jar(&root, id).unwrap(), jar);
+        }
+        assert_eq!(missing_files_in(&root, "129"), 1);
+        assert!(client_jar(&root, "129").unwrap_err().contains("层数"));
+        std::fs::write(root.join("1/1.json"), br#"{"id":"one","inheritsFrom":"2"}"#).unwrap();
+        assert_eq!(missing_files_in(&root, "2"), 1);
+        assert!(client_jar(&root, "2").unwrap_err().contains("循环"));
+        std::fs::remove_file(root.join("1/1.json")).unwrap();
+        assert_eq!(missing_files_in(&root, "2"), 1);
+        assert!(client_jar(&root, "2").unwrap_err().contains("1.json"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn client_jar_never_hides_a_broken_child_behind_its_parent() {
+        let root = crate::util::temp_test_dir("client-child");
+        let child = root.join("child");
+        let base = root.join("base");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::create_dir(&base).unwrap();
+        std::fs::write(base.join("base.json"), br#"{"id":"base"}"#).unwrap();
+        std::fs::write(base.join("base.jar"), b"parent").unwrap();
+        std::fs::write(child.join("child.json"),
+            br#"{"id":"renamed","inheritsFrom":"base","downloads":{"client":{"url":"https://example.invalid/client","size":3}}}"#).unwrap();
+        let jar = child.join("child.jar");
+        let check_invalid = || {
+            assert_eq!(missing_files_in(&root, "child"), 1);
+            assert!(client_jar(&root, "child").unwrap_err().contains("child.jar"));
+        };
+        check_invalid();
+        std::fs::create_dir(&jar).unwrap();
+        check_invalid();
+        std::fs::remove_dir(&jar).unwrap();
+        std::fs::write(&jar, b"").unwrap();
+        check_invalid();
+        std::fs::write(&jar, b"truncated").unwrap();
+        check_invalid();
+        std::fs::write(&jar, b"jar").unwrap();
+        assert_eq!(missing_files_in(&root, "child"), 0);
+        assert_eq!(client_jar(&root, "child").unwrap(), jar);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

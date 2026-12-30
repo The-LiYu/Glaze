@@ -21,7 +21,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::cloning;
+use super::{cloning, MAX_VERSION_DEPTH};
 use crate::mc::model::*;
 use crate::paths;
 
@@ -43,7 +43,6 @@ const MAX_RESOLVER_SLOTS: usize = 4;
 const PROTOCOL_VERSION: i32 = 0;
 
 const MAX_VERSION_JSON_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_VERSION_DEPTH: usize = 128;
 
 /// 已知支持旧版 `--server/--port` 直接连接的稳定正式版（1.6.1 引入该参数，1.20 改用 Quick Play）。
 const LEGACY_RELEASES: &[&str] = &[

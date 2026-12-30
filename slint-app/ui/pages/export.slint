@@ -263,7 +263,7 @@ export component ExportPage inherits Rectangle {
                             spacing: 1px;
                             ExpCheck {
                                 label: "游戏本体";
-                                sub: root.mc-text;
+                                sub: root.exp-game ? root.mc-text : "纯资源包仅供手动解压，无法自动导入";
                                 checked: root.exp-game;
                                 toggled => { root.toggle("game_body"); }
                             }
@@ -366,15 +366,21 @@ export component ExportPage inherits Rectangle {
                     padding: 10px;
                     spacing: 2px;
                     Text { text: "高级选项"; color: Theme.text-secondary; font-size: Theme.font-caption; font-weight: 600; }
-                    ExpCheck {
+                    if root.exp-game : ExpCheck {
                         label: "打包资源文件";
                         sub: "勾上：jar 与资源包本体都放进包里（离线可用，体积大）；不勾：能查到出处的只写下载地址";
                         checked: root.exp-bundle;
                         toggled => { root.toggle("bundle"); }
                     }
+                    if !root.exp-game : Text {
+                        text: "所选文件将全部打包。请手动解压 .mrpack 中的 overrides 目录。";
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-caption;
+                        wrap: word-wrap;
+                    }
                     ExpCheck {
                         label: "附带 Glaze 启动器";
-                        sub: "勾上导出成 zip：解压双击 Glaze.exe 就能用，里面还带一份 .mrpack";
+                        sub: root.exp-game ? "导出 ZIP，内含 Glaze.exe 和可导入的 .mrpack" : "外层 ZIP 附带 Glaze.exe，资源仍需手动解压";
                         checked: root.exp-launcher;
                         toggled => { root.toggle("launcher"); }
                     }

@@ -233,6 +233,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             }
             // 带启动器时是「外层 zip + 内层 mrpack」，后缀跟勾选走，免得对话框骗人
             let with_launcher = u.get_exp_launcher();
+            let resources_only = !u.get_exp_game();
             let ext = if with_launcher { "zip" } else { "mrpack" };
             let file_name = format!(
                 "{}-{}.{ext}",
@@ -240,10 +241,12 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 if ver.trim().is_empty() { "1.0.0" } else { ver.trim() }
             );
             let dialog = rfd::FileDialog::new()
-                .set_title(if with_launcher { "保存整合包（含启动器）" } else { "保存整合包" })
+                .set_title(if resources_only { "保存纯资源包（仅供手动解压）" } else if with_launcher { "保存整合包（含启动器）" } else { "保存整合包" })
                 .set_file_name(&file_name);
             let dialog = if with_launcher {
                 dialog.add_filter("压缩包（含 Glaze 启动器）", &["zip"])
+            } else if resources_only {
+                dialog.add_filter("纯资源包（手动解压）", &["mrpack"])
             } else {
                 dialog.add_filter("Modrinth 整合包", &["mrpack"])
             };
@@ -282,7 +285,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 name: name.trim().to_string(),
                 version: if ver.trim().is_empty() { "1.0.0".into() } else { ver.trim().into() },
                 summary: String::new(),
-                game_body: u.get_exp_game(),
+                game_body: !resources_only,
                 game_options: u.get_exp_game_opt(),
                 game_personal: u.get_exp_game_personal(),
                 mods: u.get_exp_mods(),
@@ -297,7 +300,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 schematics: u.get_exp_schem(),
                 saves: u.get_exp_saves(),
                 servers: u.get_exp_servers(),
-                launcher: u.get_exp_launcher(),
+                launcher: with_launcher,
                 bundle: u.get_exp_bundle(),
                 out,
             };
@@ -359,13 +362,19 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                                     let mut g = out_slot().lock().unwrap_or_else(|e| e.into_inner());
                                     *g = Some(rep.path.clone());
                                 }
-                                u.set_exp_note(SharedString::from(format!(
-                                    "已导出 · {} · 下载型 {} 个 / 打包 {} 个",
-                                    human_size(rep.bytes),
-                                    rep.files,
-                                    rep.bundled
-                                )));
-                                toast(&u, "整合包已导出");
+                                if resources_only {
+                                    u.set_exp_note(format!("纯资源包 · {} · {} 个文件 · 仅供手动解压",
+                                        human_size(rep.bytes), rep.bundled).into());
+                                    toast(&u, "已导出纯资源包，请手动解压 .mrpack 中的 overrides 目录");
+                                } else {
+                                    u.set_exp_note(SharedString::from(format!(
+                                        "已导出 · {} · 下载型 {} 个 / 打包 {} 个",
+                                        human_size(rep.bytes),
+                                        rep.files,
+                                        rep.bundled
+                                    )));
+                                    toast(&u, "整合包已导出");
+                                }
                             }
                             Err(e) => {
                                 u.set_exp_note(SharedString::from(format!("导出失败：{e}")));

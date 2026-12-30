@@ -74,6 +74,8 @@ pub struct PackIndex {
     pub summary: String,
     pub files: Vec<PackFile>,
     pub dependencies: HashMap<String, String>,
+    #[serde(rename = "glazeResourcesOnly")]
+    pub resources_only: bool,
 }
 
 /// CurseForge 的 `manifest.json`
@@ -389,17 +391,28 @@ pub fn sniff<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<PackKind, String
     Err("认不出这个压缩包：不是 mrpack / CurseForge 包，也没找到游戏本体（版本 json + jar）".into())
 }
 
+#[cfg(test)]
+pub(super) fn exported_minecraft_version(path: &Path, cache: &Path) -> Result<String, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let (mut package, kind) = nested::open(file, cache, &Progress::default(), MAX_NESTED_BYTES)?;
+    assert_eq!(kind, PackKind::Mrpack);
+    parse_mrpack_index(&mut package.zip).map(|(_, mc)| mc)
+}
+
 fn parse_mrpack_index<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<(PackIndex, String), String> {
     let text = read_entry_text(zip, "modrinth.index.json", 16 * 1024 * 1024)
         .ok_or_else(|| "读 modrinth.index.json 失败".to_string())?;
     let index: PackIndex =
         serde_json::from_str(&text).map_err(|e| format!("解析 modrinth.index.json 失败：{e}"))?;
+    if index.resources_only {
+        return Err("纯资源包仅供手动解压。请用压缩软件打开 .mrpack，将 overrides 内的文件复制到匹配的游戏实例目录".into());
+    }
     let mc = index
         .dependencies
         .get("minecraft")
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
-        .ok_or_else(|| "整合包没写 minecraft 依赖，不知道该装哪个原版".to_string())?;
+        .ok_or_else(|| "缺少 Minecraft 版本依赖，无法自动安装。若为纯资源包，请手动解压 .mrpack 中的 overrides 目录".to_string())?;
     Ok((index, mc))
 }
 

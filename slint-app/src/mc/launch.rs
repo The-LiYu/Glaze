@@ -292,25 +292,6 @@ pub(crate) fn launch_features(
     m
 }
 
-fn main_jar(version: &str) -> Option<PathBuf> {
-    let mut cur = version.to_string();
-    let mut guard = 0;
-    loop {
-        guard += 1;
-        if guard > 8 {
-            return None;
-        }
-        let jar = paths::versions_dir().join(&cur).join(format!("{cur}.jar"));
-        if jar.exists() {
-            return Some(jar);
-        }
-        match install::read_local_version(&cur).ok().and_then(|j| j.inherits_from) {
-            Some(p) if !p.is_empty() => cur = p,
-            _ => return None,
-        }
-    }
-}
-
 fn substitute(arg: &str, map: &HashMap<&str, String>) -> String {
     let mut out = arg.to_string();
     for (k, v) in map {
@@ -755,7 +736,8 @@ pub async fn launch(
 
     // 启动前自检：共享的 libraries / assets 被清过（或底座是从缓存里只恢复了 json+jar），
     // classpath 就会指向不存在的 jar，游戏起来直接 ClassNotFound。缺什么先补齐再启动。
-    if install::missing_files(version) > 0 {
+    let versions = game_root.join("versions");
+    if install::missing_files_in(&versions, version) > 0 {
         let fix = Progress::new("补齐缺失的游戏文件");
         let _fix_stop = StopGuard(fix.spawn_reporter(app.clone(), "launch-progress"));
         install::install(app.as_ref(), settings, version, version, &fix).await?;
@@ -837,7 +819,7 @@ pub async fn launch(
             classpath_entries.push(p);
         }
     }
-    let jar = main_jar(version).ok_or_else(|| format!("找不到 {version} 的客户端 jar，可能安装不完整"))?;
+    let jar = install::client_jar(&versions, version)?;
     classpath_entries.push(jar.to_string_lossy().to_string());
     let cp_sep = if cfg!(windows) { ";" } else { ":" };
     let classpath = classpath_entries.join(cp_sep);
