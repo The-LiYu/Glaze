@@ -24,9 +24,9 @@ thread_local! {
     static DELETE_STATE: RefCell<DeleteUiState> = const { RefCell::new(DeleteUiState::new()) };
     static DELETE_LOCKS: RefCell<Vec<(PathBuf, String, u64)>> = const { RefCell::new(Vec::new()) };
     static EDIT_APP_STATE: RefCell<Option<std::rc::Weak<RefCell<AppState>>>> = const { RefCell::new(None) };
-    static SHORTCUT_BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+static SHORTCUT_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static NEXT_DELETE_GEN: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn delete_active() -> bool {
@@ -66,20 +66,16 @@ struct ShortcutBusyGuard;
 
 impl ShortcutBusyGuard {
     fn try_acquire() -> Option<Self> {
-        SHORTCUT_BUSY.with(|flag| {
-            if flag.get() {
-                None
-            } else {
-                flag.set(true);
-                Some(Self)
-            }
-        })
+        SHORTCUT_BUSY
+            .compare_exchange(false, true, std::sync::atomic::Ordering::Acquire, std::sync::atomic::Ordering::Relaxed)
+            .ok()
+            .map(|_| Self)
     }
 }
 
 impl Drop for ShortcutBusyGuard {
     fn drop(&mut self) {
-        SHORTCUT_BUSY.with(|flag| flag.set(false));
+        SHORTCUT_BUSY.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -475,7 +471,7 @@ fn create_instance_shortcut(u: &AppWindow, st: &Rc<RefCell<AppState>>) {
         shortcut_toast(u, "仅支持在 Windows 上创建实例快捷方式");
         return;
     }
-    let Some(_shortcut_guard) = ShortcutBusyGuard::try_acquire() else {
+    let Some(shortcut_guard) = ShortcutBusyGuard::try_acquire() else {
         shortcut_toast(u, "正在创建实例快捷方式，请先完成当前操作");
         return;
     };
@@ -564,7 +560,31 @@ fn create_instance_shortcut(u: &AppWindow, st: &Rc<RefCell<AppState>>) {
         show_error_brief(u, format!("创建快捷方式已中止：{err}"));
         return;
     }
-    match run_shortcut_write(&target, &destination) {
+    // 测试钩子持有 UI 线程的 Rc。真实的 COM 写入和两次回读都在后台执行。
+    #[cfg(test)]
+    if matches!(&target, ShortcutTargetHandle::Fake(_)) {
+        let result = run_shortcut_write(&target, &destination);
+        finish_shortcut(u, &frozen_name, &destination, result);
+        return;
+    }
+    let weak = u.as_weak();
+    let task = std::thread::Builder::new().name("shortcut".into()).spawn(move || {
+        let result = run_shortcut_write(&target, &destination);
+        let _ = slint::invoke_from_event_loop(move || {
+            let _guard = shortcut_guard;
+            if let Some(u) = weak.upgrade() {
+                finish_shortcut(&u, &frozen_name, &destination, result);
+            }
+        });
+    });
+    match task {
+        Ok(_) => shortcut_toast(u, "正在创建实例快捷方式…"),
+        Err(e) => show_error_brief(u, format!("无法启动快捷方式任务：{e}")),
+    }
+}
+
+fn finish_shortcut(u: &AppWindow, frozen_name: &str, destination: &Path, result: Result<(), String>) {
+    match result {
         Ok(()) => {
             let dest_text = destination.display().to_string();
             push_log(
@@ -1743,12 +1763,26 @@ mod tests {
     impl Drop for TestShortcutHookGuard {
         fn drop(&mut self) {
             TEST_SHORTCUT_HOOK.with_borrow_mut(|slot| *slot = None);
-            SHORTCUT_BUSY.with(|flag| flag.set(false));
+            SHORTCUT_BUSY.store(false, std::sync::atomic::Ordering::Release);
         }
     }
 
     fn set_test_shortcut_hook(hook: Option<TestShortcutHooks>) {
         TEST_SHORTCUT_HOOK.with_borrow_mut(|slot| *slot = hook);
+    }
+
+    #[test]
+    fn shortcut_guard_releases_across_threads() {
+        let guard = ShortcutBusyGuard::try_acquire().unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            wait.recv().unwrap();
+            drop(guard);
+        });
+        assert!(ShortcutBusyGuard::try_acquire().is_none());
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(ShortcutBusyGuard::try_acquire().is_some());
     }
 
     #[test]

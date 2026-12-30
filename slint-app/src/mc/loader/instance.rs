@@ -15,7 +15,7 @@ pub(crate) fn finalize_instance(mc: &str, name: &str, base: Option<&install::Cre
         return Ok(());
     }
     base.verify()?;
-    carry_manifest(mc, name);
+    carry_manifest(mc, name)?;
     base.remove()
 }
 
@@ -190,10 +190,9 @@ pub(crate) fn base_referenced(mc: &str) -> bool {
 }
 
 /// 底座的安装清单并进实例清单：底座目录删掉后，“重补”还知道要检查哪些原版库
-pub(crate) fn carry_manifest(mc: &str, name: &str) {
-    let (Some(base), Some(mut inst)) = (manifest::load(mc), manifest::load(name)) else {
-        return;
-    };
+pub(crate) fn carry_manifest(mc: &str, name: &str) -> Result<(), String> {
+    let Some(base) = manifest::load(mc) else { return Ok(()) };
+    let mut inst = manifest::load(name).ok_or_else(|| format!("无法读取实例 {name} 的安装清单"))?;
     let known: std::collections::HashSet<String> = inst.files.iter().map(|f| f.path.clone()).collect();
     let mut added = false;
     for file in base.files {
@@ -204,8 +203,9 @@ pub(crate) fn carry_manifest(mc: &str, name: &str) {
         added = true;
     }
     if added {
-        let _ = manifest::write(name, &inst);
+        manifest::write(name, &inst).map_err(|e| format!("合并实例 {name} 的安装清单失败：{e}"))?;
     }
+    Ok(())
 }
 
 pub(crate) fn write_manifest(
@@ -287,6 +287,13 @@ mod tests {
         ensure_vanilla(None, &Settings::default(), "1.20.1", &Progress::default(), owned.is_some())
             .await.unwrap();
         assert!(!manifest::path("1.20.1").exists());
+        // 模拟清单目录被普通文件占用，修复必须明确失败，不能误报完成。
+        std::fs::write(base.join("glaze"), b"blocked").unwrap();
+        let error = install::repair(None, &Settings::default(), "1.20.1", &Progress::default())
+            .await.unwrap_err();
+        assert!(error.contains("安装清单"), "{error}");
+        assert_eq!(std::fs::read(base.join("glaze")).unwrap(), b"blocked");
+        std::fs::remove_file(base.join("glaze")).unwrap();
         std::fs::create_dir(versions.join("modded")).unwrap();
         std::fs::write(
             install::version_json_path("modded"),

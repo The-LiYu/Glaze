@@ -17,6 +17,7 @@ pub(crate) async fn ensure_vanilla(
     let jar = paths::versions_dir().join(mc).join(format!("{mc}.jar"));
     let mut restored = false;
     if json.exists() && jar.exists() {
+        install::validate_local_install(&install::read_local_version(mc)?, mc)?;
         // json 与 jar 在，但共享目录可能被清过（例如手动删了 .minecraft）：只补 json/jar
         // 是不够的，库和资源还缺着，装出来的实例一启动就 ClassNotFound。这里先做个完整性判断。
         if install::missing_files(mc) == 0 {
@@ -42,8 +43,11 @@ pub(crate) async fn ensure_vanilla(
 
     // 库 / 资源缺了就按原版完整装一遍（已存在的文件会被 sha1 校验后跳过，不会重下）
     if json.exists() && jar.exists() {
-        if restored && install::missing_files(mc) == 0 {
-            return Ok(());
+        if restored {
+            install::validate_local_install(&install::read_local_version(mc)?, mc)?;
+            if install::missing_files(mc) == 0 {
+                return Ok(());
+            }
         }
         prog.set_label(&format!("补齐原版 {mc} 的依赖库与资源"));
         install::install_base(app, settings, mc, prog, owned).await?;

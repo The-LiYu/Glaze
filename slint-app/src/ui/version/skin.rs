@@ -3,6 +3,41 @@
 use crate::prelude::*;
 use slint::Model;
 
+fn clear_local_skin(
+    cfg: &mut settings::Settings,
+    index: usize,
+    dir: &std::path::Path,
+    save: impl FnOnce(&settings::Settings) -> Result<(), String>,
+) -> Result<(), String> {
+    use mc::install::{resource_target::StrictFile, safe_fs};
+    let acc = &mut cfg.accounts[index];
+    let expected = dir.join(skin_filename(acc));
+    let old = std::mem::take(&mut acc.skin_path);
+    acc.skin_url.clear();
+    acc.skin_variant.clear();
+    save(cfg)?;
+
+    // 旧版按角色名存储，无法确定归属时只解除引用。
+    if std::path::Path::new(&old) != expected {
+        return Ok(());
+    }
+    let Some(_pins) = safe_fs::local_dir_pins(dir) else { return Ok(()) };
+    let Ok(canonical) = expected.canonicalize() else { return Ok(()) };
+    if cfg.accounts.iter().any(|other| {
+        let path = std::path::Path::new(&other.skin_path);
+        !other.skin_path.is_empty() && (safe_fs::same_path(path, &expected)
+            || path.canonicalize().is_ok_and(|p| safe_fs::same_path(&p, &canonical)))
+    }) {
+        return Ok(());
+    }
+    if let Ok(mut file) = StrictFile::open(&expected, "本地皮肤", None) {
+        if let Err(e) = file.remove_at(&expected) {
+            crate::log_warn!("已解除皮肤引用，清理缓存失败：{e}");
+        }
+    }
+    Ok(())
+}
+
 fn sync_account<'a>(
     accounts: &'a mut [settings::Account],
     original: &settings::Account,
@@ -338,14 +373,7 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                 u.set_show_toast(true);
                 return;
             }
-            let p = cfg.accounts[idx as usize].skin_path.clone();
-            if !p.is_empty() {
-                let _ = std::fs::remove_file(&p);
-            }
-            cfg.accounts[idx as usize].skin_path.clear();
-            cfg.accounts[idx as usize].skin_url.clear();
-            cfg.accounts[idx as usize].skin_variant.clear();
-            match cfg.save() {
+            match clear_local_skin(&mut cfg, idx as usize, &paths::root().join("skins"), settings::Settings::save) {
                 Ok(_) => {
                     refresh_skin(&u, &cfg);
                     u.set_toast_text(SharedString::from("已清除本地皮肤"));
@@ -360,6 +388,34 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_skin_preserves_shared_legacy_and_unsaved_files() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let mut a = settings::Account::offline("player");
+        let owned = dir.join(skin_filename(&a));
+        let legacy = dir.join("player.png");
+        std::fs::write(&owned, b"owned").unwrap();
+        std::fs::write(&legacy, b"legacy").unwrap();
+        a.skin_path = owned.to_string_lossy().into_owned();
+        let mut cfg = settings::Settings {
+            accounts: vec![a.clone(), a.clone()],
+            ..Default::default()
+        };
+        clear_local_skin(&mut cfg, 0, &dir, |_| Ok(())).unwrap();
+        assert!(owned.exists());
+        cfg.accounts[0].skin_path = legacy.to_string_lossy().into_owned();
+        clear_local_skin(&mut cfg, 0, &dir, |_| Ok(())).unwrap();
+        assert!(legacy.exists());
+        assert!(clear_local_skin(&mut cfg, 1, &dir, |_| Err("保存失败".into())).is_err());
+        assert!(owned.exists());
+        cfg.accounts[1] = a;
+        clear_local_skin(&mut cfg, 1, &dir, |_| Ok(())).unwrap();
+        assert!(!owned.exists());
+        std::fs::remove_file(legacy).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn cape_list_keeps_server_ids_and_selects_active_after_filtering() {

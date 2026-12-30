@@ -445,16 +445,21 @@ async fn install_inner(
         crate::log_info!("安装版本：{source} -> {name}");
         // 1. 版本 JSON（自定义命名时文件名跟目录一致，内容保留原 id）
         let path = version_json_path(&name);
-        if !path.try_exists().map_err(|e| format!("检查版本 JSON 失败：{e}"))? {
+        let version = if path.try_exists().map_err(|e| format!("检查版本 JSON 失败：{e}"))? {
+            read_version_json(&path)?
+        } else {
             prog.set_label("获取版本信息");
             let manifest = fetch_manifest(&mirror, false).await?;
             let summary = manifest.versions.iter().find(|v| v.id == source)
                 .ok_or_else(|| format!("版本列表中找不到 {source}"))?;
             let json: VersionJson = net::get_json(&mirror, &summary.url).await?;
+            validate_install_json(&json, false).map_err(|e| format!("版本 {source}：{e}"))?;
             std::fs::create_dir_all(paths::versions_dir().join(&name)).map_err(|e| e.to_string())?;
             write_version_json(&path, &json)?;
-        }
-        let parent = read_version_json(&path)?.inherits_from.filter(|p| !p.is_empty());
+            json
+        };
+        validate_local_install(&version, &name)?;
+        let parent = version.inherits_from.filter(|p| !p.is_empty());
         chain.push((source, name));
         let Some(parent) = parent else { break };
         source = parent.clone();
@@ -466,6 +471,26 @@ async fn install_inner(
         install_one(app, settings, &source, &name, prog, deep, allow_new_manifest).await?;
     }
     Ok(())
+}
+
+fn validate_install_json(json: &VersionJson, local_jar: bool) -> Result<(), String> {
+    if json.id.trim().is_empty() {
+        return Err("版本 JSON 缺少有效的 id".into());
+    }
+    if let Some(parent) = json.inherits_from.as_deref().filter(|s| !s.is_empty()) {
+        return safe_fs::validate_segment(parent).map_err(|e| format!("父版本名无效：{e}"));
+    }
+    let client = json.downloads.as_ref().and_then(|d| d.client.as_ref());
+    if !local_jar && client.is_none_or(|c| c.url.trim().is_empty()) {
+        return Err("缺少本地客户端 JAR 和客户端下载地址".into());
+    }
+    Ok(())
+}
+
+pub(super) fn validate_local_install(json: &VersionJson, name: &str) -> Result<(), String> {
+    let jar = paths::versions_dir().join(name).join(format!("{name}.jar"));
+    validate_install_json(json, jar.metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
+        .map_err(|e| format!("版本 {name}：{e}"))
 }
 
 fn write_version_json(path: &Path, json: &VersionJson) -> Result<(), String> {
@@ -492,6 +517,7 @@ async fn install_one(
     let mirror = Mirror::from_settings(settings);
     let vdir = paths::versions_dir().join(target);
     let vjson = read_local_version(target)?;
+    validate_local_install(&vjson, target)?;
     let merged = load_merged(target)?;
     let features: HashMap<String, bool> = HashMap::new();
 
@@ -686,15 +712,13 @@ async fn install_one(
         pack_version,
         files: manifest_files,
     };
-    if !allow_new_manifest && !manifest::path(target).is_file() {
-        return Ok(());
+    if allow_new_manifest || manifest::path(target).try_exists()
+        .map_err(|e| format!("检查版本 {target} 的安装清单失败：{e}"))?
+    {
+        manifest::write(target, &manifest)
+            .map_err(|e| format!("写入版本 {target} 的安装清单失败：{e}"))?;
     }
-    if let Err(e) = manifest::write(target, &manifest) {
-        crate::log_warn!("写安装清单失败：{e}");
-    } else {
-        crate::log_info!("版本 {target} 安装完成");
-    }
-
+    crate::log_info!("版本 {target} 安装完成");
     Ok(())
 }
 
@@ -867,6 +891,20 @@ pub fn detail(id: &str) -> Result<VersionDetail, String> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn install_json_requires_id_and_client_or_parent() {
+        let check = |text: &str, local| {
+            super::validate_install_json(&serde_json::from_str(text).unwrap(), local)
+        };
+        assert!(check("{}", true).is_err());
+        assert!(check(r#"{"id":"  "}"#, true).is_err());
+        assert!(check(r#"{"id":"base"}"#, false).is_err());
+        assert!(check(r#"{"id":"base"}"#, true).is_ok());
+        assert!(check(r#"{"id":"mod","inheritsFrom":"base"}"#, false).is_ok());
+        assert!(check(r#"{"id":"mod","inheritsFrom":".."}"#, true).is_err());
+        assert!(check(r#"{"id":"base","downloads":{"client":{"url":"https://example.org/client.jar"}}}"#, false).is_ok());
+    }
+
     #[test]
     fn version_rename_rolls_back_after_partial_failure() {
         let dir = std::env::temp_dir().join(format!("glaze-rename-{}", uuid::Uuid::new_v4()));
