@@ -5080,7 +5080,7 @@ mod tests {
         let text = format!("{err:?}");
         assert!(text.contains("原件保留"), "{text}");
         assert_eq!(fs::read(world.join("intruder/marker")).unwrap(), b"keep");
-        assert!(!stage_leftover(&root));
+        assert!(!stage_leftover(&root), "回滚后暂存目录残留：{text}");
         let cat = list_saves(&root, "v1", true, &prog()).unwrap();
         assert!(cat
             .backups

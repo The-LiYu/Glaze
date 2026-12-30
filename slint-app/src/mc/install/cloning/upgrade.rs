@@ -1950,33 +1950,7 @@ impl modpack::UpgradeNestedScratch for StageNestedScratch {
 }
 
 fn cleanup_guard(guard: &mut StagingGuard) -> Option<PathBuf> {
-    #[cfg(not(windows))]
-    return guard.cleanup_owned();
-
-    #[cfg(windows)]
-    {
-        if !guard.armed {
-            return None;
-        }
-        let mut residual = guard.cleanup_owned();
-        // Windows 上短暂占用会阻止删除，标记删除后也可能尚未关闭最后一个句柄。
-        // 只对原事务重试，仍由同一套目录、文件身份检查决定哪些条目可删。
-        for delay in [5, 10, 20, 40, 80, 160] {
-            if matches!(fs::symlink_metadata(&guard.path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
-                return None;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(delay));
-            if residual.is_some() {
-                residual = super::cleanup_stage_owned(
-                    &guard.path, &guard.canonical, &guard.owned, None,
-                );
-            }
-        }
-        match fs::symlink_metadata(&guard.path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            _ => Some(guard.path.clone()),
-        }
-    }
+    guard.cleanup_owned()
 }
 
 fn attach_residual(err: UpgradeError, residual: Option<PathBuf>) -> UpgradeError {
