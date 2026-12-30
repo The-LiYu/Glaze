@@ -200,12 +200,13 @@ pub fn missing_files(id: &str) -> usize {
                 .is_none_or(|n| text.len() as u64 == n) => match serde_json::from_str::<AssetIndexFile>(&text) {
                 Ok(data) => {
                     for obj in data.objects.values() {
-                        if obj.hash.len() < 2 {
+                        let Ok(prefix) = obj.prefix() else {
+                            missing += 1;
                             continue;
-                        }
+                        };
                         let p = paths::assets_dir()
                             .join("objects")
-                            .join(&obj.hash[0..2])
+                            .join(prefix)
                             .join(&obj.hash);
                         if !std::fs::metadata(&p).is_ok_and(|m| m.len() == obj.size) {
                             missing += 1;
@@ -646,10 +647,7 @@ async fn install_one(
         objs.sort_by(|a, b| a.1.hash.cmp(&b.1.hash));
         objs.dedup_by(|a, b| a.1.hash == b.1.hash);
         for (_, obj) in objs {
-            if obj.hash.len() < 2 {
-                continue;
-            }
-            let sub = &obj.hash[0..2];
+            let sub = obj.prefix()?;
             let path = paths::assets_dir().join("objects").join(sub).join(&obj.hash);
             if !deep && std::fs::metadata(&path).is_ok_and(|m| m.len() == obj.size) {
                 continue;
@@ -704,7 +702,7 @@ async fn install_one(
             let virt = paths::assets_dir().join("virtual").join(&merged.assets);
             std::fs::create_dir_all(&virt).ok();
             for (name, obj) in &data.objects {
-                let src = paths::assets_dir().join("objects").join(&obj.hash[0..2]).join(&obj.hash);
+                let src = paths::assets_dir().join("objects").join(obj.prefix()?).join(&obj.hash);
                 let dst = virt.join(name);
                 if dst.exists() {
                     continue;
@@ -719,7 +717,7 @@ async fn install_one(
             let res = paths::game_dir().join("resources");
             std::fs::create_dir_all(&res).ok();
             for (name, obj) in &data.objects {
-                let src = paths::assets_dir().join("objects").join(&obj.hash[0..2]).join(&obj.hash);
+                let src = paths::assets_dir().join("objects").join(obj.prefix()?).join(&obj.hash);
                 let dst = res.join(name);
                 if dst.exists() {
                     continue;

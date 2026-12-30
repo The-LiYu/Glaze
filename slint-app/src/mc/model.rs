@@ -268,8 +268,23 @@ pub struct AssetIndexRef {
 
 #[derive(Deserialize, Serialize, Clone, Debug, Default)]
 pub struct AssetObject {
+    #[serde(deserialize_with = "deserialize_asset_hash")]
     pub hash: String,
     pub size: u64,
+}
+
+fn deserialize_asset_hash<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let hash = String::deserialize(deserializer)?;
+    if hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(serde::de::Error::custom("资源 SHA-1 必须为 40 位十六进制字符串"));
+    }
+    Ok(hash)
+}
+
+impl AssetObject {
+    pub fn prefix(&self) -> Result<&str, String> {
+        self.hash.get(..2).ok_or_else(|| "资源 SHA-1 前缀无效".to_string())
+    }
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, Default)]
@@ -462,6 +477,17 @@ impl VersionJson {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asset_index_rejects_invalid_hashes_before_path_construction() {
+        for hash in [String::new(), "1".into(), "坏".into(), "x".repeat(40), "a".repeat(41)] {
+            let index = serde_json::json!({"objects":{"test":{"hash":hash,"size":1}},"virtual":true});
+            assert!(serde_json::from_value::<super::AssetIndexFile>(index).is_err());
+        }
+        let index = serde_json::json!({"objects":{"test":{"hash":"ab".repeat(20),"size":1}}});
+        let parsed: super::AssetIndexFile = serde_json::from_value(index).unwrap();
+        assert_eq!(parsed.objects["test"].prefix().unwrap(), "ab");
+    }
 
     #[test]
     fn library_reads_top_level_fabric_sha1_and_size() {
