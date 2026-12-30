@@ -4,13 +4,14 @@ use super::*;
 
 /// 原版 json 是 installer / 合并的前提；缺了就先按原 id 装一份原版。
 ///
-/// 返回 true 表示这份底座是本次顺带装的（用户自己的原版目录不会被当成可删的底座）。
+/// 底座归属由调用者在补齐文件前记录，与修复结果无关。
 pub(crate) async fn ensure_vanilla(
     app: Option<&Emitter>,
     settings: &Settings,
     mc: &str,
     prog: &Progress,
-) -> Result<bool, String> {
+    owned: bool,
+) -> Result<(), String> {
     crate::install_log::stage("原版底座");
     let json = install::version_json_path(mc);
     let jar = paths::versions_dir().join(mc).join(format!("{mc}.jar"));
@@ -19,7 +20,7 @@ pub(crate) async fn ensure_vanilla(
         // json 与 jar 在，但共享目录可能被清过（例如手动删了 .minecraft）：只补 json/jar
         // 是不够的，库和资源还缺着，装出来的实例一启动就 ClassNotFound。这里先做个完整性判断。
         if install::missing_files(mc) == 0 {
-            return Ok(false);
+            return Ok(());
         }
     } else {
         // 上次合并安装后删掉的底座，从缓存里恢复：json / jar 有缓存，libraries 与 assets 本该在共享目录
@@ -42,21 +43,21 @@ pub(crate) async fn ensure_vanilla(
     // 库 / 资源缺了就按原版完整装一遍（已存在的文件会被 sha1 校验后跳过，不会重下）
     if json.exists() && jar.exists() {
         if restored && install::missing_files(mc) == 0 {
-            return Ok(restored);
+            return Ok(());
         }
         prog.set_label(&format!("补齐原版 {mc} 的依赖库与资源"));
-        install::install(app, settings, mc, mc, prog).await?;
+        install::install_base(app, settings, mc, prog, owned).await?;
         let _ = write_vanilla_cache(mc);
-        return Ok(true);
+        return Ok(());
     }
 
     prog.set_label(&format!("先安装原版 {mc}"));
-    install::install(app, settings, mc, mc, prog).await?;
+    install::install_base(app, settings, mc, prog, owned).await?;
     if !json.exists() {
         return Err(format!("原版 {mc} 的 json 仍不存在，加载器无法安装"));
     }
     let _ = write_vanilla_cache(mc);
-    Ok(true)
+    Ok(())
 }
 
 pub(crate) fn vanilla_cache_dir(mc: &str) -> PathBuf {
@@ -263,6 +264,28 @@ pub(crate) async fn prepare_forgelike(
     Ok(installer)
 }
 
+/// 优先使用安装器声明的产物名，避免从其他进程新建的版本中猜测。
+pub(crate) fn installer_output_id(installer: &Path, kind: Kind, mc: &str, ver: &str) -> String {
+    let declared = || -> Option<String> {
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(installer).ok()?).ok()?;
+        let profile: serde_json::Value =
+            serde_json::from_reader(zip.by_name("install_profile.json").ok()?).ok()?;
+        let path = profile["json"].as_str().unwrap_or("version.json").trim_start_matches('/');
+        if let Ok(entry) = zip.by_name(path) {
+            if let Ok(version) = serde_json::from_reader::<_, serde_json::Value>(entry) {
+                if let Some(id) = version["id"].as_str() {
+                    return Some(id.to_owned());
+                }
+            }
+        }
+        profile["versionInfo"]["id"].as_str().or_else(|| profile["version"].as_str()).map(str::to_owned)
+    };
+    declared().unwrap_or_else(|| match kind {
+        Kind::NeoForge => format!("neoforge-{ver}"),
+        _ => format!("{mc}-forge-{ver}"),
+    })
+}
+
 pub(crate) async fn install_forgelike(
     app: Option<&Emitter>,
     settings: &Settings,
@@ -270,8 +293,9 @@ pub(crate) async fn install_forgelike(
     mc: &str,
     version_and_name: (&str, &str),
     prog: &Progress,
-    installer: PathBuf,
+    output: (PathBuf, String, &mut install::CreatedDir),
 ) -> Result<(), String> {
+    let (installer, produced, created) = output;
     let (ver, name) = version_and_name;
     let mirror = Mirror::loader_mirror(settings);
     let game = paths::game_dir();
@@ -306,7 +330,6 @@ pub(crate) async fn install_forgelike(
 
     // 4. 跑安装器：临时占用 launcher_profiles.json，出错也会还原
     let versions_dir = paths::versions_dir();
-    let before = dir_names(&versions_dir);
     // 安装器没有可靠的细分进度；未知耗时的处理阶段用不确定动画，不伪造百分比。
     prog.begin_batch();
     let guard = ProfileGuard::new(&game)?;
@@ -320,7 +343,6 @@ pub(crate) async fn install_forgelike(
         // 安装器日志留着当现场证据（进程树已经结束，这时候删是安全的，但没有删的理由）。
         crate::install_log::mark_cancelled();
         crate::install_log::warn("安装器已取消");
-        cleanup_new_dirs(&versions_dir, &before);
         return Err("已取消".into());
     }
     let mut run = match first {
@@ -362,7 +384,6 @@ pub(crate) async fn install_forgelike(
         if prog.cancelled() {
             crate::install_log::mark_cancelled();
             crate::install_log::warn("安装器已取消");
-            cleanup_new_dirs(&versions_dir, &before);
             return Err("已取消".into());
         }
         match retry {
@@ -387,12 +408,10 @@ pub(crate) async fn install_forgelike(
     if prog.cancelled() {
         crate::install_log::mark_cancelled();
         crate::install_log::warn("安装器已取消");
-        cleanup_new_dirs(&versions_dir, &before);
         return Err("已取消".into());
     }
     if !run.ok {
         // 本次留下的半成品会挡住下次安装
-        cleanup_new_dirs(&versions_dir, &before);
         let tail = run.tail.join("\n");
         crate::install_log::error(&format!(
             "安装器失败：退出码={} 输出={tail}",
@@ -410,29 +429,9 @@ pub(crate) async fn install_forgelike(
     let _ = std::fs::remove_file(installer_log_path(&game, &installer));
     crate::install_log::stage("收尾/写清单");
 
-    // 5. 找产物目录
-    let expected = match kind {
-        Kind::NeoForge => format!("neoforge-{ver}"),
-        _ => format!("{mc}-forge-{ver}"),
-    };
-    let produced = if versions_dir.join(&expected).is_dir() {
-        expected
-    } else {
-        dir_names(&versions_dir)
-            .into_iter()
-            .filter(|d| !before.contains(d))
-            .filter(|d| d.to_lowercase().contains("forge"))
-            .max_by_key(|d| d.len())
-            .ok_or_else(|| format!("{label} 安装器说成功了，但没找到新生成的版本目录"))?
-    };
-    let produced_dir = versions_dir.join(&produced);
-
-    // 6. 归位：目录改名 + json 改名 + 改 id
+    // 只接收启动安装器前独占创建的目录。
     let target = versions_dir.join(name);
-    if target.exists() {
-        return Err(format!("已经有一个叫 {name} 的版本了"));
-    }
-    std::fs::rename(&produced_dir, &target).map_err(|e| format!("搬目录失败：{e}"))?;
+    created.relocate(target.clone())?;
     let old_json = target.join(format!("{produced}.json"));
     let new_json = target.join(format!("{name}.json"));
     let text = std::fs::read_to_string(&old_json)
@@ -445,7 +444,7 @@ pub(crate) async fn install_forgelike(
         serde_json::to_string_pretty(&value).unwrap_or_default(),
     )
     .map_err(|e| format!("写入版本 json 失败：{e}"))?;
-    if old_json != new_json {
+    if !install::safe_fs::same_path(&old_json, &new_json) {
         let _ = std::fs::remove_file(&old_json);
     }
 

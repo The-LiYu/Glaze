@@ -529,6 +529,34 @@ pub(crate) fn load_head(skin_path: &str) -> (bool, slint::Image) {
     }
 }
 
+fn upload_account<'a>(
+    accounts: &'a mut [settings::Account],
+    original: &settings::Account,
+) -> Option<&'a mut settings::Account> {
+    accounts.iter_mut().find(|a| {
+        a.kind == "microsoft"
+            && a.uuid == original.uuid
+            && a.access_token == original.access_token
+            && a.refresh_token == original.refresh_token
+    })
+}
+
+#[test]
+fn skin_upload_follows_account_and_rejects_stale_sessions() {
+    let mut original = settings::Account::offline("original");
+    original.kind = "microsoft".into();
+    let mut other = settings::Account::offline("other");
+    other.kind = "microsoft".into();
+    let mut accounts = vec![other, original.clone()];
+    upload_account(&mut accounts, &original).unwrap().skin_url = "updated".into();
+    assert!(accounts[0].skin_url.is_empty());
+    assert_eq!(accounts[1].skin_url, "updated");
+    accounts[1].access_token = "new-session".into();
+    assert!(upload_account(&mut accounts, &original).is_none());
+    accounts.pop();
+    assert!(upload_account(&mut accounts, &original).is_none());
+}
+
 /// 选完皮肤后自动把本地皮肤推到 Mojang（正版账号才做，离线账号只提示本地生效）
 pub(crate) fn start_skin_upload(u: &AppWindow) {
     let cfg = settings::Settings::load();
@@ -567,7 +595,6 @@ pub(crate) fn start_skin_upload(u: &AppWindow) {
     u.set_show_toast(true);
 
     let client_id = auth::resolve_client_id(&cfg.ms_client_id);
-    let idx = cfg.selected_account;
     let weak = u.as_weak();
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
@@ -608,23 +635,21 @@ pub(crate) fn start_skin_upload(u: &AppWindow) {
             match res {
                 Ok((refreshed, skin_url, skin_variant)) => {
                     let mut cfg = settings::Settings::load();
+                    let Some(a) = upload_account(&mut cfg.accounts, &acc) else { return };
                     if let Some(p) = refreshed {
-                        if idx >= 0 && (idx as usize) < cfg.accounts.len() {
-                            let a = &mut cfg.accounts[idx as usize];
-                            a.access_token = p.access_token;
-                            a.refresh_token = p.refresh_token;
-                            a.expires_at = p.expires_at;
-                            a.xuid = p.xuid;
-                        }
+                        a.access_token = p.access_token;
+                        a.refresh_token = p.refresh_token;
+                        a.expires_at = p.expires_at;
+                        a.xuid = p.xuid;
                     }
-                    if idx >= 0 && (idx as usize) < cfg.accounts.len() {
-                        let a = &mut cfg.accounts[idx as usize];
-                        if !skin_url.is_empty() {
-                            a.skin_url = skin_url;
-                        }
-                        a.skin_variant = skin_variant;
+                    if !skin_url.is_empty() {
+                        a.skin_url = skin_url;
                     }
-                    let _ = cfg.save();
+                    a.skin_variant = skin_variant;
+                    if let Err(e) = cfg.save() {
+                        show_error_brief(&u, format!("皮肤已上传，但保存账号失败：{e}"));
+                        return;
+                    }
                     refresh_skin(&u, &cfg);
                     let name = if variant == "slim" { "纤细" } else { "经典" };
                     u.set_toast_text(SharedString::from(format!("皮肤已上传到 Mojang（{name}模型），重进游戏生效")));

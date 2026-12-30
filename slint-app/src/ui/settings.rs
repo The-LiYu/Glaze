@@ -4,6 +4,27 @@ use crate::prelude::*;
 
 use crate::cache;
 
+fn save_root_removal(
+    cfg: &settings::Settings,
+    switch: bool,
+    apply: impl FnOnce(&std::path::Path),
+) -> Result<(), String> {
+    cfg.save()?;
+    if switch {
+        apply(&cfg.active_root_path());
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_root_save_does_not_switch_runtime_path() {
+    let cfg = settings::Settings {
+        load_error: Some("fixture".into()),
+        ..Default::default()
+    };
+    assert!(save_root_removal(&cfg, true, |_| panic!("unexpected switch")).is_err());
+}
+
 fn busy(u: &AppWindow) {
     u.set_toast_text("缓存正在使用，请稍后重试".into());
     u.set_show_toast(true);
@@ -120,13 +141,14 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let id = id.to_string();
             let Some(pos) = cfg.game_roots.iter().position(|r| r.id == id) else { return };
             let removed = cfg.game_roots.remove(pos).name;
-            if cfg.active_root == id {
+            let switch = cfg.active_root == id;
+            if switch {
                 cfg.active_root = cfg.game_roots[0].id.clone();
-                let path = cfg.active_root_path();
+            }
+            match save_root_removal(&cfg, switch, |path| {
                 paths::set_game_root(&path.to_string_lossy());
                 let _ = paths::ensure_dirs();
-            }
-            match cfg.save() {
+            }) {
                 Ok(_) => {
                     let gr = paths::game_dir();
                     u.set_roots(ModelRc::new(VecModel::from(root_items(&cfg))));

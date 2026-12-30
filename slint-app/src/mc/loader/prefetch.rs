@@ -274,6 +274,22 @@ mod tests {
     }
 
     #[test]
+    fn installer_declared_output_takes_priority_over_guessed_name() {
+        let dir = temp_dir("output");
+        let jar = dir.join("installer.jar");
+        build_installer(
+            &jar,
+            r#"{"json":"/version.json","version":"fallback"}"#,
+            Some(r#"{"id":"custom-forge-output"}"#),
+        );
+        assert_eq!(
+            super::super::installer_output_id(&jar, super::super::Kind::Forge, "1.20.1", "47"),
+            "custom-forge-output"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn collects_profile_and_version_artifacts() {
         let dir = temp_dir("modern");
         let jar = dir.join("installer.jar");

@@ -83,8 +83,10 @@ pub fn default_name(mc: &str, kind: Kind, ver: &str) -> String {
     format!("{mc}-{}_{ver}", kind.label())
 }
 
-#[derive(serde::Serialize, Clone)]
+#[derive(serde::Serialize, Debug)]
 pub struct LoaderReport {
+    #[serde(skip)]
+    pub(crate) created: install::CreatedDir,
     pub name: String,
     pub loader: String,
     pub version: String,
@@ -206,49 +208,55 @@ pub async fn install(
         name.trim().to_string()
     };
     install::validate_name(&name)?;
+    install::safe_fs::validate_segment(mc)?;
+    if name.eq_ignore_ascii_case(mc) {
+        return Err("加载器实例名不能与原版版本号相同".into());
+    }
     if paths::versions_dir().join(&name).exists() {
         return Err(format!("已经有一个叫 {name} 的版本了"));
     }
     let _task_id = crate::install_log::begin(mc, kind.label(), &ver, &name);
     crate::install_log::stage("准备安装");
 
-    // 取消时要把这次顺带装出的底座（versions/<mc>）一起清掉，否则列表里会留下一个
-    // 看起来完整的「底层版本」。快照必须在动任何文件之前拍，用户原有的版本不会被动到。
     let versions_dir = paths::versions_dir();
-    let before_dirs = dir_names(&versions_dir);
-    let before_manifests = manifest_snapshot(&versions_dir);
     crate::log_info!("安装 {}：Minecraft {mc} / {}，实例 {name}", kind.label(), ver);
     let _cache = crate::cache::begin_install().await;
+    std::fs::create_dir_all(&versions_dir).map_err(|e| e.to_string())?;
+    let base = install::CreatedDir::reserve(versions_dir.join(mc))?;
+    let mut created = None;
     let installed = async {
-        let fresh_base = match kind {
+        match kind {
             Kind::Forge | Kind::NeoForge => {
                 let mut preparation = Progress::new("准备加载器安装器");
                 preparation.cancel = prog.cancel.clone();
                 let prepared = tokio::try_join!(
                     async {
-                        let fresh = ensure_vanilla(app, settings, mc, prog).await?;
+                        ensure_vanilla(app, settings, mc, prog, base.is_some()).await?;
                         // 原版先完成时，继续显示仍在下载的安装器，不能停在原版的 100%。
                         prog.set_report_source(Some(&preparation));
-                        Ok(fresh)
+                        Ok::<(), String>(())
                     },
                     prepare_forgelike(settings, kind, mc, &ver, &preparation)
                 );
                 prog.begin_batch();
                 prog.set_report_source(None);
-                let (fresh, installer) = prepared?;
-                install_forgelike(app, settings, kind, mc, (&ver, &name), prog, installer).await?;
-                fresh
+                let ((), installer) = prepared?;
+                let produced = installer_output_id(&installer, kind, mc, &ver);
+                install::safe_fs::validate_segment(&produced)?;
+                let dir = install::CreatedDir::create(versions_dir.join(&produced))?;
+                let output = created.insert(dir);
+                install_forgelike(app, settings, kind, mc, (&ver, &name), prog, (installer, produced, output)).await?;
             }
             _ => {
-                let (fresh, profile) = tokio::try_join!(
-                    ensure_vanilla(app, settings, mc, prog),
+                let ((), profile) = tokio::try_join!(
+                    ensure_vanilla(app, settings, mc, prog, base.is_some()),
                     prepare_profile(settings, kind, mc, &ver)
                 )?;
+                created = Some(install::CreatedDir::create(versions_dir.join(&name))?);
                 install_profile(app, settings, kind, mc, (&ver, &name), prog, profile).await?;
-                fresh
             }
         };
-        finalize_instance(mc, &name, fresh_base)
+        finalize_instance(mc, &name, base.as_ref())
     };
     if let Err(e) = installed.await {
         if e.contains("取消") {
@@ -256,8 +264,20 @@ pub async fn install(
             crate::install_log::mark_cancelled();
             crate::install_log::warn(&format!("安装已取消：{e}"));
             crate::install_log::finish(false);
-            rollback_install(&versions_dir, &before_dirs, &before_manifests);
+            if let Some(dir) = created {
+                dir.rollback();
+            }
+            if let Some(dir) = base {
+                if !base_referenced(mc) {
+                    dir.rollback();
+                }
+            }
         } else {
+            if matches!(kind, Kind::Forge | Kind::NeoForge) {
+                if let Some(dir) = created {
+                    dir.rollback();
+                }
+            }
             crate::log_error!("安装 {} 失败：{e}", kind.label());
             crate::install_log::error(&format!("安装失败：{e}"));
             crate::install_log::finish(false);
@@ -268,6 +288,7 @@ pub async fn install(
     crate::install_log::finish(true);
 
     Ok(LoaderReport {
+        created: created.ok_or("未记录新建实例目录")?,
         name,
         loader: kind.label().to_string(),
         version: ver,

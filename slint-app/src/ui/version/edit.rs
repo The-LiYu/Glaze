@@ -1135,8 +1135,6 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let cfg = settings::Settings::load();
             let weak = u.as_weak();
 
-            let fresh = !paths::versions_dir().join(&id).exists();
-            let id2 = id.clone();
             std::thread::spawn(move || {
                 let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
                     Ok(rt) => rt,
@@ -1161,10 +1159,6 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                         }
                         Err(e) => {
                             let cancelled = e.contains("取消");
-                            // 取消后如果这个版本目录原本不存在，清掉半成品
-                            if cancelled && fresh {
-                                let _ = std::fs::remove_dir_all(paths::versions_dir().join(&id2));
-                            }
                             push_log(
                                 &u,
                                 &format!(

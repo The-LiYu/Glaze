@@ -2,71 +2,21 @@
 
 use super::*;
 
-pub(crate) fn dir_names(dir: &Path) -> std::collections::HashSet<String> {
-    let mut out = std::collections::HashSet::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                out.insert(entry.file_name().to_string_lossy().to_string());
-            }
-        }
-    }
-    out
-}
-
-/// 安装失败时清掉本次新冒出来的版本目录（别把用户已有的版本误删）
-pub(crate) fn cleanup_new_dirs(dir: &Path, before: &std::collections::HashSet<String>) {
-    for name in dir_names(dir) {
-        if before.contains(&name) {
-            continue;
-        }
-        let _ = std::fs::remove_dir_all(dir.join(name));
-    }
-}
-
-/// 安装前有哪些版本带 `glaze/install.json`。
-///
-/// 取消/失败时要恢复到安装前的样子：原本没有清单的目录不能被这一次写的清单
-/// “变成”启动器管理的版本（否则界面上会多一个幽灵版本）。
-pub(crate) fn manifest_snapshot(dir: &Path) -> std::collections::HashSet<String> {
-    dir_names(dir)
-        .into_iter()
-        .filter(|id| dir.join(id).join("glaze").join("install.json").exists())
-        .collect()
-}
-
-/// 安装中途取消/失败时的回滚：删掉本次新建的版本目录，并还原安装清单的存在性。
-pub(crate) fn rollback_install(
-    dir: &Path,
-    before_dirs: &std::collections::HashSet<String>,
-    before_manifests: &std::collections::HashSet<String>,
-) {
-    for id in dir_names(dir) {
-        let m = dir.join(&id).join("glaze").join("install.json");
-        if !before_manifests.contains(&id) && m.exists() {
-            let _ = std::fs::remove_file(m);
-        }
-    }
-    cleanup_new_dirs(dir, before_dirs);
-}
-
 /// 装完的收尾：把底座原版 json 内联进实例 json、去掉 `inheritsFrom`，让实例自包含。
 ///
 /// 对齐 PCL 的合并安装——`versions/` 里只留 `<原版>-<加载器>` 一个目录。底座只有在
 /// “本次顺带装的”且“没有别的实例还靠它继承”时才会删；原版 json/jar 已经留在缓存里，
 /// 以后给同一个原版装另一个加载器不用重下。
-pub(crate) fn finalize_instance(mc: &str, name: &str, fresh_base: bool) -> Result<(), String> {
+pub(crate) fn finalize_instance(mc: &str, name: &str, base: Option<&install::CreatedDir>) -> Result<(), String> {
     crate::install_log::stage("收尾/写清单");
-    let _ = inline_base_json(mc, name)?;
-    if !fresh_base || base_referenced(mc) {
+    let merged = inline_base_json(mc, name)?;
+    let Some(base) = base else { return Ok(()) };
+    if !merged || base_referenced(mc) {
         return Ok(());
     }
+    base.verify()?;
     carry_manifest(mc, name);
-    let dir = paths::versions_dir().join(mc);
-    if dir.is_dir() {
-        std::fs::remove_dir_all(&dir).map_err(|e| format!("清理原版底座失败：{e}"))?;
-    }
-    Ok(())
+    base.remove()
 }
 
 /// 把 `versions/<mc>/<mc>.json` 内联进实例 json。真的合并了返回 true。
@@ -308,53 +258,80 @@ mod tests {
         f.write_all(b"{}").unwrap();
     }
 
-    #[test]
-    fn rollback_removes_new_dirs_and_manifests() {
-        let root = temp_dir("new");
-        // 安装前：有一个用户自己的版本（没有清单）
-        std::fs::create_dir_all(root.join("existing")).unwrap();
-        let before_dirs = dir_names(&root);
-        let before_manifests = manifest_snapshot(&root);
-
-        // 安装中途：新建了带清单的实例 + 顺带装出的底座，还顺手给用户裸目录写了清单
-        std::fs::create_dir_all(root.join("实例")).unwrap();
-        touch_manifest(&root, "实例");
-        std::fs::create_dir_all(root.join("1.20.1")).unwrap();
-        touch_manifest(&root, "1.20.1");
-        touch_manifest(&root, "existing");
-
-        rollback_install(&root, &before_dirs, &before_manifests);
-
-        // 本次新建的目录整个消失
-        assert!(!root.join("实例").exists(), "取消后不能留下半成品实例");
-        assert!(!root.join("1.20.1").exists(), "取消后不能留下底座版本");
-        // 用户原有目录保留，但本次新写的清单要删掉（否则它会被当成已装版本）
-        assert!(root.join("existing").is_dir(), "用户原有目录不能被删");
-        assert!(
-            !root.join("existing").join("glaze").join("install.json").exists(),
-            "原本没有清单的目录不能被这一次写出来"
-        );
-        let _ = std::fs::remove_dir_all(&root);
+    #[tokio::test]
+    async fn repairing_existing_base_never_grants_cleanup() {
+        // 游戏目录是进程全局状态，子进程隔离此用例与其他并行测试。
+        let root = temp_dir("repair");
+        if std::env::var_os("GLAZE_TEST_REPAIR_BASE").is_none() {
+            let result = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(std::thread::current().name().unwrap())
+                .env("GLAZE_TEST_REPAIR_BASE", "1")
+                .current_dir(&root)
+                .output().unwrap();
+            assert!(result.status.success(), "{result:?}");
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            std::fs::remove_dir_all(root).unwrap();
+            return;
+        }
+        paths::set_game_root(root.to_str().unwrap());
+        paths::set_cache_dir(root.to_str().unwrap());
+        let versions = paths::versions_dir();
+        let base = versions.join("1.20.1");
+        std::fs::create_dir_all(base.join("saves")).unwrap();
+        std::fs::write(base.join("saves/world"), b"keep").unwrap();
+        std::fs::write(base.join("1.20.1.jar"), b"fixture").unwrap();
+        std::fs::write(base.join("1.20.1.json"), r#"{"id":"1.20.1","assets":"missing"}"#).unwrap();
+        assert!(install::missing_files("1.20.1") > 0);
+        let owned = install::CreatedDir::reserve(base.clone()).unwrap();
+        ensure_vanilla(None, &Settings::default(), "1.20.1", &Progress::default(), owned.is_some())
+            .await.unwrap();
+        assert!(!manifest::path("1.20.1").exists());
+        std::fs::create_dir(versions.join("modded")).unwrap();
+        std::fs::write(
+            install::version_json_path("modded"),
+            r#"{"id":"modded","inheritsFrom":"1.20.1"}"#,
+        ).unwrap();
+        finalize_instance("1.20.1", "modded", owned.as_ref()).unwrap();
+        assert!(install::read_local_version("modded").unwrap().inherits_from.is_none());
+        assert_eq!(std::fs::read(base.join("saves/world")).unwrap(), b"keep");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn rollback_keeps_pre_existing_manifests() {
-        let root = temp_dir("keep");
-        std::fs::create_dir_all(root.join("old")).unwrap();
+    fn rollback_only_removes_owned_dirs() {
+        let root = temp_dir("new");
         touch_manifest(&root, "old");
-        let before_dirs = dir_names(&root);
-        let before_manifests = manifest_snapshot(&root);
-
-        // 安装过程中重新装了一遍 old（清单被覆盖），并新建一个实例
-        touch_manifest(&root, "old");
-        std::fs::create_dir_all(root.join("new")).unwrap();
+        let owned = install::CreatedDir::create(root.join("new")).unwrap();
         touch_manifest(&root, "new");
-
-        rollback_install(&root, &before_dirs, &before_manifests);
-
-        assert!(root.join("old").join("glaze").join("install.json").exists(), "原有清单不能删");
+        touch_manifest(&root, "other-forge");
+        owned.rollback();
         assert!(!root.join("new").exists());
-        let _ = std::fs::remove_dir_all(&root);
+        for id in ["old", "other-forge"] {
+            assert!(root.join(id).join("glaze/install.json").is_file());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rollback_rejects_replaced_directory_after_relocation() {
+        let root = temp_dir("replace");
+        let mut owned = install::CreatedDir::create(root.join("produced")).unwrap();
+        owned.relocate(root.join("target")).unwrap();
+        std::fs::rename(root.join("target"), root.join("moved")).unwrap();
+        touch_manifest(&root, "target");
+        assert!(owned.remove().is_err());
+        assert!(root.join("target/glaze/install.json").is_file());
+        drop(owned);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn loader_rejects_base_name_before_install() {
+        let result = super::super::install(
+            None, &Settings::default(), Kind::Fabric, "23w01a", "test", " 23W01A ",
+            &Progress::default(),
+        ).await;
+        assert!(result.unwrap_err().contains("原版版本号"));
     }
 }
-

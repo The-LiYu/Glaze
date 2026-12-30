@@ -571,14 +571,9 @@ pub async fn import(
     let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("不是有效的 zip：{e}"))?;
 
     let kind = sniff(&mut zip)?;
-    // 取消/失败时把本次新冒出来的版本目录与安装清单一并回滚：装加载器会顺带装一份
-    // 原版底座（versions/<原版>），中途取消如果不清理，界面上就会多出一个「底层版本」。
-    // 快照在装之前拍，用户已有的版本不会被动到。
-    let versions_dir = paths::versions_dir();
-    let before_dirs = loader::dir_names(&versions_dir);
-    let before_manifests = loader::manifest_snapshot(&versions_dir);
+    let mut created = None;
     let res = match kind {
-        PackKind::Mrpack => import_mrpack(app, settings, &mut zip, name_hint, prog).await,
+        PackKind::Mrpack => import_mrpack(app, settings, &mut zip, name_hint, prog, &mut created).await,
         PackKind::NestedMrpack(entry) => {
             prog.set_label("解开外层压缩包");
             let tmp = unwrap_mrpack(&mut zip, &entry, pack_path)?;
@@ -586,13 +581,15 @@ pub async fn import(
             let _ = std::fs::remove_file(&tmp);
             res
         }
-        PackKind::CurseForge => import_curseforge(app, settings, &mut zip, name_hint, prog).await,
-        PackKind::GameBody => import_game_body(settings, &mut zip, pack_path, name_hint, prog),
+        PackKind::CurseForge => import_curseforge(app, settings, &mut zip, name_hint, prog, &mut created).await,
+        PackKind::GameBody => import_game_body(settings, &mut zip, pack_path, name_hint, prog, &mut created),
     };
     if let Err(e) = &res {
         crate::log_error!("整合包导入失败：{}：{e}", pack_path.display());
         if e.contains("取消") {
-            loader::rollback_install(&versions_dir, &before_dirs, &before_manifests);
+            if let Some(dir) = created {
+                dir.rollback();
+            }
         }
     } else if let Ok(r) = &res {
         crate::log_info!(
@@ -1060,6 +1057,7 @@ async fn import_mrpack<R: Read + Seek>(
     zip: &mut ZipArchive<R>,
     name_hint: &str,
     prog: &Progress,
+    created: &mut Option<install::CreatedDir>,
 ) -> Result<PackReport, String> {
     let t_start = Instant::now();
     prog.set_label("读取整合包");
@@ -1085,12 +1083,13 @@ async fn import_mrpack<R: Read + Seek>(
     match detect_loader(&index.dependencies) {
         Some((kind, ver)) => {
             prog.set_label(&format!("安装 {} {}", kind.label(), mc));
-            loader::install(Some(app), settings, kind, &mc, &ver, &name, prog).await?;
+            *created = Some(loader::install(Some(app), settings, kind, &mc, &ver, &name, prog).await?.created);
             loader_label = kind.label().to_string();
             loader_ver = ver;
         }
         None => {
             prog.set_label(&format!("安装原版 {mc}"));
+            *created = Some(install::CreatedDir::create(paths::versions_dir().join(&name))?);
             install::install(Some(app), settings, &mc, &name, prog).await?;
             loader_label = "无".into();
             loader_ver = String::new();
@@ -1158,6 +1157,7 @@ async fn import_curseforge<R: Read + Seek>(
     zip: &mut ZipArchive<R>,
     name_hint: &str,
     prog: &Progress,
+    created: &mut Option<install::CreatedDir>,
 ) -> Result<PackReport, String> {
     prog.set_label("读取 manifest.json");
     let (m, mc, loader_parsed) = parse_cf_manifest(zip)?;
@@ -1170,12 +1170,13 @@ async fn import_curseforge<R: Read + Seek>(
     match loader_parsed {
         Some((kind, ver)) => {
             prog.set_label(&format!("安装 {} {}", kind.label(), mc));
-            loader::install(Some(app), settings, kind, &mc, &ver, &name, prog).await?;
+            *created = Some(loader::install(Some(app), settings, kind, &mc, &ver, &name, prog).await?.created);
             loader_label = kind.label().to_string();
             loader_ver = ver;
         }
         None => {
             prog.set_label(&format!("安装原版 {mc}"));
+            *created = Some(install::CreatedDir::create(paths::versions_dir().join(&name))?);
             install::install(Some(app), settings, &mc, &name, prog).await?;
             loader_label = "无".into();
             loader_ver = String::new();
@@ -1241,6 +1242,7 @@ fn import_game_body<R: Read + Seek>(
     pack_path: &Path,
     name_hint: &str,
     prog: &Progress,
+    created: &mut Option<install::CreatedDir>,
 ) -> Result<PackReport, String> {
     prog.set_label("读取游戏本体");
     let body = find_game_body(zip)
@@ -1286,7 +1288,7 @@ fn import_game_body<R: Read + Seek>(
     files::check_new_instance(&paths::game_dir(), &name)?;
 
     let inst_root = paths::versions_dir().join(&name);
-    std::fs::create_dir(&inst_root).map_err(|e| format!("创建游戏实例失败：{e}"))?;
+    *created = Some(install::CreatedDir::create(inst_root.clone())?);
     let mut written = 0usize;
     prog.set_label("解压游戏本体");
 
@@ -1302,7 +1304,6 @@ fn import_game_body<R: Read + Seek>(
     let mut copy_buf = vec![0; COPY_BUFFER_SIZE];
     for i in 0..zip.len() {
         if prog.cancelled() {
-            let _ = std::fs::remove_dir_all(&inst_root);
             return Err("已取消".into());
         }
         let mut entry = zip.by_index(i).map_err(|e| format!("读取游戏条目失败：{e}"))?;

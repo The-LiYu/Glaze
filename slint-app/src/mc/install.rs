@@ -306,6 +306,63 @@ async fn ensure_asset_index(mirror: &Mirror, index: &AssetIndexRef) -> Result<As
     Ok(data)
 }
 
+/// 只有独占创建成功的目录才能回滚。保留句柄，避免同名目录被替换后误删。
+#[derive(Debug)]
+pub(crate) struct CreatedDir {
+    path: PathBuf,
+    handle: std::fs::File,
+}
+
+impl CreatedDir {
+    pub(crate) fn reserve(path: PathBuf) -> Result<Option<Self>, String> {
+        match std::fs::create_dir(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
+            Err(e) => return Err(format!("创建版本目录失败 {}：{e}", path.display())),
+        }
+        let (handle, _, _) = cloning::open_plain_dir(&path, "新建版本目录")
+            .map_err(|e| format!("无法确认新建目录身份：{e:?}"))?;
+        Ok(Some(Self { path, handle }))
+    }
+
+    pub(crate) fn create(path: PathBuf) -> Result<Self, String> {
+        Self::reserve(path)?.ok_or_else(|| "版本目录已存在，请换个名字".into())
+    }
+
+    pub(crate) fn verify(&self) -> Result<(), String> {
+        let id = cloning::directory_id(&self.handle).map_err(|e| e.to_string())?;
+        let (_, current, _) = cloning::open_plain_dir(&self.path, "安装目录")
+            .map_err(|e| format!("无法确认安装目录身份：{e:?}"))?;
+        if id != current {
+            return Err(format!("安装目录已被替换：{}", self.path.display()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn relocate(&mut self, target: PathBuf) -> Result<(), String> {
+        self.verify()?;
+        if !safe_fs::same_path(&self.path, &target) {
+            if target.try_exists().map_err(|e| e.to_string())? {
+                return Err("目标版本目录已存在".into());
+            }
+            std::fs::rename(&self.path, &target).map_err(|e| format!("搬目录失败：{e}"))?;
+            self.path = target;
+        }
+        self.verify()
+    }
+
+    pub(crate) fn remove(&self) -> Result<(), String> {
+        self.verify()?;
+        std::fs::remove_dir_all(&self.path).map_err(|e| format!("清理安装目录失败：{e}"))
+    }
+
+    pub(crate) fn rollback(self) {
+        if let Err(e) = self.remove() {
+            crate::log_warn!("跳过安装回滚：{e}");
+        }
+    }
+}
+
 /// 安装（或补全）一个版本；target 为本地目录名，可与官方版本号不同
 pub async fn install(
     app: Option<&Emitter>,
@@ -314,8 +371,31 @@ pub async fn install(
     target: &str,
     prog: &Progress,
 ) -> Result<(), String> {
+    let name = if target.trim().is_empty() { id } else { target.trim() };
+    prog.ensure_not_cancelled()?;
+    let versions = paths::versions_dir();
+    std::fs::create_dir_all(&versions).map_err(|e| e.to_string())?;
+    let created = CreatedDir::reserve(versions.join(name))?;
     prog.enable_verify_cache();
-    install_inner(app, settings, id, target, prog, false).await
+    let result = install_inner(app, settings, id, target, prog, false, true).await;
+    if result.as_ref().is_err_and(|e| e.contains("取消")) {
+        if let Some(dir) = created {
+            dir.rollback();
+        }
+    }
+    result
+}
+
+/// 借用用户已有的原版时只补文件，不能把原本没有清单的目录变成托管实例。
+pub(crate) async fn install_base(
+    app: Option<&Emitter>,
+    settings: &crate::settings::Settings,
+    mc: &str,
+    prog: &Progress,
+    owned: bool,
+) -> Result<(), String> {
+    prog.enable_verify_cache();
+    install_inner(app, settings, mc, mc, prog, false, owned).await
 }
 
 pub async fn repair(
@@ -325,7 +405,7 @@ pub async fn repair(
     prog: &Progress,
 ) -> Result<(), String> {
     prog.disable_verify_cache();
-    install_inner(app, settings, id, id, prog, true).await
+    install_inner(app, settings, id, id, prog, true, true).await
 }
 
 async fn install_inner(
@@ -335,6 +415,7 @@ async fn install_inner(
     target: &str,
     prog: &Progress,
     deep: bool,
+    allow_new_manifest: bool,
 ) -> Result<(), String> {
     // 整段安装常驻上报：中途有不开下载的阶段（Java、安装器），没有它界面就收不到进度
     let _keep = prog.keep_reporting(app.cloned(), "install-progress");
@@ -365,7 +446,7 @@ async fn install_inner(
     // 继承版本先装父版本
     if let Some(parent) = vjson.inherits_from.clone() {
         if !parent.is_empty() {
-            Box::pin(install_inner(app, settings, &parent, &parent, prog, deep)).await?;
+            Box::pin(install_inner(app, settings, &parent, &parent, prog, deep, allow_new_manifest)).await?;
         }
     }
 
@@ -563,6 +644,9 @@ async fn install_inner(
         pack_version,
         files: manifest_files,
     };
+    if !allow_new_manifest && !manifest::path(target).is_file() {
+        return Ok(());
+    }
     if let Err(e) = manifest::write(target, &manifest) {
         crate::log_warn!("写安装清单失败：{e}");
     } else {

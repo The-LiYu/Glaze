@@ -223,7 +223,6 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let cfg = settings::Settings::load();
             let weak = u.as_weak();
 
-            let fresh = true; // 上面已确认目录不存在
             let name2 = name.clone();
             let mc2 = mc_id.clone();
             std::thread::spawn(move || {
@@ -274,9 +273,6 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                         }
                         Err(e) => {
                             let cancelled = e.contains("取消");
-                            if cancelled && fresh {
-                                let _ = std::fs::remove_dir_all(paths::versions_dir().join(&name2));
-                            }
                             push_log(
                                 &u,
                                 &format!(

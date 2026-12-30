@@ -231,7 +231,6 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             let weak = u.as_weak();
 
             let name2 = name.clone();
-            let fresh = !paths::versions_dir().join(&name).exists();
             std::thread::spawn(move || {
                 let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
                     Ok(rt) => rt,
@@ -267,9 +266,6 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                         }
                         Err(e) => {
                             let cancelled = e.contains("取消");
-                            if cancelled && fresh {
-                                let _ = std::fs::remove_dir_all(paths::versions_dir().join(&name2));
-                            }
                             push_log(
                                 &u,
                                 &format!(
