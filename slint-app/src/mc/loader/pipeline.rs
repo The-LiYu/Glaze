@@ -24,7 +24,7 @@ pub(crate) async fn ensure_vanilla(
             return Ok(());
         }
     } else {
-        // 上次合并安装后删掉的底座，从缓存里恢复：json / jar 有缓存，libraries 与 assets 本该在共享目录
+        // 上次合并安装后移出的底座，从缓存里恢复：json / jar 有缓存，libraries 与 assets 本该在共享目录
         let cache = vanilla_cache_dir(mc);
         let cached_json = cache.join(format!("{mc}.json"));
         let cached_jar = cache.join(format!("{mc}.jar"));

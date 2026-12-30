@@ -3,6 +3,20 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// 在目标同一目录完成写入和同步，最后一步才替换原件。
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let temp = path.with_file_name(format!(".glaze-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = fs::File::create_new(&temp)?;
+    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    let result = result.and_then(|_| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
 /// 校验单个路径片段（拒绝空串、`.`、`..`、控制/非法字符、尾随点或空格、Windows 保留名）。
 pub(crate) fn validate_segment(seg: &str) -> Result<(), String> {
     if seg.is_empty() || seg == "." || seg == ".." {

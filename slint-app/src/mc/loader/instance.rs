@@ -5,7 +5,8 @@ use super::*;
 /// 装完的收尾：把底座原版 json 内联进实例 json、去掉 `inheritsFrom`，让实例自包含。
 ///
 /// 对齐 PCL 的合并安装——`versions/` 里只留 `<原版>-<加载器>` 一个目录。底座只有在
-/// “本次顺带装的”且“没有别的实例还靠它继承”时才会删；原版 json/jar 已经留在缓存里，
+/// “本次顺带装的”且“没有别的实例还靠它继承”时才会移出，非空目录保留在 Glaze-Recovery；
+/// 原版 json/jar 已经留在缓存里，
 /// 以后给同一个原版装另一个加载器不用重下。
 pub(crate) fn finalize_instance(mc: &str, name: &str, base: Option<&install::CreatedDir>) -> Result<(), String> {
     crate::install_log::stage("收尾/写清单");
@@ -16,7 +17,7 @@ pub(crate) fn finalize_instance(mc: &str, name: &str, base: Option<&install::Cre
     }
     base.verify()?;
     carry_manifest(mc, name)?;
-    base.remove()
+    base.retire()
 }
 
 /// 把 `versions/<mc>/<mc>.json` 内联进实例 json。真的合并了返回 true。
@@ -189,10 +190,10 @@ pub(crate) fn base_referenced(mc: &str) -> bool {
     false
 }
 
-/// 底座的安装清单并进实例清单：底座目录删掉后，“重补”还知道要检查哪些原版库
+/// 底座的安装清单并进实例清单：底座目录移出后，“重补”还知道要检查哪些原版库
 pub(crate) fn carry_manifest(mc: &str, name: &str) -> Result<(), String> {
-    let Some(base) = manifest::load(mc) else { return Ok(()) };
-    let mut inst = manifest::load(name).ok_or_else(|| format!("无法读取实例 {name} 的安装清单"))?;
+    let Some(base) = manifest::load_checked(mc)? else { return Ok(()) };
+    let mut inst = manifest::load_checked(name)?.ok_or_else(|| format!("无法读取实例 {name} 的安装清单"))?;
     let known: std::collections::HashSet<String> = inst.files.iter().map(|f| f.path.clone()).collect();
     let mut added = false;
     for file in base.files {
@@ -215,7 +216,7 @@ pub(crate) fn write_manifest(
     mc: &str,
     files: Vec<manifest::ManifestFile>,
 ) -> Result<(), String> {
-    let (asset_index, asset_count) = match manifest::load(mc) {
+    let (asset_index, asset_count) = match manifest::load_checked(mc)? {
         Some(m) => (m.asset_index, m.asset_count),
         None => (
             install::load_merged(mc).map(|m| m.assets).unwrap_or_default(),
@@ -302,22 +303,65 @@ mod tests {
         finalize_instance("1.20.1", "modded", owned.as_ref()).unwrap();
         assert!(install::read_local_version("modded").unwrap().inherits_from.is_none());
         assert_eq!(std::fs::read(base.join("saves/world")).unwrap(), b"keep");
+        // 本次新建的底座只有在最后一个引用解除后才移出，保留外部写入。
+        let fresh = install::CreatedDir::create(versions.join("fresh")).unwrap();
+        std::fs::write(install::version_json_path("fresh"), r#"{"id":"fresh"}"#).unwrap();
+        std::fs::write(versions.join("fresh/external"), b"keep").unwrap();
+        for id in ["child-a", "child-b"] {
+            std::fs::create_dir(versions.join(id)).unwrap();
+            std::fs::write(install::version_json_path(id),
+                format!(r#"{{"id":"{id}","inheritsFrom":"fresh"}}"#)).unwrap();
+        }
+        finalize_instance("fresh", "child-a", Some(&fresh)).unwrap();
+        assert!(versions.join("fresh").is_dir());
+        finalize_instance("fresh", "child-b", Some(&fresh)).unwrap();
+        drop(fresh);
+        assert!(!versions.join("fresh").exists());
+        let recovered = std::fs::read_dir(root.join("Glaze-Recovery")).unwrap()
+            .next().unwrap().unwrap().path();
+        assert_eq!(std::fs::read(recovered.join("external")).unwrap(), b"keep");
+        assert!(recovered.join("fresh.json").is_file());
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn rollback_only_removes_owned_dirs() {
-        let root = temp_dir("new");
+        let game = temp_dir("new");
+        let root = game.join("versions");
         touch_manifest(&root, "old");
+        install::CreatedDir::create(root.join("empty")).unwrap().rollback();
+        assert!(!root.join("empty").exists());
+        assert!(!game.join("Glaze-Recovery").exists());
         let owned = install::CreatedDir::create(root.join("new")).unwrap();
         touch_manifest(&root, "new");
+        std::fs::write(root.join("new/external.txt"), b"keep").unwrap();
         touch_manifest(&root, "other-forge");
         owned.rollback();
         assert!(!root.join("new").exists());
+        let mut entries = std::fs::read_dir(game.join("Glaze-Recovery")).unwrap();
+        let recovered = entries.next().unwrap().unwrap().path();
+        assert!(entries.next().is_none());
+        drop(entries);
+        assert_eq!(std::fs::read(recovered.join("external.txt")).unwrap(), b"keep");
+        assert!(recovered.join("glaze/install.json").is_file());
         for id in ["old", "other-forge"] {
             assert!(root.join(id).join("glaze/install.json").is_file());
         }
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(game).unwrap();
+    }
+
+    #[test]
+    fn blocked_recovery_keeps_original_directory() {
+        let game = temp_dir("blocked-recovery");
+        let versions = game.join("versions");
+        std::fs::create_dir(&versions).unwrap();
+        let owned = install::CreatedDir::create(versions.join("new")).unwrap();
+        std::fs::write(versions.join("new/keep"), b"external").unwrap();
+        std::fs::write(game.join("Glaze-Recovery"), b"blocked").unwrap();
+        owned.rollback();
+        assert_eq!(std::fs::read(versions.join("new/keep")).unwrap(), b"external");
+        assert_eq!(std::fs::read(game.join("Glaze-Recovery")).unwrap(), b"blocked");
+        std::fs::remove_dir_all(game).unwrap();
     }
 
     #[test]
@@ -327,7 +371,7 @@ mod tests {
         owned.relocate(root.join("target")).unwrap();
         std::fs::rename(root.join("target"), root.join("moved")).unwrap();
         touch_manifest(&root, "target");
-        assert!(owned.remove().is_err());
+        assert!(owned.retire().is_err());
         assert!(root.join("target/glaze/install.json").is_file());
         drop(owned);
         std::fs::remove_dir_all(root).unwrap();

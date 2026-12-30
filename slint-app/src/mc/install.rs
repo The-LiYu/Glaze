@@ -31,8 +31,19 @@ pub fn set_note(id: &str, note: &str) -> Result<(), String> {
     }
     let pcl = dir.join("PCL");
     std::fs::create_dir_all(&pcl).map_err(|e| e.to_string())?;
-    let ini = pcl.join("Setup.ini");
-    let text = std::fs::read_to_string(&ini).unwrap_or_default();
+    update_note(&pcl.join("Setup.ini"), note)
+}
+
+fn update_note(ini: &Path, note: &str) -> Result<(), String> {
+    let text = match std::fs::read_to_string(ini) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("读取 PCL 配置失败，已保留原文件：{e}")),
+    };
+    let (bom, text) = match text.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", text.as_str()),
+    };
     let note = note.trim();
     let mut lines: Vec<String> = text.lines().map(|s| s.to_string()).collect();
     let mut has_custom = false;
@@ -47,7 +58,8 @@ pub fn set_note(id: &str, note: &str) -> Result<(), String> {
     }
     let crlf = text.contains("\r\n");
     let eol = if crlf { "\r\n" } else { "\n" };
-    std::fs::write(&ini, lines.join(eol) + eol).map_err(|e| e.to_string())
+    let updated = format!("{bom}{}{eol}", lines.join(eol));
+    safe_fs::write_atomic(ini, updated.as_bytes()).map_err(|e| format!("写入 PCL 配置失败：{e}"))
 }
 
 pub fn manifest_cache_path() -> PathBuf {
@@ -365,14 +377,45 @@ impl CreatedDir {
         self.verify()
     }
 
-    pub(crate) fn remove(&self) -> Result<(), String> {
+    pub(crate) fn retire(&self) -> Result<(), String> {
         self.verify()?;
-        std::fs::remove_dir_all(&self.path).map_err(|e| format!("清理安装目录失败：{e}"))
+        let path = &self.path;
+        #[cfg(windows)]
+        let id = cloning::directory_id(&self.handle).map_err(|e| e.to_string())?;
+        if std::fs::read_dir(path).map_err(|e| e.to_string())?.next().is_none() {
+            #[cfg(windows)]
+            return cloning::delete_dir_checked(path, id);
+            #[cfg(not(windows))]
+            return std::fs::remove_dir(path).map_err(|e| e.to_string());
+        }
+
+        // 目录内可能已有其他程序写入的文件。以创建时的游戏根为准，整目录保留。
+        let root = path.parent().and_then(Path::parent).ok_or("无法定位游戏根目录")?;
+        let recovery = root.join("Glaze-Recovery");
+        match std::fs::create_dir(&recovery) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("创建恢复目录失败：{e}")),
+        }
+        let (_pin, _, _) = cloning::open_plain_dir_locked(&recovery, "恢复目录")
+            .map_err(|e| format!("无法确认恢复目录：{e:?}"))?;
+        let target = std::path::absolute(recovery.join(uuid::Uuid::new_v4().to_string()))
+            .map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        safe_fs::rename_handle_noreplace(&cloning::open_dir_for_removal(path, id)?, &target)
+            .map_err(|e| format!("隔离安装目录失败：{e}"))?;
+        #[cfg(not(windows))]
+        {
+            self.verify()?;
+            std::fs::rename(path, &target).map_err(|e| format!("隔离安装目录失败：{e}"))?;
+        }
+        crate::log_warn!("已保留非空安装目录 {}，恢复路径：{}", path.display(), target.display());
+        Ok(())
     }
 
     pub(crate) fn rollback(self) {
-        if let Err(e) = self.remove() {
-            crate::log_warn!("跳过安装回滚：{e}");
+        if let Err(e) = self.retire() {
+            crate::log_warn!("跳过安装回滚 {}：{e}", self.path.display());
         }
     }
 }
@@ -689,7 +732,10 @@ async fn install_one(
         }
     }
 
-    let prev = manifest::load(target);
+    let prev = manifest::load_checked(target)?;
+    if !allow_new_manifest && prev.is_none() {
+        return Ok(());
+    }
     let source = prev
         .as_ref()
         .map(|m| m.source.clone())
@@ -712,12 +758,8 @@ async fn install_one(
         pack_version,
         files: manifest_files,
     };
-    if allow_new_manifest || manifest::path(target).try_exists()
-        .map_err(|e| format!("检查版本 {target} 的安装清单失败：{e}"))?
-    {
-        manifest::write(target, &manifest)
-            .map_err(|e| format!("写入版本 {target} 的安装清单失败：{e}"))?;
-    }
+    manifest::write(target, &manifest)
+        .map_err(|e| format!("写入版本 {target} 的安装清单失败：{e}"))?;
     crate::log_info!("版本 {target} 安装完成");
     Ok(())
 }
@@ -891,6 +933,21 @@ pub fn detail(id: &str) -> Result<VersionDetail, String> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn note_preserves_unreadable_config_and_existing_fields() {
+        let dir = crate::util::temp_test_dir("pcl-note");
+        let ini = dir.join("Setup.ini");
+        super::update_note(&ini, "first").unwrap();
+        assert_eq!(std::fs::read_to_string(&ini).unwrap(), "CustomInfo:first\n");
+        std::fs::write(&ini, [0xff, 0xfe, 0x41, 0]).unwrap();
+        assert!(super::update_note(&ini, "replace").is_err());
+        assert_eq!(std::fs::read(&ini).unwrap(), [0xff, 0xfe, 0x41, 0]);
+        std::fs::write(&ini, "\u{feff}CustomInfo:old\r\nOther:keep\r\n").unwrap();
+        super::update_note(&ini, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&ini).unwrap(), "\u{feff}CustomInfo:new\r\nOther:keep\r\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn install_json_requires_id_and_client_or_parent() {
         let check = |text: &str, local| {

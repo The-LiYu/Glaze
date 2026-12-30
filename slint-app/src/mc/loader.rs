@@ -9,7 +9,7 @@
 //!
 //! 两条管道最后都走 `finalize_instance`：把原版 json 内联进实例 json、去掉 `inheritsFrom`
 //! （对齐 PCL 的合并安装，装完只剩 `<原版>-<加载器>` 一个目录）。只有底座是本次顺带装的、
-//! 且没有别的实例还依赖它时，才会连底座目录一起删掉。
+//! 且没有别的实例还依赖它时，才会移出底座目录，非空内容保留在 Glaze-Recovery。
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::Deserialize;

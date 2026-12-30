@@ -2332,7 +2332,7 @@ fn delete_file_checked(path: &Path, expected: FileId) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn delete_dir_checked(path: &Path, expected: (u64, u64)) -> Result<(), String> {
+pub(super) fn open_dir_for_removal(path: &Path, expected: (u64, u64)) -> Result<fs::File, String> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
@@ -2355,6 +2355,12 @@ fn delete_dir_checked(path: &Path, expected: (u64, u64)) -> Result<(), String> {
     if id != expected {
         return Err("暂存目录身份已变化".into());
     }
+    Ok(dir)
+}
+
+#[cfg(windows)]
+pub(super) fn delete_dir_checked(path: &Path, expected: (u64, u64)) -> Result<(), String> {
+    let dir = open_dir_for_removal(path, expected)?;
     mark_delete_handle(&dir).map_err(|e| format!("标记删除暂存目录失败：{e}"))?;
     drop(dir);
     Ok(())

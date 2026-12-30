@@ -54,8 +54,22 @@ pub fn path(id: &str) -> PathBuf {
 }
 
 pub fn load(id: &str) -> Option<InstallManifest> {
-    let text = std::fs::read_to_string(path(id)).ok()?;
-    serde_json::from_str(&text).ok()
+    load_checked(id).ok().flatten()
+}
+
+/// 只允许确实缺失的清单使用旧实例的默认值。
+pub(crate) fn load_checked(id: &str) -> Result<Option<InstallManifest>, String> {
+    read_manifest(&path(id))
+}
+
+fn read_manifest(file: &Path) -> Result<Option<InstallManifest>, String> {
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("读取安装清单失败 {}：{e}", file.display())),
+    };
+    serde_json::from_str(&text).map(Some)
+        .map_err(|e| format!("解析安装清单失败 {}：{e}", file.display()))
 }
 
 pub fn write(id: &str, m: &InstallManifest) -> Result<(), String> {
@@ -64,7 +78,8 @@ pub fn write(id: &str, m: &InstallManifest) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let text = serde_json::to_string_pretty(m).map_err(|e| e.to_string())?;
-    std::fs::write(&file, text).map_err(|e| e.to_string())
+    super::install::safe_fs::write_atomic(&file, text.as_bytes())
+        .map_err(|e| format!("写入安装清单失败 {}：{e}", file.display()))
 }
 
 /// 绝对路径 → 相对游戏根、带 / 的路径
@@ -110,6 +125,38 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_manifest_distinguishes_missing_unreadable_and_invalid() {
+        let dir = crate::util::temp_test_dir("checked-manifest");
+        let file = dir.join("install.json");
+        assert!(read_manifest(&file).unwrap().is_none());
+        assert!(read_manifest(&dir).is_err());
+        std::fs::write(&file, b"{").unwrap();
+        assert!(read_manifest(&file).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"{");
+        std::fs::write(&file, br#"{"schema":1,"pack_name":"demo"}"#).unwrap();
+        assert_eq!(read_manifest(&file).unwrap().unwrap().pack_name, "demo");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_replace_failure_keeps_manifest_and_cleans_temp() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use crate::mc::install::safe_fs::write_atomic;
+        let dir = crate::util::temp_test_dir("locked-manifest");
+        let file = dir.join("install.json");
+        write_atomic(&file, b"old").unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
+        assert!(write_atomic(&file, b"new").is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        drop(lock);
+        write_atomic(&file, b"new").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn epoch_converts_to_iso() {

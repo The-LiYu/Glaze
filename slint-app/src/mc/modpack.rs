@@ -1368,7 +1368,7 @@ fn import_game_body<R: Read + Seek>(
     }
 
     // 补 install.json + 备注
-    let mut mf = manifest::load(&name).unwrap_or_default();
+    let mut mf = manifest::load_checked(&name)?.unwrap_or_default();
     mf.schema = 1;
     mf.source = "modpack".into();
     mf.pack_name = if orig_id.is_empty() { stem.clone() } else { orig_id.clone() };
@@ -1411,7 +1411,7 @@ fn finish_pack(
     overrides: usize,
 ) -> Result<PackReport, String> {
     // 回写 install.json：source 记成 modpack，包名与版本一并留下
-    let mut m = manifest::load(name).unwrap_or_default();
+    let mut m = manifest::load_checked(name)?.unwrap_or_default();
     m.schema = 1;
     m.source = "modpack".into();
     m.pack_name = meta.pack.clone();
