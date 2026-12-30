@@ -177,21 +177,10 @@ pub fn bind(ui: &AppWindow) {
                         }
                     }
                 });
-                let exe = match update::apply_update(&staged) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        finish_install_err(&w, e);
-                        return;
-                    }
-                };
-                // 先放掉单实例互斥体，新进程才能正常启动
-                crate::boot::release_single_instance();
-                match std::process::Command::new(&exe).spawn() {
-                    Ok(_) => {
+                match update::apply_update(staged) {
+                    Ok(exe) => {
                         log_info!("更新完成，已启动新版本：{}", exe.display());
                         let _ = slint::invoke_from_event_loop(move || {
-                            INSTALLING.store(false, Ordering::SeqCst);
-                            BUSY.store(false, Ordering::SeqCst);
                             if let Some(u) = w.upgrade() {
                                 crate::window_state::capture(u.window());
                                 let _ = u.hide();
@@ -199,7 +188,7 @@ pub fn bind(ui: &AppWindow) {
                             let _ = slint::quit_event_loop();
                         });
                     }
-                    Err(e) => finish_install_err(&w, format!("新版本已写入，但自动重启失败，请手动打开：{e}")),
+                    Err(e) => finish_install_err(&w, e),
                 }
             });
         });

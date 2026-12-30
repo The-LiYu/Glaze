@@ -77,6 +77,7 @@ fn run_bisect_recovery(settings: &settings::Settings) -> Result<(), slint::Platf
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    let update_receipt = update::take_receipt();
     let shortcut = match mc::install::shortcut::parse_args(std::env::args_os()) {
         Ok(target) => target,
         Err(err) => {
@@ -129,8 +130,6 @@ fn main() -> Result<(), slint::PlatformError> {
     paths::set_game_root(&settings.active_root_path().to_string_lossy());
     paths::set_cache_dir(&settings.cache_dir);
     let _ = paths::ensure_dirs();
-    // 清掉上次自动更新留下的 *.old
-    update::cleanup_old_exe();
     // 日志要在设置与目录就绪后初始化；panic hook 依赖它，必须排在后面
     logging::init(&settings);
     install_panic_hook();
@@ -768,6 +767,9 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     ui.show()?;
+    if let Some(receipt) = update_receipt {
+        update::confirm_startup(receipt);
+    }
     crate::ui::pack::bind(&ui);
     if let Some(target) = shortcut {
         // 在窗口与所有普通启动回调就绪后，再核验原证明并启动精确实例。

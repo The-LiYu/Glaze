@@ -214,6 +214,11 @@ pub(crate) fn capture(win: &slint::Window) {
 }
 
 pub(crate) fn handle_close_request(u: &AppWindow) -> slint::CloseRequestResponse {
+    if crate::ui::update::is_installing(u) {
+        u.set_toast_text("正在更新启动器，请等待更新或回滚完成后再关闭".into());
+        u.set_show_toast(true);
+        return slint::CloseRequestResponse::KeepWindowShown;
+    }
     if let Some(msg) = crate::ui::resource::busy_message(u) {
         u.set_toast_text(msg.into());
         u.set_show_toast(true);

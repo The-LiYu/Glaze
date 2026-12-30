@@ -2,6 +2,45 @@
 
 use crate::prelude::*;
 
+fn bind_quit(ui: &AppWindow) {
+    let weak = ui.as_weak();
+    ui.on_quit(move || {
+        if let Some(u) = weak.upgrade() {
+            if crate::window_state::handle_close_request(&u) == slint::CloseRequestResponse::KeepWindowShown {
+                return;
+            }
+            let _ = u.hide();
+        }
+        let _ = slint::quit_event_loop();
+    });
+}
+
+#[test]
+fn update_blocks_both_close_paths() {
+    // Slint 的事件循环只能初始化一次，在独立测试进程中验证两个真实回调。
+    if std::env::var_os("GLAZE_TEST_UPDATE_CLOSE").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "ui::shell::update_blocks_both_close_paths"])
+            .env("GLAZE_TEST_UPDATE_CLOSE", "1")
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let ui = AppWindow::new().unwrap();
+    bind_quit(&ui);
+    ui.set_update_busy(true);
+    for phase in ["downloading", "installing"] {
+        ui.set_update_status(phase.into());
+        ui.set_show_toast(false);
+        ui.invoke_quit();
+        assert!(ui.get_show_toast() && ui.get_toast_text().contains("更新启动器"));
+        assert_eq!(crate::window_state::handle_close_request(&ui), slint::CloseRequestResponse::KeepWindowShown);
+    }
+    ui.set_update_busy(false);
+    ui.set_update_status("error".into());
+    assert!(!crate::ui::update::is_installing(&ui));
+}
+
 /// 注册本页所有回调；ui 与 state 由 main 传入，回调内部各自 clone。
 pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
     // 窗口按钮
@@ -23,62 +62,7 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
             }
         });
     }
-    {
-        let u = ui.as_weak();
-        ui.on_quit(move || {
-            if let Some(u) = u.upgrade() {
-                if let Some(msg) = crate::ui::resource::busy_message(&u) {
-                    u.set_toast_text(msg.into());
-                    u.set_show_toast(true);
-                    return;
-                }
-                if u.get_del_busy() {
-                    u.set_toast_text(SharedString::from(
-                        "正在备份并删除版本，请等待完成后再关闭启动器",
-                    ));
-                    u.set_show_toast(true);
-                    return;
-                }
-                if u.get_mod_batch_busy() {
-                    u.set_toast_text(SharedString::from(
-                        "正在执行 Mod 批量更新或回滚，请等待完成后再关闭启动器",
-                    ));
-                    u.set_show_toast(true);
-                    return;
-                }
-                if u.get_clone_busy() || crate::ui::version::cloning::busy() {
-                    u.set_toast_text(SharedString::from(
-                        "正在克隆实例，请等待完成或取消后再关闭启动器",
-                    ));
-                    u.set_show_toast(true);
-                    return;
-                }
-                if u.get_saves_busy() || crate::ui::version::saves::busy() {
-                    u.set_toast_text(SharedString::from(
-                        "正在执行存档操作，请等待完成或取消后再关闭启动器",
-                    ));
-                    u.set_show_toast(true);
-                    return;
-                }
-                if u.get_upgrade_busy() || crate::ui::version::upgrade::busy() {
-                    u.set_toast_text(SharedString::from(
-                        "正在升级整合包，请等待完成或取消后再关闭启动器",
-                    ));
-                    u.set_show_toast(true);
-                    return;
-                }
-                if crate::ui::mods::bisect::busy() && !crate::ui::mods::bisect::exit_with_record_allowed() {
-                    u.set_toast_text(SharedString::from("辅助排错事务未完成，请恢复原始状态或明确保留恢复记录后再退出"));
-                    u.set_show_toast(true);
-                    return;
-                }
-                // 自绘关闭按钮不会触发系统的 close_requested，尺寸得自己记
-                crate::window_state::capture(u.window());
-                let _ = u.hide();
-            }
-            let _ = slint::quit_event_loop();
-        });
-    }
+    bind_quit(ui);
     // 账号弹窗
     {
         let u = ui.as_weak();

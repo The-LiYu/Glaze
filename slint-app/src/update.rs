@@ -197,8 +197,8 @@ fn sha256_of_file(path: &Path) -> Result<String, String> {
     Ok(format!("{:x}", h.finalize()))
 }
 
-/// 从 zip 里抽出 `Glaze.exe` 到 `dest`；返回写入的字节数
-pub(crate) fn extract_exe_from_zip(zip_path: &Path, dest: &Path) -> Result<u64, String> {
+/// 从已校验的压缩包解出程序，记录解压时的摘要以便提交前回读核对。
+fn extract_exe_from_zip(zip_path: &Path, dest: &Path) -> Result<Staged, String> {
     let f = std::fs::File::open(zip_path).map_err(|e| format!("打开更新包失败：{e}"))?;
     let mut archive = zip::ZipArchive::new(f).map_err(|e| format!("更新包不是有效的 zip：{e}"))?;
     let mut found: Option<String> = None;
@@ -217,14 +217,7 @@ pub(crate) fn extract_exe_from_zip(zip_path: &Path, dest: &Path) -> Result<u64, 
     let mut entry = archive
         .by_name(&entry_name)
         .map_err(|e| format!("读取更新包里的 Glaze.exe 失败：{e}"))?;
-    let mut out = std::fs::File::create(dest).map_err(|e| format!("写入新版本失败：{e}"))?;
-    let n = std::io::copy(&mut entry, &mut out).map_err(|e| format!("解压 Glaze.exe 失败：{e}"))?;
-    out.sync_all().ok();
-    if n == 0 {
-        let _ = std::fs::remove_file(dest);
-        return Err("更新包里的 Glaze.exe 是空文件".into());
-    }
-    Ok(n)
+    Staged::write(dest, &mut entry)
 }
 
 fn fetch_sha_text(url: &str) -> Result<String, String> {
@@ -312,22 +305,20 @@ fn download_source<F: FnMut(u64, u64)>(
     })
 }
 
-/// 下载更新 zip 到缓存目录、校验 SHA256、抽出 `Glaze.new.exe`；返回待替换的新 exe 路径。
+/// 校验下载包后在启动器同目录独占创建暂存文件。
 ///
 /// `on_prog(已下载字节, 总字节)` 用于刷新界面进度。
 pub(crate) fn download_and_stage<F: FnMut(u64, u64)>(
     rel: &Release,
     mut on_prog: F,
-) -> Result<PathBuf, String> {
+) -> Result<Staged, String> {
     let dir = paths::cache_dir().join("update");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建更新缓存目录失败：{e}"))?;
 
     let expected = expected_sha256(rel)?;
 
-    let zip_path = dir.join(&rel.zip_name);
-    let part_path = dir.join(format!("{}.part", rel.zip_name));
-    let _ = std::fs::remove_file(&zip_path);
-    let _ = std::fs::remove_file(&part_path);
+    let zip_path = dir.join(format!("{}.zip", uuid::Uuid::new_v4()));
+    let part_path = zip_path.with_extension("zip.part");
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -369,50 +360,16 @@ pub(crate) fn download_and_stage<F: FnMut(u64, u64)>(
         return Err(last_err.unwrap_or_else(|| "下载更新包失败".into()));
     }
 
-    let staged = dir.join("Glaze.new.exe");
-    match extract_exe_from_zip(&zip_path, &staged) {
-        Ok(_) => {}
-        Err(e) => {
-            let _ = std::fs::remove_file(&staged);
-            let _ = std::fs::remove_file(&zip_path);
-            return Err(e);
-        }
-    }
+    let cur = std::env::current_exe().map_err(|e| format!("无法定位启动器：{e}"))?;
+    let staged = cur.with_file_name(format!(".glaze-{}.new", uuid::Uuid::new_v4()));
+    let result = extract_exe_from_zip(&zip_path, &staged);
     let _ = std::fs::remove_file(&zip_path);
-    Ok(staged)
+    result
 }
 
-/// 用已解压的新 exe 替换当前进程文件；返回当前 exe 路径（用于重启）
-pub(crate) fn apply_update(staged: &Path) -> Result<PathBuf, String> {
-    let cur = std::env::current_exe().map_err(|e| format!("无法定位当前启动器：{e}"))?;
-    let file_name = cur
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "Glaze.exe".into());
-    let old = cur.with_file_name(format!("{file_name}.old"));
-    if old.exists() {
-        let _ = std::fs::remove_file(&old);
-    }
-    // Windows 上正在运行的 exe 不能覆盖，但可以改名；先把旧文件挪开，再写入新文件
-    std::fs::rename(&cur, &old)
-        .map_err(|e| format!("无法替换正在运行的启动器（{}）：{e}", cur.display()))?;
-    if let Err(e) = std::fs::copy(staged, &cur) {
-        let _ = std::fs::rename(&old, &cur);
-        return Err(format!("写入新版本失败，已还原旧版本：{e}"));
-    }
-    let _ = std::fs::remove_file(staged);
-    Ok(cur)
-}
-
-/// 启动时清掉上次更新留下的 `*.old`
-pub(crate) fn cleanup_old_exe() {
-    let Ok(cur) = std::env::current_exe() else { return };
-    let Some(file_name) = cur.file_name().map(|n| n.to_string_lossy().to_string()) else { return };
-    let old = cur.with_file_name(format!("{file_name}.old"));
-    if old.exists() {
-        let _ = std::fs::remove_file(&old);
-    }
-}
+mod transaction;
+pub(crate) use transaction::{apply_update, confirm_startup, take_receipt};
+use transaction::Staged;
 
 #[cfg(test)]
 mod tests {
@@ -501,9 +458,10 @@ mod tests {
             w.finish().unwrap();
         }
         let dest = dir.join("Glaze.new.exe");
-        let n = extract_exe_from_zip(&zip_path, &dest).unwrap();
-        assert_eq!(n, 7);
+        let staged = extract_exe_from_zip(&zip_path, &dest).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"MZhello");
+        drop(staged);
+        assert!(!dest.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
