@@ -170,38 +170,8 @@ pub(crate) fn base_referenced(mc: &str) -> bool {
 }
 
 fn base_referenced_in(versions: &Path, mc: &str) -> bool {
-    let Ok(entries) = std::fs::read_dir(versions) else {
-        return true;
-    };
-    for entry in entries {
-        let Ok(entry) = entry else { return true };
-        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { return true };
-        if install::resource_target::is_reparse(&meta) {
-            return true;
-        }
-        if !meta.is_dir() {
-            continue;
-        }
-        let Ok(name) = entry.file_name().into_string() else { return true };
-        if install::safe_fs::same_path(Path::new(&name), Path::new(mc)) {
-            continue;
-        }
-        let json_path = entry.path().join(format!("{name}.json"));
-        let Ok(text) = std::fs::read_to_string(&json_path) else { return true };
-        let Ok(json) = serde_json::from_str::<VersionJson>(&text) else { return true };
-        if json.id.trim().is_empty() {
-            return true;
-        }
-        if json
-            .inherits_from
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|base| install::safe_fs::same_path(Path::new(base), Path::new(mc)))
-        {
-            return true;
-        }
-    }
-    false
+    // 自动清理无法确认引用关系时始终保留底座，包括缺少版本 JSON 的目录。
+    install::check_version_dependents(versions, mc, false).is_err()
 }
 
 /// 底座的安装清单并进实例清单：底座目录移出后，“重补”还知道要检查哪些原版库

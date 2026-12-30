@@ -265,19 +265,44 @@ fn dir_bytes(dir: &Path) -> u64 {
     n
 }
 
-/// 递归列出目录下所有文件（相对路径用 /）
-fn walk_rel(dir: &Path, base: &Path, out: &mut Vec<(String, PathBuf, u64)>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
-        let p = e.path();
-        let Ok(meta) = e.metadata() else { continue };
-        if meta.is_dir() {
-            walk_rel(&p, base, out);
+type ExportFile = (String, PathBuf, u64);
+
+fn inspect_source(path: &Path, optional: bool) -> Result<Option<std::fs::Metadata>, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if resource_target::is_reparse(&meta) => Err(format!("无法导出链接：{}", path.display())),
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if optional && e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("检查导出内容失败 {}：{e}", path.display())),
+    }
+}
+
+// 只允许顶层可选目录缺失。一旦枚举到某个条目，就必须成功读取。
+fn collect_sources(dir: &Path, base: &Path, exts: &[&str], optional: bool, out: &mut Vec<ExportFile>) -> Result<(), String> {
+    let Some(meta) = inspect_source(dir, optional)? else { return Ok(()) };
+    if !meta.is_dir() {
+        return Err(format!("导出目录无效：{}", dir.display()));
+    }
+    let fail = |e| format!("遍历导出目录失败 {}：{e}", dir.display());
+    for entry in std::fs::read_dir(dir).map_err(fail)? {
+        let p = entry.map_err(fail)?.path();
+        if !exts.is_empty() && !p.extension().and_then(|x| x.to_str())
+            .is_some_and(|ext| exts.iter().any(|x| ext.eq_ignore_ascii_case(x))) {
             continue;
         }
-        let Ok(rel) = p.strip_prefix(base) else { continue };
-        out.push((rel.to_string_lossy().replace('\\', "/"), p.clone(), meta.len()));
+        let meta = inspect_source(&p, false)?.ok_or_else(|| format!("导出文件已消失：{}", p.display()))?;
+        if meta.is_dir() {
+            if exts.is_empty() {
+                collect_sources(&p, base, exts, false, out)?;
+            }
+            continue;
+        }
+        if !meta.is_file() {
+            return Err(format!("导出来源不是普通文件：{}", p.display()));
+        }
+        let rel = p.strip_prefix(base).map_err(|e| format!("获取相对路径失败 {}：{e}", p.display()))?;
+        out.push((rel.to_string_lossy().replace('\\', "/"), p, meta.len()));
     }
+    Ok(())
 }
 
 /// 写进 index 的一条文件（下载型）
@@ -469,7 +494,7 @@ pub async fn run_at(dir: &Path, mf: &manifest::InstallManifest, opts: &Options, 
     let mut over: Vec<(String, PathBuf, u64)> = Vec::new();
 
     if opts.mods {
-        let only_jars = plain_paths(&dir.join("mods"), &["jar"]);
+        let only_jars = plain_paths(&dir.join("mods"), &["jar"])?;
         if opts.bundle {
             for (name, path, size) in only_jars {
                 over.push((format!("mods/{name}"), path, size));
@@ -510,79 +535,49 @@ pub async fn run_at(dir: &Path, mf: &manifest::InstallManifest, opts: &Options, 
     }
 
     if opts.mod_cfg {
-        let mut list = Vec::new();
-        walk_rel(&dir.join("config"), dir, &mut list);
-        for (rel, path, size) in list {
-            over.push((rel, path, size));
-        }
+        collect_sources(&dir.join("config"), dir, &[], true, &mut over)?;
     }
-
-    if opts.packs {
-        for (name, path, size) in plain_paths(&dir.join("resourcepacks"), &["zip"]) {
-            if want(opts.pack_only.as_deref(), &name) {
-                over.push((format!("resourcepacks/{name}"), path, size));
+    for (folder, enabled, config, only) in [
+        ("resourcepacks", opts.packs, opts.pack_cfg, opts.pack_only.as_deref()),
+        ("shaderpacks", opts.shaders, opts.shader_cfg, opts.shader_only.as_deref()),
+    ] {
+        if enabled {
+            for (name, path, size) in selected_packs(&dir.join(folder), only)? {
+                over.push((format!("{folder}/{name}"), path, size));
+            }
+        }
+        if config {
+            for (name, path, size) in plain_paths(&dir.join(folder), &["txt"])? {
+                if want(only, &name) {
+                    over.push((format!("{folder}/{name}"), path, size));
+                }
             }
         }
     }
-    if opts.pack_cfg {
-        for (name, path, size) in plain_paths(&dir.join("resourcepacks"), &["txt"]) {
-            if want(opts.pack_only.as_deref(), &name) {
-                over.push((format!("resourcepacks/{name}"), path, size));
+    for (enabled, name) in [
+        (opts.game_options, "options.txt"),
+        (opts.game_personal, "command_history.txt"),
+        (opts.servers, "servers.dat"),
+    ] {
+        if enabled {
+            let p = dir.join(name);
+            let meta = inspect_source(&p, false)?.ok_or_else(|| format!("已选文件不存在：{}", p.display()))?;
+            if !meta.is_file() {
+                return Err(format!("导出来源不是普通文件：{}", p.display()));
             }
-        }
-    }
-
-    if opts.shaders {
-        for (name, path, size) in plain_paths(&dir.join("shaderpacks"), &["zip"]) {
-            if want(opts.shader_only.as_deref(), &name) {
-                over.push((format!("shaderpacks/{name}"), path, size));
-            }
-        }
-    }
-    if opts.shader_cfg {
-        for (name, path, size) in plain_paths(&dir.join("shaderpacks"), &["txt"]) {
-            if want(opts.shader_only.as_deref(), &name) {
-                over.push((format!("shaderpacks/{name}"), path, size));
-            }
-        }
-    }
-
-    if opts.game_options {
-        let p = dir.join("options.txt");
-        if let Ok(meta) = std::fs::metadata(&p) {
-            over.push(("options.txt".into(), p, meta.len()));
-        }
-    }
-    if opts.game_personal {
-        let p = dir.join("command_history.txt");
-        if let Ok(meta) = std::fs::metadata(&p) {
-            over.push(("command_history.txt".into(), p, meta.len()));
-        }
-    }
-    if opts.servers {
-        let p = dir.join("servers.dat");
-        if let Ok(meta) = std::fs::metadata(&p) {
-            over.push(("servers.dat".into(), p, meta.len()));
+            over.push((name.into(), p, meta.len()));
         }
     }
     if opts.schematics {
-        let mut list = Vec::new();
-        walk_rel(&dir.join("schematics"), dir, &mut list);
-        for (rel, path, size) in list {
-            over.push((rel, path, size));
-        }
+        collect_sources(&dir.join("schematics"), dir, &[], true, &mut over)?;
     }
     if opts.screenshots {
-        for (name, path, size) in plain_paths(&dir.join("screenshots"), &["png", "jpg", "jpeg"]) {
+        for (name, path, size) in plain_paths(&dir.join("screenshots"), &["png", "jpg", "jpeg"])? {
             over.push((format!("screenshots/{name}"), path, size));
         }
     }
     if opts.saves {
-        let mut list = Vec::new();
-        walk_rel(&dir.join("saves"), dir, &mut list);
-        for (rel, path, size) in list {
-            over.push((rel, path, size));
-        }
+        collect_sources(&dir.join("saves"), dir, &[], true, &mut over)?;
     }
 
     // ---- 2. 组装 index ----
@@ -619,12 +614,10 @@ pub async fn run_at(dir: &Path, mf: &manifest::InstallManifest, opts: &Options, 
     if let Some(parent) = opts.out.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let launcher_path = if opts.launcher { std::env::current_exe().ok() } else { None };
-    let launcher_size = launcher_path
-        .as_ref()
-        .and_then(|p| std::fs::metadata(p).ok())
-        .map(|m| m.len())
-        .unwrap_or(0);
+    let launcher_path = opts.launcher.then(std::env::current_exe).transpose()
+        .map_err(|e| format!("无法定位启动器：{e}"))?;
+    let launcher_size = launcher_path.as_ref().map(std::fs::metadata).transpose()
+        .map_err(|e| format!("读取启动器信息失败：{e}"))?.map_or(0, |m| m.len());
 
     // 带启动器时外面套一层普通 zip：解压就能双击 Glaze.exe，也不用改后缀
     let outer = launcher_path.is_some();
@@ -655,7 +648,10 @@ pub async fn run_at(dir: &Path, mf: &manifest::InstallManifest, opts: &Options, 
         }
         zip.start_file(format!("overrides/{rel}"), opt)
             .map_err(|e| format!("写 {rel} 失败：{e}"))?;
-        let bytes = std::fs::read(src).map_err(|e| format!("读 {rel} 失败：{e}"))?;
+        let bytes = std::fs::read(src).map_err(|e| format!("读取导出文件失败 {}：{e}", src.display()))?;
+        if bytes.len() as u64 != *size {
+            return Err(format!("导出期间文件大小发生变化：{}", src.display()));
+        }
         zip.write_all(&bytes).map_err(|e| format!("写 {rel} 失败：{e}"))?;
         prog.bytes_done.fetch_add(*size, Ordering::Relaxed);
         prog.files_done.fetch_add(1, Ordering::Relaxed);
@@ -760,23 +756,24 @@ fn ua_of(mf: &manifest::InstallManifest) -> String {
     }
 }
 
-fn plain_paths(dir: &Path, exts: &[&str]) -> Vec<(String, PathBuf, u64)> {
+fn plain_paths(dir: &Path, exts: &[&str]) -> Result<Vec<ExportFile>, String> {
     let mut out = Vec::new();
-    let Ok(rd) = std::fs::read_dir(dir) else { return out };
-    for e in rd.flatten() {
-        let p = e.path();
-        let Ok(meta) = e.metadata() else { continue };
-        if !meta.is_file() {
-            continue;
-        }
-        let ext = p.extension().map(|x| x.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-        if !exts.contains(&ext.as_str()) {
-            continue;
-        }
-        out.push((e.file_name().to_string_lossy().to_string(), p, meta.len()));
-    }
+    collect_sources(dir, dir, exts, true, &mut out)?;
     out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
+    Ok(out)
+}
+
+fn selected_packs(dir: &Path, only: Option<&[String]>) -> Result<Vec<ExportFile>, String> {
+    let mut files = plain_paths(dir, &["zip"])?;
+    if let Some(names) = only {
+        for name in names {
+            if !files.iter().any(|(found, _, _)| found == name) {
+                return Err(format!("已选文件不存在：{}", dir.join(name).display()));
+            }
+        }
+        files.retain(|(name, _, _)| want(only, name));
+    }
+    Ok(files)
 }
 
 /// `only` 为 None 表示全选；Some 时按文件名过滤
@@ -907,6 +904,57 @@ mod tests {
             loader_from_libraries(&fabric),
             Some(("fabric".to_string(), "0.15.11".to_string()))
         );
+    }
+
+    #[test]
+    fn missing_selected_pack_and_invalid_directory_keep_destination() {
+        let root = temp_dir("sources");
+        let mf = fake_instance(&root);
+        let out = root.join("pack.mrpack");
+        std::fs::write(&out, b"original").unwrap();
+        let mut options = opts(out.clone());
+        options.pack_only = Some(vec!["中式.zip".into()]);
+        let prog = net::Progress::default();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        std::fs::remove_file(root.join("resourcepacks/中式.zip")).unwrap();
+        let result = rt.block_on(run_at(&root, &mf, &options, &prog));
+        assert!(result.err().unwrap().contains("中式.zip"));
+        assert_eq!(std::fs::read(&out).unwrap(), b"original");
+        options.packs = false;
+        std::fs::remove_file(root.join("options.txt")).unwrap();
+        let result = rt.block_on(run_at(&root, &mf, &options, &prog));
+        assert!(result.unwrap_err().contains("options.txt"));
+        assert_eq!(std::fs::read(&out).unwrap(), b"original");
+        options.game_options = false;
+        let saves = root.join("saves");
+        std::fs::rename(&saves, root.join("moved")).unwrap();
+        std::fs::write(&saves, b"invalid").unwrap();
+        let result = rt.block_on(run_at(&root, &mf, &options, &prog));
+        assert!(result.err().unwrap().contains("saves"));
+        assert_eq!(std::fs::read(&out).unwrap(), b"original");
+        std::fs::remove_file(saves).unwrap();
+        rt.block_on(run_at(&root, &mf, &options, &prog)).unwrap();
+        assert!(!list_zip(&out).unwrap().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_world_file_aborts_export_and_keeps_destination() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = temp_dir("locked-world");
+        let mf = fake_instance(&root);
+        let out = root.join("pack.mrpack");
+        std::fs::write(&out, b"original").unwrap();
+        let lock = std::fs::File::options().read(true).share_mode(0)
+            .open(root.join("saves/世界/level.dat")).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let result = rt.block_on(run_at(&root, &mf, &opts(out.clone()), &net::Progress::default()));
+        assert!(result.err().unwrap().contains("level.dat"));
+        assert_eq!(std::fs::read(&out).unwrap(), b"original");
+        assert!(!std::fs::read_dir(&root).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".part")));
+        drop(lock);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

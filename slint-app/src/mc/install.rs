@@ -824,6 +824,46 @@ pub fn validate_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+// 旧实例通过目录名解析 inheritsFrom，即使没有 Glaze 安装清单也要检查。
+pub(super) fn check_version_dependents(versions: &Path, id: &str, allow_missing: bool) -> Result<(), String> {
+    let scan_error = |e| format!("无法检查版本依赖 {}：{e}", versions.display());
+    for entry in std::fs::read_dir(versions).map_err(scan_error)? {
+        let entry = entry.map_err(scan_error)?;
+        let dir = entry.path();
+        let meta = std::fs::symlink_metadata(&dir)
+            .map_err(|e| format!("无法检查版本目录 {}：{e}", dir.display()))?;
+        if resource_target::is_reparse(&meta) {
+            return Err(format!("无法确认链接的版本依赖：{}", dir.display()));
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().into_string().map_err(|_| format!("无法识别版本名：{}", dir.display()))?;
+        if safe_fs::same_path(Path::new(&name), Path::new(id)) {
+            continue;
+        }
+        let path = dir.join(format!("{name}.json"));
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if allow_missing && e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("无法检查版本依赖 {}：{e}", path.display())),
+            Ok(m) if !m.is_file() || resource_target::is_reparse(&m) => {
+                return Err(format!("版本 JSON 不是普通文件：{}", path.display()));
+            }
+            Ok(_) => {}
+        }
+        let version = read_version_json(&path)?;
+        if version.inherits_from.as_deref().is_some_and(|parent| {
+            safe_fs::same_path(Path::new(parent.trim()), Path::new(id))
+        }) {
+            return Err(format!("实例「{name}」仍依赖「{id}」，请先解除继承关系"));
+        }
+        if version.id.trim().is_empty() {
+            return Err(format!("版本 JSON 缺少 id，无法确认依赖：{}", path.display()));
+        }
+    }
+    Ok(())
+}
+
 /// 重命名已安装版本（改目录名与同名 json / jar）
 pub fn rename_version(old: &str, new: &str) -> Result<(), String> {
     let new = new.trim();
@@ -860,6 +900,7 @@ fn rename_version_in(
         }
     }
     // 先处理原目录内的文件，目录最后改名；任何一步失败时恢复已改名的文件。
+    check_version_dependents(versions, old, true)?;
     let mut completed = 0;
     let result = (|| -> std::io::Result<()> {
         for (from, to) in &files {
@@ -958,6 +999,29 @@ mod tests {
         assert!(check(r#"{"id":"mod","inheritsFrom":"base"}"#, false).is_ok());
         assert!(check(r#"{"id":"mod","inheritsFrom":".."}"#, true).is_err());
         assert!(check(r#"{"id":"base","downloads":{"client":{"url":"https://example.org/client.jar"}}}"#, false).is_ok());
+    }
+
+    #[test]
+    fn rename_protects_legacy_children_and_unreadable_versions() {
+        let dir = crate::util::temp_test_dir("rename-parent");
+        let parent = dir.join("base");
+        let child = dir.join("child");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::create_dir(&child).unwrap();
+        std::fs::create_dir(dir.join("unrelated")).unwrap();
+        std::fs::write(parent.join("base.json"), br#"{"id":"base"}"#).unwrap();
+        let json = child.join("child.json");
+        let rename = || super::rename_version_in(&dir, "base", "new", |a, b| std::fs::rename(a, b));
+        let reference = if cfg!(windows) { "BASE" } else { "base" };
+        std::fs::write(&json, format!(r#"{{"id":"legacy","inheritsFrom":"{reference}"}}"#)).unwrap();
+        assert!(rename().unwrap_err().contains("child"));
+        std::fs::write(&json, b"broken").unwrap();
+        assert!(rename().unwrap_err().contains("child"));
+        assert!(parent.join("base.json").is_file());
+        std::fs::write(&json, br#"{"id":"legacy","inheritsFrom":"other"}"#).unwrap();
+        rename().unwrap();
+        assert!(dir.join("new/new.json").is_file());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

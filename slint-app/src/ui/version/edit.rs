@@ -893,13 +893,13 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                             )));
                             u.set_del_ready(false);
                             u.set_del_error(SharedString::from(e.as_str()));
-                            push_log(&u, &format!("[Glaze] 检查版本 {name_bg} 存档失败：{e}"));
+                            push_log(&u, &format!("[Glaze] 删除版本 {name_bg} 前检查失败：{e}"));
                         }
                     }
                 });
             });
             if let Err(e) = spawned {
-                let msg = format!("无法启动存档检查：{e}");
+                let msg = format!("无法启动删除前检查：{e}");
                 u.set_del_ready(false);
                 u.set_del_error(SharedString::from(msg.as_str()));
                 push_log(&u, &format!("[Glaze] {msg}"));

@@ -27,8 +27,10 @@ use crate::paths;
 use crate::settings::Settings;
 
 pub(crate) mod files;
+mod nested;
 
 const COPY_BUFFER_SIZE: usize = 256 * 1024;
+const MAX_NESTING: u8 = 4;
 
 fn copy_with_buffer<R: Read, W: Write>(src: &mut R, dest: &mut W, buf: &mut [u8]) -> std::io::Result<u64> {
     let mut copied = 0u64;
@@ -568,22 +570,15 @@ pub async fn import(
     // 没有它界面会一直停在上一个阶段的文字和百分比上，看着像卡死。
     let _report = prog.keep_reporting(Some(app.clone()), "install-progress");
     let file = std::fs::File::open(pack_path).map_err(|e| format!("打不开文件：{e}"))?;
-    let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("不是有效的 zip：{e}"))?;
-
-    let kind = sniff(&mut zip)?;
+    let (mut package, kind) = nested::open(file, &paths::cache_dir().join("pack"), prog, MAX_NESTED_BYTES)?;
+    let zip = &mut package.zip;
     let game_body = kind == PackKind::GameBody;
     let mut created = None;
     let res = match kind {
-        PackKind::Mrpack => import_mrpack(app, settings, &mut zip, name_hint, prog, &mut created).await,
-        PackKind::NestedMrpack(entry) => {
-            prog.set_label("解开外层压缩包");
-            let tmp = unwrap_mrpack(&mut zip, &entry, pack_path)?;
-            let res = Box::pin(import(app, settings, &tmp, name_hint, prog)).await;
-            let _ = std::fs::remove_file(&tmp);
-            res
-        }
-        PackKind::CurseForge => import_curseforge(app, settings, &mut zip, name_hint, prog, &mut created).await,
-        PackKind::GameBody => import_game_body(settings, &mut zip, pack_path, name_hint, prog, &mut created),
+        PackKind::Mrpack => import_mrpack(app, settings, zip, name_hint, prog, &mut created).await,
+        PackKind::NestedMrpack(_) => return Err("嵌套整合包未解开".into()),
+        PackKind::CurseForge => import_curseforge(app, settings, zip, name_hint, prog, &mut created).await,
+        PackKind::GameBody => import_game_body(settings, zip, pack_path, name_hint, prog, &mut created),
     };
     if let Err(e) = &res {
         crate::log_error!("整合包导入失败：{}：{e}", pack_path.display());
@@ -604,45 +599,8 @@ pub async fn import(
     res
 }
 
-/// 把套在 zip 里的 .mrpack 摊到缓存目录，返回临时文件路径
-fn unwrap_mrpack<R: Read + Seek>(
-    zip: &mut ZipArchive<R>,
-    entry: &str,
-    pack_path: &Path,
-) -> Result<PathBuf, String> {
-    let dir = paths::cache_dir().join("pack");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建缓存目录失败：{e}"))?;
-    let stem = pack_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "pack".into());
-    let clean: String = stem
-        .chars()
-        .map(|c| if "\\/:*?\"<>|".contains(c) || (c as u32) < 0x20 { '_' } else { c })
-        .collect();
-    let out = dir.join(format!("{}-{}.mrpack", clean, uuid::Uuid::new_v4()));
-    unwrap_mrpack_to(zip, entry, &out)?;
-    Ok(out)
-}
-
-fn unwrap_mrpack_to<R: Read + Seek>(
-    zip: &mut ZipArchive<R>,
-    entry: &str,
-    out: &Path,
-) -> Result<(), String> {
-    let mut src = zip.by_name(entry).map_err(|e| format!("读 {entry} 失败：{e}"))?;
-    let mut dst = std::fs::File::create_new(out).map_err(|e| format!("写临时文件失败：{e}"))?;
-    let mut buf = vec![0; COPY_BUFFER_SIZE];
-    let result = copy_with_buffer(&mut src, &mut dst, &mut buf)
-        .and_then(|_| dst.flush())
-        .map_err(|e| format!("解出 {entry} 失败：{e}"));
-    drop(dst);
-    if result.is_err() {
-        // 只有本次 create_new 成功创建的文件才允许清理。
-        let _ = std::fs::remove_file(out);
-    }
-    result
-}
+// 只累计普通导入所解出的各层内包，不计外层文件及最终安装内容。
+const MAX_NESTED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 // ---------------------------------------------------------------- G10 显式根导入辅助
 
@@ -801,7 +759,7 @@ fn inspect_upgrade_zip<R: Read + Seek>(
     prog: &Progress,
     depth: u8,
 ) -> Result<UpgradePackInfo, String> {
-    if depth > 4 {
+    if depth > MAX_NESTING {
         return Err("整合包嵌套层数过多，已拒绝".into());
     }
     let kind = sniff(zip)?;
@@ -887,7 +845,7 @@ async fn import_upgrade_zip<R: Read + Seek>(
     depth: u8,
     sink: &mut (dyn UpgradeFileSink + 'static),
 ) -> Result<UpgradeStageOutcome, String> {
-    if depth > 4 {
+    if depth > MAX_NESTING {
         return Err("整合包嵌套层数过多，已拒绝".into());
     }
     prog.ensure_not_cancelled()?;
@@ -1679,6 +1637,33 @@ mod tests {
     fn sniff_mrpack() {
         let mut z = make_zip(&[("modrinth.index.json", b"{}")]);
         assert_eq!(sniff(&mut z).unwrap(), PackKind::Mrpack);
+    }
+
+    #[test]
+    fn nested_import_enforces_depth_and_cumulative_bytes() {
+        let root = crate::util::temp_test_dir("nested-import");
+        let cache = root.join("cache");
+        let path = root.join("outer.zip");
+        let prog = Progress::default();
+        let mut bytes = make_zip(&[("modrinth.index.json", b"{}")]).into_inner().into_inner();
+        let mut total = 0;
+        for depth in 1..=MAX_NESTING + 1 {
+            total += bytes.len() as u64;
+            bytes = make_zip(&[("inner.mrpack", &bytes)]).into_inner().into_inner();
+            std::fs::write(&path, &bytes).unwrap();
+            let open = |limit| nested::open(std::fs::File::open(&path).unwrap(), &cache, &prog, limit);
+            if depth <= MAX_NESTING {
+                let (pack, kind) = open(total).unwrap();
+                assert_eq!(kind, PackKind::Mrpack);
+                assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1);
+                drop(pack);
+                assert!(open(total - 1).err().unwrap().contains("累计"));
+            } else {
+                assert!(open(total).err().unwrap().contains("层数"));
+            }
+            assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

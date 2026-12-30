@@ -77,6 +77,7 @@ pub(crate) fn plan_delete_version(game_root: &Path, id: &str) -> Result<DeletePl
     validate_id(id)?;
     let game_root = absolute_root(game_root)?;
     let inspected = inspect(&game_root, id)?;
+    super::check_version_dependents(&game_root.join("versions"), id, true)?;
     Ok(DeletePlan {
         game_root,
         id: id.to_string(),
@@ -487,7 +488,8 @@ fn verify_final_source(plan: &DeletePlan) -> Result<(), String> {
     if actual != expected {
         return Err(RECONFIRM_ERROR.into());
     }
-    Ok(())
+    // 确认对话框或备份期间可能新增继承实例。两个删除分支都在移除前重查。
+    super::check_version_dependents(&plan.game_root.join("versions"), &plan.id, true)
 }
 
 pub(super) fn check_shared_saves_overlaps(
@@ -898,6 +900,27 @@ mod tests {
                 .collect(),
             Err(_) => Vec::new(),
         }
+    }
+
+    #[test]
+    fn deletion_rechecks_inheritance_after_confirmation() {
+        let root = fixture("parent");
+        let parent = make_instance(&root, "parent");
+        fs::create_dir(root.join("versions/unrelated")).unwrap();
+        let plan = plan_delete_version(&root, "parent").unwrap();
+        let child = make_instance(&root, "legacy");
+        let json = child.join("legacy.json");
+        fs::write(&json, br#"{"id":"legacy","inheritsFrom":"parent"}"#).unwrap();
+        assert!(delete_version_without_backup(plan).unwrap_err().contains("legacy"));
+        assert!(plan_delete_version(&root, "parent").unwrap_err().contains("legacy"));
+        assert!(parent.is_dir());
+        fs::write(&json, b"{").unwrap();
+        assert!(plan_delete_version(&root, "parent").unwrap_err().contains("legacy"));
+        fs::write(&json, br#"{"id":"legacy"}"#).unwrap();
+        let plan = plan_delete_version(&root, "parent").unwrap();
+        delete_version(plan).unwrap();
+        assert!(!parent.exists() && child.is_dir());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
