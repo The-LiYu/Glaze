@@ -571,6 +571,7 @@ pub async fn import(
     let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("不是有效的 zip：{e}"))?;
 
     let kind = sniff(&mut zip)?;
+    let game_body = kind == PackKind::GameBody;
     let mut created = None;
     let res = match kind {
         PackKind::Mrpack => import_mrpack(app, settings, &mut zip, name_hint, prog, &mut created).await,
@@ -586,7 +587,7 @@ pub async fn import(
     };
     if let Err(e) = &res {
         crate::log_error!("整合包导入失败：{}：{e}", pack_path.display());
-        if e.contains("取消") {
+        if game_body || e.contains("取消") {
             if let Some(dir) = created {
                 dir.rollback();
             }
@@ -1289,6 +1290,59 @@ fn import_game_body<R: Read + Seek>(
 
     let inst_root = paths::versions_dir().join(&name);
     *created = Some(install::CreatedDir::create(inst_root.clone())?);
+    let written = extract_game_body(zip, &body, &inst_root, &name, vjson, prog)?;
+
+    // 包根上如果还带了 mods/ config/ 之类，一并摊进实例目录
+    let inst_dir = paths::instance_dir(&name, settings.version_isolation);
+    let extras = ["mods/", "config/", "resourcepacks/", "shaderpacks/", "scripts/", "defaultconfigs/", "kubejs/"];
+    if !body.prefix.is_empty() && inst_dir != inst_root {
+        extract_dirs(zip, &inst_dir, &extras, prog)?;
+    }
+
+    // 补 install.json + 备注
+    let mut mf = manifest::load_checked(&name)?.unwrap_or_default();
+    mf.schema = 1;
+    mf.source = "modpack".into();
+    mf.pack_name = if orig_id.is_empty() { stem.clone() } else { orig_id.clone() };
+    mf.pack_version = String::new();
+    mf.mc_version = mc.clone();
+    mf.base_id = if orig_id.is_empty() { name.clone() } else { orig_id.clone() };
+    mf.installed_at = manifest::now_iso();
+    manifest::write(&name, &mf)?;
+    // 备注清空（包内 PCL\Setup.ini 自带的备注也不要）
+    let _ = install::set_note(&name, "");
+
+    Ok(PackReport {
+        name,
+        pack: mf.pack_name,
+        pack_version: String::new(),
+        mc,
+        loader: loader_label,
+        loader_version: String::new(),
+        files_total: written,
+        files_ok: written,
+        files_missing: Vec::new(),
+        overrides: 0,
+    })
+}
+
+fn extract_game_body<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    body: &GameBody,
+    inst_root: &Path,
+    name: &str,
+    mut json: Value,
+    prog: &Progress,
+) -> Result<usize, String> {
+    let source_json = format!("{}.json", body.base);
+    let source_jar = format!("{}.jar", body.base);
+    let dest_json = format!("{name}.json");
+    let dest_jar = format!("{name}.jar");
+    json.as_object_mut().ok_or("版本 JSON 不是对象")?
+        .insert("id".into(), Value::String(name.to_owned()));
+    let bytes = serde_json::to_vec_pretty(&json).map_err(|e| format!("序列化版本 JSON 失败：{e}"))?;
+    let mut json_written = false;
+    let mut jar_size = None;
     let mut written = 0usize;
     prog.set_label("解压游戏本体");
 
@@ -1318,7 +1372,30 @@ fn import_game_body<R: Read + Seek>(
         } else {
             continue;
         };
-        if extract_one_no_overwrite(&inst_root, &rel, &mut entry, &mut copy_buf)?.is_some() {
+        let copied = if rel.eq_ignore_ascii_case(&source_json) {
+            let mut src = bytes.as_slice();
+            let n = extract_one_no_overwrite(inst_root, &dest_json, &mut src, &mut copy_buf)?
+                .ok_or_else(|| format!("无法写入版本 JSON，目标已存在或路径无效：{dest_json}"))?;
+            json_written = true;
+            Some(n)
+        } else if rel.eq_ignore_ascii_case(&source_jar) {
+            let size = entry.size();
+            if size == 0 {
+                return Err("客户端 JAR 为空".into());
+            }
+            let n = extract_one_no_overwrite(inst_root, &dest_jar, &mut entry, &mut copy_buf)?
+                .ok_or_else(|| format!("无法写入客户端 JAR，目标已存在或路径无效：{dest_jar}"))?;
+            if n != size {
+                return Err("客户端 JAR 解压不完整".into());
+            }
+            jar_size = Some(size);
+            Some(n)
+        } else if rel.eq_ignore_ascii_case(&dest_json) || rel.eq_ignore_ascii_case(&dest_jar) {
+            return Err(format!("包内文件与目标版本文件重名：{rel}"));
+        } else {
+            extract_one_no_overwrite(inst_root, &rel, &mut entry, &mut copy_buf)?
+        };
+        if copied.is_some() {
             written += 1;
         }
         body_done += 1;
@@ -1327,71 +1404,14 @@ fn import_game_body<R: Read + Seek>(
             prog.raise_percent(body_done as f64 / body_total as f64 * 100.0);
         }
     }
-
-    // 包根上如果还带了 mods/ config/ 之类，一并摊进实例目录
-    let inst_dir = paths::instance_dir(&name, settings.version_isolation);
-    let extras = ["mods/", "config/", "resourcepacks/", "shaderpacks/", "scripts/", "defaultconfigs/", "kubejs/"];
-    if !body.prefix.is_empty() && inst_dir != inst_root {
-        extract_dirs(zip, &inst_dir, &extras, prog)?;
+    if !json_written || std::fs::read(inst_root.join(dest_json)).map_err(|e| format!("回读版本 JSON 失败：{e}"))? != bytes {
+        return Err("版本 JSON 未正确写入".into());
     }
-
-    // 改名：launch 只认 versions/<name>/<name>.jar + <name>.json
-    if body.base != name {
-        let from_json = inst_root.join(format!("{}.json", body.base));
-        let to_json = inst_root.join(format!("{}.json", name));
-        if from_json.exists() {
-            let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&from_json).unwrap_or_default())
-                .unwrap_or_else(|_| serde_json::json!({}));
-            v["id"] = Value::String(name.clone());
-            let text = serde_json::to_string_pretty(&v).unwrap_or_default();
-            let _ = std::fs::write(&to_json, text);
-            if from_json != to_json {
-                let _ = std::fs::remove_file(&from_json);
-            }
-        }
-        let from_jar = inst_root.join(format!("{}.jar", body.base));
-        let to_jar = inst_root.join(format!("{}.jar", name));
-        if from_jar.exists() && from_jar != to_jar {
-            let _ = std::fs::rename(&from_jar, &to_jar);
-        }
-    } else {
-        // 名字没变也把 id 对齐目录名，免得列表里显示成别的
-        let p = inst_root.join(format!("{name}.json"));
-        if let Ok(text) = std::fs::read_to_string(&p) {
-            if let Ok(mut v) = serde_json::from_str::<Value>(&text) {
-                if v.get("id").and_then(|x| x.as_str()) != Some(name.as_str()) {
-                    v["id"] = Value::String(name.clone());
-                    let _ = std::fs::write(&p, serde_json::to_string_pretty(&v).unwrap_or_default());
-                }
-            }
-        }
+    let jar = std::fs::metadata(inst_root.join(dest_jar)).map_err(|e| format!("检查客户端 JAR 失败：{e}"))?;
+    if !jar.is_file() || Some(jar.len()) != jar_size {
+        return Err("客户端 JAR 未正确写入".into());
     }
-
-    // 补 install.json + 备注
-    let mut mf = manifest::load_checked(&name)?.unwrap_or_default();
-    mf.schema = 1;
-    mf.source = "modpack".into();
-    mf.pack_name = if orig_id.is_empty() { stem.clone() } else { orig_id.clone() };
-    mf.pack_version = String::new();
-    mf.mc_version = mc.clone();
-    mf.base_id = if orig_id.is_empty() { name.clone() } else { orig_id.clone() };
-    mf.installed_at = manifest::now_iso();
-    manifest::write(&name, &mf)?;
-    // 备注清空（包内 PCL\Setup.ini 自带的备注也不要）
-    let _ = install::set_note(&name, "");
-
-    Ok(PackReport {
-        name,
-        pack: mf.pack_name,
-        pack_version: String::new(),
-        mc,
-        loader: loader_label,
-        loader_version: String::new(),
-        files_total: written,
-        files_ok: written,
-        files_missing: Vec::new(),
-        overrides: 0,
-    })
+    Ok(written)
 }
 
 // ---------------------------------------------------------------- 收尾
@@ -1717,6 +1737,27 @@ mod tests {
         assert!(!root.join("Versions").exists());
         let mut broken = make_zip(&[("overrides/config/test.bin/child", b"bad")]);
         assert!(extract_dirs(&mut broken, &root, &["overrides/"], &Progress::default()).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn game_body_writes_final_names_and_preserves_conflicts() {
+        let root = crate::util::temp_test_dir("body-final-names");
+        let mut zip = make_zip(&[("old.json", VJSON), ("old.jar", b"jar")]);
+        let body = find_game_body(&mut zip).unwrap();
+        let mut extract = |name| {
+            extract_game_body(&mut zip, &body, &root, name, serde_json::from_slice(VJSON).unwrap(), &Progress::default())
+        };
+        assert_eq!(extract("new").unwrap(), 2);
+        let json: Value = serde_json::from_slice(&std::fs::read(root.join("new.json")).unwrap()).unwrap();
+        assert_eq!(json["id"], "new");
+        assert_eq!(std::fs::read(root.join("new.jar")).unwrap(), b"jar");
+        assert!(!root.join("old.json").exists());
+        for file in ["taken.json", "blocked.jar"] {
+            std::fs::write(root.join(file), b"keep").unwrap();
+            assert!(extract(file.split('.').next().unwrap()).is_err());
+            assert_eq!(std::fs::read(root.join(file)).unwrap(), b"keep");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
