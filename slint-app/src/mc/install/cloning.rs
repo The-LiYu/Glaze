@@ -2106,9 +2106,13 @@ fn verify_dir_entries_opt(
 
 type Hook = Box<dyn FnOnce(&Path, &Path)>;
 type StageHook = Box<dyn FnOnce(&Path)>;
+#[cfg(test)]
+type PublishHook = Box<dyn FnMut(&Path, &Path) -> std::io::Result<()>>;
 
 #[derive(Default)]
 struct Faults {
+    #[cfg(test)]
+    publish: Option<PublishHook>,
     free_bytes: Option<u64>,
     write_fail_at: Option<usize>,
     after_parent_check: Option<StageHook>,
@@ -2149,10 +2153,14 @@ impl StagingGuard {
     }
 
     pub(super) fn cleanup_owned(&mut self) -> Option<PathBuf> {
+        self.cleanup_owned_with(None)
+    }
+
+    fn cleanup_owned_with(&mut self, hook: Option<StageHook>) -> Option<PathBuf> {
         if !self.armed {
             return None;
         }
-        let residual = self.cleanup(None);
+        let residual = self.cleanup(hook);
         #[cfg(not(windows))]
         return residual;
 
@@ -3035,55 +3043,64 @@ fn platform_publish_supported() -> Result<(), CloneError> {
 
 fn publish_stage(
     plan: &ClonePlan,
-    stage_path: &Path,
-    stage_canonical: &Path,
-    stage_id: (u64, u64),
-    target_path: &Path,
+    stage: &StagingGuard,
     prog: &Progress,
+    revalidate: impl Fn() -> Result<(), CloneError>,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<(), CloneError> {
-    prog.set_label("发布实例");
-    if prog.cancelled() {
-        return Err(CloneError::Cancelled);
-    }
-    plan.snap.root_ref().verify("游戏目录")?;
-    plan.snap.versions_ref().verify("版本目录")?;
-    if target_path.parent() != Some(plan.snap.versions_path.as_path()) {
-        return Err(failed(format!(
-            "目标路径异常：{}",
-            target_path.display()
-        )));
-    }
-    let (handle, id, canonical) = match open_plain_dir(stage_path, "暂存目录") {
-        Ok(v) => v,
-        Err(DirErr::Link(m)) => return Err(failed(m)),
-        Err(DirErr::Gone(_)) => {
-            return Err(failed("暂存目录已被移除或替换，已停止发布"))
+    let target = plan.snap.versions_path.join(&plan.target);
+    let target_path = target.as_path();
+    let stage_path = stage.path.as_path();
+    let mut delays = [10, 25, 50, 100, 200, 400].into_iter();
+    loop {
+        revalidate()?;
+        verify_target_free(plan, prog)?;
+        prog.set_label("发布实例");
+        if prog.cancelled() {
+            return Err(CloneError::Cancelled);
         }
-        Err(DirErr::Other(m)) => {
-            return Err(failed(format!("暂存目录校验失败：{m}")))
+        plan.snap.root_ref().verify("游戏目录")?;
+        plan.snap.versions_ref().verify("版本目录")?;
+        if target_path.parent() != Some(plan.snap.versions_path.as_path()) {
+            return Err(failed(format!(
+                "目标路径异常：{}",
+                target_path.display()
+            )));
         }
-    };
-    if id != stage_id || canonical != stage_canonical {
-        return Err(failed("暂存目录已被替换，已停止发布"));
-    }
-    let result = rename_dir_no_replace(stage_path, target_path);
-    drop(handle);
-    match result {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let target_exists = fs::symlink_metadata(target_path).is_ok();
-            if target_exists || is_already_exists_error(&e) {
-                Err(changed(format!(
-                    "{RECONFIRM}（目标路径已被占用：{}）",
-                    target_path.display()
-                )))
-            } else {
-                Err(failed(format!(
-                    "发布克隆实例失败（{}）：{e}",
-                    target_path.display()
-                )))
+        let (handle, id, canonical) = match open_plain_dir(stage_path, "暂存目录") {
+            Ok(v) => v,
+            Err(DirErr::Link(m)) => return Err(failed(m)),
+            Err(DirErr::Gone(_)) => {
+                return Err(failed("暂存目录已被移除或替换，已停止发布"))
+            }
+            Err(DirErr::Other(m)) => {
+                return Err(failed(format!("暂存目录校验失败：{m}")))
+            }
+        };
+        if Some(id) != stage.owned.root || canonical != stage.canonical {
+            return Err(failed("暂存目录已被替换，已停止发布"));
+        }
+        let result = rename(stage_path, target_path);
+        drop(handle);
+        let Err(e) = result else { return Ok(()) };
+        if is_already_exists_error(&e) || fs::symlink_metadata(target_path).is_ok() {
+            return Err(changed(format!(
+                "{RECONFIRM}（目标路径已被占用：{}）",
+                target_path.display()
+            )));
+        }
+        // Windows 对刚关闭的文件可能短暂返回拒绝访问、共享冲突或锁冲突。
+        // 仅在改名未成功时等待，下一轮重新校验源、暂存内容和目标。
+        if matches!(e.raw_os_error(), Some(5 | 32 | 33)) {
+            if let Some(delay) = delays.next() {
+                if prog.cancelled() {
+                    return Err(CloneError::Cancelled);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+                continue;
             }
         }
+        return Err(failed(format!("发布克隆实例失败（{}）：{e}", target_path.display())));
     }
 }
 
@@ -3153,7 +3170,6 @@ fn clone_version_with(
         .collect();
     let source_path = plan.snap.source_path.clone();
     let root_canon = plan.snap.root_canon.clone();
-    let versions_path = plan.snap.versions_path.clone();
     let versions_canon = plan.snap.versions_canon.clone();
 
     prog.set_label("检查源实例");
@@ -3235,29 +3251,23 @@ fn clone_version_with(
         if let Some(hook) = faults.before_final_verify.take() {
             hook(&source_path, &stage_path);
         }
-        verify_source_snapshot(&plan, &selected_groups, prog)?;
-        verify_staging(
-            &stage_path,
-            &stage_guard,
-            &chosen_outputs,
-            &expected_dirs,
-            prog,
-        )?;
-        verify_target_free(&plan, prog)?;
-        if faults.cancel_before_publish {
-            prog.cancel.store(true, Ordering::Relaxed);
-        }
-        if prog.cancelled() {
-            return Err(CloneError::Cancelled);
-        }
-        let target_path = versions_path.join(&plan.target);
+        #[cfg(test)]
+        let rename = faults.publish.take().unwrap_or_else(|| Box::new(rename_dir_no_replace));
+        #[cfg(not(test))]
+        let rename = rename_dir_no_replace;
         publish_stage(
             &plan,
-            &stage_path,
-            &stage_canonical,
-            stage_id,
-            &target_path,
+            &stage_guard,
             prog,
+            || {
+                verify_source_snapshot(&plan, &selected_groups, prog)?;
+                verify_staging(&stage_path, &stage_guard, &chosen_outputs, &expected_dirs, prog)?;
+                if faults.cancel_before_publish {
+                    prog.cancel.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            },
+            rename,
         )?;
         if faults.cancel_after_publish {
             prog.cancel.store(true, Ordering::Relaxed);
@@ -3272,7 +3282,7 @@ fn clone_version_with(
         }
         Err(err) => {
             let residual =
-                stage_guard.cleanup(faults.during_cleanup.take());
+                stage_guard.cleanup_owned_with(faults.during_cleanup.take());
             drop(guard_lock);
             Err(if let Some(p) = residual {
                 attach_residual(err, p)
@@ -3395,6 +3405,95 @@ mod tests {
             }),
             Err(_) => true,
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clone_publish_recovers_from_transient_windows_locks() {
+        let root = fixture("publish-retry");
+        make_vanilla(&root, "源", b"jar");
+        let plan = plan_clone(&root, "源", "副本", true, &prog()).unwrap();
+        let mut attempt = 0;
+        let faults = Faults {
+            publish: Some(Box::new(move |from, to| {
+                attempt += 1;
+                match attempt {
+                    1 => {
+                        let (pin, _, _) = open_plain_dir_locked(from, "暂存目录")
+                            .unwrap_or_else(|_| panic!("暂存目录加锁失败"));
+                        let error = rename_dir_no_replace(from, to).unwrap_err();
+                        drop(pin);
+                        assert!(matches!(error.raw_os_error(), Some(5 | 32 | 33)), "{error}");
+                        Err(error)
+                    }
+                    2 => Err(std::io::Error::from_raw_os_error(5)),
+                    _ => rename_dir_no_replace(from, to),
+                }
+            })),
+            ..Default::default()
+        };
+        clone_version_with(plan, &[], &prog(), faults).unwrap();
+        assert_eq!(fs::read(root.join("versions/副本/副本.jar")).unwrap(), b"jar");
+        assert!(staging_none(&root));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clone_publish_retry_rejects_changed_stage_and_occupied_target() {
+        let root = fixture("publish-changed");
+        make_vanilla(&root, "源", b"jar");
+        for occupied in [false, true] {
+            let plan = plan_clone(&root, "源", "副本", true, &prog()).unwrap();
+            let mut first = true;
+            let faults = Faults {
+                publish: Some(Box::new(move |from, to| {
+                    assert!(first, "检测到变化后不应再次改名");
+                    first = false;
+                    if occupied {
+                        write(&to.join("other.txt"), b"other");
+                    } else {
+                        write(&from.join("副本.jar"), b"changed");
+                    }
+                    Err(std::io::Error::from_raw_os_error(5))
+                })),
+                ..Default::default()
+            };
+            let err = clone_version_with(plan, &[], &prog(), faults).unwrap_err();
+            if occupied {
+                assert!(matches!(err, CloneError::Changed(_)), "{err:?}");
+                assert_eq!(fs::read(root.join("versions/副本/other.txt")).unwrap(), b"other");
+            } else {
+                assert!(matches!(err, CloneError::Failed(ref m) if m.contains("暂存")), "{err:?}");
+                assert!(!root.join("versions/副本").exists());
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clone_cleanup_retries_after_file_lock_is_released() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = fixture("cleanup-retry");
+        make_vanilla(&root, "源", b"jar");
+        let plan = plan_clone(&root, "源", "副本", true, &prog()).unwrap();
+        let faults = Faults {
+            cancel_before_publish: true,
+            during_cleanup: Some(Box::new(|stage| {
+                let pin = fs::File::options().read(true).share_mode(1)
+                    .open(stage.join("副本.jar")).unwrap();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    drop(pin);
+                });
+            })),
+            ..Default::default()
+        };
+        let err = clone_version_with(plan, &[], &prog(), faults).unwrap_err();
+        assert!(matches!(err, CloneError::Cancelled), "{err:?}");
+        assert!(staging_none(&root));
+        assert!(!root.join("versions/副本").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
