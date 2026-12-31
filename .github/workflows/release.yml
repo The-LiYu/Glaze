@@ -9,7 +9,13 @@ permissions:
   contents: write
 
 jobs:
+  verify:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/verify.yml
+
   build:
+    needs: verify
     strategy:
       fail-fast: false
       matrix:
@@ -34,7 +40,7 @@ jobs:
 
       - name: Build
         working-directory: slint-app
-        run: cargo build --release --target ${{ matrix.triple }}
+        run: cargo build --locked --release --target ${{ matrix.triple }}
 
       - name: Package Windows
         shell: pwsh

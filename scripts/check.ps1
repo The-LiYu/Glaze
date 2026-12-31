@@ -1,5 +1,5 @@
 ﻿# Glaze 本地回归：编译检查 + 单测。
-# CI 已按需求移除，改成本地一条命令，提交前跑一遍即可。
+# 提交前可用一条命令按 Windows CI 的参数运行 Clippy 和单元测试。
 #
 #   powershell -NoProfile -File scripts\check.ps1
 #   powershell -NoProfile -File scripts\check.ps1 -Fmt      # 额外检查 rustfmt（全仓尚未统一格式，默认不查）
@@ -23,11 +23,11 @@ try {
 
     Write-Host '== cargo clippy ==' -ForegroundColor Cyan
     # -D warnings：告警也当场算失败，避免又攒起来
-    cargo clippy --all-targets --release -- -D warnings
+    cargo clippy --locked --release --all-targets -- -D warnings
     if ($LASTEXITCODE -ne 0) { throw 'clippy 不通过（error / warning 都算），按提示修掉' }
 
     Write-Host '== cargo test ==' -ForegroundColor Cyan
-    cargo test --release
+    cargo test --locked --release -- --test-threads=1
     if ($LASTEXITCODE -ne 0) { throw '单元测试不通过' }
 
     Write-Host "`n全部通过。" -ForegroundColor Green
