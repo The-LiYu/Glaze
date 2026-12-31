@@ -1,35 +1,36 @@
-//! G14：启动器级服务器收藏、Java TCP 状态查询与实例直连能力核实。
+//! G14：只读实例 `servers.dat`、Java TCP 状态查询与实例直连能力核实。
 //!
-//! 服务器列表独立保存在启动器根目录 `servers.json`，只记录用户主动保存的
-//! 显示名称与规范化地址；不读写 Minecraft 实例内 `servers.dat`。
-//! 所有读写都拒绝损坏 / 未知 schema / 符号链接 / 联接点 / 硬链接，
-//! 通过同目录临时文件 + 同步 + 身份复核 + 改名原子替换，失败保留旧文件。
+//! 服务器列表只读当前所选实例的实际游戏目录内 `servers.dat`（GZIP 或未压缩
+//! Java NBT），限制文件大小、字符串/列表长度与嵌套深度；跳过 hidden 与非法
+//! 条目，图标无效时忽略图标。绝不写入 `servers.dat`，也不改动旧版 `servers.json`。
 //!
 //! 直连能力只依据本地版本元数据与保守的已知正式版清单判断，
 //! 无法证明支持时明确拒绝，不猜测、不回退。
 
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::{cloning, MAX_VERSION_DEPTH};
 use crate::mc::model::*;
-use crate::paths;
 
-const SERVERS_SCHEMA: u32 = 1;
+const MAX_SERVERS_DAT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_NBT_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
+const MAX_NBT_DEPTH: usize = 16;
+const MAX_NBT_LIST_LEN: usize = 4096;
+const MAX_NBT_TAGS: usize = 100_000;
 const MAX_SERVERS: usize = 256;
-const MAX_SERVERS_FILE_BYTES: usize = 256 * 1024;
-const MAX_SERVER_NAME_CHARS: usize = 64;
-const MAX_SERVER_NAME_BYTES: usize = 256;
+const MAX_SERVER_NAME_CHARS: usize = 128;
+const MAX_SERVER_NAME_BYTES: usize = 1024;
+const MAX_ICON_BASE64_BYTES: usize = 64 * 1024;
+const MAX_ICON_PNG_BYTES: usize = 48 * 1024;
+const MAX_ICON_DIMENSION: u32 = 256;
 const MAX_ADDRESS_BYTES: usize = 300;
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(4);
@@ -235,32 +236,15 @@ fn parse_host(host: &str) -> Result<Host, String> {
 }
 
 // ---------------------------------------------------------------------------
-// 本地收藏存储
+// 只读实例 servers.dat（Java NBT / GZIP）
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct ServerEntry {
-    pub id: String,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ServerEntry {
     pub name: String,
     pub address: String,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ServersFile {
-    schema: u32,
-    servers: Vec<ServerEntry>,
-}
-
-static SERVERS_LOCK: Mutex<()> = Mutex::new(());
-
-fn lock_servers() -> MutexGuard<'static, ()> {
-    SERVERS_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn servers_path() -> PathBuf {
-    paths::root().join("servers.json")
+    /// 从 `icon` 字段解码出的 PNG 字节；无效或缺失时为 `None`。
+    pub icon: Option<Vec<u8>>,
 }
 
 fn dir_err_msg(err: cloning::DirErr) -> String {
@@ -272,54 +256,8 @@ fn dir_err_msg(err: cloning::DirErr) -> String {
 fn fs_err_msg(err: cloning::FsErr) -> String {
     match err {
         cloning::FsErr::Link(m) | cloning::FsErr::Missing(m) | cloning::FsErr::Other(m) => m,
-        cloning::FsErr::Cancelled => "读取服务器列表已取消".into(),
+        cloning::FsErr::Cancelled => "读取文件已取消".into(),
     }
-}
-
-fn valid_entry_id(id: &str) -> bool {
-    let bytes = id.as_bytes();
-    if bytes.len() != 36 {
-        return false;
-    }
-    for (i, b) in bytes.iter().enumerate() {
-        if matches!(i, 8 | 13 | 18 | 23) {
-            if *b != b'-' {
-                return false;
-            }
-        } else if !(b.is_ascii_digit() || (b'a'..=b'f').contains(b)) {
-            return false;
-        }
-    }
-    bytes[14] == b'4' && matches!(bytes[19], b'8' | b'9' | b'a' | b'b')
-}
-
-fn normalize_entry_name(raw: &str) -> Result<String, String> {
-    let name = raw.trim();
-    if name.is_empty() {
-        return Err("服务器显示名称不能为空".into());
-    }
-    if name.chars().count() > MAX_SERVER_NAME_CHARS || name.len() > MAX_SERVER_NAME_BYTES {
-        return Err(format!("服务器显示名称最长 {MAX_SERVER_NAME_CHARS} 个字符"));
-    }
-    if name.chars().any(|c| c.is_control()) {
-        return Err("服务器显示名称不能包含控制字符".into());
-    }
-    Ok(name.to_string())
-}
-
-fn validate_entry_stored(entry: &ServerEntry) -> Result<(), String> {
-    if !valid_entry_id(&entry.id) {
-        return Err("服务器列表包含无效 ID".into());
-    }
-    let name = normalize_entry_name(&entry.name)?;
-    if name != entry.name {
-        return Err("服务器列表包含非规范显示名称".into());
-    }
-    let address = parse_address(&entry.address)?;
-    if address.canonical() != entry.address {
-        return Err("服务器列表包含非规范服务器地址".into());
-    }
-    Ok(())
 }
 
 fn normalize_abs_lexical(path: &Path) -> Result<PathBuf, String> {
@@ -359,575 +297,459 @@ fn verify_normalized_equiv(raw: &Path, normalized: &Path, what: &str) -> Result<
     Ok(())
 }
 
-fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hasher.finalize().into()
-}
+const TAG_END: u8 = 0;
+const TAG_BYTE: u8 = 1;
+const TAG_SHORT: u8 = 2;
+const TAG_INT: u8 = 3;
+const TAG_LONG: u8 = 4;
+const TAG_FLOAT: u8 = 5;
+const TAG_DOUBLE: u8 = 6;
+const TAG_BYTE_ARRAY: u8 = 7;
+const TAG_STRING: u8 = 8;
+const TAG_LIST: u8 = 9;
+const TAG_COMPOUND: u8 = 10;
+const TAG_INT_ARRAY: u8 = 11;
+const TAG_LONG_ARRAY: u8 = 12;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum DestSnap {
-    Missing,
-    Present {
-        id: (u64, u64),
-        len: u64,
-        sha: [u8; 32],
-    },
-}
-
-/// 持有启动器目录及其祖先的普通目录只读句柄（不含删除共享），
-/// 覆盖整个读-改-写周期；同时记录父目录身份与规范路径用于复核。
-struct PlainParentPin {
-    _ancestors: Vec<File>,
-    handle: File,
-    id: (u64, u64),
-    canonical: PathBuf,
-    path: PathBuf,
-}
-
-impl PlainParentPin {
-    fn open(file: &Path) -> Result<Self, cloning::DirErr> {
-        let parent = file
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .ok_or_else(|| cloning::DirErr::Other("服务器列表路径无效：缺少所在目录".into()))?;
-        let raw_abs = if parent.is_absolute() {
-            parent.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map(|cwd| cwd.join(parent))
-                .map_err(|e| cloning::DirErr::Other(format!("无法解析服务器列表目录：{e}")))?
-        };
-        let abs = normalize_abs_lexical(&raw_abs).map_err(cloning::DirErr::Other)?;
-        let (handle, id, canonical) =
-            cloning::open_plain_dir_locked(&abs, "服务器列表目录")?;
-        verify_normalized_equiv(&raw_abs, &abs, "服务器列表目录")
-            .map_err(cloning::DirErr::Other)?;
-        let ancestors = super::safe_fs::local_dir_pins(&abs).ok_or_else(|| {
-            cloning::DirErr::Other(format!("服务器列表目录路径不安全：{}", abs.display()))
-        })?;
-        Ok(Self {
-            _ancestors: ancestors,
-            handle,
-            id,
-            canonical,
-            path: abs,
-        })
+/// 读取指定实例游戏目录的 `servers.dat`；文件或目录不存在时返回空列表。
+pub(crate) fn read_servers_dat(instance_dir: &Path) -> Result<Vec<ServerEntry>, String> {
+    let path = instance_dir.join("servers.dat");
+    let (mut file, len) = match cloning::open_plain_file(&path, "servers.dat") {
+        Ok(v) => v,
+        Err(cloning::FsErr::Missing(_)) => return Ok(Vec::new()),
+        Err(err) => return Err(fs_err_msg(err)),
+    };
+    if len > MAX_SERVERS_DAT_BYTES as u64 {
+        return Err(format!("servers.dat 过大（{len} 字节）"));
     }
-
-    fn verify(&self) -> Result<(), String> {
-        let held = cloning::directory_id(&self.handle)
-            .map_err(|e| format!("无法确认服务器列表目录身份：{e}"))?;
-        if held != self.id {
-            return Err("服务器列表目录句柄身份已变化，已拒绝操作".into());
-        }
-        let (_handle, id, canonical) =
-            cloning::open_plain_dir_locked(&self.path, "服务器列表目录")
-                .map_err(|e| format!("服务器列表目录不可用：{}", dir_err_msg(e)))?;
-        if id != self.id || canonical != self.canonical {
-            return Err("服务器列表目录已被替换，已拒绝操作".into());
-        }
-        Ok(())
-    }
-
-    fn child_path(&self, file: &Path) -> Result<PathBuf, String> {
-        let name = file
-            .file_name()
-            .ok_or_else(|| "服务器列表路径无效".to_string())?;
-        Ok(self.path.join(name))
-    }
-}
-
-fn verify_file_handle(file: &File, what: &str) -> Result<(u64, u64), String> {
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("读取{what}信息失败：{e}"))?;
-    if cloning::is_reparse(&meta) || meta.file_type().is_symlink() {
-        return Err(format!("{what}是符号链接或联接点，已拒绝"));
-    }
-    if !meta.file_type().is_file() {
-        return Err(format!("{what}路径不是普通文件，已拒绝"));
-    }
-    let (id, links) =
-        cloning::file_identity_links(file).map_err(|e| format!("读取{what}身份失败：{e}"))?;
-    if links != 1 {
-        return Err(format!("{what}存在硬链接（链接数 {links}），已拒绝"));
-    }
-    Ok((id.volume, id.index))
-}
-
-fn read_file_bounded(file: &mut File, what: &str) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     {
-        let mut limited = Read::by_ref(file).take((MAX_SERVERS_FILE_BYTES + 1) as u64);
-        limited
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("读取{what}失败：{e}"))?;
+        let mut limited = (&mut file).take((MAX_SERVERS_DAT_BYTES + 1) as u64);
+        limited.read_to_end(&mut buf).map_err(|e| e.to_string())?;
     }
-    if buf.len() > MAX_SERVERS_FILE_BYTES {
-        return Err(format!("{what}过大"));
+    if buf.len() > MAX_SERVERS_DAT_BYTES {
+        return Err(format!("servers.dat 过大（超过 {MAX_SERVERS_DAT_BYTES} 字节）"));
     }
-    Ok(buf)
+    parse_servers_dat_bytes(&buf)
 }
 
-fn snapshot_plain_file_at(
-    pin: &PlainParentPin,
-    target: &Path,
-    what: &str,
-) -> Result<Option<(Vec<u8>, DestSnap)>, String> {
-    pin.verify()?;
-    let (mut file, len) = match cloning::open_plain_file(target, what) {
-        Ok(v) => v,
-        Err(cloning::FsErr::Missing(_)) => {
-            pin.verify()?;
-            return Ok(None);
+fn parse_servers_dat_bytes(bytes: &[u8]) -> Result<Vec<ServerEntry>, String> {
+    let nbt = if bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B {
+        gunzip_bounded(bytes, MAX_NBT_DECOMPRESSED_BYTES)?
+    } else if bytes.first() == Some(&TAG_COMPOUND) {
+        if bytes.len() > MAX_NBT_DECOMPRESSED_BYTES {
+            return Err("servers.dat 数据过大".into());
         }
-        Err(err) => return Err(fs_err_msg(err)),
+        bytes.to_vec()
+    } else {
+        return Err("servers.dat 不是有效的 GZIP/NBT 文件".into());
     };
-    let id = verify_file_handle(&file, what)?;
-    if len > MAX_SERVERS_FILE_BYTES as u64 {
-        return Err(format!("{what}过大：{len} 字节"));
-    }
-    let buf = read_file_bounded(&mut file, what)?;
-    let id_after = verify_file_handle(&file, what)?;
-    if id_after != id {
-        return Err(format!("{what}在读取期间身份发生变化，已拒绝"));
-    }
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("读取{what}信息失败：{e}"))?;
-    if meta.len() != buf.len() as u64 {
-        return Err(format!("{what}在读取期间发生变化，已拒绝"));
-    }
-    drop(file);
-    let (reopened, _) = match cloning::open_plain_file(target, what) {
-        Ok(v) => v,
-        Err(cloning::FsErr::Missing(_)) => {
-            return Err(format!("{what}在读取期间被移除，已拒绝"));
-        }
-        Err(err) => return Err(fs_err_msg(err)),
-    };
-    let path_id = verify_file_handle(&reopened, what)?;
-    drop(reopened);
-    if path_id != id {
-        return Err(format!("{what}在读取期间被替换，已拒绝"));
-    }
-    pin.verify()?;
-    let len = buf.len() as u64;
-    let sha = sha256_bytes(&buf);
-    Ok(Some((
-        buf,
-        DestSnap::Present {
-            id,
-            len,
-            sha,
-        },
-    )))
+    parse_servers_nbt(&nbt)
 }
 
-fn capture_dest_snapshot(pin: &PlainParentPin, target: &Path) -> Result<DestSnap, String> {
-    match snapshot_plain_file_at(pin, target, "服务器列表")? {
-        Some((_, snap)) => Ok(snap),
-        None => Ok(DestSnap::Missing),
-    }
+#[derive(Debug)]
+enum NbtValue {
+    Int(i64),
+    String(Vec<u8>),
+    List {
+        elem_type: u8,
+        items: Vec<NbtValue>,
+    },
+    Compound(Vec<(String, NbtValue)>),
+    Other,
 }
 
-fn parse_servers_bytes(buf: &[u8]) -> Result<Vec<ServerEntry>, String> {
-    let parsed: ServersFile =
-        serde_json::from_slice(buf).map_err(|e| format!("服务器列表损坏：{e}"))?;
-    if parsed.schema != SERVERS_SCHEMA {
-        return Err(format!("不支持的服务器列表 schema：{}", parsed.schema));
-    }
-    if parsed.servers.len() > MAX_SERVERS {
-        return Err("服务器列表条目过多".into());
-    }
-    let mut ids = HashSet::new();
-    for entry in &parsed.servers {
-        validate_entry_stored(entry)?;
-        if !ids.insert(entry.id.as_str()) {
-            return Err("服务器列表包含重复 ID".into());
+struct NbtCursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+    tags: usize,
+}
+
+impl<'a> NbtCursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            tags: 0,
         }
     }
-    Ok(parsed.servers)
-}
 
-struct LoadedServers {
-    servers: Vec<ServerEntry>,
-    snap: DestSnap,
-}
-
-fn read_servers_pinned(pin: &PlainParentPin, path: &Path) -> Result<LoadedServers, String> {
-    let target = pin.child_path(path)?;
-    match snapshot_plain_file_at(pin, &target, "服务器列表")? {
-        Some((buf, snap)) => Ok(LoadedServers {
-            servers: parse_servers_bytes(&buf)?,
-            snap,
-        }),
-        None => Ok(LoadedServers {
-            servers: Vec::new(),
-            snap: DestSnap::Missing,
-        }),
+    fn read_u8(&mut self) -> Result<u8, String> {
+        let byte = *self
+            .data
+            .get(self.pos)
+            .ok_or_else(|| "NBT 数据意外结束".to_string())?;
+        self.pos += 1;
+        Ok(byte)
     }
-}
 
-fn read_servers_at(path: &Path) -> Result<Vec<ServerEntry>, String> {
-    let pin = match PlainParentPin::open(path) {
-        Ok(pin) => pin,
-        Err(cloning::DirErr::Gone(_)) => return Ok(Vec::new()),
-        Err(err) => return Err(dir_err_msg(err)),
-    };
-    read_servers_pinned(&pin, path).map(|loaded| loaded.servers)
-}
-
-fn default_rename(from: &Path, to: &Path) -> std::io::Result<()> {
-    fs::rename(from, to)
-}
-
-fn create_owned_temp(tmp: &Path) -> Result<(File, (u64, u64)), String> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create_new(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-        };
-        const GENERIC_READ: u32 = 0x8000_0000;
-        const GENERIC_WRITE: u32 = 0x4000_0000;
-        const ACCESS_DELETE: u32 = 0x0001_0000;
-        options.access_mode(GENERIC_READ | GENERIC_WRITE | ACCESS_DELETE);
-        options.share_mode(FILE_SHARE_READ);
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = options
-        .open(tmp)
-        .map_err(|e| format!("创建服务器列表临时文件失败：{e}"))?;
-    let (file_id, links) = match cloning::file_identity_links(&file) {
-        Ok(v) => v,
-        Err(e) => {
-            drop(file);
-            return Err(format!("读取服务器列表临时文件身份失败：{e}"));
+    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| "NBT 长度溢出".to_string())?;
+        let data = self.data;
+        if end > data.len() {
+            return Err("NBT 数据意外结束".into());
         }
-    };
-    let id = (file_id.volume, file_id.index);
-    let meta = match file.metadata() {
-        Ok(m) => m,
-        Err(e) => {
-            drop(file);
-            cleanup_owned_temp(tmp, id);
-            return Err(format!("读取服务器列表临时文件信息失败：{e}"));
+        let slice = &data[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u16(&mut self) -> Result<u16, String> {
+        let b = self.read_bytes(2)?;
+        Ok(u16::from_be_bytes([b[0], b[1]]))
+    }
+
+    fn read_i16(&mut self) -> Result<i16, String> {
+        Ok(self.read_u16()? as i16)
+    }
+
+    fn read_i32(&mut self) -> Result<i32, String> {
+        let b = self.read_bytes(4)?;
+        Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_i64(&mut self) -> Result<i64, String> {
+        let b = self.read_bytes(8)?;
+        Ok(i64::from_be_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn read_len(&mut self, what: &str, max: usize) -> Result<usize, String> {
+        let raw = self.read_i32()?;
+        if raw < 0 {
+            return Err(format!("NBT {what}长度无效"));
         }
-    };
-    if cloning::is_reparse(&meta)
-        || meta.file_type().is_symlink()
-        || !meta.file_type().is_file()
-        || links != 1
-    {
-        drop(file);
-        cleanup_owned_temp(tmp, id);
-        return Err("服务器列表临时文件不是普通单链接文件，已拒绝".into());
+        let len = raw as usize;
+        if len > max {
+            return Err(format!("NBT {what}过长"));
+        }
+        Ok(len)
     }
-    Ok((file, id))
-}
 
-fn cleanup_owned_temp(tmp: &Path, expected_id: (u64, u64)) {
-    let Ok((file, _)) = cloning::open_plain_file(tmp, "服务器列表临时文件") else {
-        return;
-    };
-    let Ok(id) = verify_file_handle(&file, "服务器列表临时文件") else {
-        return;
-    };
-    if id != expected_id {
-        return;
+    fn read_string_bytes(&mut self) -> Result<Vec<u8>, String> {
+        let len = usize::from(self.read_u16()?);
+        Ok(self.read_bytes(len)?.to_vec())
     }
-    drop(file);
-    let _ = fs::remove_file(tmp);
-}
 
-fn check_owned_temp_file(
-    tmp: &Path,
-    expected_id: (u64, u64),
-    expected_len: u64,
-    expected_sha: [u8; 32],
-) -> Result<(), String> {
-    let (mut file, len) =
-        cloning::open_plain_file(tmp, "服务器列表临时文件").map_err(fs_err_msg)?;
-    let id = verify_file_handle(&file, "服务器列表临时文件")?;
-    if id != expected_id {
-        return Err("服务器列表临时文件已被替换，已拒绝发布".into());
-    }
-    if len != expected_len {
-        return Err("服务器列表临时文件大小不一致，已拒绝发布".into());
-    }
-    let buf = read_file_bounded(&mut file, "服务器列表临时文件")?;
-    let id_after = verify_file_handle(&file, "服务器列表临时文件")?;
-    if id_after != expected_id
-        || buf.len() as u64 != expected_len
-        || sha256_bytes(&buf) != expected_sha
-    {
-        return Err("服务器列表临时文件内容或身份已变化，已拒绝发布".into());
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn publish_owned_temp_no_replace(
-    file: &File,
-    _tmp: &Path,
-    target: &Path,
-) -> std::io::Result<()> {
-    super::safe_fs::rename_handle_noreplace(file, target)
-}
-
-#[cfg(not(windows))]
-fn publish_owned_temp_no_replace(
-    _file: &File,
-    tmp: &Path,
-    target: &Path,
-) -> std::io::Result<()> {
-    // 同目录硬链接创建目标，目标已存在时由系统原子拒绝；随后移除自有临时硬链接。
-    fs::hard_link(tmp, target)?;
-    fs::remove_file(tmp)
-}
-
-fn write_servers_pinned(
-    pin: &PlainParentPin,
-    path: &Path,
-    servers: &[ServerEntry],
-    expected: &DestSnap,
-    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
-) -> Result<(), String> {
-    if servers.len() > MAX_SERVERS {
-        return Err("服务器列表条目已达上限".into());
-    }
-    let target = pin.child_path(path)?;
-    pin.verify()?;
-    let current = capture_dest_snapshot(pin, &target)?;
-    if &current != expected {
-        return Err("服务器列表在读取后被替换或修改，已拒绝覆盖".into());
-    }
-    let body = ServersFile {
-        schema: SERVERS_SCHEMA,
-        servers: servers.to_vec(),
-    };
-    let bytes = serde_json::to_vec_pretty(&body)
-        .map_err(|e| format!("序列化服务器列表失败：{e}"))?;
-    if bytes.len() > MAX_SERVERS_FILE_BYTES {
-        return Err("服务器列表过大".into());
-    }
-    let bytes_sha = sha256_bytes(&bytes);
-    let file_name = target
-        .file_name()
-        .ok_or_else(|| "服务器列表路径无效".to_string())?;
-    let mut tmp_name = OsString::from(file_name);
-    tmp_name.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
-    let tmp = pin.path.join(tmp_name);
-    let (mut file, temp_id) = create_owned_temp(&tmp)?;
-    if let Err(msg) = pin.verify() {
-        drop(file);
-        cleanup_owned_temp(&tmp, temp_id);
-        return Err(msg);
-    }
-    let write_result = (|| -> Result<(), String> {
-        file.write_all(&bytes)
-            .map_err(|e| format!("写入服务器列表临时文件失败：{e}"))?;
-        file.sync_all()
-            .map_err(|e| format!("同步服务器列表临时文件失败：{e}"))?;
-        verify_file_handle(&file, "服务器列表临时文件")?;
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("读取服务器列表临时文件信息失败：{e}"))?;
-        if meta.len() != bytes.len() as u64 {
-            return Err("服务器列表临时文件大小不一致".into());
+    fn bump_tag(&mut self) -> Result<(), String> {
+        self.tags += 1;
+        if self.tags > MAX_NBT_TAGS {
+            return Err("NBT 标签数量过多".into());
         }
         Ok(())
-    })();
-    if let Err(msg) = write_result {
-        drop(file);
-        cleanup_owned_temp(&tmp, temp_id);
-        return Err(msg);
     }
-    if let Err(msg) = pin.verify() {
-        drop(file);
-        cleanup_owned_temp(&tmp, temp_id);
-        return Err(msg);
-    }
-    if let Err(msg) = check_owned_temp_file(&tmp, temp_id, bytes.len() as u64, bytes_sha) {
-        drop(file);
-        cleanup_owned_temp(&tmp, temp_id);
-        return Err(msg);
-    }
-    let dest_check = capture_dest_snapshot(pin, &target).and_then(|current| {
-        if &current != expected {
-            Err("服务器列表在写入期间被替换或修改，已拒绝覆盖".to_string())
+}
+
+/// Java `DataOutput.writeUTF` 使用 modified UTF-8（代理项拆成 3 字节），
+/// 这里同时兼容标准 UTF-8 的 4 字节编码。
+fn decode_java_utf8(bytes: &[u8]) -> Result<String, String> {
+    let mut units: Vec<u16> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        if b0 < 0x80 {
+            units.push(u16::from(b0));
+            i += 1;
+        } else if b0 & 0xE0 == 0xC0 {
+            let b1 = *bytes.get(i + 1).ok_or_else(|| "文本编码不完整".to_string())?;
+            if b1 & 0xC0 != 0x80 {
+                return Err("文本编码无效".into());
+            }
+            let v = (u16::from(b0 & 0x1F) << 6) | u16::from(b1 & 0x3F);
+            if v < 0x80 && !(b0 == 0xC0 && b1 == 0x80) {
+                return Err("文本编码无效".into());
+            }
+            units.push(v);
+            i += 2;
+        } else if b0 & 0xF0 == 0xE0 {
+            let b1 = *bytes.get(i + 1).ok_or_else(|| "文本编码不完整".to_string())?;
+            let b2 = *bytes.get(i + 2).ok_or_else(|| "文本编码不完整".to_string())?;
+            if b1 & 0xC0 != 0x80 || b2 & 0xC0 != 0x80 {
+                return Err("文本编码无效".into());
+            }
+            let v = (u16::from(b0 & 0x0F) << 12)
+                | (u16::from(b1 & 0x3F) << 6)
+                | u16::from(b2 & 0x3F);
+            if v < 0x800 {
+                return Err("文本编码无效".into());
+            }
+            units.push(v);
+            i += 3;
+        } else if b0 & 0xF8 == 0xF0 {
+            let b1 = *bytes.get(i + 1).ok_or_else(|| "文本编码不完整".to_string())?;
+            let b2 = *bytes.get(i + 2).ok_or_else(|| "文本编码不完整".to_string())?;
+            let b3 = *bytes.get(i + 3).ok_or_else(|| "文本编码不完整".to_string())?;
+            if b1 & 0xC0 != 0x80 || b2 & 0xC0 != 0x80 || b3 & 0xC0 != 0x80 {
+                return Err("文本编码无效".into());
+            }
+            let cp = (u32::from(b0 & 0x07) << 18)
+                | (u32::from(b1 & 0x3F) << 12)
+                | (u32::from(b2 & 0x3F) << 6)
+                | u32::from(b3 & 0x3F);
+            if !(0x10000..=0x10FFFF).contains(&cp) {
+                return Err("文本编码无效".into());
+            }
+            let ch = char::from_u32(cp).ok_or_else(|| "文本编码无效".to_string())?;
+            let mut buf = [0u16; 2];
+            units.extend_from_slice(ch.encode_utf16(&mut buf));
+            i += 4;
         } else {
-            Ok(())
+            return Err("文本编码无效".into());
         }
-    });
-    if let Err(msg) = dest_check {
-        drop(file);
-        cleanup_owned_temp(&tmp, temp_id);
-        return Err(msg);
     }
-    match expected {
-        DestSnap::Missing => {
-            let result = publish_owned_temp_no_replace(&file, &tmp, &target);
-            drop(file);
-            if let Err(e) = result {
-                cleanup_owned_temp(&tmp, temp_id);
-                return Err(format!("写入服务器列表失败：{e}"));
-            }
+    String::from_utf16(&units).map_err(|_| "文本包含无效代理项".to_string())
+}
+
+fn read_nbt_value(cur: &mut NbtCursor<'_>, tag: u8, depth: usize) -> Result<NbtValue, String> {
+    if depth > MAX_NBT_DEPTH {
+        return Err("NBT 嵌套层级过深".into());
+    }
+    cur.bump_tag()?;
+    match tag {
+        TAG_BYTE => Ok(NbtValue::Int(i64::from(cur.read_u8()? as i8))),
+        TAG_SHORT => Ok(NbtValue::Int(i64::from(cur.read_i16()?))),
+        TAG_INT => Ok(NbtValue::Int(i64::from(cur.read_i32()?))),
+        TAG_LONG => Ok(NbtValue::Int(cur.read_i64()?)),
+        TAG_FLOAT => {
+            cur.read_bytes(4)?;
+            Ok(NbtValue::Other)
         }
-        DestSnap::Present { .. } => {
-            drop(file);
-            if let Err(msg) =
-                check_owned_temp_file(&tmp, temp_id, bytes.len() as u64, bytes_sha)
-            {
-                cleanup_owned_temp(&tmp, temp_id);
-                return Err(msg);
+        TAG_DOUBLE => {
+            cur.read_bytes(8)?;
+            Ok(NbtValue::Other)
+        }
+        TAG_BYTE_ARRAY => {
+            let len = cur.read_len("字节数组", MAX_NBT_DECOMPRESSED_BYTES)?;
+            cur.read_bytes(len)?;
+            Ok(NbtValue::Other)
+        }
+        TAG_STRING => Ok(NbtValue::String(cur.read_string_bytes()?)),
+        TAG_LIST => {
+            let elem_type = cur.read_u8()?;
+            let len = cur.read_len("列表", MAX_NBT_LIST_LEN)?;
+            if elem_type == TAG_END && len > 0 {
+                return Err("NBT 列表元素类型无效".into());
             }
-            if let Err(msg) = pin.verify() {
-                cleanup_owned_temp(&tmp, temp_id);
-                return Err(msg);
+            let mut items = Vec::with_capacity(len.min(256));
+            for _ in 0..len {
+                items.push(read_nbt_value(cur, elem_type, depth + 1)?);
             }
-            let dest_check = capture_dest_snapshot(pin, &target).and_then(|current| {
-                if &current != expected {
-                    Err("服务器列表在写入期间被替换或修改，已拒绝覆盖".to_string())
-                } else {
-                    Ok(())
+            Ok(NbtValue::List { elem_type, items })
+        }
+        TAG_COMPOUND => {
+            let mut fields = Vec::new();
+            loop {
+                let field_tag = cur.read_u8()?;
+                if field_tag == TAG_END {
+                    break;
                 }
-            });
-            if let Err(msg) = dest_check {
-                cleanup_owned_temp(&tmp, temp_id);
-                return Err(msg);
+                let name_bytes = cur.read_string_bytes()?;
+                let name = decode_java_utf8(&name_bytes)
+                    .map_err(|_| "NBT 字段名不是有效文本".to_string())?;
+                let value = read_nbt_value(cur, field_tag, depth + 1)?;
+                fields.push((name, value));
             }
-            if let Err(e) = rename(&tmp, &target) {
-                cleanup_owned_temp(&tmp, temp_id);
-                return Err(format!("写入服务器列表失败：{e}"));
+            Ok(NbtValue::Compound(fields))
+        }
+        TAG_INT_ARRAY => {
+            let len = cur.read_len("整数数组", MAX_NBT_DECOMPRESSED_BYTES / 4)?;
+            let byte_len = len
+                .checked_mul(4)
+                .ok_or_else(|| "NBT 长度溢出".to_string())?;
+            cur.read_bytes(byte_len)?;
+            Ok(NbtValue::Other)
+        }
+        TAG_LONG_ARRAY => {
+            let len = cur.read_len("长整数数组", MAX_NBT_DECOMPRESSED_BYTES / 8)?;
+            let byte_len = len
+                .checked_mul(8)
+                .ok_or_else(|| "NBT 长度溢出".to_string())?;
+            cur.read_bytes(byte_len)?;
+            Ok(NbtValue::Other)
+        }
+        _ => Err(format!("未知的 NBT 标签类型：{tag}")),
+    }
+}
+
+fn parse_nbt_root(data: &[u8]) -> Result<Vec<(String, NbtValue)>, String> {
+    if data.is_empty() {
+        return Err("NBT 数据为空".into());
+    }
+    let mut cur = NbtCursor::new(data);
+    let tag = cur.read_u8()?;
+    if tag != TAG_COMPOUND {
+        return Err("NBT 根标签不是 Compound".into());
+    }
+    let name_bytes = cur.read_string_bytes()?;
+    decode_java_utf8(&name_bytes).map_err(|_| "NBT 根名称不是有效文本".to_string())?;
+    let root = read_nbt_value(&mut cur, TAG_COMPOUND, 1)?;
+    if cur.pos != data.len() {
+        return Err("NBT 末尾存在多余数据".into());
+    }
+    match root {
+        NbtValue::Compound(fields) => Ok(fields),
+        _ => Err("NBT 根结构无效".into()),
+    }
+}
+
+fn parse_servers_nbt(data: &[u8]) -> Result<Vec<ServerEntry>, String> {
+    let root = parse_nbt_root(data)?;
+    let mut servers_val: Option<NbtValue> = None;
+    for (key, value) in root {
+        if key == "servers" {
+            if servers_val.is_some() {
+                return Err("servers.dat 包含重复的 servers 列表".into());
             }
+            servers_val = Some(value);
         }
     }
-    pin.verify()?;
-    let want = DestSnap::Present {
-        id: temp_id,
-        len: bytes.len() as u64,
-        sha: bytes_sha,
+    let value = servers_val.ok_or_else(|| "servers.dat 缺少 servers 列表".to_string())?;
+    let (elem_type, items) = match value {
+        NbtValue::List { elem_type, items } => (elem_type, items),
+        _ => return Err("servers.dat 的 servers 字段不是列表".into()),
     };
-    match snapshot_plain_file_at(pin, &target, "服务器列表") {
-        Ok(Some((_, snap))) if snap == want => Ok(()),
-        Ok(_) => {
-            cleanup_owned_temp(&tmp, temp_id);
-            Err("写入服务器列表后复核失败：目标文件身份或内容不一致".into())
-        }
-        Err(e) => {
-            cleanup_owned_temp(&tmp, temp_id);
-            Err(e)
-        }
+    if elem_type != TAG_COMPOUND && !items.is_empty() {
+        return Err("servers 列表元素类型无效".into());
     }
-}
-
-#[allow(dead_code)] // 测试与内部校验入口
-fn write_servers_at(
-    path: &Path,
-    servers: &[ServerEntry],
-    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
-) -> Result<(), String> {
-    let pin = PlainParentPin::open(path).map_err(dir_err_msg)?;
-    let target = pin.child_path(path)?;
-    let expected = capture_dest_snapshot(&pin, &target)?;
-    write_servers_pinned(&pin, path, servers, &expected, rename)
-}
-
-fn list_at(path: &Path) -> Result<Vec<ServerEntry>, String> {
-    let _guard = lock_servers();
-    read_servers_at(path)
-}
-
-fn save_at_inner(
-    path: &Path,
-    name: &str,
-    address: &str,
-    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
-    between_read_and_write: &mut dyn FnMut(&Path),
-) -> Result<ServerEntry, String> {
-    let name = normalize_entry_name(name)?;
-    let address = parse_address(address)?;
-    let _guard = lock_servers();
-    let pin = PlainParentPin::open(path).map_err(dir_err_msg)?;
-    let loaded = read_servers_pinned(&pin, path)?;
-    let mut servers = loaded.servers;
-    if servers.len() >= MAX_SERVERS {
-        return Err("服务器列表条目已达上限".into());
+    if items.len() > MAX_SERVERS {
+        return Err(format!("服务器条目过多（最多 {MAX_SERVERS} 个）"));
     }
-    let mut id = String::new();
-    for _ in 0..8 {
-        let candidate = uuid::Uuid::new_v4().to_string();
-        if !servers.iter().any(|entry| entry.id == candidate) {
-            id = candidate;
-            break;
+    let mut out = Vec::new();
+    for item in items {
+        let NbtValue::Compound(fields) = item else {
+            continue;
+        };
+        if let Some(entry) = parse_server_entry(fields) {
+            out.push(entry);
         }
     }
-    if id.is_empty() {
-        return Err("无法生成服务器条目 ID".into());
+    Ok(out)
+}
+
+fn parse_server_entry(fields: Vec<(String, NbtValue)>) -> Option<ServerEntry> {
+    let mut hidden = false;
+    let mut name: Option<Vec<u8>> = None;
+    let mut address: Option<Vec<u8>> = None;
+    let mut icon: Option<Vec<u8>> = None;
+    for (key, value) in fields {
+        match key.as_str() {
+            "hidden" => match value {
+                NbtValue::Int(v) => {
+                    if v != 0 {
+                        hidden = true;
+                    }
+                }
+                _ => return None,
+            },
+            "name" => match value {
+                NbtValue::String(bytes) => name = Some(bytes),
+                _ => return None,
+            },
+            "ip" => match value {
+                NbtValue::String(bytes) => address = Some(bytes),
+                _ => return None,
+            },
+            "icon" => {
+                if let NbtValue::String(bytes) = value {
+                    icon = Some(bytes);
+                }
+            }
+            _ => {}
+        }
     }
-    let entry = ServerEntry {
-        id,
-        name,
-        address: address.canonical(),
+    if hidden {
+        return None;
+    }
+    let name_bytes = name?;
+    let name_text = decode_java_utf8(&name_bytes).ok()?;
+    let name = name_text.trim();
+    if name.is_empty()
+        || name.chars().count() > MAX_SERVER_NAME_CHARS
+        || name.len() > MAX_SERVER_NAME_BYTES
+        || name.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    let address_bytes = address?;
+    let address_text = decode_java_utf8(&address_bytes).ok()?;
+    let parsed = parse_address(address_text.trim()).ok()?;
+    let icon = icon.and_then(|bytes| decode_icon_bytes(&bytes));
+    Some(ServerEntry {
+        name: name.to_string(),
+        address: parsed.canonical(),
+        icon,
+    })
+}
+
+fn decode_icon_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() > MAX_ICON_BASE64_BYTES {
+        return None;
+    }
+    let text = decode_java_utf8(bytes).ok()?;
+    let trimmed = text.trim();
+    let mut payload = trimmed;
+    let prefix = b"data:image/png;base64,";
+    let payload_bytes = payload.as_bytes();
+    if payload_bytes.len() >= prefix.len()
+        && payload_bytes[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        payload = &payload[prefix.len()..];
+    }
+    let cleaned: Vec<u8> = payload
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if cleaned.is_empty() || cleaned.len() > MAX_ICON_BASE64_BYTES {
+        return None;
+    }
+    use base64::Engine;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(&cleaned)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&cleaned))
+        .ok()?;
+    if raw.is_empty() || raw.len() > MAX_ICON_PNG_BYTES || !validate_png_icon(&raw) {
+        return None;
+    }
+    Some(raw)
+}
+
+fn validate_png_icon(bytes: &[u8]) -> bool {
+    const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if bytes.len() < 24 || bytes.get(..8) != Some(SIGNATURE.as_slice()) {
+        return false;
+    }
+    let chunk_len = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if chunk_len != 13 || bytes.get(12..16) != Some(b"IHDR".as_slice()) {
+        return false;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    width > 0 && height > 0 && width <= MAX_ICON_DIMENSION && height <= MAX_ICON_DIMENSION
+}
+
+fn gunzip_bounded(input: &[u8], limit: usize) -> Result<Vec<u8>, String> {
+    let decoder = flate2::read::GzDecoder::new(input);
+    let mut out = Vec::new();
+    let mut limited = decoder.take((limit + 1) as u64);
+    limited
+        .read_to_end(&mut out)
+        .map_err(|e| format!("GZIP 解压失败：{e}"))?;
+    if out.len() > limit {
+        return Err("servers.dat 解压后过大".into());
+    }
+    let Some(trailer) = input.len().checked_sub(8).and_then(|start| input.get(start..)) else {
+        return Err("GZIP 数据末尾缺少校验信息".into());
     };
-    servers.push(entry.clone());
-    between_read_and_write(path);
-    write_servers_pinned(&pin, path, &servers, &loaded.snap, rename)?;
-    Ok(entry)
-}
-
-fn save_at(
-    path: &Path,
-    name: &str,
-    address: &str,
-    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
-) -> Result<ServerEntry, String> {
-    let mut noop = |_: &Path| {};
-    save_at_inner(path, name, address, rename, &mut noop)
-}
-
-fn remove_at(
-    path: &Path,
-    id: &str,
-    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
-) -> Result<(), String> {
-    if !valid_entry_id(id) {
-        return Err("服务器条目 ID 无效".into());
+    let mut crc = flate2::Crc::new();
+    crc.update(&out);
+    if trailer[..4] != crc.sum().to_le_bytes() || trailer[4..] != crc.amount().to_le_bytes() {
+        return Err("GZIP 数据末尾存在多余内容或校验不符".into());
     }
-    let _guard = lock_servers();
-    let pin = PlainParentPin::open(path).map_err(dir_err_msg)?;
-    let loaded = read_servers_pinned(&pin, path)?;
-    let mut servers = loaded.servers;
-    let Some(pos) = servers.iter().position(|entry| entry.id == id) else {
-        return Err("找不到该服务器".into());
-    };
-    servers.remove(pos);
-    write_servers_pinned(&pin, path, &servers, &loaded.snap, rename)
-}
-
-/// 读取本地服务器收藏（按保存顺序）。
-#[allow(dead_code)] // 冻结接口，由 UI 服务器弹窗接入
-pub(crate) fn list() -> Result<Vec<ServerEntry>, String> {
-    list_at(&servers_path())
-}
-
-/// 校验并保存一个服务器条目，地址规范化后写入；不覆盖损坏或未知 schema 的旧文件。
-#[allow(dead_code)] // 冻结接口，由 UI 服务器弹窗接入
-pub(crate) fn save(name: &str, address: &str) -> Result<ServerEntry, String> {
-    let mut rename = default_rename;
-    save_at(&servers_path(), name, address, &mut rename)
-}
-
-/// 按 ID 移除服务器条目。
-#[allow(dead_code)] // 冻结接口，由 UI 服务器弹窗接入
-pub(crate) fn remove(id: &str) -> Result<(), String> {
-    let mut rename = default_rename;
-    remove_at(&servers_path(), id, &mut rename)
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------

@@ -1,15 +1,13 @@
-//! 服务器收藏与直连弹窗（G14）：启动器级服务器收藏管理、手动状态查询与显式确认直连启动。
+//! 服务器列表与直连弹窗（G14）：只读当前实例 servers.dat、手动状态查询与显式确认直连启动。
 
 import { ServerItem } from "types.slint";
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { GhostButton, PrimaryButton, InsInput } from "components.slint";
+import { GhostButton, PrimaryButton } from "components.slint";
 
 export component ServersDialog inherits Rectangle {
     in property <bool> open: false;
     in property <[ServerItem]> items;
-    in-out property <string> new-name: "";
-    in-out property <string> new-address: "";
     in property <string> sel-name: "";
     in property <string> error: "";
     in property <string> status: "";
@@ -24,8 +22,6 @@ export component ServersDialog inherits Rectangle {
     in property <bool> confirm-ready: false;
 
     callback refresh();
-    callback add(string, string);
-    callback remove(string);
     callback test-status(string);
     callback prepare-launch(string);
     callback confirm-launch();
@@ -67,7 +63,7 @@ export component ServersDialog inherits Rectangle {
                         width: 100%;
                         spacing: 8px;
                         Text {
-                            text: "服务器收藏";
+                            text: "服务器列表";
                             color: Theme.text-primary;
                             font-size: 17px;
                             font-weight: 600;
@@ -126,36 +122,10 @@ export component ServersDialog inherits Rectangle {
                     }
 
                     Text {
-                        text: "启动器级服务器收藏，不会修改实例内 servers.dat；仅在点击「测状态」时手动发起状态检测。";
+                        text: "只读当前所选实例实际游戏目录内的 servers.dat，不会修改文件；切换实例会自动刷新，仅在点击「测状态」时手动发起状态检测。";
                         color: Theme.text-secondary;
                         font-size: Theme.font-caption;
                         wrap: word-wrap;
-                    }
-
-                    // 添加收藏输入栏
-                    HorizontalLayout {
-                        width: 100%;
-                        spacing: 8px;
-                        InsInput {
-                            value <=> root.new-name;
-                            placeholder: "显示名称";
-                            horizontal-stretch: 2;
-                            height: 34px;
-                            accepted => { root.add(root.new-name, root.new-address); }
-                        }
-                        InsInput {
-                            value <=> root.new-address;
-                            placeholder: "服务器地址（如 mc.example.com:25565）";
-                            horizontal-stretch: 3;
-                            height: 34px;
-                            accepted => { root.add(root.new-name, root.new-address); }
-                        }
-                        PrimaryButton {
-                            text: "添加收藏";
-                            width: 92px;
-                            height: 34px;
-                            clicked => { root.add(root.new-name, root.new-address); }
-                        }
                     }
 
                     // 全局错误提示
@@ -291,7 +261,7 @@ export component ServersDialog inherits Rectangle {
                         }
                     }
 
-                    // 收藏列表
+                    // 当前实例服务器列表
                     Rectangle {
                         height: root.confirm-open ? 210px : 290px;
                         border-radius: Theme.radius-control;
@@ -315,6 +285,28 @@ export component ServersDialog inherits Rectangle {
                                     HorizontalLayout {
                                         padding: 10px;
                                         spacing: 10px;
+                                        Rectangle {
+                                            width: 32px;
+                                            height: 32px;
+                                            border-radius: Theme.radius-sm;
+                                            clip: true;
+                                            background: item.has-icon ? transparent : Theme.surface-3;
+                                            if item.has-icon : Image {
+                                                width: 100%;
+                                                height: 100%;
+                                                image-rendering: pixelated;
+                                                source: item.icon;
+                                            }
+                                            if !item.has-icon : Text {
+                                                text: "◆";
+                                                color: Theme.text-muted;
+                                                font-size: 13px;
+                                                width: 100%;
+                                                height: 100%;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
                                         VerticalLayout {
                                             horizontal-stretch: 1;
                                             min-width: 0px;
@@ -364,13 +356,6 @@ export component ServersDialog inherits Rectangle {
                                                     width: 78px;
                                                     clicked => { root.prepare-launch(item.id); }
                                                 }
-                                                GhostButton {
-                                                    text: "移除";
-                                                    danger: true;
-                                                    height: 28px;
-                                                    width: 56px;
-                                                    clicked => { root.remove(item.id); }
-                                                }
                                             }
                                         }
                                     }
@@ -385,13 +370,13 @@ export component ServersDialog inherits Rectangle {
                             padding: 16px;
                             spacing: 4px;
                             Text {
-                                text: "还没有收藏的服务器";
+                                text: "当前实例没有可显示的服务器";
                                 color: Theme.text-secondary;
                                 font-size: Theme.font-small;
                                 horizontal-alignment: center;
                             }
                             Text {
-                                text: "在上方填写显示名称与地址即可添加，不会修改游戏内服务器列表";
+                                text: "servers.dat 不存在或其中没有未隐藏的服务器；切换实例会自动刷新";
                                 color: Theme.text-muted;
                                 font-size: Theme.font-micro;
                                 horizontal-alignment: center;

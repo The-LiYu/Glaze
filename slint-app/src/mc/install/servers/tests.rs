@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::Ordering;
@@ -81,207 +82,373 @@ fn parse_address_rejects_invalid_or_unsafe_input() {
 }
 
 // ---------------------------------------------------------------------------
-// 本地收藏存储
+// 只读实例 servers.dat（Java NBT / GZIP）
 // ---------------------------------------------------------------------------
 
-struct StoreFixture {
+struct DatFixture {
     base: PathBuf,
-    path: PathBuf,
+    dir: PathBuf,
 }
 
-impl StoreFixture {
+impl DatFixture {
     fn new(tag: &str) -> Self {
-        let base = crate::util::temp_test_dir(&format!("servers-{tag}"));
-        let state = base.join("state");
-        fs::create_dir_all(&state).unwrap();
-        let path = state.join("servers.json");
-        Self { base, path }
+        let base = crate::util::temp_test_dir(&format!("servers-dat-{tag}"));
+        let dir = base.join("instance");
+        fs::create_dir_all(&dir).unwrap();
+        Self { base, dir }
     }
 
-    fn leftovers(&self) -> Vec<String> {
-        fs::read_dir(self.path.parent().unwrap())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
-            .filter(|name| name != "servers.json")
-            .collect()
+    fn write_dat(&self, bytes: &[u8]) {
+        fs::write(self.dir.join("servers.dat"), bytes).unwrap();
     }
 }
 
-impl Drop for StoreFixture {
+impl Drop for DatFixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.base);
     }
 }
 
-#[test]
-fn save_list_and_remove_roundtrip_without_touching_other_files() {
-    let fx = StoreFixture::new("roundtrip");
-    let mut rename = default_rename;
-
-    let first = save_at(&fx.path, " 主服务器 ", "Play.Example.COM", &mut rename).unwrap();
-    assert_eq!(first.name, "主服务器");
-    assert_eq!(first.address, "play.example.com:25565");
-    assert!(valid_entry_id(&first.id));
-
-    let second = save_at(&fx.path, "IPv6", "[2001:DB8::1]:25570", &mut rename).unwrap();
-    assert_eq!(second.address, "[2001:db8::1]:25570");
-
-    let stored = list_at(&fx.path).unwrap();
-    assert_eq!(stored.len(), 2);
-    assert_eq!(stored[0], first);
-    assert_eq!(stored[1], second);
-    let raw = fs::read_to_string(&fx.path).unwrap();
-    assert!(raw.contains("\"schema\": 1"));
-    assert!(!raw.to_ascii_lowercase().contains("token"));
-
-    remove_at(&fx.path, &first.id, &mut rename).unwrap();
-    assert_eq!(list_at(&fx.path).unwrap(), vec![second]);
-    assert!(remove_at(&fx.path, &first.id, &mut rename).is_err());
-    assert!(fx.leftovers().is_empty());
+#[derive(Clone, Copy)]
+struct TestServer<'a> {
+    name: Option<&'a str>,
+    ip: Option<&'a str>,
+    hidden: bool,
+    icon: Option<&'a str>,
 }
 
-#[test]
-fn corrupt_or_unknown_servers_file_is_rejected_and_not_overwritten() {
-    let fx = StoreFixture::new("corrupt");
-    let mut rename = default_rename;
-    let id = uuid::Uuid::new_v4().to_string();
-    let bodies = [
-        "broken json".to_string(),
-        r#"{"schema":2,"servers":[]}"#.to_string(),
-        r#"{"schema":1,"servers":[],"extra":1}"#.to_string(),
-        r#"{"schema":1,"schema":1,"servers":[]}"#.to_string(),
-        r#"{"schema":1,"servers":[{"id":"x","name":"a","address":"example.com"}]}"#
-            .to_string(),
-        format!(
-            r#"{{"schema":1,"servers":[{{"id":"{id}","name":"a","address":"example.com"}},{{"id":"{id}","name":"b","address":"example.org"}}]}}"#
-        ),
-        format!(
-            r#"{{"schema":1,"servers":[{{"id":"{id}","name":"a","address":"Example.COM"}}]}}"#
-        ),
-        format!(
-            r#"{{"schema":1,"servers":[{{"id":"{id}","name":"a","address":"example.com:25565","token":"secret"}}]}}"#
-        ),
-        r#"{"schema":1,"servers":[]} {}"#.to_string(),
-    ];
-    for body in bodies {
-        fs::write(&fx.path, body.as_bytes()).unwrap();
-        assert!(list_at(&fx.path).is_err(), "应拒绝：{body}");
-        assert!(
-            save_at(&fx.path, "新服", "127.0.0.1:25565", &mut rename).is_err(),
-            "损坏文件上不应写入：{body}"
-        );
-        assert_eq!(fs::read(&fx.path).unwrap(), body.as_bytes());
-        assert!(fx.leftovers().is_empty(), "不应残留临时文件");
+impl<'a> TestServer<'a> {
+    fn new(name: &'a str, ip: &'a str) -> Self {
+        Self {
+            name: Some(name),
+            ip: Some(ip),
+            hidden: false,
+            icon: None,
+        }
     }
+}
 
-    let oversized = vec![b' '; MAX_SERVERS_FILE_BYTES + 1];
-    fs::write(&fx.path, &oversized).unwrap();
-    assert!(list_at(&fx.path).is_err());
-    assert!(save_at(&fx.path, "新服", "127.0.0.1", &mut rename).is_err());
-    assert_eq!(fs::read(&fx.path).unwrap(), oversized);
+fn push_nbt_str(out: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    out.extend_from_slice(&u16::try_from(bytes.len()).expect("NBT 字符串过长").to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn push_named_str(out: &mut Vec<u8>, name: &str, value: &str) {
+    out.push(TAG_STRING);
+    push_nbt_str(out, name);
+    push_nbt_str(out, value);
+}
+
+fn push_named_byte(out: &mut Vec<u8>, name: &str, value: i8) {
+    out.push(TAG_BYTE);
+    push_nbt_str(out, name);
+    out.push(value as u8);
+}
+
+fn build_servers_nbt(servers: &[TestServer<'_>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(TAG_COMPOUND);
+    push_nbt_str(&mut out, "");
+    out.push(TAG_LIST);
+    push_nbt_str(&mut out, "servers");
+    out.push(TAG_COMPOUND);
+    out.extend_from_slice(
+        &i32::try_from(servers.len())
+            .expect("条目过多")
+            .to_be_bytes(),
+    );
+    for server in servers {
+        if server.hidden {
+            push_named_byte(&mut out, "hidden", 1);
+        }
+        if let Some(name) = server.name {
+            push_named_str(&mut out, "name", name);
+        }
+        if let Some(ip) = server.ip {
+            push_named_str(&mut out, "ip", ip);
+        }
+        if let Some(icon) = server.icon {
+            push_named_str(&mut out, "icon", icon);
+        }
+        out.push(TAG_END);
+    }
+    out.push(TAG_END);
+    out
+}
+
+fn gzip(data: &[u8]) -> Vec<u8> {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+}
+
+fn tiny_png() -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, 2, 2);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&[
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+            ])
+            .unwrap();
+    }
+    out
 }
 
 #[test]
-fn entry_limit_is_enforced_without_overwriting() {
-    let fx = StoreFixture::new("limit");
-    let mut rename = default_rename;
-    let servers: Vec<ServerEntry> = (0..MAX_SERVERS)
-        .map(|_| ServerEntry {
-            id: uuid::Uuid::new_v4().to_string(),
-            name: "s".into(),
-            address: "example.com:25565".into(),
-        })
-        .collect();
-    write_servers_at(&fx.path, &servers, &mut rename).unwrap();
-    let before = fs::read(&fx.path).unwrap();
-    assert!(save_at(&fx.path, "额外", "127.0.0.1", &mut rename).is_err());
-    assert_eq!(fs::read(&fx.path).unwrap(), before);
-    assert!(fx.leftovers().is_empty());
+fn read_servers_dat_missing_file_returns_empty() {
+    let fx = DatFixture::new("missing");
+    assert_eq!(read_servers_dat(&fx.dir).unwrap(), Vec::new());
+    assert_eq!(
+        read_servers_dat(&fx.base.join("no-such-dir")).unwrap(),
+        Vec::new()
+    );
 }
 
 #[test]
-fn hardlinked_servers_file_is_rejected_for_read_and_write() {
-    let fx = StoreFixture::new("hardlink");
-    let mut rename = default_rename;
-    let entry = save_at(&fx.path, "s", "127.0.0.1", &mut rename).unwrap();
-    let before = fs::read(&fx.path).unwrap();
-    let alias = fx.base.join("alias.json");
-    fs::hard_link(&fx.path, &alias).unwrap();
-
-    assert!(list_at(&fx.path).is_err());
-    assert!(save_at(&fx.path, "t", "127.0.0.2", &mut rename).is_err());
-    assert!(remove_at(&fx.path, &entry.id, &mut rename).is_err());
-    assert_eq!(fs::read(&fx.path).unwrap(), before);
-    assert_eq!(fs::read(&alias).unwrap(), before);
-    assert!(fx.leftovers().is_empty());
-
-    fs::remove_file(&alias).unwrap();
-    assert_eq!(list_at(&fx.path).unwrap(), vec![entry]);
+fn servers_dat_parses_chinese_icons_and_skips_hidden_or_invalid_entries() {
+    let fx = DatFixture::new("parse");
+    let png = tiny_png();
+    use base64::Engine;
+    let icon_b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    let data_uri = format!("data:image/png;base64,{icon_b64}");
+    let nbt = build_servers_nbt(&[
+        TestServer {
+            name: Some("阿尔法😀"),
+            ip: Some("Play.Example.COM:25570"),
+            hidden: false,
+            icon: Some(icon_b64.as_str()),
+        },
+        TestServer {
+            name: Some("隐藏服"),
+            ip: Some("hidden.example.test:25565"),
+            hidden: true,
+            icon: None,
+        },
+        TestServer {
+            name: Some("无效地址"),
+            ip: Some("http://bad.invalid"),
+            hidden: false,
+            icon: None,
+        },
+        TestServer {
+            name: Some(""),
+            ip: Some("empty.example.test"),
+            hidden: false,
+            icon: None,
+        },
+        TestServer {
+            name: None,
+            ip: Some("noname.example.test"),
+            hidden: false,
+            icon: None,
+        },
+        TestServer {
+            name: Some("缺少地址"),
+            ip: None,
+            hidden: false,
+            icon: None,
+        },
+        TestServer {
+            name: Some("DataURI图标"),
+            ip: Some("uri.example.test"),
+            hidden: false,
+            icon: Some(data_uri.as_str()),
+        },
+        TestServer {
+            name: Some("损坏图标"),
+            ip: Some("badicon.example.test"),
+            hidden: false,
+            icon: Some("not-base64!!"),
+        },
+        TestServer {
+            name: Some("控制字符\n坏"),
+            ip: Some("ctrl.example.test"),
+            hidden: false,
+            icon: None,
+        },
+    ]);
+    fx.write_dat(&gzip(&nbt));
+    let list = read_servers_dat(&fx.dir).unwrap();
+    assert_eq!(list.len(), 3);
+    assert_eq!(list[0].name, "阿尔法😀");
+    assert_eq!(list[0].address, "play.example.com:25570");
+    assert_eq!(list[0].icon.as_deref(), Some(png.as_slice()));
+    assert_eq!(list[1].name, "DataURI图标");
+    assert_eq!(list[1].address, "uri.example.test:25565");
+    assert_eq!(list[1].icon.as_deref(), Some(png.as_slice()));
+    assert_eq!(list[2].name, "损坏图标");
+    assert_eq!(list[2].address, "badicon.example.test:25565");
+    assert_eq!(list[2].icon, None);
 }
 
 #[test]
-fn failed_atomic_rename_preserves_old_file_and_removes_temp() {
-    let fx = StoreFixture::new("rename-fail");
-    let mut rename = default_rename;
-    let entry = save_at(&fx.path, "s", "127.0.0.1", &mut rename).unwrap();
-    let before = fs::read(&fx.path).unwrap();
+fn servers_dat_accepts_raw_nbt_and_gzip() {
+    let fx = DatFixture::new("formats");
+    let nbt = build_servers_nbt(&[TestServer::new("固定", "fixed.example.test")]);
+    fx.write_dat(&nbt);
+    let raw = read_servers_dat(&fx.dir).unwrap();
+    assert_eq!(raw.len(), 1);
+    assert_eq!(raw[0].name, "固定");
+    fx.write_dat(&gzip(&nbt));
+    let fixed = read_servers_dat(&fx.dir).unwrap();
+    assert_eq!(fixed, raw);
+}
 
-    let mut fail_rename = |_from: &Path, _to: &Path| -> std::io::Result<()> {
-        Err(std::io::Error::other("simulated rename failure"))
+#[test]
+fn servers_dat_reports_corrupt_or_oversized_files() {
+    let fx = DatFixture::new("corrupt");
+    let nbt = build_servers_nbt(&[TestServer::new("A", "a.example.test")]);
+    let gz = gzip(&nbt);
+
+    fx.write_dat(b"");
+    assert!(read_servers_dat(&fx.dir)
+        .unwrap_err()
+        .contains("不是有效的"));
+
+    fx.write_dat(b"not a servers file");
+    assert!(read_servers_dat(&fx.dir).is_err());
+
+    fx.write_dat(&gz[..gz.len() - 3]);
+    assert!(read_servers_dat(&fx.dir).is_err());
+
+    let mut bad_crc = gz.clone();
+    let last = bad_crc.len() - 1;
+    bad_crc[last] ^= 0xFF;
+    fx.write_dat(&bad_crc);
+    assert!(read_servers_dat(&fx.dir).is_err());
+
+    let mut trailing = gz.clone();
+    trailing.push(0);
+    fx.write_dat(&trailing);
+    assert!(read_servers_dat(&fx.dir)
+        .unwrap_err()
+        .contains("多余"));
+
+    let mut trailing_nbt = nbt.clone();
+    trailing_nbt.push(0);
+    fx.write_dat(&trailing_nbt);
+    assert!(read_servers_dat(&fx.dir)
+        .unwrap_err()
+        .contains("多余"));
+
+    let mut wrong_header = gz;
+    wrong_header[0] = 0;
+    fx.write_dat(&wrong_header);
+    assert!(read_servers_dat(&fx.dir).is_err());
+
+    fx.write_dat(&vec![b' '; MAX_SERVERS_DAT_BYTES + 1]);
+    assert!(read_servers_dat(&fx.dir)
+        .unwrap_err()
+        .contains("过大"));
+}
+
+#[test]
+fn servers_dat_enforces_depth_length_and_entry_limits() {
+    let fx = DatFixture::new("limits");
+
+    let mut deep = Vec::new();
+    deep.push(TAG_COMPOUND);
+    push_nbt_str(&mut deep, "");
+    for _ in 0..MAX_NBT_DEPTH + 2 {
+        deep.push(TAG_COMPOUND);
+        push_nbt_str(&mut deep, "x");
+    }
+    deep.extend(std::iter::repeat_n(TAG_END, MAX_NBT_DEPTH + 3));
+    fx.write_dat(&gzip(&deep));
+    assert!(read_servers_dat(&fx.dir)
+        .unwrap_err()
+        .contains("过深"));
+
+    let mut long_list = Vec::new();
+    long_list.push(TAG_COMPOUND);
+    push_nbt_str(&mut long_list, "");
+    long_list.push(TAG_LIST);
+    push_nbt_str(&mut long_list, "servers");
+    long_list.push(TAG_COMPOUND);
+    long_list.extend_from_slice(
+        &i32::try_from(MAX_NBT_LIST_LEN + 1)
+            .expect("长度越界")
+            .to_be_bytes(),
+    );
+    fx.write_dat(&long_list);
+    assert!(read_servers_dat(&fx.dir)
+        .unwrap_err()
+        .contains("过长"));
+
+    let many = vec![TestServer::new("s", "s.example.test"); MAX_SERVERS + 1];
+    fx.write_dat(&build_servers_nbt(&many));
+    assert!(read_servers_dat(&fx.dir)
+        .unwrap_err()
+        .contains("过多"));
+
+    let empty_root = [TAG_COMPOUND, 0, 0, TAG_END];
+    fx.write_dat(&empty_root);
+    assert!(read_servers_dat(&fx.dir)
+        .unwrap_err()
+        .contains("缺少 servers"));
+
+    let mut wrong_type = Vec::new();
+    wrong_type.push(TAG_COMPOUND);
+    push_nbt_str(&mut wrong_type, "");
+    wrong_type.push(TAG_INT);
+    push_nbt_str(&mut wrong_type, "servers");
+    wrong_type.extend_from_slice(&0i32.to_be_bytes());
+    wrong_type.push(TAG_END);
+    fx.write_dat(&wrong_type);
+    assert!(read_servers_dat(&fx.dir)
+        .unwrap_err()
+        .contains("不是列表"));
+}
+
+#[test]
+fn servers_dat_ignores_invalid_or_oversized_icon_dimensions() {
+    let fx = DatFixture::new("icons");
+    let mut fake_png = vec![0u8; 24];
+    fake_png[..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    fake_png[8..12].copy_from_slice(&13u32.to_be_bytes());
+    fake_png[12..16].copy_from_slice(b"IHDR");
+    fake_png[16..20].copy_from_slice(&512u32.to_be_bytes());
+    fake_png[20..24].copy_from_slice(&64u32.to_be_bytes());
+    use base64::Engine;
+    let big_icon = base64::engine::general_purpose::STANDARD.encode(&fake_png);
+    let nbt = build_servers_nbt(&[
+        TestServer {
+            name: Some("大图标"),
+            ip: Some("big.example.test"),
+            hidden: false,
+            icon: Some(big_icon.as_str()),
+        },
+        TestServer::new("正常", "ok.example.test"),
+    ]);
+    fx.write_dat(&gzip(&nbt));
+    let list = read_servers_dat(&fx.dir).unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].icon, None);
+    assert_eq!(list[1].icon, None);
+}
+
+#[test]
+#[ignore = "只读冒烟：设置 GLAZE_TEST_SERVERS_DIR 与 GLAZE_TEST_SERVER_COUNT 后手动运行"]
+fn servers_dat_readonly_smoke_matches_expected_count() {
+    let Some(dir) = std::env::var_os("GLAZE_TEST_SERVERS_DIR") else {
+        return;
     };
-    assert!(save_at(&fx.path, "t", "127.0.0.2", &mut fail_rename).is_err());
-    assert_eq!(fs::read(&fx.path).unwrap(), before);
-    assert!(fx.leftovers().is_empty());
-    assert_eq!(list_at(&fx.path).unwrap(), vec![entry]);
-}
-
-#[test]
-fn invalid_names_and_addresses_are_rejected_before_writing() {
-    let fx = StoreFixture::new("invalid-input");
-    let mut rename = default_rename;
-    for (name, address) in [
-        ("", "127.0.0.1"),
-        ("   ", "127.0.0.1"),
-        ("bad\nname", "127.0.0.1"),
-        ("ok", ""),
-        ("ok", "http://example.com"),
-        ("ok", "example.com:99999"),
-    ] {
-        assert!(save_at(&fx.path, name, address, &mut rename).is_err());
+    if dir.is_empty() {
+        return;
     }
-    assert!(!fx.path.exists());
-}
-
-#[test]
-fn reparse_servers_file_is_rejected_without_touching_outside_target() {
-    let fx = StoreFixture::new("reparse");
-    let outside = fx.base.join("outside");
-    fs::create_dir_all(&outside).unwrap();
-    #[cfg(windows)]
-    {
-        let status = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&fx.path)
-            .arg(&outside)
-            .status()
-            .expect("创建目录联接");
-        assert!(status.success());
-        let mut rename = default_rename;
-        assert!(list_at(&fx.path).is_err());
-        assert!(save_at(&fx.path, "s", "127.0.0.1", &mut rename).is_err());
-        assert!(fs::read_dir(&outside).unwrap().next().is_none());
-        let _ = fs::remove_dir(&fx.path);
-    }
-    #[cfg(not(windows))]
-    {
-        let target = fx.base.join("target.json");
-        fs::write(&target, b"untouched").unwrap();
-        std::os::unix::fs::symlink(&target, &fx.path).unwrap();
-        let mut rename = default_rename;
-        assert!(list_at(&fx.path).is_err());
-        assert!(save_at(&fx.path, "s", "127.0.0.1", &mut rename).is_err());
-        assert_eq!(fs::read(&target).unwrap(), b"untouched");
-    }
+    let expected: usize = std::env::var("GLAZE_TEST_SERVER_COUNT")
+        .expect("需要设置 GLAZE_TEST_SERVER_COUNT")
+        .parse()
+        .expect("GLAZE_TEST_SERVER_COUNT 应为整数");
+    let entries = read_servers_dat(Path::new(&dir)).expect("读取只读 servers.dat 失败");
+    assert_eq!(entries.len(), expected, "解析条数与 GLAZE_TEST_SERVER_COUNT 不一致");
 }
 
 // ---------------------------------------------------------------------------
@@ -843,143 +1010,6 @@ fn support_proof_detects_metadata_replacement() {
 
     fx.write_version("1.20.4", &modern_legacy_json("1.20.4", "release"));
     assert!(verify_support_unchanged(&fx.root, "1.20.4", &proof).is_err());
-}
-
-// ---------------------------------------------------------------------------
-// 存储读-改-写身份与摘要保护
-// ---------------------------------------------------------------------------
-
-#[test]
-fn read_modify_write_rejects_in_place_modification_and_preserves_foreign_content() {
-    let fx = StoreFixture::new("rw-modify");
-    let mut rename = default_rename;
-    save_at(&fx.path, "原条目", "127.0.0.1:25565", &mut rename).unwrap();
-    let foreign = format!(
-        r#"{{"schema":1,"servers":[{{"id":"{}","name":"外来条目","address":"127.0.0.2:25565"}}]}}"#,
-        uuid::Uuid::new_v4()
-    );
-    let mut hook = |path: &Path| {
-        fs::write(path, foreign.as_bytes()).unwrap();
-    };
-    let err = save_at_inner(
-        &fx.path,
-        "新条目",
-        "127.0.0.3:25565",
-        &mut rename,
-        &mut hook,
-    )
-    .unwrap_err();
-    assert!(
-        err.contains("替换") || err.contains("修改"),
-        "应以身份/摘要变化拒绝：{err}"
-    );
-    assert_eq!(fs::read(&fx.path).unwrap(), foreign.as_bytes());
-    assert!(fx.leftovers().is_empty(), "不应残留临时文件");
-    assert_eq!(list_at(&fx.path).unwrap()[0].name, "外来条目");
-}
-
-#[test]
-fn read_modify_write_rejects_replaced_target_identity() {
-    let fx = StoreFixture::new("rw-replace");
-    let mut rename = default_rename;
-    save_at(&fx.path, "原条目", "127.0.0.1:25565", &mut rename).unwrap();
-    let foreign = format!(
-        r#"{{"schema":1,"servers":[{{"id":"{}","name":"替换条目","address":"127.0.0.4:25565"}}]}}"#,
-        uuid::Uuid::new_v4()
-    );
-    let staged = fx.path.parent().unwrap().join("foreign-stage.json");
-    let mut hook = |path: &Path| {
-        fs::write(&staged, foreign.as_bytes()).unwrap();
-        fs::rename(&staged, path).unwrap();
-    };
-    let err = save_at_inner(
-        &fx.path,
-        "新条目",
-        "127.0.0.5:25565",
-        &mut rename,
-        &mut hook,
-    )
-    .unwrap_err();
-    assert!(
-        err.contains("替换") || err.contains("修改"),
-        "应以外来替换拒绝：{err}"
-    );
-    assert_eq!(fs::read(&fx.path).unwrap(), foreign.as_bytes());
-    assert!(!staged.exists());
-    assert!(fx.leftovers().is_empty());
-}
-
-#[test]
-fn absent_target_never_overwrites_foreign_file_appearing_mid_operation() {
-    let fx = StoreFixture::new("rw-absent");
-    let mut rename = default_rename;
-    let foreign = format!(
-        r#"{{"schema":1,"servers":[{{"id":"{}","name":"抢占条目","address":"127.0.0.6:25565"}}]}}"#,
-        uuid::Uuid::new_v4()
-    );
-    let mut hook = |path: &Path| {
-        fs::write(path, foreign.as_bytes()).unwrap();
-    };
-    let err = save_at_inner(&fx.path, "新条目", "127.0.0.7:25565", &mut rename, &mut hook)
-        .unwrap_err();
-    assert!(
-        err.contains("替换") || err.contains("修改"),
-        "原不存在时出现外来文件应拒绝：{err}"
-    );
-    assert_eq!(fs::read(&fx.path).unwrap(), foreign.as_bytes());
-    assert!(fx.leftovers().is_empty());
-}
-
-#[test]
-fn no_replace_publish_keeps_existing_foreign_target() {
-    let fx = StoreFixture::new("no-replace");
-    let pin = PlainParentPin::open(&fx.path).unwrap();
-    let tmp = pin.path.join("servers.json.owned.tmp");
-    let (mut file, temp_id) = create_owned_temp(&tmp).unwrap();
-    file.write_all(b"{\"schema\":1,\"servers\":[]}").unwrap();
-    file.sync_all().unwrap();
-    let target = pin.path.join("servers.json");
-    fs::write(&target, b"foreign-target").unwrap();
-    let result = publish_owned_temp_no_replace(&file, &tmp, &target);
-    assert!(result.is_err(), "目标存在时无覆盖发布必须失败");
-    assert_eq!(fs::read(&target).unwrap(), b"foreign-target");
-    drop(file);
-    cleanup_owned_temp(&tmp, temp_id);
-    assert!(!tmp.exists(), "自有临时文件应清理");
-}
-
-#[test]
-fn cleanup_removes_only_owned_temp_and_preserves_replaced_foreign_temp() {
-    let fx = StoreFixture::new("temp-swap");
-    let pin = PlainParentPin::open(&fx.path).unwrap();
-    let tmp = pin.path.join("servers.json.owned.tmp");
-    let (file, temp_id) = create_owned_temp(&tmp).unwrap();
-    drop(file);
-    fs::remove_file(&tmp).unwrap();
-    fs::write(&tmp, b"foreign-temp").unwrap();
-    cleanup_owned_temp(&tmp, temp_id);
-    assert_eq!(fs::read(&tmp).unwrap(), b"foreign-temp");
-    fs::remove_file(&tmp).unwrap();
-    let (file, temp_id) = create_owned_temp(&tmp).unwrap();
-    drop(file);
-    cleanup_owned_temp(&tmp, temp_id);
-    assert!(!tmp.exists(), "自有临时文件仍应可清理");
-}
-
-#[test]
-fn parent_pin_is_held_and_verified_before_publish() {
-    let fx = StoreFixture::new("parent-pin");
-    let pin = PlainParentPin::open(&fx.path).unwrap();
-    pin.verify().unwrap();
-    #[cfg(windows)]
-    {
-        let moved = pin.path.parent().unwrap().join("state-moved");
-        assert!(
-            fs::rename(&pin.path, &moved).is_err(),
-            "持有 parent/祖先 pin 时不应允许目录被改名替换"
-        );
-        pin.verify().unwrap();
-    }
 }
 
 // ---------------------------------------------------------------------------

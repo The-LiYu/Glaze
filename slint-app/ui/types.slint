@@ -186,11 +186,13 @@ export struct BisectGroupItem {
     files: [string],
 }
 
-// 服务器收藏弹窗（G14）：启动器级服务器收藏条目
+// 服务器列表弹窗（G14）：当前实例 servers.dat 中的只读条目
 export struct ServerItem {
     id: string,
     name: string,
     address: string,
+    has-icon: bool,
+    icon: image,
     // idle | testing | online | error
     status-kind: string,
     status-text: string,

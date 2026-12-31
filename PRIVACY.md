@@ -26,7 +26,7 @@ launcher handles and where it goes.
 | Optional personal CurseForge API key (only if you enter one) | `config.json` (plain text) | Sent directly to the official CurseForge API in personal-key mode, not to the hosted proxy |
 | Game files and cache | Configured game/cache folders; launcher logs in `logs\` next to the executable | Installing and running the game |
 | Per-instance accumulated playtime and local directory identifiers | `playtime.json` next to `Glaze.exe` | Local playtime statistics; not uploaded |
-| Saved server names, addresses and local entry IDs | `servers.json` next to `Glaze.exe` | User-managed local server favourites |
+| Server names, addresses and icons | `servers.dat` in the selected game's working directory | Read-only display of the Minecraft server list |
 | Instance shortcut target (launcher path, instance name, registered root and directory identifiers; no account tokens) | Windows `.lnk` file at the location you select | Open the specified instance |
 | Game-session output log | Logs folder inside the configured game instance | Local debugging |
 | Last launch command | `logs\latest-command.txt` next to the executable; auth token/session arguments are redacted | Local debugging |
@@ -75,8 +75,8 @@ Settings and account tokens live in `config.json` next to the executable; game f
 in the configured folders; launcher logs live in `logs\` next to the executable. Deleting
 `config.json` removes saved accounts and settings; deleting the configured game folder removes game
 installations and data. Uninstalling the portable launcher means deleting its folder and any
-separately configured game/cache folders. Local playtime and favourites can be removed by deleting
-`playtime.json` and `servers.json` respectively while the launcher is closed; links saved outside
+separately configured game/cache folders. Manage saved servers in Minecraft. With Glaze closed,
+delete `playtime.json` to clear playtime or remove a legacy `servers.json` to clear old launcher favourites. Links saved outside
 the launcher folder can be removed separately.
 
 Note: tokens are stored as plain text in `config.json`, protected only by your Windows user
@@ -134,7 +134,7 @@ Rust + Slint）。本文说明它处理哪些数据、数据去了哪里。
 | CurseForge 个人 API Key（仅在你主动填写时） | `config.json`（明文） | 个人 Key 模式直发官方 API，不发送给托管代理 |
 | 游戏文件、缓存 | 配置的游戏/缓存目录；启动器日志在 exe 同目录 `logs\` | 安装与运行游戏 |
 | 实例累计游玩时长及本地目录身份 | `Glaze.exe` 同目录 `playtime.json` | 本地游玩统计，不上传 |
-| 收藏的服务器名称、地址和本地条目标识 | `Glaze.exe` 同目录 `servers.json` | 用户主动管理的本地收藏 |
+| 服务器名称、地址和图标 | 所选版本实际游戏目录中的 `servers.dat` | 只读显示 Minecraft 多人游戏列表 |
 | 实例快捷方式目标（启动器路径、实例名、注册根与目录身份，不含账号令牌） | 用户选择位置的 Windows `.lnk` 文件 | 打开指定实例 |
 | 游戏输出日志 | 配置的游戏实例目录下的 `logs\` | 本地排查 |
 | 最近一次启动命令 | exe 同目录 `logs\latest-command.txt`；认证 token/session 参数会脱敏 | 本地排查 |
@@ -174,8 +174,9 @@ Minecraft 的 `--accessToken` 和 `--session` 参数；旧版本生成的 `logs\
 
 账号和设置在 exe 同目录的 `config.json`；游戏和缓存位于用户配置的目录；启动器日志在 exe
 同目录的 `logs\`。删除 `config.json` 会移除保存的账号和设置；删除配置的游戏目录会移除游戏和
-存档。卸载便携版启动器时删除其目录，以及单独配置的游戏/缓存目录。关闭启动器后，可分别删除
-`playtime.json` 和 `servers.json` 清除本地累计游玩记录与收藏；保存在启动器目录之外的快捷方式可单独删除。
+存档。卸载便携版启动器时删除其目录，以及单独配置的游戏/缓存目录。请在 Minecraft 中管理服务器。
+关闭启动器后，可删除 `playtime.json` 清除累计游玩记录，或删除旧版 `servers.json` 清除旧收藏。
+保存在启动器目录之外的快捷方式可单独删除。
 
 注意：令牌以明文存放在 `config.json`，仅受你的 Windows 用户账户保护。不要把该文件拷到共享或
 不可信位置。你也可以随时在微软账号的隐私页面（"可以访问你的数据的应用和服务"）吊销授权。

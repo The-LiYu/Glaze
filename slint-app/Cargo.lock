@@ -1655,6 +1655,7 @@ name = "glaze-slint"
 version = "1.5.3"
 dependencies = [
  "base64 0.22.1",
+ "flate2",
  "futures-util",
  "image",
  "md-5",

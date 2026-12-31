@@ -671,11 +671,9 @@ export component AppWindow inherits Window {
     in-out property <float> bisect-progress: 0;
     in-out property <bool> bisect-indeterminate: true;
     in-out property <string> bisect-progress-text: "";
-    // 服务器收藏与直连弹窗（G14）
+    // 服务器列表与直连弹窗（G14）
     in-out property <bool> show-servers: false;
     in-out property <[ServerItem]> servers-items;
-    in-out property <string> servers-new-name: "";
-    in-out property <string> servers-new-address: "";
     in-out property <string> servers-error: "";
     in-out property <string> servers-status: "";
     in-out property <bool> servers-confirm-open: false;
@@ -998,12 +996,10 @@ export component AppWindow inherits Window {
     callback bisect-recover();
     callback bisect-close();
     callback bisect-exit-with-record();
-    // 服务器收藏与直连弹窗（G14）
+    // 服务器列表与直连弹窗（G14）
     callback open-servers();
     callback servers-close();
     callback servers-refresh();
-    callback servers-add(string, string);
-    callback servers-remove(string);
     callback servers-test-status(string);
     callback servers-prepare-launch(string);
     callback servers-confirm-launch();
@@ -3195,12 +3191,10 @@ export component AppWindow inherits Window {
         exit-with-record => { root.bisect-exit-with-record(); }
     }
 
-    // ---------- 服务器收藏与直连（G14） ----------
+    // ---------- 服务器列表与直连（G14） ----------
     ServersDialog {
         open: root.show-servers;
         items: root.servers-items;
-        new-name <=> root.servers-new-name;
-        new-address <=> root.servers-new-address;
         sel-name: root.sel-name;
         error: root.servers-error;
         status: root.servers-status;
@@ -3212,8 +3206,6 @@ export component AppWindow inherits Window {
         confirm-error: root.servers-confirm-error;
         confirm-ready: root.servers-confirm-ready;
         refresh => { root.servers-refresh(); }
-        add(name, address) => { root.servers-add(name, address); }
-        remove(id) => { root.servers-remove(id); }
         test-status(id) => { root.servers-test-status(id); }
         prepare-launch(id) => { root.servers-prepare-launch(id); }
         confirm-launch => { root.servers-confirm-launch(); }
