@@ -211,7 +211,10 @@ pub(super) fn missing_files_in(versions: &Path, id: &str) -> usize {
             continue;
         }
         let Some(art) = lib.artifact() else { continue };
-        let rel = art.path.clone().unwrap_or_else(|| Library::maven_path(&lib.name));
+        let Ok(rel) = validate_library_rel_path(lib, &art) else {
+            missing += 1;
+            continue;
+        };
         if !std::fs::metadata(paths::libraries_dir().join(&rel))
             .is_ok_and(|m| art.size.filter(|&n| n > 0).is_none_or(|n| m.len() == n))
         {
@@ -220,39 +223,51 @@ pub(super) fn missing_files_in(versions: &Path, id: &str) -> usize {
     }
 
     if !merged.assets.is_empty() {
-        let index = paths::assets_dir().join("indexes").join(format!("{}.json", merged.assets));
-        match std::fs::read_to_string(&index) {
-            Ok(text) if merged.asset_index.as_ref().filter(|reference| reference.id == merged.assets)
-                .and_then(|reference| reference.size).filter(|&n| n > 0)
-                .is_none_or(|n| text.len() as u64 == n) => match serde_json::from_str::<AssetIndexFile>(&text) {
-                Ok(data) => {
-                    for obj in data.objects.values() {
-                        let Ok(prefix) = obj.prefix() else {
-                            missing += 1;
-                            continue;
-                        };
-                        let p = paths::assets_dir()
-                            .join("objects")
-                            .join(prefix)
-                            .join(&obj.hash);
-                        if !std::fs::metadata(&p).is_ok_and(|m| m.len() == obj.size) {
-                            missing += 1;
+        if validate_asset_index_id(&merged.assets).is_err() {
+            missing += 1;
+        } else {
+            let index = paths::assets_dir().join("indexes").join(format!("{}.json", merged.assets));
+            match std::fs::read_to_string(&index) {
+                Ok(text) if merged.asset_index.as_ref().filter(|reference| reference.id == merged.assets)
+                    .and_then(|reference| reference.size).filter(|&n| n > 0)
+                    .is_none_or(|n| text.len() as u64 == n) => match serde_json::from_str::<AssetIndexFile>(&text) {
+                    Ok(data) => {
+                        for obj in data.objects.values() {
+                            if validate_asset_hash(&obj.hash).is_err() {
+                                missing += 1;
+                                continue;
+                            }
+                            let Ok(prefix) = obj.prefix() else {
+                                missing += 1;
+                                continue;
+                            };
+                            let p = paths::assets_dir()
+                                .join("objects")
+                                .join(prefix)
+                                .join(&obj.hash);
+                            if !std::fs::metadata(&p).is_ok_and(|m| m.len() == obj.size) {
+                                missing += 1;
+                            }
                         }
                     }
-                }
-                Err(_) => missing += 1,
-            },
-            _ => missing += 1,
+                    Err(_) => missing += 1,
+                },
+                _ => missing += 1,
+            }
         }
     }
 
     if let Some(client) = merged.logging.as_ref().and_then(|l| l.client.as_ref()) {
         if !client.file.url.is_empty() {
-            let name = client.file.path.clone().unwrap_or_else(|| format!("{id}.xml"));
-            if !std::fs::metadata(paths::assets_dir().join("log_configs").join(name))
-                .is_ok_and(|m| client.file.size.filter(|&n| n > 0).is_none_or(|n| m.len() == n))
-            {
-                missing += 1;
+            match validate_log_config_path(client, id) {
+                Ok(name) => {
+                    if !std::fs::metadata(paths::assets_dir().join("log_configs").join(name))
+                        .is_ok_and(|m| client.file.size.filter(|&n| n > 0).is_none_or(|n| m.len() == n))
+                    {
+                        missing += 1;
+                    }
+                }
+                Err(_) => missing += 1,
             }
         }
     }
@@ -295,6 +310,44 @@ fn detect_loader(id: &str, json: &VersionJson) -> String {
     }
 }
 
+/// 校验依赖库相对路径（art.path 或 Maven 坐标推导路径），防止路径穿越写入 libraries 目录之外。
+pub(super) fn validate_library_rel_path(lib: &Library, art: &Artifact) -> Result<String, String> {
+    let raw = art.path.clone().unwrap_or_else(|| Library::maven_path(&lib.name));
+    safe_fs::validate_relative(&raw)
+        .map_err(|e| format!("依赖库路径无效（{}）：{e}", lib.name))
+}
+
+/// 校验 log4j 配置文件相对路径（logging.client.file.path），防止路径穿越。
+pub(super) fn validate_log_config_path(client: &LoggingClient, fallback_id: &str) -> Result<String, String> {
+    let raw = client
+        .file
+        .path
+        .clone()
+        .unwrap_or_else(|| format!("{fallback_id}.xml"));
+    safe_fs::validate_relative(&raw).map_err(|e| format!("日志配置路径无效：{e}"))
+}
+
+/// 校验资源索引 ID（index.id / merged.assets），必须为单个安全路径片段。
+pub(super) fn validate_asset_index_id(id: &str) -> Result<(), String> {
+    safe_fs::validate_segment(id).map_err(|e| format!("资源索引 ID 无效（{id}）：{e}"))
+}
+
+/// 校验 natives 缓存文件名，必须为单个安全路径片段。
+pub(super) fn validate_native_cache_name(lib_name: &str) -> Result<String, String> {
+    let name = format!("{}.jar", lib_name.replace(':', "_"));
+    safe_fs::validate_segment(&name)
+        .map_err(|e| format!("natives 缓存文件名无效（{lib_name}）：{e}"))?;
+    Ok(name)
+}
+
+/// 校验资源对象 SHA-1 哈希必须为 40 位十六进制字符串。
+pub(super) fn validate_asset_hash(hash: &str) -> Result<(), String> {
+    if hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("资源对象哈希无效（必须为 40 位十六进制）：{hash}"));
+    }
+    Ok(())
+}
+
 fn natives_dir(id: &str) -> PathBuf {
     paths::versions_dir().join(id).join("natives")
 }
@@ -316,7 +369,10 @@ fn extract_natives(jar: &Path, dest: &Path, excludes: &[String]) -> Result<(), S
             continue;
         }
         // 只取文件名，平铺到 natives 目录
-        let Some(fname) = Path::new(&raw).file_name() else { continue };
+        let Some(fname) = Path::new(&raw).file_name().and_then(|n| n.to_str()) else { continue };
+        if safe_fs::validate_segment(fname).is_err() {
+            continue;
+        }
         let target = dest.join(fname);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).ok();
@@ -331,6 +387,7 @@ fn extract_natives(jar: &Path, dest: &Path, excludes: &[String]) -> Result<(), S
 }
 
 async fn ensure_asset_index(mirror: &Mirror, index: &AssetIndexRef) -> Result<AssetIndexFile, String> {
+    validate_asset_index_id(&index.id)?;
     let path = paths::assets_dir().join("indexes").join(format!("{}.json", index.id));
     if let Ok(text) = std::fs::read_to_string(&path) {
         let size_ok = index.size.filter(|&n| n > 0).is_none_or(|n| text.len() as u64 == n);
@@ -634,7 +691,7 @@ async fn install_one(
             continue;
         }
         if let Some(art) = lib.artifact() {
-            let rel = art.path.clone().unwrap_or_else(|| Library::maven_path(&lib.name));
+            let rel = validate_library_rel_path(lib, &art)?;
             if seen.contains_key(&rel) {
                 continue;
             }
@@ -656,7 +713,8 @@ async fn install_one(
         // 旧版 natives
         if lib.native_classifier().is_some() {
             if let Some(nat) = lib.native_artifact() {
-                let jar_target = paths::cache_dir().join("natives").join(format!("{}.jar", lib.name.replace(':', "_")));
+                let cache_name = validate_native_cache_name(&lib.name)?;
+                let jar_target = paths::cache_dir().join("natives").join(cache_name);
                 let excludes = lib.extract.clone().map(|e| e.exclude).unwrap_or_else(|| vec!["META-INF/".into()]);
                 native_jobs.push((jar_target.clone(), natives_dir(target), excludes));
                 tasks.push(DlTask::new(&mirror, &nat.url, jar_target, nat.sha1.clone(), nat.size.unwrap_or(0)));
@@ -674,6 +732,7 @@ async fn install_one(
         objs.sort_by(|a, b| a.1.hash.cmp(&b.1.hash));
         objs.dedup_by(|a, b| a.1.hash == b.1.hash);
         for (_, obj) in objs {
+            validate_asset_hash(&obj.hash)?;
             let sub = obj.prefix()?;
             let path = paths::assets_dir().join("objects").join(sub).join(&obj.hash);
             if !deep && std::fs::metadata(&path).is_ok_and(|m| m.len() == obj.size) {
@@ -690,7 +749,7 @@ async fn install_one(
     if let Some(logging) = &merged.logging {
         if let Some(client) = &logging.client {
             if !client.file.url.is_empty() {
-                let name = client.file.path.clone().unwrap_or_else(|| format!("{}.xml", id));
+                let name = validate_log_config_path(client, id)?;
                 tasks.push(DlTask::new(
                     &mirror,
                     &client.file.url,
@@ -726,9 +785,11 @@ async fn install_one(
     if let Some(data) = asset_index {
         if data.r#virtual.unwrap_or(false) {
             prog.set_label("生成虚拟资源目录");
+            validate_asset_index_id(&merged.assets)?;
             let virt = paths::assets_dir().join("virtual").join(&merged.assets);
             std::fs::create_dir_all(&virt).ok();
             for (name, obj) in &data.objects {
+                validate_asset_hash(&obj.hash)?;
                 let src = paths::assets_dir().join("objects").join(obj.prefix()?).join(&obj.hash);
                 let dst = virt.join(name);
                 if dst.exists() {
@@ -744,6 +805,7 @@ async fn install_one(
             let res = paths::game_dir().join("resources");
             std::fs::create_dir_all(&res).ok();
             for (name, obj) in &data.objects {
+                validate_asset_hash(&obj.hash)?;
                 let src = paths::assets_dir().join("objects").join(obj.prefix()?).join(&obj.hash);
                 let dst = res.join(name);
                 if dst.exists() {
@@ -1204,6 +1266,97 @@ mod tests {
         assert!(!is_april_first("2026-04-11T10:00:00+00:00"));
         assert!(!is_april_first("2026-03-01T10:00:00+00:00"));
         assert!(!is_april_first(""));
+    }
+
+    #[test]
+    fn version_json_path_and_hash_validators_reject_traversal_and_invalid_values() {
+        // art.path
+        let lib = Library {
+            name: "com.example:demo:1.0".into(),
+            ..Default::default()
+        };
+        let good_art = Artifact {
+            path: Some("com/example/demo/1.0/demo-1.0.jar".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_library_rel_path(&lib, &good_art).unwrap(),
+            "com/example/demo/1.0/demo-1.0.jar"
+        );
+        for bad in [
+            "../evil.jar",
+            "a/../../evil.jar",
+            "/etc/passwd",
+            r"C:\Windows\evil.jar",
+            "versions/1.20/evil.jar",
+            "CON.jar",
+            "",
+        ] {
+            let bad_art = Artifact {
+                path: Some(bad.into()),
+                ..Default::default()
+            };
+            assert!(
+                validate_library_rel_path(&lib, &bad_art).is_err(),
+                "art.path should reject {bad:?}"
+            );
+        }
+
+        // logging.client.file.path
+        let good_log = LoggingClient {
+            file: Artifact {
+                path: Some("client-1.12.xml".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(validate_log_config_path(&good_log, "1.20.4").unwrap(), "client-1.12.xml");
+        let fallback_log = LoggingClient::default();
+        assert_eq!(validate_log_config_path(&fallback_log, "1.20.4").unwrap(), "1.20.4.xml");
+        for bad in ["../log4j.xml", "/tmp/log.xml", "glaze/config.xml", ""] {
+            let bad_log = LoggingClient {
+                file: Artifact {
+                    path: Some(bad.into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert!(
+                validate_log_config_path(&bad_log, "1.20.4").is_err(),
+                "logging path should reject {bad:?}"
+            );
+        }
+
+        // index.id
+        assert!(validate_asset_index_id("1.20").is_ok());
+        assert!(validate_asset_index_id("17").is_ok());
+        for bad in ["", ".", "..", "../1.20", "a/b", r"a\b", "CON", "1.20."] {
+            assert!(validate_asset_index_id(bad).is_err(), "index.id should reject {bad:?}");
+        }
+
+        // natives cache filename
+        assert_eq!(
+            validate_native_cache_name("org.lwjgl:lwjgl:3.3.1").unwrap(),
+            "org.lwjgl_lwjgl_3.3.1.jar"
+        );
+        for bad in ["../evil", "a/b", r"a\b", "CON", "bad*name"] {
+            assert!(
+                validate_native_cache_name(bad).is_err(),
+                "native cache name should reject {bad:?}"
+            );
+        }
+
+        // obj.hash (40 hex chars)
+        assert!(validate_asset_hash("0123456789abcdef0123456789abcdef01234567").is_ok());
+        assert!(validate_asset_hash("0123456789ABCDEF0123456789abcdef01234567").is_ok());
+        for bad in [
+            "",
+            "0123456789abcdef",
+            "0123456789abcdef0123456789abcdef0123456g",
+            "../../etc/passwd000000000000000000000000",
+        ] {
+            assert!(validate_asset_hash(bad).is_err(), "obj.hash should reject {bad:?}");
+        }
     }
 }
 

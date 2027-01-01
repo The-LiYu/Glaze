@@ -348,12 +348,7 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
         ui.on_open_ms_url(move || {
             let Some(u) = u.upgrade() else { return };
             let url = u.get_ms_uri().to_string();
-            if url.is_empty() {
-                return;
-            }
-            let _ = std::process::Command::new("cmd")
-                .args(["/C", "start", "", &url])
-                .spawn();
+            open_url(&url);
         });
     }
     // 删除账号（弹窗里确认后执行）

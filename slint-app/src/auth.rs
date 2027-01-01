@@ -547,6 +547,31 @@ pub struct YggProfile {
     pub api_root: String,
 }
 
+/// 判断主机是否为本机回环地址（localhost / 127.0.0.0/8 / ::1）
+fn is_local_host(host: &str) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']');
+    if h.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    h.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// 校验外置登录服务器地址：仅允许 https://，或指向本机回环地址的 http://
+pub(crate) fn validate_yggdrasil_url(api: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(api).map_err(|_| "认证服务器地址格式无效".to_string())?;
+    let Some(host) = parsed.host_str() else {
+        return Err("认证服务器地址缺少主机名".into());
+    };
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if is_local_host(host) => Ok(()),
+        "http" => Err("外置登录仅允许使用 https://（仅本机回环地址允许 http://），避免明文传输密码".into()),
+        _ => Err("认证服务器地址仅支持 https:// 协议".into()),
+    }
+}
+
 /// 外置登录：POST {api}/authserver/authenticate（Yggdrasil 标准）
 pub async fn login_yggdrasil(
     api_root: &str,
@@ -557,6 +582,7 @@ pub async fn login_yggdrasil(
     if api.is_empty() {
         return Err("先填认证服务器地址，例如 https://skin.example.com/api/yggdrasil".into());
     }
+    validate_yggdrasil_url(&api)?;
     if username.trim().is_empty() || password.is_empty() {
         return Err("邮箱/用户名和密码都要填".into());
     }
@@ -733,6 +759,53 @@ const INJECTOR_INDEXES: [&str; 2] = [
     "https://bmclapi2.bangbang93.com/mirrors/authlib-injector/artifact/latest.json",
 ];
 
+/// 校验 authlib-injector 索引元数据：强制 https:// 与 64 位十六进制 SHA-256。
+pub(crate) fn validate_injector_meta(url: &str, sha256: &str) -> Result<(String, String), String> {
+    let u = url.trim();
+    if u.is_empty() || u.chars().any(|c| c.is_control()) {
+        return Err("authlib-injector 下载地址无效".into());
+    }
+    let parsed = reqwest::Url::parse(u).map_err(|_| "authlib-injector 下载地址格式无效".to_string())?;
+    if parsed.scheme() != "https" || parsed.host().is_none() {
+        return Err("authlib-injector 下载地址必须使用 https://".into());
+    }
+    let sha = sha256.trim();
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("authlib-injector 索引缺少有效的 64 位 SHA-256 校验值".into());
+    }
+    Ok((u.to_string(), sha.to_ascii_lowercase()))
+}
+
+/// 从索引 JSON 解析并校验 (download_url, sha256)
+fn parse_injector_index(v: &serde_json::Value, index_url: &str) -> Result<(String, String), String> {
+    let url = v
+        .get("download_url")
+        .and_then(|u| u.as_str())
+        .ok_or_else(|| format!("{index_url} 里没有 download_url"))?;
+    let sha = v
+        .get("checksums")
+        .and_then(|c| c.get("sha256"))
+        .and_then(|s| s.as_str())
+        .ok_or_else(|| format!("{index_url} 缺少 checksums.sha256"))?;
+    validate_injector_meta(url, sha)
+}
+
+/// 校验下载字节的 SHA-256 并通过 safe_fs::write_atomic 原子落盘。
+fn verify_and_write_injector(path: &std::path::Path, bytes: &[u8], expected_sha256: &str) -> Result<(), String> {
+    let sha = expected_sha256.trim();
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("authlib-injector 缺少有效的 64 位 SHA-256 校验值".into());
+    }
+    if sha256_hex(bytes) != sha.to_ascii_lowercase() {
+        return Err("下载内容校验不通过（sha256 不匹配）".into());
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    crate::mc::install::safe_fs::write_atomic(path, bytes)
+        .map_err(|e| format!("保存 authlib-injector 失败：{e}"))
+}
+
 /// 从一条索引里取 (jar 下载地址, sha256)
 async fn injector_from_index(
     index_url: &str,
@@ -745,18 +818,7 @@ async fn injector_from_index(
         .json()
         .await
         .map_err(|e| format!("{index_url} 返回不是 JSON：{e}"))?;
-    let url = v
-        .get("download_url")
-        .and_then(|u| u.as_str())
-        .ok_or_else(|| format!("{index_url} 里没有 download_url"))?
-        .to_string();
-    let sha = v
-        .get("checksums")
-        .and_then(|c| c.get("sha256"))
-        .and_then(|s| s.as_str())
-        .unwrap_or("")
-        .to_string();
-    Ok((url, sha))
+    parse_injector_index(&v, index_url)
 }
 
 /// 确保 authlib-injector 存在：已有一份够大就直接用，否则下载并校验 sha256
@@ -771,6 +833,13 @@ pub async fn ensure_injector(prog: &net::Progress) -> Result<std::path::PathBuf,
     let mut last_err = String::from("没有可用的下载源");
     for index in INJECTOR_INDEXES {
         let (url, sha) = match injector_from_index(index).await {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+        let (url, sha) = match validate_injector_meta(&url, &sha) {
             Ok(v) => v,
             Err(e) => {
                 last_err = e;
@@ -799,16 +868,10 @@ pub async fn ensure_injector(prog: &net::Progress) -> Result<std::path::PathBuf,
             last_err = format!("下到的文件不完整（{} 字节）", bytes.len());
             continue;
         }
-        if !sha.is_empty() && sha256_hex(&bytes) != sha.to_lowercase() {
-            last_err = "下载内容校验不通过（sha256 不匹配）".to_string();
+        if let Err(e) = verify_and_write_injector(&path, &bytes, &sha) {
+            last_err = e;
             continue;
         }
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let tmp = path.with_extension("part");
-        std::fs::write(&tmp, &bytes).map_err(|e| format!("保存 authlib-injector 失败：{e}"))?;
-        std::fs::rename(&tmp, &path).map_err(|e| format!("保存 authlib-injector 失败：{e}"))?;
         return Ok(path);
     }
     Err(format!("authlib-injector 没下成：{last_err}"))
@@ -885,6 +948,70 @@ mod tests {
         assert!(skin.is_empty() && cape.is_empty() && !slim);
 
         assert!(super::parse_ygg_textures("not-base64!!").is_err());
+    }
+
+    #[tokio::test]
+    async fn login_yggdrasil_rejects_non_local_http() {
+        let mk = |scheme: &str, host: &str| format!("{scheme}://{host}/api/yggdrasil");
+        assert!(super::validate_yggdrasil_url(&mk("https", "skin.example.com")).is_ok());
+        assert!(super::validate_yggdrasil_url(&mk("http", "localhost:8080")).is_ok());
+        assert!(super::validate_yggdrasil_url(&mk("http", "127.0.0.1:8080")).is_ok());
+        assert!(super::validate_yggdrasil_url(&mk("http", "[::1]:8080")).is_ok());
+
+        for host in [
+            "skin.example.com",
+            "localhost.example.com",
+            "192.168.1.10:8080",
+            "10.0.0.1",
+            "0.0.0.0:8080",
+        ] {
+            let url = mk("http", host);
+            assert!(super::validate_yggdrasil_url(&url).is_err(), "should reject {url}");
+        }
+
+        let err = super::login_yggdrasil(&mk("http", "skin.example.com"), "u", "p")
+            .await
+            .unwrap_err();
+        assert!(err.contains("https://"), "{err}");
+    }
+
+    #[test]
+    fn injector_requires_https_and_64_hex_sha256_and_writes_atomically() {
+        let valid_sha = "A".repeat(64);
+        let https_jar = format!("{}://{}/a.jar", "https", "example.com");
+        let http_jar = format!("{}://{}/a.jar", "http", "example.com");
+        let file_jar = format!("{}:///tmp/a.jar", "file");
+
+        let (url, sha) = super::validate_injector_meta(&https_jar, &valid_sha).unwrap();
+        assert_eq!(url, https_jar);
+        assert_eq!(sha, "a".repeat(64));
+
+        // 拒绝 http:// 与非 https 协议
+        assert!(super::validate_injector_meta(&http_jar, &valid_sha).is_err());
+        assert!(super::validate_injector_meta(&file_jar, &valid_sha).is_err());
+
+        // 拒绝缺失或非法 sha256
+        assert!(super::validate_injector_meta(&https_jar, "").is_err());
+        assert!(super::validate_injector_meta(&https_jar, &"a".repeat(63)).is_err());
+        assert!(super::validate_injector_meta(&https_jar, &"g".repeat(64)).is_err());
+
+        // 索引缺少 checksums.sha256 时必须拒绝
+        let missing_sha = serde_json::json!({ "download_url": https_jar });
+        assert!(super::parse_injector_index(&missing_sha, "index").is_err());
+
+        // verify_and_write_injector 校验匹配后原子落盘，不匹配或缺失则拒绝写盘
+        let dir = crate::util::temp_test_dir("injector-atomic");
+        let target = dir.join("authlib-injector.jar");
+        let payload = b"fake-injector-jar-content";
+        let good_sha = super::sha256_hex(payload);
+        assert!(super::verify_and_write_injector(&target, payload, &"0".repeat(64)).is_err());
+        assert!(!target.exists());
+        assert!(super::verify_and_write_injector(&target, payload, "").is_err());
+        assert!(!target.exists());
+
+        super::verify_and_write_injector(&target, payload, &good_sha).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 真机联网：LittleSkin 对错密码回 403 + ForbiddenOperationException，

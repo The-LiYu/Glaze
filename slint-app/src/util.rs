@@ -317,19 +317,53 @@ pub(crate) fn open_path(p: &Path, select_file: bool) {
     }
 }
 
-/// 用系统默认浏览器打开链接
-pub(crate) fn open_url(url: &str) {
-    if url.trim().is_empty() {
-        return;
+/// 仅允许合法的 http/https 链接（拒绝控制字符、file:/javascript:/cmd 注入等协议）
+pub(crate) fn validate_http_url(url: &str) -> Option<&str> {
+    let u = url.trim();
+    if u.is_empty() || u.chars().any(|c| c.is_control()) {
+        return None;
     }
+    let rest = u.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    if authority.is_empty() || authority.starts_with('@') {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(u).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
+        return None;
+    }
+    Some(u)
+}
+
+/// 用系统默认浏览器打开链接（仅放行 http/https）
+pub(crate) fn open_url(url: &str) {
+    let Some(url) = validate_http_url(url) else {
+        return;
+    };
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const NO_WINDOW: u32 = 0x08000000;
-        let _ = std::process::Command::new("cmd")
-            .args(["/c", "start", "", url])
-            .creation_flags(NO_WINDOW)
-            .spawn();
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let op: Vec<u16> = std::ffi::OsStr::new("open")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let target: Vec<u16> = std::ffi::OsStr::new(url)
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            );
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -411,6 +445,40 @@ mod tests {
         // 还不存在的深层路径也能查到所在磁盘的可用空间
         let deep = base.join("..").join("Temp").join("disk-check-not-created").join("nested");
         assert!(free_space(&deep).unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn validate_http_url_allows_only_http_and_https_with_host() {
+        assert_eq!(
+            validate_http_url("https://microsoft.com/link"),
+            Some("https://microsoft.com/link")
+        );
+        assert_eq!(
+            validate_http_url("  http://example.com/path?a=1&b=2  "),
+            Some("http://example.com/path?a=1&b=2")
+        );
+        assert_eq!(
+            validate_http_url("HTTPS://MODRINTH.COM/mod/sodium"),
+            Some("HTTPS://MODRINTH.COM/mod/sodium")
+        );
+
+        // 拒绝危险协议、空串、控制字符与无主机 URL
+        for bad in [
+            "",
+            "   ",
+            "file:///C:/Windows/System32/calc.exe",
+            "javascript:alert(1)",
+            "cmd://calc",
+            "ms-msdt:/id",
+            "ftp://example.com/file",
+            "http://",
+            "https:///no-host",
+            "https://example.com/\r\ncalc",
+            "https://example.com/\0evil",
+            "calc.exe",
+        ] {
+            assert_eq!(validate_http_url(bad), None, "should reject {bad:?}");
+        }
     }
 }
 

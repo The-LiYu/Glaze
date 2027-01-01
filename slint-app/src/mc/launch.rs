@@ -307,6 +307,9 @@ fn split_args(raw: &str) -> Vec<String> {
 }
 
 fn asset_root(assets_id: &str) -> PathBuf {
+    if install::validate_asset_index_id(assets_id).is_err() {
+        return paths::assets_dir();
+    }
     let index = paths::assets_dir().join("indexes").join(format!("{assets_id}.json"));
     if let Ok(text) = std::fs::read_to_string(&index) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -801,7 +804,8 @@ pub async fn launch(
             continue;
         }
         if let Some(art) = lib.artifact() {
-            let path = paths::libraries_dir().join(art.path.clone().unwrap_or_else(|| Library::maven_path(&lib.name)));
+            let rel = install::validate_library_rel_path(lib, &art)?;
+            let path = paths::libraries_dir().join(&rel);
             let path = path.to_string_lossy().to_string();
             let key = dep_key(&lib.name);
             match cp_keys.iter().position(|k| *k == key) {
@@ -825,6 +829,7 @@ pub async fn launch(
     let classpath = classpath_entries.join(cp_sep);
 
     let assets_id = if merged.assets.is_empty() { "legacy".to_string() } else { merged.assets.clone() };
+    install::validate_asset_index_id(&assets_id)?;
     let assets_root = asset_root(&assets_id);
 
     let mut map: HashMap<&str, String> = HashMap::new();
@@ -926,7 +931,7 @@ pub async fn launch(
         if let Some(client) = &logging.client {
             // 版本 json 的 logging.file 通常只有 id 没有 path，装的时候是按「版本名.xml」落盘的，
             // 这里必须用同一套命名；给空串会退化成 log_configs 目录本身，log4j 打开目录失败后再抛 NPE
-            let name = client.file.path.clone().unwrap_or_else(|| format!("{version}.xml"));
+            let name = install::validate_log_config_path(client, version)?;
             let cfg = paths::assets_dir().join("log_configs").join(&name);
             if cfg.is_file() {
                 jvm.push(format!("-Dlog4j.configurationFile={}", cfg.to_string_lossy()));
