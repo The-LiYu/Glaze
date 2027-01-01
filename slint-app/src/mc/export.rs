@@ -220,11 +220,17 @@ fn collect(dir: &Path, exts: &[&str], recursive: bool, out: &mut Vec<Item>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let p = e.path();
-        let Ok(meta) = e.metadata() else { continue };
+        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+        if resource_target::is_reparse(&meta) || meta.file_type().is_symlink() {
+            continue;
+        }
         if meta.is_dir() {
             if recursive {
                 collect(&p, exts, true, out);
             }
+            continue;
+        }
+        if !meta.is_file() {
             continue;
         }
         let ext = p.extension().map(|x| x.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
@@ -244,7 +250,8 @@ fn top_dirs(dir: &Path) -> Vec<Item> {
     let Ok(rd) = std::fs::read_dir(dir) else { return out };
     for e in rd.flatten() {
         let p = e.path();
-        if !p.is_dir() {
+        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+        if resource_target::is_reparse(&meta) || !meta.is_dir() {
             continue;
         }
         out.push(Item { name: e.file_name().to_string_lossy().to_string(), bytes: dir_bytes(&p) });
@@ -257,10 +264,14 @@ fn dir_bytes(dir: &Path) -> u64 {
     let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
     let mut n = 0;
     for e in rd.flatten() {
-        let Ok(meta) = e.metadata() else { continue };
+        let p = e.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+        if resource_target::is_reparse(&meta) || meta.file_type().is_symlink() {
+            continue;
+        }
         if meta.is_dir() {
-            n += dir_bytes(&e.path());
-        } else {
+            n += dir_bytes(&p);
+        } else if meta.is_file() {
             n += meta.len();
         }
     }

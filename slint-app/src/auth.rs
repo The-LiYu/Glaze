@@ -2,11 +2,19 @@
 // 官方接口的响应模型按文档保留完整字段，暂时没全部用上
 #![allow(dead_code)]
 
+use futures_util::StreamExt;
 use md5::{Digest as Md5Digest, Md5};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::net;
+
+/// 单次认证/皮肤接口响应体的读取上限，避免异常或恶意服务器用超大响应耗尽内存。
+const MAX_AUTH_RESPONSE_BYTES: usize = 1024 * 1024;
+/// 皮肤 PNG 文件大小上限（Minecraft 皮肤实际只有几 KB）。
+pub(crate) const MAX_SKIN_BYTES: usize = 1024 * 1024;
+const MAX_TEXTURES_ENCODED_BYTES: usize = 64 * 1024;
+const MAX_TEXTURES_DECODED_BYTES: usize = 48 * 1024;
 
 pub fn now_secs() -> u64 {
     SystemTime::now()
@@ -560,16 +568,88 @@ fn is_local_host(host: &str) -> bool {
 
 /// 校验外置登录服务器地址：仅允许 https://，或指向本机回环地址的 http://
 pub(crate) fn validate_yggdrasil_url(api: &str) -> Result<(), String> {
+    if api.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("认证服务器地址不能包含空白或控制字符".into());
+    }
     let parsed = reqwest::Url::parse(api).map_err(|_| "认证服务器地址格式无效".to_string())?;
     let Some(host) = parsed.host_str() else {
         return Err("认证服务器地址缺少主机名".into());
     };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("认证服务器地址不能包含用户名或密码".into());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("认证服务器地址不能包含查询参数或片段".into());
+    }
     match parsed.scheme() {
         "https" => Ok(()),
         "http" if is_local_host(host) => Ok(()),
         "http" => Err("外置登录仅允许使用 https://（仅本机回环地址允许 http://），避免明文传输密码".into()),
         _ => Err("认证服务器地址仅支持 https:// 协议".into()),
     }
+}
+
+/// 读取有限长度的响应体；Content-Length 超限或流式累计超限都立即拒绝。
+async fn read_body_limited(
+    resp: reqwest::Response,
+    max: usize,
+    what: &str,
+) -> Result<Vec<u8>, String> {
+    if resp.content_length().is_some_and(|len| len > max as u64) {
+        return Err(format!("{what}响应过大"));
+    }
+    let mut out = Vec::new();
+    let mut stream = Box::pin(resp.bytes_stream());
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("读取{what}响应失败：{e}"))?;
+        if out.len().saturating_add(chunk.len()) > max {
+            return Err(format!("{what}响应过大"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+fn text_from_body(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// 标准 8 字节 PNG 文件签名。
+pub(crate) fn is_png_signature(bytes: &[u8]) -> bool {
+    bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]
+}
+
+/// 皮肤地址只允许 https，拒绝内嵌凭据与控制字符；历史 http 地址统一升级为 https。
+fn normalize_skin_url(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err("皮肤地址无效".into());
+    }
+    let normalized = match trimmed.strip_prefix("http://") {
+        Some(rest) => format!("https://{rest}"),
+        None => trimmed.to_string(),
+    };
+    let parsed = reqwest::Url::parse(&normalized).map_err(|_| "皮肤地址格式无效".to_string())?;
+    if parsed.scheme() != "https"
+        || parsed.host().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("皮肤地址必须使用 https:// 且不能包含凭据".into());
+    }
+    Ok(normalized)
+}
+
+/// 外置账号 UUID 归一化为 32 位小写十六进制，避免拼接会话接口路径时携带任意字符。
+fn normalize_ygg_uuid(uuid: &str) -> Result<String, String> {
+    let id = uuid.trim().replace('-', "");
+    if id.is_empty() {
+        return Err("账号没有 uuid".into());
+    }
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("账号 uuid 格式无效".into());
+    }
+    Ok(id.to_ascii_lowercase())
 }
 
 /// 外置登录：POST {api}/authserver/authenticate（Yggdrasil 标准）
@@ -601,8 +681,9 @@ pub async fn login_yggdrasil(
         .await
         .map_err(|e| format!("连不上认证服务器 {api}：{e}"))?;
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    let v: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    let bytes = read_body_limited(resp, MAX_AUTH_RESPONSE_BYTES, "认证服务器").await?;
+    let text = text_from_body(&bytes);
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
     if !status.is_success() {
         let msg = v
             .get("errorMessage")
@@ -659,18 +740,20 @@ pub async fn fetch_ygg_skin(api_root: &str, uuid: &str) -> Result<YggSkin, Strin
     if api.is_empty() {
         return Err("没有记录认证服务器地址".into());
     }
-    let id = uuid.replace('-', "");
-    if id.is_empty() {
-        return Err("账号没有 uuid".into());
-    }
+    validate_yggdrasil_url(&api)?;
+    let id = normalize_ygg_uuid(uuid)?;
     let url = format!("{api}/sessionserver/session/minecraft/profile/{id}");
-    let v: serde_json::Value = net::client()
+    let resp = net::client()
         .get(&url)
         .send()
         .await
-        .map_err(|e| format!("连不上会话服：{e}"))?
-        .json()
-        .await
+        .map_err(|e| format!("连不上会话服：{e}"))?;
+    let status = resp.status();
+    let bytes = read_body_limited(resp, MAX_AUTH_RESPONSE_BYTES, "会话服").await?;
+    if !status.is_success() {
+        return Err(format!("会话服返回 HTTP {}", status.as_u16()));
+    }
+    let v: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|e| format!("会话服返回不是 JSON：{e}"))?;
     let encoded = v
         .get("properties")
@@ -693,9 +776,16 @@ pub async fn fetch_ygg_skin(api_root: &str, uuid: &str) -> Result<YggSkin, Strin
 /// 解开 textures 那条 base64 JSON，拿 (皮肤地址, 披风地址, 是否 Slim)
 fn parse_ygg_textures(encoded: &str) -> Result<(String, String, bool), String> {
     use base64::Engine;
+    let encoded = encoded.trim();
+    if encoded.is_empty() || encoded.len() > MAX_TEXTURES_ENCODED_BYTES {
+        return Err("皮肤数据为空或过大".into());
+    }
     let plain = base64::engine::general_purpose::STANDARD
-        .decode(encoded.trim())
+        .decode(encoded)
         .map_err(|e| format!("皮肤数据解不开：{e}"))?;
+    if plain.len() > MAX_TEXTURES_DECODED_BYTES {
+        return Err("皮肤数据过大".into());
+    }
     let t: serde_json::Value =
         serde_json::from_slice(&plain).map_err(|e| format!("皮肤数据格式不对：{e}"))?;
     let tex = t.get("textures").cloned().unwrap_or(serde_json::Value::Null);
@@ -723,27 +813,30 @@ fn parse_ygg_textures(encoded: &str) -> Result<(String, String, bool), String> {
 
 /// 下载一张皮肤 PNG（皮肤站给的地址常常是 http，统一换 https）
 pub async fn download_png(url: &str) -> Result<Vec<u8>, String> {
-    let url = url.replace("http://", "https://");
-    let bytes = net::client()
+    let url = normalize_skin_url(url)?;
+    let resp = net::client()
         .get(&url)
         .send()
         .await
-        .map_err(|e| format!("下载皮肤失败：{e}"))?
-        .bytes()
-        .await
-        .map_err(|e| format!("下载皮肤中断：{e}"))?;
-    if bytes.len() < 8 || &bytes[1..4] != b"PNG" {
+        .map_err(|e| format!("下载皮肤失败：{e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("下载皮肤失败：HTTP {}", status.as_u16()));
+    }
+    let bytes = read_body_limited(resp, MAX_SKIN_BYTES, "皮肤").await?;
+    if !is_png_signature(&bytes) {
         return Err("下载到的不是 PNG".into());
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
-/// 生成 authlib-injector 的启动参数（-javaagent:jar=api_root）；地址空就报错
+/// 生成 authlib-injector 的启动参数（-javaagent:jar=api_root）；地址空或不安全就报错
 pub fn authlib_jvm_arg(api_root: &str, jar: &std::path::Path) -> Result<String, String> {
     let api = normalize_api_root(api_root);
     if api.is_empty() {
         return Err("这个外置账号没记录认证服务器地址，请重新登录一次".into());
     }
+    validate_yggdrasil_url(&api)?;
     Ok(format!("-javaagent:{}={api}", jar.to_string_lossy()))
 }
 
@@ -920,7 +1013,7 @@ mod tests {
         assert_eq!(normalize_api_root(""), "");
     }
 
-    /// -javaagent 参数格式：地址要归一化，空地址直接报错
+    /// -javaagent 参数格式：地址要归一化，空地址或不安全地址直接报错
     #[test]
     fn authlib_jvm_arg_normalizes_and_rejects_empty() {
         let jar = std::path::Path::new(r"C:\Glaze\cache\authlib-injector.jar");
@@ -929,6 +1022,8 @@ mod tests {
             r"-javaagent:C:\Glaze\cache\authlib-injector.jar=https://littleskin.cn/api/yggdrasil"
         );
         assert!(super::authlib_jvm_arg("  ", jar).is_err());
+        assert!(super::authlib_jvm_arg("http://skin.example.com/api/yggdrasil", jar).is_err());
+        assert!(super::authlib_jvm_arg("https://user:pass@skin.example.com/api/yggdrasil", jar).is_err());
     }
 
     /// textures 那条 base64 要能解出皮肤地址 / 披风 / Slim 标记，http 要升成 https
@@ -948,6 +1043,34 @@ mod tests {
         assert!(skin.is_empty() && cape.is_empty() && !slim);
 
         assert!(super::parse_ygg_textures("not-base64!!").is_err());
+        assert!(super::parse_ygg_textures("").is_err());
+        assert!(super::parse_ygg_textures(&"A".repeat(70 * 1024)).is_err());
+    }
+
+    #[test]
+    fn skin_and_ygg_inputs_reject_unsafe_shapes() {
+        assert!(super::is_png_signature(b"\x89PNG\r\n\x1a\nrest"));
+        assert!(!super::is_png_signature(b"xPNG\r\n\x1a\n"));
+        assert_eq!(
+            super::normalize_skin_url("http://skins.example.com/a.png").unwrap(),
+            "https://skins.example.com/a.png"
+        );
+        for bad in [
+            "",
+            "file:///C:/a.png",
+            "http://",
+            "https://user:pass@skins.example.com/a.png",
+            "https://skins.example.com/a.png\r\n",
+        ] {
+            assert!(super::normalize_skin_url(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            super::normalize_ygg_uuid("01234567-89ab-cdef-0123-456789abcdef").unwrap(),
+            "0123456789abcdef0123456789abcdef"
+        );
+        for bad in ["", "..", "../evil", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "01234567-89ab"] {
+            assert!(super::normalize_ygg_uuid(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[tokio::test]
@@ -967,6 +1090,14 @@ mod tests {
         ] {
             let url = mk("http", host);
             assert!(super::validate_yggdrasil_url(&url).is_err(), "should reject {url}");
+        }
+
+        for bad in [
+            "https://user:pass@skin.example.com/api/yggdrasil",
+            "https://skin.example.com/api/yggdrasil?next=1",
+            "https://skin.example.com/api/yggdrasil#frag",
+        ] {
+            assert!(super::validate_yggdrasil_url(bad).is_err(), "should reject {bad}");
         }
 
         let err = super::login_yggdrasil(&mk("http", "skin.example.com"), "u", "p")

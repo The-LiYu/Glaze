@@ -272,6 +272,9 @@ fn mask_after_marker(text: &str, marker: &str) -> String {
         let cut = pos + marker.len();
         let (before, after) = rest.split_at(cut);
         out.push_str(before);
+        // JSON 里的 Windows 路径会写成 `C:\\Users\\alice`，标记后多一个分隔符转义，
+        // 消费掉它再遮用户名，避免用户名原样残留。
+        let after = after.strip_prefix(['\\', '/']).unwrap_or(after);
         let end = after
             .find(['\\', '/', '"', '\'', ' ', '\n', '\r'])
             .unwrap_or(after.len());
@@ -306,8 +309,15 @@ fn mask_credentials(text: &str) -> String {
             | "client_secret" | "clientsecret" | "client_token" | "clienttoken"
             | "device_code" | "devicecode" | "authorization" | "bearer"
             | "token" | "auth_session" | "curseforge_key" | "curseforgekey"
-            | "x-api-key" | "api_key" | "apikey" => {}
-            _ if key.ends_with("_access_token") || key.ends_with("_refresh_token") => {}
+            | "x-api-key" | "api_key" | "apikey"
+            | "password" | "passwd" | "pwd" | "passphrase" => {}
+            _ if key.ends_with("_access_token")
+                || key.ends_with("_refresh_token")
+                || key.ends_with("_token")
+                || key.ends_with("-token")
+                || key.ends_with("_password")
+                || key.ends_with("_secret")
+                || key.ends_with("-secret") => {}
             "session" if flag => {}
             _ => continue,
         }
@@ -439,6 +449,23 @@ mod tests {
         assert!(!out.contains("carol"), "{out}");
         assert!(out.contains(r"C:\Users\***\"));
         assert!(out.contains("/home/***"));
+
+        // JSON 转义后的 Windows 路径（双反斜杠）也不能残留用户名
+        let escaped = r#"path":"C:\\Users\\alice\\AppData\\Local\\Glaze""#;
+        let out = scrub(escaped);
+        assert!(!out.contains("alice"), "{out}");
+        assert!(out.contains("***"), "{out}");
+    }
+
+    #[test]
+    fn scrub_masks_password_and_suffix_credentials() {
+        let text = "password=hunter2 passwd:abc pwd=xyz my_token=tok-123 x-secret:sec-456";
+        let out = scrub(text);
+        assert!(!out.contains("hunter2"), "{out}");
+        assert!(!out.contains("abc"), "{out}");
+        assert!(!out.contains("xyz"), "{out}");
+        assert!(!out.contains("tok-123"), "{out}");
+        assert!(!out.contains("sec-456"), "{out}");
     }
 
     #[test]

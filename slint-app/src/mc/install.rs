@@ -25,16 +25,31 @@ const MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manif
 
 /// 写实例备注，格式与 PCL 一致（CustomInfo + Info 同步）
 pub fn set_note(id: &str, note: &str) -> Result<(), String> {
+    validate_name(id)?;
     let dir = paths::versions_dir().join(id);
     if !dir.is_dir() {
         return Err(format!("找不到版本目录：{id}"));
     }
     let pcl = dir.join("PCL");
-    std::fs::create_dir_all(&pcl).map_err(|e| e.to_string())?;
+    match std::fs::symlink_metadata(&pcl) {
+        Ok(meta) if resource_target::is_reparse(&meta) || !meta.is_dir() => {
+            return Err("PCL 目录不是普通目录，已拒绝写入".into());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(&pcl).map_err(|e| e.to_string())?;
+        }
+        Err(e) => return Err(e.to_string()),
+    }
     update_note(&pcl.join("Setup.ini"), note)
 }
 
 fn update_note(ini: &Path, note: &str) -> Result<(), String> {
+    if std::fs::symlink_metadata(ini)
+        .is_ok_and(|m| resource_target::is_reparse(&m) || !m.is_file())
+    {
+        return Err("PCL 配置不是普通文件，已拒绝读写".into());
+    }
     let text = match std::fs::read_to_string(ini) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -44,7 +59,21 @@ fn update_note(ini: &Path, note: &str) -> Result<(), String> {
         Some(rest) => ("\u{feff}", rest),
         None => ("", text.as_str()),
     };
-    let note = note.trim();
+    // 备注只能占一行，避免换行/控制字符向 PCL 配置注入额外字段。
+    let mut cleaned = String::with_capacity(note.len());
+    let mut prev_space = false;
+    for c in note.chars() {
+        if c == '\r' || c == '\n' || c.is_control() {
+            if !prev_space {
+                cleaned.push(' ');
+            }
+            prev_space = true;
+        } else {
+            prev_space = c == ' ';
+            cleaned.push(c);
+        }
+    }
+    let note = cleaned.trim();
     let mut lines: Vec<String> = text.lines().map(|s| s.to_string()).collect();
     let mut has_custom = false;
     for line in lines.iter_mut() {
@@ -161,7 +190,10 @@ fn merge_chain(mut chain: VersionLayers) -> VersionJson {
 }
 
 fn local_chain(versions: &Path, id: &str) -> Result<VersionLayers, String> {
-    read_chain(id, |name| read_version_json(&versions.join(name).join(format!("{name}.json"))))
+    read_chain(id, |name| {
+        validate_name(name).map_err(|e| format!("版本 {name}：{e}"))?;
+        read_version_json(&versions.join(name).join(format!("{name}.json")))
+    })
 }
 
 fn resolve_client_jar(versions: &Path, chain: &[(String, VersionJson)]) -> Result<PathBuf, String> {
@@ -358,6 +390,11 @@ fn extract_natives(jar: &Path, dest: &Path, excludes: &[String]) -> Result<(), S
     let file = std::fs::File::open(jar).map_err(|e| format!("打开 natives 失败：{e}"))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("解析 natives 失败：{e}"))?;
     std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    let dest_meta = std::fs::symlink_metadata(dest)
+        .map_err(|e| format!("检查 natives 目录失败：{e}"))?;
+    if resource_target::is_reparse(&dest_meta) || !dest_meta.is_dir() {
+        return Err("natives 目录不是普通目录，已拒绝解压".into());
+    }
     let mut remaining = 512 * 1024 * 1024;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|e| format!("读取 natives 失败：{e}"))?;
@@ -531,7 +568,7 @@ pub async fn install(
     prog: &Progress,
 ) -> Result<(), String> {
     let name = if target.trim().is_empty() { id } else { target.trim() };
-    safe_fs::validate_segment(name)?;
+    validate_name(name).map_err(|e| format!("版本 {name}：{e}"))?;
     prog.ensure_not_cancelled()?;
     let versions = paths::versions_dir();
     std::fs::create_dir_all(&versions).map_err(|e| e.to_string())?;
@@ -581,12 +618,14 @@ async fn install_inner(
     let _keep = prog.keep_reporting(app.cloned(), "install-progress");
     prog.ensure_not_cancelled()?;
     let target = if target.trim().is_empty() { id } else { target.trim() };
+    validate_name(target).map_err(|e| format!("版本 {target}：{e}"))?;
     let mirror = Mirror::from_settings(settings);
     let mut visited = VersionChain::default();
     let mut chain = Vec::new();
     let (mut source, mut name) = (id.to_owned(), target.to_owned());
     loop {
         prog.ensure_not_cancelled()?;
+        validate_name(&name).map_err(|e| format!("版本 {name}：{e}"))?;
         visited.enter(&name)?;
         crate::log_info!("安装版本：{source} -> {name}");
         // 1. 版本 JSON（自定义命名时文件名跟目录一致，内容保留原 id）
@@ -888,9 +927,11 @@ pub fn category(id: &str, kind: &str, release_time: &str) -> &'static str {
 }
 
 pub fn validate_name(name: &str) -> Result<(), String> {
-    let name = name.trim();
-    if name.is_empty() {
+    if name.trim().is_empty() {
         return Err("版本名不能为空".into());
+    }
+    if name.trim() != name {
+        return Err("版本名不能以空白开头或结尾".into());
     }
     if name.chars().count() > 64 {
         return Err("版本名最长 64 个字符".into());
@@ -904,6 +945,7 @@ pub fn validate_name(name: &str) -> Result<(), String> {
     if name.starts_with('.') {
         return Err("版本名不能以点开头".into());
     }
+    safe_fs::validate_segment(name).map_err(|e| format!("版本名无效：{e}"))?;
     Ok(())
 }
 
@@ -949,6 +991,7 @@ pub(super) fn check_version_dependents(versions: &Path, id: &str, allow_missing:
 
 /// 重命名已安装版本（改目录名与同名 json / jar）
 pub fn rename_version(old: &str, new: &str) -> Result<(), String> {
+    validate_name(old)?;
     let new = new.trim();
     if old == new {
         return Ok(());
@@ -1096,7 +1139,36 @@ mod tests {
         std::fs::write(&ini, "\u{feff}CustomInfo:old\r\nOther:keep\r\n").unwrap();
         super::update_note(&ini, "new").unwrap();
         assert_eq!(std::fs::read_to_string(&ini).unwrap(), "\u{feff}CustomInfo:new\r\nOther:keep\r\n");
+        super::update_note(&ini, "line1\nOther:injected\r\nline2").unwrap();
+        let content = std::fs::read_to_string(&ini).unwrap();
+        assert!(content.contains("CustomInfo:line1 Other:injected line2"), "{content}");
+        assert_eq!(content.matches("Other:keep").count(), 1, "{content}");
+        assert_eq!(content.matches("Other:injected").count(), 1, "{content}");
+        assert!(content.lines().all(|l| !l.starts_with("Other:injected")), "{content}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn version_name_validation_rejects_reserved_and_whitespace_edges() {
+        for ok in ["1.20.4", "实例 A", "3d shareware v1.34", "25w14craftmine"] {
+            assert!(super::validate_name(ok).is_ok(), "{ok:?}");
+        }
+        for bad in [
+            "",
+            "   ",
+            " leading",
+            "trailing ",
+            "CON",
+            "nul.txt",
+            "COM1",
+            "a\x7f",
+            "..",
+            ".hidden",
+            "a/b",
+            "a\\b",
+        ] {
+            assert!(super::validate_name(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

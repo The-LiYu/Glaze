@@ -493,13 +493,13 @@ fn skin_files_isolate_same_named_accounts() {
 ///
 /// 头像、皮肤页三维预览都读本地文件，所以在线皮肤必须先存一份下来才能显示。
 pub(crate) fn save_synced_skin(acc: &settings::Account, png: &[u8]) -> Option<(String, String)> {
-    if png.len() < 8 || &png[1..4] != b"PNG" {
+    if png.len() > auth::MAX_SKIN_BYTES || !auth::is_png_signature(png) {
         return None;
     }
     let dir = paths::root().join("skins");
     let _ = std::fs::create_dir_all(&dir);
     let dst = dir.join(skin_filename(acc));
-    std::fs::write(&dst, png).ok()?;
+    crate::mc::install::safe_fs::write_atomic(&dst, png).ok()?;
     let variant = auth::skin_variant(png).unwrap_or("").to_string();
     Some((dst.to_string_lossy().to_string(), variant))
 }

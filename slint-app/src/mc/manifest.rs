@@ -59,6 +59,7 @@ pub fn load(id: &str) -> Option<InstallManifest> {
 
 /// 只允许确实缺失的清单使用旧实例的默认值。
 pub(crate) fn load_checked(id: &str) -> Result<Option<InstallManifest>, String> {
+    crate::mc::install::validate_name(id).map_err(|e| format!("版本 {id}：{e}"))?;
     read_manifest(&path(id))
 }
 
@@ -73,9 +74,22 @@ fn read_manifest(file: &Path) -> Result<Option<InstallManifest>, String> {
 }
 
 pub fn write(id: &str, m: &InstallManifest) -> Result<(), String> {
+    crate::mc::install::validate_name(id).map_err(|e| format!("版本 {id}：{e}"))?;
     let file = path(id);
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let glaze = file
+        .parent()
+        .ok_or_else(|| "安装清单路径无效".to_string())?;
+    match std::fs::symlink_metadata(glaze) {
+        Ok(meta)
+            if super::install::resource_target::is_reparse(&meta) || !meta.is_dir() =>
+        {
+            return Err("实例清单目录不是普通目录，已拒绝写入".into());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(glaze).map_err(|e| e.to_string())?;
+        }
+        Err(e) => return Err(e.to_string()),
     }
     let text = serde_json::to_string_pretty(m).map_err(|e| e.to_string())?;
     super::install::safe_fs::write_atomic(&file, text.as_bytes())

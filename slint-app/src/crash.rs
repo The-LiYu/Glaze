@@ -4,9 +4,13 @@
 //! 只做纯文本匹配，不解析堆栈结构：目标是让玩家一眼知道是内存、Java、依赖还是模组冲突，
 //! 而不是复刻 Minecraft 的完整日志解析器。
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::settings;
+
+/// 崩溃定位最多读取的游戏日志大小（超大日志只看尾部）。
+const MAX_CRASH_TEXT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// 一次崩溃定位的结果
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,7 +61,22 @@ pub(crate) fn analyze(game_dir: &Path, code: i64) -> Option<(CrashHit, std::path
 }
 
 fn read_text(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
+    // 只读普通单链接文件，避免日志位置被链接替换后读到游戏目录以外的文件。
+    let (mut file, _id, links) =
+        crate::mc::install::resource_target::open_regular_file(path, "游戏日志", false).ok()?;
+    if links != 1 {
+        return None;
+    }
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    if len > MAX_CRASH_TEXT_BYTES {
+        file.seek(SeekFrom::Start(len - MAX_CRASH_TEXT_BYTES)).ok()?;
+    }
+    let mut tail = file.take(MAX_CRASH_TEXT_BYTES);
+    tail.read_to_end(&mut bytes).ok()?;
     if bytes.is_empty() {
         return None;
     }
@@ -86,7 +105,10 @@ pub(crate) fn newest_crash_report_path(game_dir: &Path) -> Option<std::path::Pat
         if p.extension().and_then(|x| x.to_str()) != Some("txt") {
             continue;
         }
-        let Ok(meta) = e.metadata() else { continue };
+        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+        if crate::mc::install::resource_target::is_reparse(&meta) || !meta.is_file() {
+            continue;
+        }
         let Ok(t) = meta.modified() else { continue };
         if best.as_ref().map(|(_, bt)| t > *bt).unwrap_or(true) {
             best = Some((p, t));
@@ -500,6 +522,26 @@ mod tests {
         assert!(analyze_text(text, -1).is_none());
         // JVM 异常终止（0xCFFFFFFF）时才是根因
         assert!(analyze_text(text, -805306369).is_some());
+    }
+
+    #[test]
+    fn read_text_rejects_linked_logs_and_caps_large_files() {
+        let dir = crate::util::temp_test_dir("crash-read");
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        let external = dir.join("external.txt");
+        std::fs::write(&external, "java.lang.OutOfMemoryError: Java heap space\n").unwrap();
+        let linked = dir.join("logs/latest.log");
+        std::fs::hard_link(&external, &linked).unwrap();
+        assert!(read_text(&linked).is_none());
+
+        std::fs::remove_file(&linked).unwrap();
+        let mut big = vec![b'a'; (MAX_CRASH_TEXT_BYTES as usize) + 64];
+        big.extend_from_slice(b"\njava.lang.OutOfMemoryError: Java heap space\n");
+        std::fs::write(&linked, &big).unwrap();
+        let text = read_text(&linked).unwrap();
+        assert!(text.len() <= MAX_CRASH_TEXT_BYTES as usize, "{}", text.len());
+        assert!(text.contains("OutOfMemoryError"), "tail should be kept");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

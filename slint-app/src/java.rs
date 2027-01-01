@@ -223,7 +223,12 @@ pub fn detect(manual: &str) -> Vec<JavaInfo> {
             if part.trim().is_empty() {
                 continue;
             }
-            let exe = Path::new(part).join(java_exe_name());
+            let dir = Path::new(part);
+            // 不按相对 PATH 项在当前目录探测/执行 java.exe，避免工作目录里的同名程序被误跑。
+            if !dir.is_absolute() {
+                continue;
+            }
+            let exe = dir.join(java_exe_name());
             if exe.exists() {
                 if let Some((major, vendor)) = probe(&exe) {
                     push_unique(
@@ -280,6 +285,24 @@ fn runtime_platform() -> &'static str {
     }
 }
 
+/// 校验运行时组件名，必须是单个安全路径片段（版本 JSON 里的 component 不可信）。
+fn runtime_component(component: &str, required: u32) -> Result<String, String> {
+    let comp = if component.trim().is_empty() {
+        component_for(required)
+    } else {
+        component.trim()
+    };
+    safe_fs::validate_segment(comp)
+        .map_err(|e| format!("Java 运行时组件名无效（{comp}）：{e}"))?;
+    Ok(comp.to_string())
+}
+
+/// 校验官方运行时清单里的相对文件路径，禁止绝对路径、`..` 与链接/保留名。
+fn runtime_rel_path(rel: &str) -> Result<String, String> {
+    safe_fs::validate_relative(rel)
+        .map_err(|e| format!("Java 运行时文件路径无效（{rel}）：{e}"))
+}
+
 /// 确保有可用的 Java，返回 java.exe 路径
 pub async fn ensure(
         app: Option<&Emitter>,
@@ -294,10 +317,9 @@ pub async fn ensure(
     }
 
     let mirror = Mirror::from_settings(settings);
-    let comp = if component.is_empty() { component_for(required) } else { component };
-    safe_fs::validate_segment(comp)?;
+    let comp = runtime_component(component, required)?;
     let root_dir = paths::runtimes_dir();
-    let target = root_dir.join(comp);
+    let target = root_dir.join(&comp);
     let exe = safe_fs::install_path(&root_dir, &format!("{comp}/bin/{}", java_exe_name()))?;
     // 目录里可能留着上次中断的半成品（有 java.exe 但缺 dll），要探一次再决定是否重下
     if exe.exists() && probe(&exe).is_some_and(|(major, _)| compatible(major, required)) {
@@ -309,7 +331,7 @@ pub async fn ensure(
     let root: serde_json::Value = net::get_json(&mirror, RUNTIME_ALL).await?;
     let entry = root
         .get(platform)
-        .and_then(|p| p.get(comp))
+        .and_then(|p| p.get(comp.as_str()))
         .and_then(|c| c.as_array())
         .and_then(|a| a.first())
         .ok_or_else(|| format!("官方运行时清单里没有 {comp}（{platform}）"))?;
@@ -336,7 +358,7 @@ pub async fn ensure(
     let mut seen = std::collections::HashSet::new();
     for (rel, meta) in files {
         prog.ensure_not_cancelled()?;
-        let rel = safe_fs::validate_relative(rel)?;
+        let rel = runtime_rel_path(rel)?;
         if rel.eq_ignore_ascii_case(".installed") || !seen.insert(rel.to_lowercase()) {
             return Err("运行时文件路径重复或占用安装标记".into());
         }
@@ -441,7 +463,43 @@ pub fn resolve_memory(settings: &crate::settings::Settings) -> u32 {
     if settings.auto_memory {
         auto_memory_mb()
     } else {
-        settings.memory_mb.max(512)
+        settings.memory_mb.clamp(512, 65536)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_component_and_relative_paths_reject_traversal() {
+        assert_eq!(runtime_component("", 21).unwrap(), "java-runtime-delta");
+        assert_eq!(
+            runtime_component(" java-runtime-gamma ", 17).unwrap(),
+            "java-runtime-gamma"
+        );
+        for bad in ["..", ".", "../evil", "a/b", "a\\b", "C:\\x", "CON", "runtime."] {
+            assert!(runtime_component(bad, 21).is_err(), "{bad:?}");
+        }
+
+        assert!(runtime_rel_path("bin/java.exe").is_ok());
+        assert_eq!(
+            runtime_rel_path("lib/server/libjvm.so").unwrap(),
+            "lib/server/libjvm.so"
+        );
+        for bad in [
+            "",
+            "../evil",
+            "bin/../../evil",
+            "/etc/passwd",
+            "C:\\Windows\\x",
+            "..\\evil",
+            "bin/CON",
+            "glaze/config.json",
+            "versions/1.20/x",
+        ] {
+            assert!(runtime_rel_path(bad).is_err(), "{bad:?}");
+        }
     }
 }
 

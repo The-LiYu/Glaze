@@ -6,6 +6,9 @@
 
 use png::Transformations;
 
+/// 皮肤尺寸上限：只接受远大于标准皮肤的小图，拒绝解压炸弹式超大尺寸。
+const MAX_SKIN_DIMENSION: u32 = 1024;
+
 pub struct Skin {
     pub width: u32,
     pub height: u32,
@@ -28,6 +31,13 @@ impl Skin {
         let mut reader = decoder
             .read_info()
             .map_err(|_| "这个文件不是有效的 PNG".to_string())?;
+        let (width, height) = {
+            let info = reader.info();
+            (info.width, info.height)
+        };
+        if width == 0 || height == 0 || width > MAX_SKIN_DIMENSION || height > MAX_SKIN_DIMENSION {
+            return Err(format!("皮肤 PNG 尺寸过大或无效（{width}×{height}）"));
+        }
         let mut buf = vec![0u8; reader.output_buffer_size()];
         let frame = reader
             .next_frame(&mut buf)
@@ -99,5 +109,40 @@ impl Skin {
         } else {
             4.0
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_rejects_oversized_dimensions_before_allocation() {
+        let mut bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut bytes, MAX_SKIN_DIMENSION + 1, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer
+                .write_image_data(&vec![0u8; (MAX_SKIN_DIMENSION as usize + 1) * 4])
+                .unwrap();
+        }
+        let err = Skin::decode(&bytes).unwrap_err();
+        assert!(err.contains("尺寸"), "{err}");
+    }
+
+    #[test]
+    fn decode_accepts_standard_skin_dimensions() {
+        let mut bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut bytes, 64, 64);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&vec![0u8; 64 * 64 * 4]).unwrap();
+        }
+        let skin = Skin::decode(&bytes).unwrap();
+        assert!(skin.is_valid_size());
     }
 }

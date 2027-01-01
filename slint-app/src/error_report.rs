@@ -193,7 +193,7 @@ fn read_log(reader: &mut (impl Read + Seek), budget: usize) -> std::io::Result<S
         String::from_utf8_lossy(&tail[tail_start..])))
 }
 
-/// 读文件、打码、写进 zip；文件不存在就跳过，同一路径只收一次。
+/// 读文件、打码、写进 zip；文件不存在、不是普通单链接文件就跳过，同一路径只收一次。
 fn add_file(
     zw: &mut ZipWriter<std::fs::File>,
     opt: SimpleFileOptions,
@@ -201,12 +201,18 @@ fn add_file(
     path: &Path,
     added: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
-    if added.iter().any(|p| p == path) || !path.is_file() {
+    if added.iter().any(|p| p == path) {
         return Ok(());
     }
-    let Ok(mut file) = std::fs::File::open(path) else {
+    // 游戏目录不可信：拒绝符号链接、联接点与硬链接，避免把其指向的文件带进报告。
+    let Ok((mut file, _id, links)) =
+        crate::mc::install::resource_target::open_regular_file(path, "报告日志", false)
+    else {
         return Ok(());
     };
+    if links != 1 {
+        return Ok(());
+    }
     let Ok(text) = read_log(&mut file, MAX_ENTRY_BYTES) else {
         return Ok(());
     };
@@ -374,6 +380,34 @@ mod tests {
             }
         }
         assert!(saw_output);
+        drop(z);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_zip_skips_linked_logs() {
+        let dir = crate::util::temp_test_dir("error-report-links");
+        let external = dir.join("external-secret.txt");
+        std::fs::write(&external, b"linked-outside-content").unwrap();
+        let linked = dir.join("latest.log");
+        std::fs::hard_link(&external, &linked).unwrap();
+        let zip_path = dir.join("report.zip");
+        let zw_file = std::fs::File::create(&zip_path).unwrap();
+        let mut zw = ZipWriter::new(zw_file);
+        let mut added = Vec::new();
+        add_file(
+            &mut zw,
+            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+            "游戏日志.txt",
+            &linked,
+            &mut added,
+        )
+        .unwrap();
+        zw.finish().unwrap();
+        let f = std::fs::File::open(&zip_path).unwrap();
+        let mut z = zip::ZipArchive::new(f).unwrap();
+        assert!(z.by_name("游戏日志.txt").is_err(), "硬链接日志不应被读取");
+        assert!(added.is_empty());
         drop(z);
         let _ = std::fs::remove_dir_all(&dir);
     }

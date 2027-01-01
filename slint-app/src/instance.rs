@@ -46,8 +46,21 @@ pub fn config_path(id: &str) -> PathBuf {
     paths::versions_dir().join(id).join("glaze").join("config.json")
 }
 
+fn is_reparse(meta: &std::fs::Metadata) -> bool {
+    crate::mc::install::resource_target::is_reparse(meta)
+}
+
 pub fn load(id: &str) -> InstanceSettings {
+    if crate::mc::install::validate_name(id).is_err() {
+        return InstanceSettings::default();
+    }
     let path = config_path(id);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return InstanceSettings::default();
+    };
+    if is_reparse(&meta) || !meta.is_file() {
+        return InstanceSettings::default();
+    }
     std::fs::read_to_string(path)
         .ok()
         .and_then(|t| serde_json::from_str::<InstanceSettings>(&t).ok())
@@ -56,24 +69,39 @@ pub fn load(id: &str) -> InstanceSettings {
 
 /// 保存覆盖项；全部清空时删掉配置文件，回到“完全跟随全局”
 pub fn save(id: &str, s: &InstanceSettings) -> Result<(), String> {
+    crate::mc::install::validate_name(id).map_err(|e| format!("版本 {id}：{e}"))?;
     let dir = paths::versions_dir().join(id);
     if !dir.is_dir() {
         return Err(format!("找不到版本目录：{id}"));
     }
     let mut s = s.clone();
     s.schema = 1;
+    let glaze_dir = dir.join("glaze");
     if s.is_empty() {
         let p = config_path(id);
-        if p.exists() {
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| !is_reparse(&m) && m.is_file()) {
             std::fs::remove_file(&p).map_err(|e| e.to_string())?;
         }
-        let _ = std::fs::remove_dir(dir.join("glaze"));
+        if std::fs::symlink_metadata(&glaze_dir)
+            .is_ok_and(|m| !is_reparse(&m) && m.is_dir())
+        {
+            let _ = std::fs::remove_dir(&glaze_dir);
+        }
         return Ok(());
     }
-    let dir = dir.join("glaze");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    match std::fs::symlink_metadata(&glaze_dir) {
+        Ok(meta) if is_reparse(&meta) || !meta.is_dir() => {
+            return Err("实例配置目录不是普通目录，已拒绝写入".into());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(&glaze_dir).map_err(|e| e.to_string())?;
+        }
+        Err(e) => return Err(e.to_string()),
+    }
     let text = serde_json::to_string_pretty(&s).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join("config.json"), text).map_err(|e| e.to_string())
+    crate::mc::install::safe_fs::write_atomic(&glaze_dir.join("config.json"), text.as_bytes())
+        .map_err(|e| e.to_string())
 }
 
 /// 全局设置 + 实例覆盖 = 这次启动真正使用的设置
@@ -160,6 +188,14 @@ mod tests {
         let merged = merge(&base, &InstanceSettings::default());
         assert_eq!(merged.width, 1600);
         assert!(merged.fullscreen);
+    }
+
+    #[test]
+    fn invalid_instance_ids_are_rejected_before_disk_access() {
+        assert!(save("..", &InstanceSettings::default()).is_err());
+        assert!(save("a/b", &InstanceSettings::default()).is_err());
+        assert!(save("CON", &InstanceSettings { memory_mb: Some(2048), ..Default::default() }).is_err());
+        assert_eq!(load("../outside"), InstanceSettings::default());
     }
 }
 

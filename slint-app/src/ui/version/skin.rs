@@ -238,10 +238,18 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                     .add_filter("PNG 皮肤", &["png"])
                     .pick_file();
                 let Some(src) = picked else { return };
-                let bytes = std::fs::read(&src).unwrap_or_default();
-                let is_png = bytes.len() > 8 && &bytes[1..4] == b"PNG";
+                let too_large = std::fs::metadata(&src)
+                    .map(|m| m.len() > auth::MAX_SKIN_BYTES as u64)
+                    .unwrap_or(false);
+                let bytes = if too_large { Vec::new() } else { std::fs::read(&src).unwrap_or_default() };
+                let is_png = auth::is_png_signature(&bytes);
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(u) = weak.upgrade() else { return };
+                    if too_large {
+                        u.set_toast_text(SharedString::from("皮肤 PNG 过大，已拒绝"));
+                        u.set_show_toast(true);
+                        return;
+                    }
                     if !is_png {
                         u.set_toast_text(SharedString::from("不是有效的 PNG"));
                         u.set_show_toast(true);

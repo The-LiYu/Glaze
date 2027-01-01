@@ -374,7 +374,8 @@ fn apply_window_mode(game_dir: &Path, settings: &Settings) {
         out.push("lang:zh_cn".into());
     }
     let body = if out.is_empty() { String::new() } else { out.join("\n") + "\n" };
-    let _ = std::fs::write(&path, body);
+    // 原子替换，避免 options.txt 为符号链接时改写其指向文件。
+    let _ = install::safe_fs::write_atomic(&path, body.as_bytes());
 }
 
 /// “最大化”不是游戏支持的命令行参数：等游戏窗口真正出现后，再对它发 SW_MAXIMIZE。
@@ -472,6 +473,37 @@ fn redact_game_args(args: &[String]) -> Vec<String> {
             arg.clone()
         })
         .collect()
+}
+
+/// 元数据里可能出现任意名字的占位符参数；按本次实际凭据值做二次脱敏。
+fn redact_secret_values(args: &mut [String], secrets: &[String]) {
+    for secret in secrets {
+        // 离线账号的占位令牌是单字符 "0"，过短的值不能做全局替换以免破坏正常参数。
+        if secret.len() < 4 {
+            continue;
+        }
+        for arg in args.iter_mut() {
+            if arg.contains(secret.as_str()) {
+                *arg = arg.replace(secret.as_str(), "<redacted>");
+            }
+        }
+    }
+}
+
+/// 校验版本元数据里的 mainClass，拒绝会被 JVM 当成额外选项/参数文件的写法。
+fn validate_main_class(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Ok("net.minecraft.client.main.Main".to_string());
+    }
+    if raw.trim() != raw
+        || raw.starts_with(['-', '@'])
+        || raw.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | ':' | ';')
+        })
+    {
+        return Err(format!("版本元数据中的 mainClass 无效：{raw}"));
+    }
+    Ok(raw.to_string())
 }
 
 /// 当前生效的全局游戏根是否仍指向本次启动固定的根目录。
@@ -681,6 +713,7 @@ pub async fn launch(
     direct: Option<(&ServerAddress, &SupportProof)>,
     shortcut: Option<&ShortcutTarget>,
 ) -> Result<LaunchResult, String> {
+    install::validate_name(version).map_err(|e| format!("版本 {version}：{e}"))?;
     check_launch_modes(direct.is_some(), shortcut.is_some())?;
     if shortcut.is_some() {
         check_shortcut_before_spawn(
@@ -899,8 +932,13 @@ pub async fn launch(
 
     // 外置登录：把 authlib-injector 挂上去，认证服务器指到账号里存的那个根地址
     if account.kind == "authlib" {
+        let api = crate::auth::normalize_api_root(&account.auth_server);
+        if api.is_empty() {
+            return Err("这个外置账号没记录认证服务器地址，请重新登录一次".into());
+        }
+        crate::auth::validate_yggdrasil_url(&api)?;
         let jar = crate::auth::ensure_injector(&prog).await?;
-        let arg = crate::auth::authlib_jvm_arg(&account.auth_server, &jar)?;
+        let arg = crate::auth::authlib_jvm_arg(&api, &jar)?;
         jvm.insert(0, arg);
     }
 
@@ -987,11 +1025,7 @@ pub async fn launch(
         jvm.push(a);
     }
 
-    let main_class = if merged.main_class.is_empty() {
-        "net.minecraft.client.main.Main".to_string()
-    } else {
-        merged.main_class.clone()
-    };
+    let main_class = validate_main_class(&merged.main_class)?;
 
     prog.set_label("启动游戏进程");
 
@@ -1017,14 +1051,18 @@ pub async fn launch(
         .cloned()
         .chain(std::iter::once(main_class.clone()))
         .collect();
-    let _ = std::fs::write(
-        paths::logs_dir().join("latest-command.txt"),
-        format!(
-            "{}\n{}\n{}",
-            java_exe.display(),
-            display.join(" "),
-            redact_game_args(&game).join(" ")
-        ),
+    let auth_session = map.get("auth_session").cloned().unwrap_or_default();
+    let mut logged_game = redact_game_args(&game);
+    redact_secret_values(&mut logged_game, &[account.access_token.clone(), auth_session]);
+    let command_text = format!(
+        "{}\n{}\n{}",
+        java_exe.display(),
+        display.join(" "),
+        logged_game.join(" ")
+    );
+    let _ = install::safe_fs::write_atomic(
+        &paths::logs_dir().join("latest-command.txt"),
+        command_text.as_bytes(),
     );
 
     // 参数生成与 authlib 准备之后、真正 spawn 之前做最终复核：
@@ -1061,7 +1099,7 @@ pub async fn launch(
     crate::log_trace!(
         "游戏命令：{} {}",
         java_exe.display(),
-        redact_game_args(&game).join(" ")
+        logged_game.join(" ")
     );
     if let Ok(mut d) = LAST_DIR.lock() {
         *d = Some(game_dir.clone());
@@ -1274,6 +1312,40 @@ mod tests {
         assert!(logged.contains("--accessToken <redacted>"));
         assert!(logged.contains("--session=<redacted>"));
         assert!(logged.contains("--username player"));
+
+        let mut args = redact_game_args(&[
+            "--custom-flag".to_string(),
+            "secret-token-value".to_string(),
+            "--version".to_string(),
+            "1.20.4".to_string(),
+        ]);
+        redact_secret_values(&mut args, &["secret-token-value".to_string()]);
+        let logged = args.join(" ");
+        assert!(!logged.contains("secret-token-value"), "{logged}");
+        assert!(logged.contains("--custom-flag <redacted>"), "{logged}");
+        assert!(logged.contains("--version 1.20.4"), "{logged}");
+    }
+
+    #[test]
+    fn main_class_rejects_option_and_argfile_shapes() {
+        assert_eq!(validate_main_class("").unwrap(), "net.minecraft.client.main.Main");
+        assert_eq!(
+            validate_main_class("net.fabricmc.loader.impl.launch.knot.KnotClient").unwrap(),
+            "net.fabricmc.loader.impl.launch.knot.KnotClient"
+        );
+        for bad in [
+            "-javaagent:evil.jar",
+            "@argfile",
+            " net.minecraft.client.main.Main",
+            "net.minecraft.client.main.Main ",
+            "net.minecraft.client.main.Main extra",
+            "a/b",
+            "a;b",
+            "a:b",
+            "a\nb",
+        ] {
+            assert!(validate_main_class(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
