@@ -14,7 +14,19 @@ pub(crate) struct Staged {
 }
 
 impl Staged {
-    pub(super) fn write(path: &Path, source: &mut impl Read) -> Result<Self, String> {
+    #[cfg(test)]
+    fn write(path: &Path, source: &mut impl Read) -> Result<Self, String> {
+        Self::write_bounded(path, source, None)
+    }
+
+    pub(super) fn write_exact(path: &Path, source: &mut impl Read, size: u64) -> Result<Self, String> {
+        if !(1..=MAX_UPDATE_EXE).contains(&size) {
+            return Err("更新程序大小超出范围".into());
+        }
+        Self::write_bounded(path, source, Some(size))
+    }
+
+    fn write_bounded(path: &Path, source: &mut impl Read, expected: Option<u64>) -> Result<Self, String> {
         let mut out = File::create_new(path).map_err(|e| format!("创建更新暂存文件失败：{e}"))?;
         let (id, _) = open_regular_file_identity(&out).map_err(|e| e.to_string())?;
         let mut staged = Self {
@@ -22,7 +34,8 @@ impl Staged {
             id,
             hash: String::new(),
         };
-        let mut written = false;
+        let mut written = 0u64;
+        let limit = expected.unwrap_or(MAX_UPDATE_EXE);
         let mut hash = Sha256::new();
         let mut buf = [0; 65536];
         let result = (|| -> std::io::Result<()> {
@@ -31,16 +44,24 @@ impl Staged {
                 if n == 0 {
                     break;
                 }
+                if n as u64 > limit - written {
+                    return Err(std::io::Error::other("程序超过声明大小"));
+                }
                 out.write_all(&buf[..n])?;
-                written = true;
+                written += n as u64;
                 hash.update(&buf[..n]);
             }
             out.sync_all()
         })();
+        // Unix 的文件身份包含 ctime，写入后从原句柄刷新，失败路径也据此清理。
+        #[cfg(unix)]
+        {
+            staged.id = open_regular_file_identity(&out).map_err(|e| e.to_string())?.0;
+        }
         drop(out);
         result.map_err(|e| format!("写入更新暂存文件失败：{e}"))?;
-        if !written {
-            return Err("更新包里的 Glaze.exe 是空文件".into());
+        if written == 0 || expected.is_some_and(|n| n != written) {
+            return Err("更新程序为空或长度不符".into());
         }
         staged.hash = format!("{:x}", hash.finalize());
         Ok(staged)

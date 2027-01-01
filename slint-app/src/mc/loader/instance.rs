@@ -27,7 +27,7 @@ pub(crate) fn inline_base_json(mc: &str, name: &str) -> Result<bool, String> {
     if inst_path == base_path || !inst_path.exists() || !base_path.exists() {
         return Ok(false);
     }
-    let inst_text = std::fs::read_to_string(&inst_path)
+    let inst_text = net::read_metadata_text(&inst_path)
         .map_err(|e| format!("读取实例 json 失败：{e}"))?;
     let inst: serde_json::Value = serde_json::from_str(&inst_text)
         .map_err(|e| format!("解析实例 json 失败：{e}"))?;
@@ -35,16 +35,14 @@ pub(crate) fn inline_base_json(mc: &str, name: &str) -> Result<bool, String> {
     if inst.get("inheritsFrom").and_then(|v| v.as_str()).map(str::trim) != Some(mc) {
         return Ok(false);
     }
-    let base_text = std::fs::read_to_string(&base_path)
+    let base_text = net::read_metadata_text(&base_path)
         .map_err(|e| format!("读取原版 json 失败：{e}"))?;
     let base: serde_json::Value = serde_json::from_str(&base_text)
         .map_err(|e| format!("解析原版 json 失败：{e}"))?;
     let merged = merge_json(&inst, &base, name, mc);
-    std::fs::write(
-        &inst_path,
-        serde_json::to_string_pretty(&merged).unwrap_or_default(),
-    )
-    .map_err(|e| format!("写入合并后的实例 json 失败：{e}"))?;
+    let bytes = serde_json::to_vec_pretty(&merged).map_err(|e| e.to_string())?;
+    install::safe_fs::write_atomic(&inst_path, &bytes)
+        .map_err(|e| format!("写入合并后的实例 json 失败：{e}"))?;
     Ok(true)
 }
 

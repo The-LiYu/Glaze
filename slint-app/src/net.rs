@@ -390,7 +390,7 @@ impl Mirror {
             ("https://maven.parchmentmc.org", format!("{base}/maven")),
         ];
         for (from, to) in table {
-            if let Some(rest) = url.strip_prefix(from) {
+            if let Some(rest) = url.strip_prefix(from).filter(|rest| rest.is_empty() || rest.starts_with('/')) {
                 return format!("{to}{rest}");
             }
         }
@@ -740,13 +740,19 @@ impl DlTask {
     }
 
     fn digest_identity(&self) -> Option<String> {
-        self.sha1.as_ref().map(|hash| format!("sha1:{hash}"))
-            .or_else(|| self.sha512.as_ref().map(|hash| format!("sha512:{hash}")))
+        match (&self.sha1, &self.sha512) {
+            (Some(a), Some(b)) => Some(format!("sha1:{a};sha512:{b}")),
+            (Some(a), None) => Some(format!("sha1:{a}")),
+            (None, Some(b)) => Some(format!("sha512:{b}")),
+            _ => None,
+        }
     }
 
     fn verify_file(&self, path: &Path) -> bool {
         if let Some(expected) = &self.sha1 {
-            return sha1_of(path).is_some_and(|actual| actual.eq_ignore_ascii_case(expected));
+            if !sha1_of(path).is_some_and(|actual| actual.eq_ignore_ascii_case(expected)) {
+                return false;
+            }
         }
         if let Some(expected) = &self.sha512 {
             let Ok(mut file) = std::fs::File::open(path) else { return false };
@@ -754,7 +760,7 @@ impl DlTask {
             return std::io::copy(&mut file, &mut hash).is_ok()
                 && format!("{:x}", hash.finalize()).eq_ignore_ascii_case(expected);
         }
-        false
+        self.sha1.is_some()
     }
 
     /// 加载器下载用：主地址按用户的镜像设置，另一个地址做备用。
@@ -771,6 +777,74 @@ impl DlTask {
         }
         task
     }
+}
+
+// 同时限制清单、探测结果和无 Content-Length 的流，避免异常大小进入预分配。
+const MAX_DOWNLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+fn check_download_size(size: u64) -> Result<(), String> {
+    if size > MAX_DOWNLOAD_BYTES {
+        return Err("单个下载文件超过 16 GiB 上限".into());
+    }
+    Ok(())
+}
+
+// 先打开并核实普通单链接文件，确认后才允许截断或续写。
+fn open_part(path: &Path, create: bool, append: bool) -> std::io::Result<std::fs::File> {
+    use crate::mc::install::resource_target::{is_reparse, open_regular_file_identity};
+    let invalid = || std::io::Error::other("下载临时文件不是普通单链接文件");
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if !m.is_file() || is_reparse(&m) => return Err(invalid()),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut options = std::fs::File::options();
+    options.write(true).create(create).append(append);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || is_reparse(&meta) || open_regular_file_identity(&file)?.1 != 1 {
+        return Err(invalid());
+    }
+    if create && !append {
+        file.set_len(0)?;
+    }
+    Ok(file)
+}
+
+fn response_range(resp: &reqwest::Response) -> Option<(u64, u64, u64)> {
+    let ranges = resp.headers().get_all(reqwest::header::CONTENT_RANGE);
+    let mut values = ranges.iter();
+    let range = v2::content_range(values.next()?.to_str().ok()?)?;
+    values.next().is_none().then_some(range)
+}
+
+// 200 表示整份重下。206 必须从预期断点一直覆盖到文件末尾。
+fn response_size(
+    status: reqwest::StatusCode,
+    range: Option<(u64, u64, u64)>,
+    length: Option<u64>,
+    offset: u64,
+    expected: u64,
+) -> Option<u64> {
+    let total = match status {
+        reqwest::StatusCode::OK => length.unwrap_or(expected),
+        reqwest::StatusCode::PARTIAL_CONTENT => {
+            let (start, end, total) = range?;
+            if start != offset || end.checked_add(1)? != total || start > end
+                || length.is_some_and(|n| n != total - start)
+            {
+                return None;
+            }
+            total
+        }
+        _ => return None,
+    };
+    (total <= MAX_DOWNLOAD_BYTES && (expected == 0 || total == expected)).then_some(total)
 }
 
 /// 半成品文件名：`a.jar` → `a.jar.part`（保留扩展名，避免 `a.jar`/`a.zip` 撞成同一个 `a.part`）
@@ -815,6 +889,7 @@ async fn download_one_inner(task: &DlTask, prog: &Progress, allow_segments: bool
     if prog.cancelled() {
         return Err("已取消".into());
     }
+    check_download_size(task.size)?;
     if let Some(parent) = task.path.parent() {
         if !parent.is_dir() {
             tokio::fs::create_dir_all(parent).await.map_err(|e| format!("创建目录失败：{e}"))?;
@@ -842,7 +917,9 @@ async fn download_one_inner(task: &DlTask, prog: &Progress, allow_segments: bool
     // 已有文件校验
     if task.path.exists() {
         if task.has_digest() {
-            if task.verify_file(&task.path) {
+            if (task.size == 0 || task.path.metadata().is_ok_and(|m| m.len() == task.size))
+                && task.verify_file(&task.path)
+            {
                 prog.add_done_file();
                 prog.add_bytes(task.size);
                 return Ok(());
@@ -878,13 +955,13 @@ async fn download_one_inner(task: &DlTask, prog: &Progress, allow_segments: bool
             counted = 0;
         }
         // 上一次可能刚好写完、只差改名：直接收尾，别重下
-        if let Ok(meta) = std::fs::metadata(&tmp) {
+        if let Ok(meta) = std::fs::symlink_metadata(&tmp) {
+            if !meta.is_file() || crate::mc::install::resource_target::is_reparse(&meta) {
+                return Err("下载临时文件类型无效".into());
+            }
             let len = meta.len();
-            let acceptable = if task.has_digest() {
-                task.verify_file(&tmp)
-            } else {
-                task.size > 0 && len == task.size
-            };
+            let acceptable = len <= MAX_DOWNLOAD_BYTES && (task.size == 0 || len == task.size)
+                && task.has_digest() && task.verify_file(&tmp);
             if acceptable && rename_with_retry(&tmp, &task.path).await.is_ok() {
                 prog.add_bytes(len.saturating_sub(counted));
                 prog.add_done_file();
@@ -898,7 +975,9 @@ async fn download_one_inner(task: &DlTask, prog: &Progress, allow_segments: bool
         }
         // 有半截文件就带 Range 接着下；比目标还大说明这份 .part 不可信，从头来
         let have = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
-        let resume_at = if have > 0 && (task.size == 0 || have < task.size) {
+        let resume_at = if task.has_digest() && have > 0 && have < MAX_DOWNLOAD_BYTES
+            && (task.size == 0 || have < task.size)
+        {
             Some(have)
         } else {
             if have > 0 {
@@ -948,29 +1027,24 @@ async fn download_one_inner(task: &DlTask, prog: &Progress, allow_segments: bool
             }
         };
 
-        // 大小未知的任务：按 Content-Length 补齐总量（只补一次，重试不再累加；
-        // 续传时拿到的长度只是剩余部分，不能当总大小）
-        if task.size == 0 && !size_patched && resume_at.is_none() {
-            if let Some(len) = resp.content_length() {
-                if len > 0 {
-                    prog.add_total_bytes(len);
-                    size_patched = true;
-                }
-            }
+        if target.starts_with("https://") && resp.url().scheme() != "https" {
+            last_err = "下载地址发生 HTTPS 降级".into();
+            continue;
         }
-
-        use tokio::io::AsyncWriteExt;
-        // 206 才说明服务端接受了 Range；200 意味着不支持续传，只能整份重下
-        let append = resume_at.is_some() && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
-        let file = if append {
-            tokio::fs::OpenOptions::new()
-                .append(true)
-                .open(&tmp)
-                .await
-                .map_err(|e| format!("写入失败：{e}"))?
-        } else {
-            tokio::fs::File::create(&tmp).await.map_err(|e| format!("写入失败：{e}"))?
+        let Some(total) = response_size(
+            resp.status(), response_range(&resp), resp.content_length(), resume_at.unwrap_or(0), task.size,
+        ) else {
+            last_err = "响应区间或长度不符".into();
+            continue;
         };
+        if task.size == 0 && !size_patched && total > 0 {
+            prog.add_total_bytes(total);
+            size_patched = true;
+        }
+        use tokio::io::AsyncWriteExt;
+        let append = resume_at.is_some() && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+        let file = open_part(&tmp, !append, append).map_err(|e| format!("写入失败：{e}"))?;
+        let file = tokio::fs::File::from_std(file);
         let mut file = tokio::io::BufWriter::with_capacity(DOWNLOAD_WRITE_BUFFER, file);
         let retained = if append { resume_at.unwrap_or(0) } else { 0 };
         if retained >= counted {
@@ -979,7 +1053,7 @@ async fn download_one_inner(task: &DlTask, prog: &Progress, allow_segments: bool
             prog.discard_bytes(counted - retained);
         }
         counted = retained;
-        let mut hash = (!append && task.sha1.is_some()).then(Sha1::new);
+        let mut hash = (!append && task.sha1.is_some() && task.sha512.is_none()).then(Sha1::new);
         let mut hash512 = (!append && task.sha1.is_none() && task.sha512.is_some()).then(sha2::Sha512::new);
         let mut stream = resp.bytes_stream();
         let mut ok = true;
@@ -1006,6 +1080,11 @@ async fn download_one_inner(task: &DlTask, prog: &Progress, allow_segments: bool
                     prog.add_network_bytes(bytes.len() as u64);
                     if attempt > 0 {
                         prog.retry_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    }
+                    let cap = if total == 0 { MAX_DOWNLOAD_BYTES } else { total };
+                    if bytes.len() as u64 > cap.saturating_sub(counted) {
+                        ok = false;
+                        break;
                     }
                     if file.write_all(&bytes).await.is_err() {
                         ok = false;
@@ -1040,20 +1119,18 @@ async fn download_one_inner(task: &DlTask, prog: &Progress, allow_segments: bool
         }
 
         if !ok {
-            // 断网 / 手动取消：保留 .part，下次从断点接着下
+            // 有摘要的断点可以在重试时继续使用。
             if prog.cancelled() {
                 return Err("已取消".into());
             }
-            last_err = "下载中断，已保留断点".into();
+            last_err = "下载中断或响应超过允许长度".into();
             continue;
         }
         // 知道大小就要求长度对得上，短一截说明连接被提前掐断，留着 .part 续传
-        if task.size > 0 {
-            let now = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
-            if now != task.size {
-                last_err = format!("大小不符（{now} / {}），已保留断点", task.size);
-                continue;
-            }
+        let now = tmp.metadata().map_err(|e| e.to_string())?.len();
+        if now != counted || (total > 0 && now != total) || (now == 0 && !task.has_digest()) {
+            last_err = format!("大小不符（{now} / {total}），已保留断点");
+            continue;
         }
         // 校验
         if task.has_digest() {
@@ -1069,6 +1146,7 @@ async fn download_one_inner(task: &DlTask, prog: &Progress, allow_segments: bool
                     continue;
             }
         }
+        prog.ensure_not_cancelled()?;
         rename_with_retry(&tmp, &task.path).await?;
         prog.add_done_file();
         return Ok(());
@@ -1145,12 +1223,14 @@ async fn download_segment(
         let _ = tokio::fs::remove_file(&part).await;
         return Err("服务端不支持分段".into());
     }
-    let mut file = tokio::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(&part)
-        .await
-        .map_err(|e| format!("写入失败：{e}"))?;
+    if (task.url.starts_with("https://") && resp.url().scheme() != "https")
+        || response_range(&resp) != Some((from, end, task.size))
+        || resp.content_length().is_some_and(|n| n != want - have)
+    {
+        return Err("分段响应区间或长度不符".into());
+    }
+    let file = open_part(&part, true, true).map_err(|e| format!("写入失败：{e}"))?;
+    let mut file = tokio::fs::File::from_std(file);
     let mut written = have;
     let mut stream = resp.bytes_stream();
     let limit = read_timeout(attempt);
@@ -1172,6 +1252,9 @@ async fn download_segment(
         }
         match chunk {
             Ok(bytes) => {
+                if bytes.len() as u64 > want - written {
+                    return Err("分段响应超过预期长度".into());
+                }
                 if file.write_all(&bytes).await.is_err() {
                     let _ = file.flush().await;
                     drop(file);
@@ -1191,7 +1274,7 @@ async fn download_segment(
             }
         }
     }
-    let _ = file.flush().await;
+    file.flush().await.map_err(|e| format!("写入分段失败：{e}"))?;
     drop(file);
     if written != want {
         return Err(format!("分段长度不符（{written} / {want}）"));
@@ -1217,6 +1300,17 @@ async fn download_segmented(task: &DlTask, prog: &Progress, segs: u64) -> Result
     async fn cleanup(paths: &[PathBuf]) {
         for p in paths {
             let _ = tokio::fs::remove_file(p).await;
+        }
+    }
+
+    // 无摘要时不能确认上次运行留下的分段属于本次请求。
+    if !task.has_digest() {
+        for path in &parts {
+            if let Err(e) = tokio::fs::remove_file(path).await {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(format!("清理旧分段失败：{e}"));
+                }
+            }
         }
     }
 
@@ -1258,9 +1352,8 @@ async fn download_segmented(task: &DlTask, prog: &Progress, segs: u64) -> Result
     // 按序号拼成 .part
     {
         use tokio::io::AsyncWriteExt;
-        let mut out = tokio::fs::File::create(&tmp)
-            .await
-            .map_err(|e| format!("写入失败：{e}"))?;
+        let file = open_part(&tmp, true, false).map_err(|e| format!("写入失败：{e}"))?;
+        let mut out = tokio::fs::File::from_std(file);
         for p in &parts {
             let mut src = tokio::fs::File::open(p)
                 .await
@@ -1269,14 +1362,18 @@ async fn download_segmented(task: &DlTask, prog: &Progress, segs: u64) -> Result
                 .await
                 .map_err(|e| format!("拼接分段失败：{e}"))?;
         }
-        let _ = out.flush().await;
+        out.flush().await.map_err(|e| format!("拼接分段失败：{e}"))?;
     }
     cleanup(&parts).await;
+    if tmp.metadata().map_err(|e| e.to_string())?.len() != total {
+        return Err("分段合并长度不符".into());
+    }
 
     if task.has_digest() && !task.verify_file(&tmp) {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err("哈希校验失败".into());
     }
+    prog.ensure_not_cancelled()?;
     rename_with_retry(&tmp, &task.path).await?;
     prog.add_done_file();
     Ok(())
@@ -1394,6 +1491,9 @@ pub(crate) async fn download_all_with_engine(
     concurrency: usize,
     engine: &str,
 ) -> Result<(), String> {
+    for task in &tasks {
+        check_download_size(task.size)?;
+    }
     let files = tasks.len();
     let bytes: u64 = tasks.iter().map(|t| t.size).sum();
     let started = Instant::now();
@@ -1481,6 +1581,7 @@ pub(crate) async fn download_items_v1(
 ) -> Result<Vec<(PathBuf, String)>, String> {
     prog.begin_batch();
     for t in &tasks {
+        check_download_size(t.size)?;
         prog.add_total_file();
         if t.size > 0 {
             prog.add_total_bytes(t.size);
@@ -1488,7 +1589,7 @@ pub(crate) async fn download_items_v1(
     }
     let stop = prog.spawn_reporter(app, "install-progress");
     let mut failures = Vec::new();
-    let conc = concurrency.max(1);
+    let conc = concurrency.clamp(1, 64);
     let mut iter = tasks.into_iter();
     let mut futs = FuturesUnordered::new();
     let run = |t: DlTask, p: Progress| async move {
@@ -1547,6 +1648,7 @@ pub(crate) async fn download_all_v1(app: Option<Emitter>, tasks: Vec<DlTask>, pr
     // 这一批从现在开始自己算百分比，先把上一阶段的残留清干净
     prog.begin_batch();
     for t in &tasks {
+        check_download_size(t.size)?;
         prog.add_total_file();
         // 大小未知的任务（profile json 里没给 size）不计入字节总量，否则百分比会飙到几千万
         if t.size > 0 {
@@ -1556,7 +1658,7 @@ pub(crate) async fn download_all_v1(app: Option<Emitter>, tasks: Vec<DlTask>, pr
     let stop = prog.spawn_reporter(app.clone(), "install-progress");
     let mut futs = FuturesUnordered::new();
     let mut iter = tasks.into_iter();
-    let conc = concurrency.max(1);
+    let conc = concurrency.clamp(1, 64);
     for _ in 0..conc {
         if let Some(t) = iter.next() {
             let p = prog.clone();
@@ -1616,41 +1718,98 @@ async fn download_all_v2(
     v2::run(app, tasks, prog, concurrency).await
 }
 
-/// 拉 JSON（带镜像兜底）
-pub async fn get_json<T: serde::de::DeserializeOwned>(mirror: &Mirror, official_url: &str) -> Result<T, String> {
+pub(crate) const MAX_METADATA_BYTES: usize = 32 * 1024 * 1024;
+
+pub(crate) fn read_metadata_text(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut text = String::new();
+    file.take(MAX_METADATA_BYTES as u64 + 1).read_to_string(&mut text)?;
+    if text.len() > MAX_METADATA_BYTES {
+        return Err(std::io::Error::other("元数据超过大小上限"));
+    }
+    Ok(text)
+}
+
+pub(crate) async fn bounded_body(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
+    if resp.status() != reqwest::StatusCode::OK {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    if resp.content_length().is_some_and(|n| n > limit as u64) {
+        return Err("响应超过大小上限".into());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if chunk.len() > limit - bytes.len() {
+            return Err("响应超过大小上限".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn check_metadata(bytes: &[u8], size: Option<u64>, sha1: Option<&str>) -> Result<(), String> {
+    if bytes.len() > MAX_METADATA_BYTES || size.is_some_and(|n| n != bytes.len() as u64) {
+        return Err("清单长度不符或超过上限".into());
+    }
+    if let Some(expected) = sha1 {
+        if !format!("{:x}", Sha1::digest(bytes)).eq_ignore_ascii_case(expected) {
+            return Err("清单 SHA-1 校验失败".into());
+        }
+    }
+    Ok(())
+}
+
+/// 对每个候选源的原始字节做校验，再解析 JSON。校验失败时仍可回退官方源。
+pub(crate) async fn get_checked_json<T: serde::de::DeserializeOwned>(
+    mirror: &Mirror,
+    official_url: &str,
+    size: Option<u64>,
+    sha1: Option<&str>,
+) -> Result<(T, Vec<u8>), String> {
+    let limit = size.unwrap_or(MAX_METADATA_BYTES as u64);
+    if limit > MAX_METADATA_BYTES as u64 {
+        return Err("清单超过大小上限".into());
+    }
     let mut last = String::new();
     for url in mirror.candidates(official_url) {
-        match client().get(&url).send().await {
-            Ok(resp) if resp.status().is_success() => match resp.json::<T>().await {
-                Ok(v) => return Ok(v),
-                Err(e) => last = format!("解析失败：{e}"),
-            },
-            Ok(resp) => last = format!("HTTP {}", resp.status()),
-            Err(e) => last = e.to_string(),
+        let result = async {
+            let resp = client().get(&url).timeout(Duration::from_secs(60))
+                .send().await.map_err(|e| e.to_string())?;
+            if url.starts_with("https://") && resp.url().scheme() != "https" {
+                return Err("清单地址发生 HTTPS 降级".to_string());
+            }
+            let bytes = bounded_body(resp, limit as usize).await?;
+            check_metadata(&bytes, size, sha1)?;
+            let value = serde_json::from_slice(&bytes).map_err(|e| format!("解析失败：{e}"))?;
+            Ok::<_, String>((value, bytes))
+        }.await;
+        match result {
+            Ok(pair) => return Ok(pair),
+            Err(e) => last = e,
         }
     }
     Err(format!("请求失败 {official_url}：{last}"))
 }
 
-/// 取 maven 的 `.sha1` 边车文件，返回 40 位十六进制摘要。
-///
-/// Forge 的 maven 会给每个构件配 `<artifact>.jar.sha1`。安装器 jar 本身没有内置哈希，
-/// 拿不到摘要就没法跨源续传：换源时只能整份重下，慢源上已经下好的部分全作废。
-/// 有了边车摘要就能按内容续传，失败时还能校验。
-/// NeoForge 的 maven 不提供边车，取不到就返回 `None`，调用方照旧走无哈希路径。
-pub async fn maven_sha1(official_url: &str, mirror: &Mirror) -> Option<String> {
-    let sidecar = format!("{official_url}.sha1");
-    for url in mirror.candidates(&sidecar) {
-        let Ok(resp) = client().get(&url).send().await else { continue };
-        if !resp.status().is_success() {
-            continue;
-        }
-        let Ok(text) = resp.text().await else { continue };
-        if let Some(digest) = parse_sha1_sidecar(&text) {
-            return Some(digest);
-        }
+pub async fn get_json<T: serde::de::DeserializeOwned>(mirror: &Mirror, official_url: &str) -> Result<T, String> {
+    get_checked_json(mirror, official_url, None, None).await.map(|(value, _)| value)
+}
+
+/// 安装器摘要只取自官方 Maven。明确不存在和请求/格式失败必须分开处理。
+pub async fn maven_sha1(official_url: &str) -> Result<Option<String>, String> {
+    let resp = client().get(format!("{official_url}.sha1"))
+        .timeout(Duration::from_secs(20)).send().await
+        .map_err(|e| format!("读取安装器校验文件失败：{e}"))?;
+    if resp.url().scheme() != "https" {
+        return Err("安装器校验文件需要 HTTPS".into());
     }
-    None
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let bytes = bounded_body(resp, 4096).await?;
+    let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+    parse_sha1_sidecar(text).map(Some).ok_or_else(|| "安装器校验文件格式无效".into())
 }
 
 /// `.sha1` 边车文件的内容是 40 位十六进制摘要，可能带文件名后缀。不合法就返回 None。
@@ -1662,9 +1821,8 @@ fn parse_sha1_sidecar(text: &str) -> Option<String> {
 
 /// 解析 `Content-Range: bytes 0-0/7928442` 里的文件总大小。
 fn content_range_total(value: &str) -> Option<u64> {
-    let rest = value.trim().strip_prefix("bytes")?.trim_start();
-    let (_, total) = rest.split_once('/')?;
-    total.trim().parse::<u64>().ok().filter(|&n| n > 0)
+    let (start, end, total) = v2::content_range(value)?;
+    (start == 0 && end == 0 && total <= MAX_DOWNLOAD_BYTES).then_some(total)
 }
 
 /// 探一个地址的文件大小：`GET` + `Range: bytes=0-0`。
@@ -1724,6 +1882,59 @@ mod tests {
     use super::*;
     use std::io::Write as _;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn both_declared_digests_are_required() {
+        let dir = crate::util::temp_test_dir("download-digests");
+        let path = dir.join("file");
+        std::fs::write(&path, b"data").unwrap();
+        let mut task = DlTask::new(&Mirror::new("official", ""), "", path.clone(), sha1_of(&path), 4);
+        task.sha512 = Some(format!("{:x}", sha2::Sha512::digest(b"data")));
+        assert!(task.verify_file(&path));
+        let identity = task.digest_identity();
+        task.sha512 = Some(format!("{:x}", sha2::Sha512::digest(b"next")));
+        assert_ne!(identity, task.digest_identity());
+        assert!(!task.verify_file(&path));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn response_bounds_match_resume_and_whole_file() {
+        const OK: reqwest::StatusCode = reqwest::StatusCode::OK;
+        const PART: reqwest::StatusCode = reqwest::StatusCode::PARTIAL_CONTENT;
+        let tail = Some((4, 9, 10));
+        assert_eq!(response_size(PART, tail, Some(6), 4, 10), Some(10));
+        assert_eq!(response_size(PART, tail, None, 4, 0), Some(10));
+        assert_eq!(response_size(PART, tail, None, 3, 10), None);
+        assert_eq!(response_size(PART, tail, Some(5), 4, 10), None);
+        assert_eq!(response_size(PART, tail, None, 4, 11), None);
+        assert_eq!(response_size(PART, None, None, 0, 10), None);
+        assert_eq!(response_size(OK, None, Some(10), 4, 10), Some(10));
+        assert_eq!(response_size(OK, None, Some(MAX_DOWNLOAD_BYTES + 1), 0, 0), None);
+        assert!(check_download_size(MAX_DOWNLOAD_BYTES).is_ok());
+    }
+
+    #[test]
+    fn part_file_checks_links_before_truncation() {
+        let dir = crate::util::temp_test_dir("download-part");
+        let file = dir.join("data");
+        let part = part_path(&file);
+        std::fs::write(&file, b"keep").unwrap();
+        std::fs::hard_link(&file, &part).unwrap();
+        assert!(open_part(&part, true, false).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn metadata_checks_original_bytes_and_declared_size() {
+        let data = b"{}\n";
+        let hash = format!("{:X}", Sha1::digest(data));
+        assert!(check_metadata(data, Some(3), Some(&hash)).is_ok());
+        assert!(check_metadata(b"{}", None, Some(&hash)).is_err());
+        assert!(check_metadata(data, Some(2), None).is_err());
+        assert!(check_metadata(data, None, Some("")).is_err());
+    }
 
     #[test]
     fn part_file_keeps_extension() {

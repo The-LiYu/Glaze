@@ -73,7 +73,7 @@ pub async fn fetch_manifest(mirror: &Mirror, force: bool) -> Result<VersionManif
             if let Ok(modified) = meta.modified() {
                 if let Ok(age) = modified.elapsed() {
                     if age.as_secs() < 1800 {
-                        if let Ok(text) = std::fs::read_to_string(&cache) {
+                        if let Ok(text) = net::read_metadata_text(&cache) {
                             if let Ok(m) = serde_json::from_str::<VersionManifest>(&text) {
                                 return Ok(m);
                             }
@@ -85,7 +85,7 @@ pub async fn fetch_manifest(mirror: &Mirror, force: bool) -> Result<VersionManif
     }
     let manifest: VersionManifest = net::get_json(mirror, MANIFEST_URL).await?;
     if let Ok(text) = serde_json::to_string(&manifest) {
-        let _ = std::fs::write(&cache, text);
+        let _ = safe_fs::write_atomic(&cache, text.as_bytes());
     }
     Ok(manifest)
 }
@@ -95,11 +95,12 @@ pub fn version_json_path(id: &str) -> PathBuf {
 }
 
 pub fn read_local_version(id: &str) -> Result<VersionJson, String> {
+    safe_fs::validate_segment(id)?;
     read_version_json(&version_json_path(id))
 }
 
 fn read_version_json(path: &Path) -> Result<VersionJson, String> {
-    let text = std::fs::read_to_string(path)
+    let text = net::read_metadata_text(path)
         .map_err(|e| format!("读取版本 JSON 失败 {}：{e}", path.display()))?;
     serde_json::from_str(&text).map_err(|e| format!("解析版本 JSON 失败 {}：{e}", path.display()))
 }
@@ -111,6 +112,7 @@ struct VersionChain(std::collections::HashSet<String>);
 
 impl VersionChain {
     fn enter(&mut self, id: &str) -> Result<(), String> {
+        safe_fs::validate_segment(id)?;
         if !self.0.insert(id.to_owned()) {
             return Err(format!("版本继承存在循环：{id}"));
         }
@@ -227,7 +229,7 @@ pub(super) fn missing_files_in(versions: &Path, id: &str) -> usize {
             missing += 1;
         } else {
             let index = paths::assets_dir().join("indexes").join(format!("{}.json", merged.assets));
-            match std::fs::read_to_string(&index) {
+            match net::read_metadata_text(&index) {
                 Ok(text) if merged.asset_index.as_ref().filter(|reference| reference.id == merged.assets)
                     .and_then(|reference| reference.size).filter(|&n| n > 0)
                     .is_none_or(|n| text.len() as u64 == n) => match serde_json::from_str::<AssetIndexFile>(&text) {
@@ -356,11 +358,9 @@ fn extract_natives(jar: &Path, dest: &Path, excludes: &[String]) -> Result<(), S
     let file = std::fs::File::open(jar).map_err(|e| format!("打开 natives 失败：{e}"))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("解析 natives 失败：{e}"))?;
     std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    let mut remaining = 512 * 1024 * 1024;
     for i in 0..zip.len() {
-        let mut entry = match zip.by_index(i) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
+        let mut entry = zip.by_index(i).map_err(|e| format!("读取 natives 失败：{e}"))?;
         if entry.is_dir() {
             continue;
         }
@@ -373,48 +373,65 @@ fn extract_natives(jar: &Path, dest: &Path, excludes: &[String]) -> Result<(), S
         if safe_fs::validate_segment(fname).is_err() {
             continue;
         }
-        let target = dest.join(fname);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).ok();
+        let target = safe_fs::install_path(dest, fname)?;
+        let size = entry.size();
+        if size > remaining {
+            return Err("natives 解压总量超过 512 MiB".into());
         }
-        let mut out = match std::fs::File::create(&target) {
-            Ok(f) => f,
-            Err(_) => continue,
-        };
-        std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+        safe_fs::publish_file(&target, true, |out| copy_exact(&mut entry, out, size))
+            .map_err(|e| format!("解压 natives 失败：{e}"))?;
+        remaining -= size;
     }
     Ok(())
 }
 
-async fn ensure_asset_index(mirror: &Mirror, index: &AssetIndexRef) -> Result<AssetIndexFile, String> {
+fn copy_exact(reader: impl std::io::Read, out: &mut std::fs::File, size: u64) -> std::io::Result<()> {
+    if std::io::copy(&mut std::io::Read::take(reader, size.saturating_add(1)), out)? != size {
+        return Err(std::io::Error::other("文件实际长度与声明不符"));
+    }
+    Ok(())
+}
+
+async fn ensure_asset_index(mirror: &Mirror, index: &AssetIndexRef, prog: &Progress) -> Result<AssetIndexFile, String> {
+    use std::io::Read;
     validate_asset_index_id(&index.id)?;
-    let path = paths::assets_dir().join("indexes").join(format!("{}.json", index.id));
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        let size_ok = index.size.filter(|&n| n > 0).is_none_or(|n| text.len() as u64 == n);
-        let hash_ok = index.sha1.as_ref().filter(|h| !h.is_empty()).is_none_or(|expected| {
-            net::sha1_of(&path).is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
-        });
-        if size_ok && hash_ok {
-            if let Ok(f) = serde_json::from_str::<AssetIndexFile>(&text) {
-                return Ok(f);
+    let path = safe_fs::install_path(&paths::assets_dir(), &format!("indexes/{}.json", index.id))?;
+    let size = index.size.filter(|&n| n > 0);
+    let sha1 = index.sha1.as_deref().filter(|h| !h.is_empty());
+    if let Ok(file) = std::fs::File::open(&path) {
+        let mut bytes = Vec::new();
+        if file.take(net::MAX_METADATA_BYTES as u64 + 1).read_to_end(&mut bytes).is_ok()
+            && net::check_metadata(&bytes, size, sha1).is_ok()
+        {
+            if let Ok(data) = serde_json::from_slice(&bytes) {
+                return Ok(data);
             }
         }
     }
-    // 索引必须保留服务端原始字节。下载到独立目标，避免无哈希的旧损坏 JSON
-    // 恰好大小相同而被下载器跳过。
-    let incoming = path.with_extension("json.incoming");
-    let task = DlTask::new(mirror, &index.url, incoming.clone(), index.sha1.clone().filter(|h| !h.is_empty()), index.size.unwrap_or(0));
-    net::download_all(None, vec![task], &Progress::default(), 1).await?;
-    let text = std::fs::read_to_string(&incoming).map_err(|e| format!("读取资源索引失败：{e}"))?;
-    let data = match serde_json::from_str(&text) {
-        Ok(data) => data,
-        Err(e) => {
-            let _ = std::fs::remove_file(&incoming);
-            return Err(format!("解析资源索引失败：{e}"));
-        }
-    };
-    std::fs::rename(&incoming, &path).map_err(|e| format!("提交资源索引失败：{e}"))?;
+    // 解析和校验同一份字节，保存时不重新序列化。
+    let (data, bytes) = net::get_checked_json(mirror, &index.url, size, sha1).await?;
+    prog.ensure_not_cancelled()?;
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    safe_fs::write_atomic(&path, &bytes).map_err(|e| format!("提交资源索引失败：{e}"))?;
     Ok(data)
+}
+
+fn copy_legacy_assets(data: &AssetIndexFile, root: &Path, prog: &Progress) -> Result<(), String> {
+    let assets = paths::assets_dir();
+    for (name, obj) in &data.objects {
+        prog.ensure_not_cancelled()?;
+        validate_asset_hash(&obj.hash)?;
+        let dst = safe_fs::install_path(root, name)?;
+        if dst.try_exists().map_err(|e| e.to_string())? {
+            continue;
+        }
+        let src = assets.join("objects").join(obj.prefix()?).join(&obj.hash);
+        let file = std::fs::File::open(src).map_err(|e| format!("读取资源失败：{e}"))?;
+        std::fs::create_dir_all(dst.parent().unwrap()).map_err(|e| e.to_string())?;
+        safe_fs::publish_file(&dst, false, |out| copy_exact(file, out, obj.size))
+            .map_err(|e| format!("复制资源失败：{e}"))?;
+    }
+    Ok(())
 }
 
 /// 只有独占创建成功的目录才能回滚。保留句柄，避免同名目录被替换后误删。
@@ -514,10 +531,11 @@ pub async fn install(
     prog: &Progress,
 ) -> Result<(), String> {
     let name = if target.trim().is_empty() { id } else { target.trim() };
+    safe_fs::validate_segment(name)?;
     prog.ensure_not_cancelled()?;
     let versions = paths::versions_dir();
     std::fs::create_dir_all(&versions).map_err(|e| e.to_string())?;
-    let created = CreatedDir::reserve(versions.join(name))?;
+    let created = CreatedDir::reserve(safe_fs::install_dir(&versions, name)?)?;
     prog.enable_verify_cache();
     let result = install_inner(app, settings, id, target, prog, false, true).await;
     if result.as_ref().is_err_and(|e| e.contains("取消")) {
@@ -572,7 +590,7 @@ async fn install_inner(
         visited.enter(&name)?;
         crate::log_info!("安装版本：{source} -> {name}");
         // 1. 版本 JSON（自定义命名时文件名跟目录一致，内容保留原 id）
-        let path = version_json_path(&name);
+        let path = safe_fs::install_path(&paths::versions_dir(), &format!("{name}/{name}.json"))?;
         let version = if path.try_exists().map_err(|e| format!("检查版本 JSON 失败：{e}"))? {
             read_version_json(&path)?
         } else {
@@ -580,7 +598,13 @@ async fn install_inner(
             let manifest = fetch_manifest(&mirror, false).await?;
             let summary = manifest.versions.iter().find(|v| v.id == source)
                 .ok_or_else(|| format!("版本列表中找不到 {source}"))?;
-            let json: VersionJson = net::get_json(&mirror, &summary.url).await?;
+            let (json, _) = net::get_checked_json::<VersionJson>(
+                &mirror, &summary.url, None, summary.sha1.as_deref(),
+            ).await?;
+            if json.id != source {
+                return Err("下载的版本 ID 与清单不一致".into());
+            }
+            prog.ensure_not_cancelled()?;
             validate_install_json(&json, false).map_err(|e| format!("版本 {source}：{e}"))?;
             std::fs::create_dir_all(paths::versions_dir().join(&name)).map_err(|e| e.to_string())?;
             write_version_json(&path, &json)?;
@@ -624,13 +648,8 @@ pub(super) fn validate_local_install(json: &VersionJson, name: &str) -> Result<(
 fn write_version_json(path: &Path, json: &VersionJson) -> Result<(), String> {
     use std::io::Write;
     let data = serde_json::to_vec_pretty(json).map_err(|e| e.to_string())?;
-    let mut file = std::fs::File::create_new(path).map_err(|e| format!("创建版本 JSON 失败：{e}"))?;
-    if let Err(e) = file.write_all(&data) {
-        drop(file);
-        let _ = std::fs::remove_file(path);
-        return Err(format!("写入版本 JSON 失败：{e}"));
-    }
-    Ok(())
+    safe_fs::publish_file(path, false, |file| file.write_all(&data))
+        .map_err(|e| format!("写入版本 JSON 失败：{e}"))
 }
 
 async fn install_one(
@@ -665,7 +684,7 @@ async fn install_one(
         if let Some(dl) = downloads {
             if let Some(client) = &dl.client {
                 if !client.url.is_empty() {
-                    let jar_abs = vdir.join(format!("{target}.jar"));
+                    let jar_abs = safe_fs::install_path(&vdir, &format!("{target}.jar"))?;
                     manifest_files.push(manifest::ManifestFile {
                         path: manifest::rel_path(&jar_abs),
                         sha1: client.sha1.clone().unwrap_or_default(),
@@ -696,7 +715,7 @@ async fn install_one(
                 continue;
             }
             seen.insert(rel.clone(), ());
-            let lib_abs = paths::libraries_dir().join(&rel);
+            let lib_abs = safe_fs::install_path(&paths::libraries_dir(), &rel)?;
             manifest_files.push(manifest::ManifestFile {
                 path: manifest::rel_path(&lib_abs),
                 sha1: art.sha1.clone().unwrap_or_default(),
@@ -714,7 +733,7 @@ async fn install_one(
         if lib.native_classifier().is_some() {
             if let Some(nat) = lib.native_artifact() {
                 let cache_name = validate_native_cache_name(&lib.name)?;
-                let jar_target = paths::cache_dir().join("natives").join(cache_name);
+                let jar_target = safe_fs::install_path(&paths::cache_dir(), &format!("natives/{cache_name}"))?;
                 let excludes = lib.extract.clone().map(|e| e.exclude).unwrap_or_else(|| vec!["META-INF/".into()]);
                 native_jobs.push((jar_target.clone(), natives_dir(target), excludes));
                 tasks.push(DlTask::new(&mirror, &nat.url, jar_target, nat.sha1.clone(), nat.size.unwrap_or(0)));
@@ -727,14 +746,16 @@ async fn install_one(
     let mut asset_index: Option<AssetIndexFile> = None;
     let mut asset_count = 0usize;
     if let Some(index) = &merged.asset_index {
-        let data = ensure_asset_index(&mirror, index).await?;
+        let data = ensure_asset_index(&mirror, index, prog).await?;
         let mut objs: Vec<(&String, &AssetObject)> = data.objects.iter().collect();
         objs.sort_by(|a, b| a.1.hash.cmp(&b.1.hash));
         objs.dedup_by(|a, b| a.1.hash == b.1.hash);
+        let assets = paths::assets_dir();
         for (_, obj) in objs {
+            prog.ensure_not_cancelled()?;
             validate_asset_hash(&obj.hash)?;
             let sub = obj.prefix()?;
-            let path = paths::assets_dir().join("objects").join(sub).join(&obj.hash);
+            let path = safe_fs::install_path(&assets, &format!("objects/{sub}/{}", obj.hash))?;
             if !deep && std::fs::metadata(&path).is_ok_and(|m| m.len() == obj.size) {
                 continue;
             }
@@ -753,7 +774,7 @@ async fn install_one(
                 tasks.push(DlTask::new(
                     &mirror,
                     &client.file.url,
-                    paths::assets_dir().join("log_configs").join(name),
+                    safe_fs::install_path(&paths::assets_dir(), &format!("log_configs/{name}"))?,
                     client.file.sha1.clone(),
                     client.file.size.unwrap_or(0),
                 ));
@@ -772,12 +793,9 @@ async fn install_one(
     // 7. 解压 natives
     if !native_jobs.is_empty() {
         prog.set_label("解压本地库");
-        let dir = natives_dir(target);
-        std::fs::create_dir_all(&dir).ok();
         for (jar, dest, excludes) in native_jobs {
-            if jar.exists() {
-                extract_natives(&jar, &dest, &excludes)?;
-            }
+            prog.ensure_not_cancelled()?;
+            extract_natives(&jar, &dest, &excludes)?;
         }
     }
 
@@ -786,38 +804,14 @@ async fn install_one(
         if data.r#virtual.unwrap_or(false) {
             prog.set_label("生成虚拟资源目录");
             validate_asset_index_id(&merged.assets)?;
-            let virt = paths::assets_dir().join("virtual").join(&merged.assets);
-            std::fs::create_dir_all(&virt).ok();
-            for (name, obj) in &data.objects {
-                validate_asset_hash(&obj.hash)?;
-                let src = paths::assets_dir().join("objects").join(obj.prefix()?).join(&obj.hash);
-                let dst = virt.join(name);
-                if dst.exists() {
-                    continue;
-                }
-                if let Some(p) = dst.parent() {
-                    let _ = std::fs::create_dir_all(p);
-                }
-                let _ = std::fs::copy(&src, &dst);
-            }
+            let virt = safe_fs::install_dir(&paths::assets_dir(), &format!("virtual/{}", merged.assets))?;
+            copy_legacy_assets(&data, &virt, prog)?;
         }
         if data.map_to_resources.unwrap_or(false) {
-            let res = paths::game_dir().join("resources");
-            std::fs::create_dir_all(&res).ok();
-            for (name, obj) in &data.objects {
-                validate_asset_hash(&obj.hash)?;
-                let src = paths::assets_dir().join("objects").join(obj.prefix()?).join(&obj.hash);
-                let dst = res.join(name);
-                if dst.exists() {
-                    continue;
-                }
-                if let Some(p) = dst.parent() {
-                    let _ = std::fs::create_dir_all(p);
-                }
-                let _ = std::fs::copy(&src, &dst);
-            }
+            copy_legacy_assets(&data, &paths::game_dir().join("resources"), prog)?;
         }
     }
+    prog.ensure_not_cancelled()?;
 
     let prev = manifest::load_checked(target)?;
     if !allow_new_manifest && prev.is_none() {
@@ -1061,6 +1055,35 @@ pub fn detail(id: &str) -> Result<VersionDetail, String> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn install_path_and_copy_boundaries_preserve_original() {
+        use super::{copy_exact, safe_fs};
+        let dir = crate::util::temp_test_dir("install-path");
+        assert!(safe_fs::install_dir(&dir, "Glaze").is_ok());
+        assert!(safe_fs::validate_relative("Glaze").is_err());
+        let dst = safe_fs::install_path(&dir, "sounds/example.ogg").unwrap();
+        assert_eq!(dst, dir.join("sounds").join("example.ogg"));
+        for name in ["", "sounds/", "sounds//example.ogg", "sounds/.", "sounds/file."] {
+            assert!(safe_fs::install_path(&dir, name).is_err());
+        }
+        std::fs::create_dir(dst.parent().unwrap()).unwrap();
+        std::fs::write(&dst, b"old").unwrap();
+        for size in [2, 4] {
+            assert!(safe_fs::publish_file(&dst, true, |out| copy_exact(&b"new"[..], out, size)).is_err());
+            assert_eq!(std::fs::read(&dst).unwrap(), b"old");
+        }
+        assert_eq!(std::fs::read_dir(dst.parent().unwrap()).unwrap().count(), 1);
+        safe_fs::publish_file(&dst, true, |out| copy_exact(&b"new"[..], out, 3)).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+        let src = dir.join("source");
+        std::fs::write(&src, b"copy").unwrap();
+        assert!(safe_fs::copy_atomic(&src, &dst, false).is_err());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+        safe_fs::copy_atomic(&src, &dst, true).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"copy");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn note_preserves_unreadable_config_and_existing_fields() {
         let dir = crate::util::temp_test_dir("pcl-note");

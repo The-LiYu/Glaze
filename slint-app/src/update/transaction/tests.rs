@@ -136,6 +136,20 @@ fn running_test_copy_can_roll_back() {
 }
 
 #[test]
+fn staging_checks_exact_size_and_cleans_partial_files() {
+    let dir = crate::util::temp_test_dir("update-length");
+    let path = dir.join("stage");
+    for size in [0, 2, 4, MAX_UPDATE_EXE + 1] {
+        assert!(Staged::write_exact(&path, &mut &b"abc"[..], size).is_err());
+        assert!(!path.exists());
+    }
+    let staged = Staged::write_exact(&path, &mut &b"abc"[..], 3).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"abc");
+    drop(staged);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn interrupted_staging_keeps_original() {
     let (cur, staged) = fixture("update-interrupted");
     let path = staged.path.clone();

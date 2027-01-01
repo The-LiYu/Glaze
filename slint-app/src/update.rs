@@ -7,7 +7,10 @@
 use crate::prelude::*;
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
+
+const MAX_UPDATE_ZIP: u64 = 256 * 1024 * 1024;
+const MAX_UPDATE_EXE: u64 = 512 * 1024 * 1024;
 
 /// GitHub 仓库（公开 Release）：The-LiYu/Glaze
 const API_LATEST: &str = "https://api.github.com/repos/The-LiYu/Glaze/releases/latest";
@@ -47,16 +50,9 @@ pub(crate) fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-/// latest 是否比 current 新；任何一边解析失败时退化为字符串不等判断
+/// 任一版本无法解析时不能确认升级方向。
 pub(crate) fn is_newer(latest: &str, current: &str) -> bool {
-    match (parse_version(latest), parse_version(current)) {
-        (Some(l), Some(c)) => l > c,
-        _ => {
-            let l = latest.trim().trim_start_matches(['v', 'V']);
-            let c = current.trim().trim_start_matches(['v', 'V']);
-            !l.is_empty() && l != c
-        }
-    }
+    matches!((parse_version(latest), parse_version(current)), (Some(l), Some(c)) if l > c)
 }
 
 /// 从 `.sha256` 文本里取出第一个 64 位十六进制摘要（格式：`<hash>  <filename>`）
@@ -97,51 +93,40 @@ pub(crate) fn parse_release(v: &Value) -> Result<Release, String> {
         .and_then(|x| x.as_array())
         .ok_or_else(|| "Release 没有资产列表".to_string())?;
 
-    let mut zip: Option<&Value> = None;
-    let mut sha_asset: Option<&Value> = None;
-    let suffix = format!("-windows-{}.zip", asset_arch());
-    let exact_zip = format!("Glaze-{tag}{suffix}");
-    for a in assets {
-        let name = a.get("name").and_then(|x| x.as_str()).unwrap_or("");
-        if name.starts_with("Glaze-v") && name.ends_with(&suffix) {
-            // 优先精确匹配当前 tag 的包名
-            if name == exact_zip {
-                zip = Some(a);
-                break;
-            }
-            if zip.is_none() {
-                zip = Some(a);
+    if !tag.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_' | b'+')) {
+        return Err("Release 标签格式无效".into());
+    }
+    let zip_name = format!("Glaze-v{version}-windows-{}.zip", asset_arch());
+    let asset = |name: &str| -> Result<Option<&Value>, String> {
+        let mut matches = assets.iter().filter(|a| a["name"].as_str() == Some(name));
+        let found = matches.next();
+        if matches.next().is_some() {
+            return Err(format!("Release 包含重复资产：{name}"));
+        }
+        if let Some(item) = found {
+            let url = format!("https://github.com/The-LiYu/Glaze/releases/download/{tag}/{name}");
+            if item["browser_download_url"].as_str() != Some(url.as_str()) {
+                return Err(format!("Release 资产地址不匹配：{name}"));
             }
         }
-    }
-    let Some(zip) = zip else {
-        return Err(format!("Release {tag} 里找不到当前架构的 Windows 压缩包（{suffix}）"));
+        Ok(found)
     };
-    let zip_name = zip.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    let zip_url = zip.get("browser_download_url").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    if zip_url.is_empty() {
-        return Err("压缩包缺少下载地址".into());
+    let zip = asset(&zip_name)?.ok_or_else(|| format!("Release 缺少 {zip_name}"))?;
+    let zip_url = zip["browser_download_url"].as_str().unwrap().to_owned();
+    let sha_url = asset(&format!("{zip_name}.sha256"))?
+        .and_then(|a| a["browser_download_url"].as_str()).map(str::to_owned);
+    let sha_digest = match &zip["digest"] {
+        Value::Null => None,
+        Value::String(d) => Some(d.strip_prefix("sha256:")
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| "Release SHA256 无效".to_string())?.to_ascii_lowercase()),
+        _ => return Err("Release 摘要格式无效".into()),
+    };
+    if sha_digest.is_none() && sha_url.is_none() {
+        return Err("Release 没有提供匹配的 SHA256 校验信息".into());
     }
-    for a in assets {
-        let name = a.get("name").and_then(|x| x.as_str()).unwrap_or("");
-        if name == format!("{zip_name}.sha256") {
-            sha_asset = Some(a);
-            break;
-        }
-        if sha_asset.is_none() && name.ends_with(".sha256") {
-            sha_asset = Some(a);
-        }
-    }
-    let sha_url = sha_asset
-        .and_then(|a| a.get("browser_download_url"))
-        .and_then(|x| x.as_str())
-        .map(|s| s.to_string());
-    let sha_digest = zip
-        .get("digest")
-        .and_then(|x| x.as_str())
-        .and_then(|d| d.strip_prefix("sha256:"))
-        .map(|s| s.to_ascii_lowercase());
-    let size = zip.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
+    let size = zip["size"].as_u64().filter(|n| (1..=MAX_UPDATE_ZIP).contains(n))
+        .ok_or_else(|| "更新包大小无效或超过 256 MiB".to_string())?;
 
     Ok(Release { version, tag, notes, zip_name, zip_url, sha_url, sha_digest, size })
 }
@@ -167,6 +152,9 @@ pub(crate) fn check_latest() -> Result<Release, String> {
             .send()
             .await
             .map_err(|e| format!("无法连接 GitHub：{e}"))?;
+        if resp.url().scheme() != "https" {
+            return Err("更新清单需要 HTTPS".into());
+        }
         let status = resp.status();
         if status.as_u16() == 404 {
             return Err("找不到 Release：仓库可能尚未公开或还没有发布 Release".into());
@@ -177,7 +165,8 @@ pub(crate) fn check_latest() -> Result<Release, String> {
         if !status.is_success() {
             return Err(format!("GitHub API 返回 HTTP {status}"));
         }
-        let v: Value = resp.json().await.map_err(|e| format!("解析 Release 信息失败：{e}"))?;
+        let bytes = net::bounded_body(resp, 2 * 1024 * 1024).await?;
+        let v: Value = serde_json::from_slice(&bytes).map_err(|e| format!("解析 Release 信息失败：{e}"))?;
         parse_release(&v)
     })
     }
@@ -185,6 +174,10 @@ pub(crate) fn check_latest() -> Result<Release, String> {
 
 fn sha256_of_file(path: &Path) -> Result<String, String> {
     let mut f = std::fs::File::open(path).map_err(|e| format!("打开文件失败：{e}"))?;
+    sha256_reader(&mut f)
+}
+
+fn sha256_reader(f: &mut impl Read) -> Result<String, String> {
     let mut h = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -198,26 +191,23 @@ fn sha256_of_file(path: &Path) -> Result<String, String> {
 }
 
 /// 从已校验的压缩包解出程序，记录解压时的摘要以便提交前回读核对。
-fn extract_exe_from_zip(zip_path: &Path, dest: &Path) -> Result<Staged, String> {
-    let f = std::fs::File::open(zip_path).map_err(|e| format!("打开更新包失败：{e}"))?;
-    let mut archive = zip::ZipArchive::new(f).map_err(|e| format!("更新包不是有效的 zip：{e}"))?;
-    let mut found: Option<String> = None;
-    for i in 0..archive.len() {
-        let entry = archive.by_index(i).map_err(|e| format!("读取更新包失败：{e}"))?;
-        let name = entry.name().replace('\\', "/");
-        let base = name.rsplit('/').next().unwrap_or("");
-        if base.eq_ignore_ascii_case("Glaze.exe") {
-            found = Some(entry.name().to_string());
-            break;
+fn extract_exe_from_zip(file: &mut std::fs::File, dest: &Path) -> Result<Staged, String> {
+    file.rewind().map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("更新包不是有效的 zip：{e}"))?;
+    let name = {
+        let mut names = archive.file_names().filter(|n| n.eq_ignore_ascii_case("Glaze.exe"));
+        let name = names.next().ok_or_else(|| "更新包根目录没有 Glaze.exe".to_string())?.to_owned();
+        if names.next().is_some() {
+            return Err("更新包中 Glaze.exe 不唯一".into());
         }
-    }
-    let Some(entry_name) = found else {
-        return Err("更新包里没有 Glaze.exe".into());
+        name
     };
-    let mut entry = archive
-        .by_name(&entry_name)
-        .map_err(|e| format!("读取更新包里的 Glaze.exe 失败：{e}"))?;
-    Staged::write(dest, &mut entry)
+    let mut entry = archive.by_name(&name).map_err(|e| format!("读取 Glaze.exe 失败：{e}"))?;
+    let size = entry.size();
+    if !entry.is_file() || entry.is_symlink() || !(1..=MAX_UPDATE_EXE).contains(&size) {
+        return Err("更新程序类型或大小无效".into());
+    }
+    Staged::write_exact(dest, &mut entry, size)
 }
 
 fn fetch_sha_text(url: &str) -> Result<String, String> {
@@ -232,10 +222,14 @@ fn fetch_sha_text(url: &str) -> Result<String, String> {
             .send()
             .await
             .map_err(|e| format!("下载校验文件失败：{e}"))?;
+        if resp.url().scheme() != "https" {
+            return Err("更新校验文件需要 HTTPS".into());
+        }
         if !resp.status().is_success() {
             return Err(format!("下载校验文件失败：HTTP {}", resp.status()));
         }
-        resp.text().await.map_err(|e| format!("读取校验文件失败：{e}"))
+        let bytes = net::bounded_body(resp, 4096).await?;
+        String::from_utf8(bytes).map_err(|e| format!("读取校验文件失败：{e}"))
     })
 }
 
@@ -254,21 +248,31 @@ fn expected_sha256(rel: &Release) -> Result<String, String> {
         return Ok(d.clone());
     }
     if let Some(url) = &rel.sha_url {
-        return fetch_sha_text(url)
-            .and_then(|text| parse_sha_text(&text).ok_or_else(|| "校验文件格式不正确".to_string()));
+        let text = fetch_sha_text(url)?;
+        return parse_asset_sha(&text, &rel.zip_name).ok_or_else(|| "校验文件格式或文件名不匹配".to_string());
     }
     Err("Release 没有提供 SHA256 校验信息".into())
 }
 
-/// 单连接下载一个地址到 `dest`，完成后校验长度
+fn parse_asset_sha(text: &str, name: &str) -> Option<String> {
+    let mut tokens = text.split_whitespace().skip(1);
+    if let Some(file) = tokens.next() {
+        if file.strip_prefix('*').unwrap_or(file) != name || tokens.next().is_some() {
+            return None;
+        }
+    }
+    parse_sha_text(text)
+}
+
+/// 下载到独占创建的临时文件，校验和解压均使用原句柄。
 fn download_source<F: FnMut(u64, u64)>(
     rt: &tokio::runtime::Runtime,
     url: &str,
-    dest: &Path,
-    total_hint: u64,
+    f: &mut std::fs::File,
+    total: u64,
     on_prog: &mut F,
 ) -> Result<(), String> {
-    on_prog(0, total_hint);
+    on_prog(0, total);
     rt.block_on(async {
         let resp = net::client()
             .get(url)
@@ -276,29 +280,29 @@ fn download_source<F: FnMut(u64, u64)>(
             .send()
             .await
             .map_err(|e| format!("下载更新包失败：{e}"))?;
-        if !resp.status().is_success() {
+        if resp.url().scheme() != "https" {
+            return Err("下载更新包需要 HTTPS".into());
+        }
+        if resp.status() != reqwest::StatusCode::OK {
             return Err(format!("下载更新包失败：HTTP {}", resp.status()));
         }
-        let total = resp
-            .content_length()
-            .filter(|n| *n > 0)
-            .unwrap_or(total_hint);
-        let mut f = std::fs::File::create(dest).map_err(|e| format!("创建更新包文件失败：{e}"))?;
+        if !(1..=MAX_UPDATE_ZIP).contains(&total) || resp.content_length().is_some_and(|n| n != total) {
+            return Err("更新包长度与 Release 不符".into());
+        }
         let mut got = 0u64;
-        on_prog(0, total);
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| format!("下载更新包中断：{e}"))?;
+            if chunk.len() as u64 > total - got {
+                return Err("更新包超过声明长度".into());
+            }
             f.write_all(&chunk).map_err(|e| format!("写入更新包失败：{e}"))?;
             got += chunk.len() as u64;
             on_prog(got, total);
         }
         f.flush().map_err(|e| format!("写入更新包失败：{e}"))?;
-        f.sync_all().ok();
-        if got == 0 {
-            return Err("下载到的更新包是空的".into());
-        }
-        if total > 0 && got != total {
+        f.sync_all().map_err(|e| format!("同步更新包失败：{e}"))?;
+        if got != total {
             return Err(format!("更新包下载不完整（{} / {} 字节）", got, total));
         }
         Ok(())
@@ -312,59 +316,47 @@ pub(crate) fn download_and_stage<F: FnMut(u64, u64)>(
     rel: &Release,
     mut on_prog: F,
 ) -> Result<Staged, String> {
-    let dir = paths::cache_dir().join("update");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建更新缓存目录失败：{e}"))?;
-
+    if !is_newer(&rel.version, env!("CARGO_PKG_VERSION")) {
+        return Err("无法确认目标为更新版本".into());
+    }
     let expected = expected_sha256(rel)?;
-
-    let zip_path = dir.join(format!("{}.zip", uuid::Uuid::new_v4()));
-    let part_path = zip_path.with_extension("zip.part");
-
+    let dir = paths::cache_dir().join("update");
+    let cur = std::env::current_exe().map_err(|e| format!("无法定位启动器：{e}"))?;
+    let staged = cur.with_file_name(format!(".glaze-{}.new", uuid::Uuid::new_v4()));
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("无法创建运行时：{e}"))?;
 
-    let sources = release_download_sources(&rel.zip_url);
-    let mut last_err = None;
-    let mut ready = false;
-    for url in &sources {
-        if let Err(e) = download_source(&rt, url, &part_path, rel.size, &mut on_prog) {
-            log_warn!("更新包下载失败（{url}）：{e}");
-            let _ = std::fs::remove_file(&part_path);
-            last_err = Some(e);
+    let mut last_err = "下载更新包失败".to_string();
+    for url in release_download_sources(&rel.zip_url) {
+        let path = dir.join(format!("{}.zip.part", uuid::Uuid::new_v4()));
+        if !crate::cache::safe_target(&path) {
+            return Err("更新缓存路径无效".into());
+        }
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建更新缓存目录失败：{e}"))?;
+        let mut options = std::fs::File::options();
+        options.create_new(true).read(true).write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(0).custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE);
+        }
+        let mut file = options.open(&path).map_err(|e| format!("创建更新包失败：{e}"))?;
+        #[cfg(unix)]
+        std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+        if let Err(e) = download_source(&rt, &url, &mut file, rel.size, &mut on_prog) {
+            last_err = e;
             continue;
         }
-        match sha256_of_file(&part_path) {
-            Ok(actual) if actual == expected => {
-                std::fs::rename(&part_path, &zip_path)
-                    .map_err(|e| format!("保存更新包失败：{e}"))?;
-                ready = true;
-                break;
-            }
-            Ok(actual) => {
-                let _ = std::fs::remove_file(&part_path);
-                let msg = format!(
-                    "更新包校验失败（SHA256 不匹配），已丢弃下载内容。期望 {expected}，实际 {actual}"
-                );
-                log_warn!("{msg}（{url}）");
-                last_err = Some(msg);
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&part_path);
-                last_err = Some(e);
-            }
+        file.rewind().map_err(|e| e.to_string())?;
+        if sha256_reader(&mut file)? != expected {
+            last_err = "更新包 SHA256 校验失败".into();
+            continue;
         }
+        return extract_exe_from_zip(&mut file, &staged);
     }
-    if !ready {
-        return Err(last_err.unwrap_or_else(|| "下载更新包失败".into()));
-    }
-
-    let cur = std::env::current_exe().map_err(|e| format!("无法定位启动器：{e}"))?;
-    let staged = cur.with_file_name(format!(".glaze-{}.new", uuid::Uuid::new_v4()));
-    let result = extract_exe_from_zip(&zip_path, &staged);
-    let _ = std::fs::remove_file(&zip_path);
-    result
+    Err(last_err)
 }
 
 mod transaction;
@@ -384,6 +376,7 @@ mod tests {
         assert!(!is_newer("v1.1.0", "1.1.0"));
         assert!(!is_newer("1.0.9", "1.1.0"));
         assert!(is_newer("1.2.0", "1.1.99"));
+        assert!(!is_newer("unknown", "1.1.99"));
     }
 
     #[test]
@@ -396,26 +389,37 @@ mod tests {
 
     #[test]
     fn parses_release_json_and_picks_zip_and_sha() {
-        let v: Value = serde_json::from_str(
-            r#"{
-              "tag_name": "v1.2.0",
-              "body": "notes",
-              "assets": [
-                {"name": "Glaze-v1.2.0-windows-x64.zip.sha256", "browser_download_url": "https://x/sha", "size": 96},
-                {"name": "Glaze-v1.2.0-windows-x64.zip", "browser_download_url": "https://x/zip", "size": 1234, "digest": "sha256:ABCD"}
-              ]
-            }"#,
-        )
-        .unwrap();
+        let name = format!("Glaze-v1.2.0-windows-{}.zip", asset_arch());
+        let url = format!("https://github.com/The-LiYu/Glaze/releases/download/v1.2.0/{name}");
+        let digest = "AB".repeat(32);
+        let mut v = serde_json::json!({
+            "tag_name": "v1.2.0",
+            "assets": [
+                {"name": format!("{name}.sha256"), "browser_download_url": format!("{url}.sha256")},
+                {"name": name, "browser_download_url": url, "size": 1234, "digest": format!("sha256:{digest}")}
+            ]
+        });
         let r = parse_release(&v).unwrap();
         assert_eq!(r.version, "1.2.0");
-        assert_eq!(r.tag, "v1.2.0");
-        assert_eq!(r.zip_name, "Glaze-v1.2.0-windows-x64.zip");
-        assert_eq!(r.zip_url, "https://x/zip");
-        assert_eq!(r.sha_url.as_deref(), Some("https://x/sha"));
-        assert_eq!(r.sha_digest.as_deref(), Some("abcd"));
+        assert_eq!(r.zip_name, name);
+        assert_eq!(r.zip_url, url);
+        assert_eq!(r.sha_url, Some(format!("{url}.sha256")));
+        assert_eq!(r.sha_digest, Some(digest.to_ascii_lowercase()));
         assert_eq!(r.size, 1234);
-        assert!(is_newer(&r.version, "1.1.0"));
+        assert!(parse_asset_sha(&format!("{digest} *{name}"), &name).is_some());
+        assert!(parse_asset_sha(&format!("{digest} other.zip"), &name).is_none());
+        v["assets"][1]["digest"] = "sha256:abcd".into();
+        assert!(parse_release(&v).is_err());
+        v["assets"][1]["digest"] = Value::Null;
+        assert!(parse_release(&v).is_ok());
+        v["assets"][1]["size"] = (MAX_UPDATE_ZIP + 1).into();
+        assert!(parse_release(&v).is_err());
+        v["assets"][1]["size"] = MAX_UPDATE_ZIP.into();
+        assert!(parse_release(&v).is_ok());
+        v["assets"][0]["name"] = "other.zip.sha256".into();
+        assert!(parse_release(&v).is_err());
+        v["tag_name"] = "v1.2.1".into();
+        assert!(parse_release(&v).is_err());
     }
 
     #[test]
@@ -458,7 +462,7 @@ mod tests {
             w.finish().unwrap();
         }
         let dest = dir.join("Glaze.new.exe");
-        let staged = extract_exe_from_zip(&zip_path, &dest).unwrap();
+        let staged = extract_exe_from_zip(&mut std::fs::File::open(&zip_path).unwrap(), &dest).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"MZhello");
         drop(staged);
         assert!(!dest.exists());

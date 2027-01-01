@@ -13,8 +13,10 @@ pub(crate) async fn ensure_vanilla(
     owned: bool,
 ) -> Result<(), String> {
     crate::install_log::stage("原版底座");
-    let json = install::version_json_path(mc);
-    let jar = paths::versions_dir().join(mc).join(format!("{mc}.jar"));
+    install::safe_fs::validate_segment(mc)?;
+    let versions = paths::versions_dir();
+    let json = install::safe_fs::install_path(&versions, &format!("{mc}/{mc}.json"))?;
+    let jar = install::safe_fs::install_path(&versions, &format!("{mc}/{mc}.jar"))?;
     let mut restored = false;
     if json.exists() && jar.exists() {
         install::validate_local_install(&install::read_local_version(mc)?, mc)?;
@@ -29,13 +31,14 @@ pub(crate) async fn ensure_vanilla(
         let cached_json = cache.join(format!("{mc}.json"));
         let cached_jar = cache.join(format!("{mc}.jar"));
         let dir = paths::versions_dir().join(mc);
-        if crate::cache::safe_target(&cached_json) && crate::cache::safe_target(&cached_jar)
+        if !json.exists() && !jar.exists()
+            && crate::cache::safe_target(&cached_json) && crate::cache::safe_target(&cached_jar)
             && cached_json.exists() && cached_jar.exists()
         {
             prog.set_label(&format!("恢复原版 {mc}"));
             std::fs::create_dir_all(&dir).map_err(|e| format!("创建原版目录失败：{e}"))?;
-            std::fs::copy(&cached_json, &json).map_err(|e| format!("还原原版 json 失败：{e}"))?;
-            std::fs::copy(&cached_jar, &jar).map_err(|e| format!("还原原版 jar 失败：{e}"))?;
+            install::safe_fs::copy_atomic(&cached_json, &json, false).map_err(|e| format!("还原原版 json 失败：{e}"))?;
+            install::safe_fs::copy_atomic(&cached_jar, &jar, false).map_err(|e| format!("还原原版 jar 失败：{e}"))?;
             crate::cache::touch(&cached_jar);
             restored = true;
         }
@@ -84,8 +87,8 @@ pub(crate) fn write_vanilla_cache(mc: &str) -> Option<()> {
     }
     std::fs::create_dir_all(&dir).ok()?;
     let src_dir = paths::versions_dir().join(mc);
-    std::fs::copy(src_dir.join(format!("{mc}.json")), dir.join(format!("{mc}.json"))).ok()?;
-    std::fs::copy(src_dir.join(format!("{mc}.jar")), dir.join(format!("{mc}.jar"))).ok()?;
+    install::safe_fs::copy_atomic(&src_dir.join(format!("{mc}.json")), &dir.join(format!("{mc}.json")), true).ok()?;
+    install::safe_fs::copy_atomic(&src_dir.join(format!("{mc}.jar")), &dir.join(format!("{mc}.jar")), true).ok()?;
     crate::cache::touch(&dir.join(format!("{mc}.jar")));
     Some(())
 }
@@ -102,7 +105,7 @@ pub(crate) fn copy_client_jar(name: &str, mc: &str) -> Result<manifest::Manifest
         return Err(format!("原版客户端 jar 不存在：{}", src.display()));
     }
     if !dst.exists() {
-        std::fs::copy(&src, &dst).map_err(|e| format!("复制客户端 jar 失败：{e}"))?;
+        install::safe_fs::copy_atomic(&src, &dst, false).map_err(|e| format!("复制客户端 jar 失败：{e}"))?;
     }
     let size = std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
     Ok(manifest::ManifestFile {
@@ -142,7 +145,8 @@ pub(crate) async fn install_profile(
     let dir = paths::versions_dir().join(name);
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建实例目录失败：{e}"))?;
     let json_path = dir.join(format!("{name}.json"));
-    std::fs::write(&json_path, serde_json::to_string_pretty(&json).unwrap_or_default())
+    let bytes = serde_json::to_vec_pretty(&json).map_err(|e| e.to_string())?;
+    install::safe_fs::write_atomic(&json_path, &bytes)
         .map_err(|e| format!("写入版本 json 失败：{e}"))?;
 
     // 加载器自己的库（原版的库由 ensure_vanilla 负责）
@@ -154,8 +158,8 @@ pub(crate) async fn install_profile(
             continue;
         }
         let Some(art) = lib.artifact() else { continue };
-        let rel = art.path.clone().unwrap_or_else(|| Library::maven_path(&lib.name));
-        let abs = paths::libraries_dir().join(&rel);
+        let rel = install::validate_library_rel_path(lib, &art)?;
+        let abs = install::safe_fs::install_path(&paths::libraries_dir(), &rel)?;
         files.push(manifest::ManifestFile {
             path: manifest::rel_path(&abs),
             sha1: art.sha1.clone().unwrap_or_default(),
@@ -212,17 +216,25 @@ pub(crate) async fn prepare_forgelike(
             ),
         ),
     };
+    install::safe_fs::validate_segment(&installer_name)?;
     let installer = paths::cache_dir().join("loaders").join(&installer_name);
     if !crate::cache::safe_target(&installer) {
         return Err("安装器缓存路径不安全，请检查缓存目录".into());
     }
-    let usable = installer_usable(&installer);
+    let sha1 = net::maven_sha1(&url).await?;
+    if sha1.is_none() && kind != Kind::NeoForge {
+        return Err("官方未提供 Forge 安装器 SHA-1".into());
+    }
+    prog.ensure_not_cancelled()?;
+    let usable = sha1.as_ref().is_some_and(|expected| {
+        installer_usable(&installer) && net::sha1_of(&installer).as_ref() == Some(expected)
+    });
     if !usable {
         crate::install_log::stage("下载安装器");
         prog.set_label(&format!("下载 {label} 安装器"));
         // installer jar 的 profile 里没有 size，先探一下总大小（知道大小才能预分配、分段）；
         // 镜像和官方两个地址并发探，谁先报出来用谁
-        let target = if installer.exists() {
+        let target = if sha1.is_none() || installer.exists() {
             installer.with_extension("jar.repair")
         } else {
             installer.clone()
@@ -234,17 +246,16 @@ pub(crate) async fn prepare_forgelike(
                 return Err("安装器下载缓存路径不安全，请检查缓存目录".into());
             }
         }
-        if target != installer && target.exists() && !installer_usable(&target) {
+        // 没有官方摘要时不能按长度复用上次留下的修复文件。
+        if target != installer && target.exists() && (sha1.is_none() || !installer_usable(&target)) {
             tokio::fs::remove_file(&target).await
                 .map_err(|e| format!("清理损坏安装器临时文件失败：{e}"))?;
         }
-        // 拿 maven 的 .sha1 边车当摘要。安装器 jar 没有内置哈希，没有摘要时换源只能整份重下，
-        // 慢源上已经下好的部分全作废。拿不到边车（NeoForge 的 maven 不提供）就照旧走无哈希路径。
-        let sha1 = net::maven_sha1(&url, &mirror).await;
-        if sha1.is_some() {
-            crate::log_info!("[loader] 取到安装器 sha1：{url}");
-        }
-        let mut task = DlTask::loader(&mirror, &url, target.clone(), sha1, 0);
+        let mut task = if let Some(hash) = &sha1 {
+            DlTask::loader(&mirror, &url, target.clone(), Some(hash.clone()), 0)
+        } else {
+            DlTask::new(&Mirror::new("official", ""), &url, target.clone(), None, 0)
+        };
         if settings.download_engine == "v1" {
             let mut probe_urls = vec![task.url.clone()];
             if let Some(alt) = &task.alt_url {
@@ -255,6 +266,10 @@ pub(crate) async fn prepare_forgelike(
         // 之前这里固定传 1 线程，v2 的全局连接上限就变成了 1，慢的时候也没法拆段
         let threads = settings.download_threads.max(1) as usize;
         net::download_all(None, vec![task], prog, threads).await?;
+        prog.ensure_not_cancelled()?;
+        if sha1.as_ref().is_some_and(|expected| net::sha1_of(&target).as_ref() != Some(expected)) {
+            return Err(format!("{label} 安装器校验失败"));
+        }
         if !installer_usable(&target) {
             return Err(format!("{label} 安装器文件损坏，无法读取安装描述"));
         }
@@ -273,10 +288,10 @@ pub(crate) fn installer_output_id(installer: &Path, kind: Kind, mc: &str, ver: &
     let declared = || -> Option<String> {
         let mut zip = zip::ZipArchive::new(std::fs::File::open(installer).ok()?).ok()?;
         let profile: serde_json::Value =
-            serde_json::from_reader(zip.by_name("install_profile.json").ok()?).ok()?;
+            serde_json::from_str(&read_profile_text(zip.by_name("install_profile.json").ok()?).ok()?).ok()?;
         let path = profile["json"].as_str().unwrap_or("version.json").trim_start_matches('/');
         if let Ok(entry) = zip.by_name(path) {
-            if let Ok(version) = serde_json::from_reader::<_, serde_json::Value>(entry) {
+            if let Ok(version) = serde_json::from_str::<serde_json::Value>(&read_profile_text(entry).ok()?) {
                 if let Some(id) = version["id"].as_str() {
                     return Some(id.to_owned());
                 }
@@ -323,7 +338,7 @@ pub(crate) async fn install_forgelike(
     // 3. 先把安装器自己要下的库并发拉下来（它会一个个串行下，冷装时这一段最慢）。
     //    失败不致命：安装器跑起来后会自己补，只是慢一点。
     crate::install_log::stage("预取安装器库");
-    let _ = prefetch_installer_libs(app, settings, &installer, &mirror, prog, label).await;
+    prefetch_installer_libs(app, settings, &installer, &mirror, prog, label).await?;
     prog.ensure_not_cancelled()?;
     // 安装器还会自己直连 Mojang 下一个原版 client jar（20 多 MB，国内几百 KB/s）。
     // 用镜像链路先备好同一个文件，安装器随后直接命中校验跳过。
@@ -438,16 +453,16 @@ pub(crate) async fn install_forgelike(
     created.relocate(target.clone())?;
     let old_json = target.join(format!("{produced}.json"));
     let new_json = target.join(format!("{name}.json"));
-    let text = std::fs::read_to_string(&old_json)
+    let text = net::read_metadata_text(&old_json)
         .map_err(|e| format!("读取 {label} 版本 json 失败：{e}"))?;
     let mut value: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("解析 {label} 版本 json 失败：{e}"))?;
     value["id"] = serde_json::Value::String(name.to_string());
-    std::fs::write(
-        &new_json,
-        serde_json::to_string_pretty(&value).unwrap_or_default(),
-    )
-    .map_err(|e| format!("写入版本 json 失败：{e}"))?;
+    let parsed: VersionJson = serde_json::from_str(&text)
+        .map_err(|e| format!("解析 {label} 版本描述失败：{e}"))?;
+    let bytes = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
+    install::safe_fs::write_atomic(&new_json, &bytes)
+        .map_err(|e| format!("写入版本 json 失败：{e}"))?;
     if !install::safe_fs::same_path(&old_json, &new_json) {
         let _ = std::fs::remove_file(&old_json);
     }
@@ -456,11 +471,10 @@ pub(crate) async fn install_forgelike(
     let mut files: Vec<manifest::ManifestFile> = vec![copy_client_jar(name, mc)?];
 
     // 8. 清单：记加载器自己的库（原版的库已记在原版清单里）
-    let parsed: VersionJson = serde_json::from_str(&text).unwrap_or_default();
     for lib in &parsed.libraries {
         let Some(art) = lib.artifact() else { continue };
-        let rel = art.path.clone().unwrap_or_else(|| Library::maven_path(&lib.name));
-        let abs = paths::libraries_dir().join(&rel);
+        let rel = install::validate_library_rel_path(lib, &art)?;
+        let abs = install::safe_fs::install_path(&paths::libraries_dir(), &rel)?;
         files.push(manifest::ManifestFile {
             path: manifest::rel_path(&abs),
             sha1: art.sha1.unwrap_or_default(),

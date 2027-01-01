@@ -174,10 +174,18 @@ struct ResumeState {
 fn load_resume(task: &DlTask) -> Option<Vec<Seg>> {
     let digest = task.digest_identity()?;
     let file = v2_part_path(&task.path);
-    if std::fs::metadata(file).ok()?.len() != task.size {
+    let meta = std::fs::symlink_metadata(file).ok()?;
+    if !meta.is_file() || crate::mc::install::resource_target::is_reparse(&meta) || meta.len() != task.size {
         return None;
     }
-    let state: ResumeState = serde_json::from_slice(&std::fs::read(resume_path(&task.path)).ok()?).ok()?;
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    const LIMIT: u64 = 1024 * 1024;
+    std::fs::File::open(resume_path(&task.path)).ok()?.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > LIMIT {
+        return None;
+    }
+    let state: ResumeState = serde_json::from_slice(&bytes).ok()?;
     if state.version != 1 || state.size != task.size || !state.digest.eq_ignore_ascii_case(&digest)
         || state.ranges.is_empty()
     {
@@ -573,8 +581,8 @@ fn permanent_status(status: reqwest::StatusCode) -> bool {
 }
 
 /// 解析并检查实际响应的区间及完整文件大小。
-fn content_range(value: &str) -> Option<(u64, u64, u64)> {
-    let rest = value.trim().strip_prefix("bytes")?.trim_start();
+pub(super) fn content_range(value: &str) -> Option<(u64, u64, u64)> {
+    let rest = value.trim().strip_prefix("bytes ")?.trim_start();
     let (range, total) = rest.split_once('/')?;
     let (start, end) = range.split_once('-')?;
     let (start, end, total) = (start.parse().ok()?, end.parse().ok()?, total.parse().ok()?);
@@ -698,6 +706,7 @@ struct Job {
 
 impl Job {
     fn from_task(task: DlTask) -> Result<Arc<Self>, String> {
+        super::check_download_size(task.size)?;
         let reservation = TargetReservation::acquire(&task.path)?;
         let unknown = task.size == 0;
         let urls = task.urls();
@@ -856,16 +865,9 @@ impl Job {
         }
         let state = ResumeState { version: 1, size: self.task.size, digest, ranges };
         let path = resume_path(&self.task.path);
-        let tmp = path.with_extension("meta.new");
-        let result = (|| -> std::io::Result<()> {
-            use std::io::Write;
-            let mut file = std::fs::File::create(&tmp)?;
-            serde_json::to_writer(&mut file, &state)?;
-            file.flush()?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(&tmp, &path)
-        })();
+        let result = serde_json::to_vec(&state)
+            .map_err(std::io::Error::from)
+            .and_then(|bytes| crate::mc::install::safe_fs::write_atomic(&path, &bytes));
         if let Err(e) = result {
             crate::log_warn!("保存下载断点失败：{e}");
         } else {
@@ -1420,16 +1422,10 @@ async fn download_small(task: &DlTask, prog: &Progress, reservation: Option<Arc<
                 continue;
             }
         };
-        if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
-            && resp.headers().get(reqwest::header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok()).and_then(content_range)
-                != Some((0, task.size - 1, task.size))
+        if (url.starts_with("https://") && resp.url().scheme() != "https")
+            || super::response_size(resp.status(), super::response_range(&resp), resp.content_length(), 0, task.size).is_none()
         {
-            last_err = "响应区间不符".into();
-            continue;
-        }
-        if resp.content_length().is_some_and(|len| len != task.size) {
-            last_err = "响应大小不符".into();
+            last_err = "响应区间或长度不符".into();
             continue;
         }
         let mut data = Vec::with_capacity(task.size as usize);
@@ -1461,13 +1457,11 @@ async fn download_small(task: &DlTask, prog: &Progress, reservation: Option<Arc<
             last_err = "下载内容大小不符".into();
             continue;
         }
-        let valid = if let Some(expected) = &task.sha1 {
+        let valid = task.sha1.as_ref().is_none_or(|expected| {
             format!("{:x}", Sha1::digest(&data)).eq_ignore_ascii_case(expected)
-        } else if let Some(expected) = &task.sha512 {
+        }) && task.sha512.as_ref().is_none_or(|expected| {
             format!("{:x}", sha2::Sha512::digest(&data)).eq_ignore_ascii_case(expected)
-        } else {
-            true
-        };
+        });
         if !valid {
             last_err = "哈希校验失败".into();
             continue;
@@ -1484,7 +1478,10 @@ async fn download_small(task: &DlTask, prog: &Progress, reservation: Option<Arc<
                     std::fs::create_dir_all(parent)?;
                 }
             }
-            std::fs::write(&part, data)?;
+            use std::io::Write;
+            let mut file = super::open_part(&part, true, false)?;
+            file.write_all(&data)?;
+            drop(file);
             Ok(std::fs::rename(&part, &path).is_ok())
         }).await.map_err(|e| e.to_string())?
             .map_err(|e| format!("写入失败：{e}"))?;
@@ -1510,12 +1507,8 @@ async fn fetch_segment(run: &SegRun, pos: &mut u64, got: &mut bool) -> SegResult
     use std::io::SeekFrom;
     use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
-    let mut file = match tokio::fs::OpenOptions::new()
-        .write(true)
-        .open(&run.part)
-        .await
-    {
-        Ok(f) => f,
+    let mut file = match super::open_part(&run.part, false, false) {
+        Ok(f) => tokio::fs::File::from_std(f),
         Err(e) => return SegResult::Retry(format!("写入失败：{e}")),
     };
     let resumable = run.job.task.size >= 8 * 1024 * 1024 && run.job.task.has_digest();
@@ -1531,7 +1524,8 @@ async fn fetch_segment(run: &SegRun, pos: &mut u64, got: &mut bool) -> SegResult
     // 和 PCL 的首线程一样：整份文件请求不带 Range，避免不认识 Range 的源（BMCLAPI 跳转的
     // 高校镜像）回 200 后被误判成「不支持分段」再整份重下一次
     let full_range = *pos == 0 && end + 1 == run.job.task.size;
-    let verify_inline = full_range && run.job.no_split.load(Ordering::Relaxed);
+    let verify_inline = full_range && run.job.no_split.load(Ordering::Relaxed)
+        && !(run.job.task.sha1.is_some() && run.job.task.sha512.is_some());
     let mut hash = (verify_inline && run.job.task.sha1.is_some()).then(Sha1::new);
     let mut hash512 = (verify_inline && run.job.task.sha1.is_none() && run.job.task.sha512.is_some())
         .then(sha2::Sha512::new);
@@ -1555,8 +1549,11 @@ async fn fetch_segment(run: &SegRun, pos: &mut u64, got: &mut bool) -> SegResult
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         return SegResult::Throttled(super::retry_after(resp.headers(), Duration::from_secs(2)).max(Duration::from_secs(1)));
     }
+    if run.url.starts_with("https://") && resp.url().scheme() != "https" {
+        return SegResult::BadSource("下载地址发生 HTTPS 降级".into());
+    }
     if full_range {
-        if status != reqwest::StatusCode::OK && status != reqwest::StatusCode::PARTIAL_CONTENT {
+        if super::response_size(status, super::response_range(&resp), resp.content_length(), 0, run.job.task.size).is_none() {
             let msg = format!("HTTP {status}");
             return if permanent_status(status) {
                 SegResult::BadSource(msg)
@@ -1579,11 +1576,7 @@ async fn fetch_segment(run: &SegRun, pos: &mut u64, got: &mut bool) -> SegResult
             };
         }
         // 有的源会忽略 Range 的起点，回一份从 0 开始的内容；这时不能往中间写
-        let actual_range = resp
-            .headers()
-            .get(reqwest::header::CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(content_range);
+        let actual_range = super::response_range(&resp);
         if actual_range != Some((*pos, end, run.job.task.size)) {
             return SegResult::NoRange;
         }
@@ -1647,6 +1640,10 @@ async fn fetch_segment(run: &SegRun, pos: &mut u64, got: &mut bool) -> SegResult
             run.prog.add_network_bytes(bytes.len() as u64);
             if run.attempt > 0 {
                 run.prog.retry_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            }
+            // 用原始请求的终点核对响应，动态拆段后仍只写当前负责的区间。
+            if bytes.len() as u64 > end + 1 - *pos {
+                return SegResult::BadSource("分段响应超过请求范围".into());
             }
             let remain = cur_end + 1 - *pos;
             let take = (bytes.len() as u64).min(remain) as usize;
@@ -2093,11 +2090,7 @@ impl Manager {
                 if job.task.size >= 8 * 1024 * 1024 {
                     let _ = std::fs::remove_file(resume_path(&job.task.path));
                 }
-                let file = std::fs::OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(part)?;
+                let file = super::open_part(&part, true, false)?;
                 if job.task.size >= SPLIT_MIN {
                     file.set_len(job.task.size)?;
                 }
@@ -3208,6 +3201,7 @@ mod tests {
         assert_eq!(content_range("bytes 100-199/200"), Some((100, 199, 200)));
         assert_eq!(content_range(" bytes 0-0/1 "), Some((0, 0, 1)));
         assert_eq!(content_range("items 1-2/3"), None);
+        assert_eq!(content_range("bytes0-0/1"), None);
         assert_eq!(content_range("bytes 0-5/5"), None);
     }
 

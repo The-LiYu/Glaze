@@ -661,11 +661,12 @@ pub(crate) fn drop_broken_inputs(game: &Path, installer: &Path) -> usize {
     let Ok(text) = std::fs::read_to_string(installer_log_path(game, installer)) else {
         return 0;
     };
-    let libs = paths::libraries_dir();
+    let libs = game.join("libraries");
     let mut removed = 0;
     for path in inputs_from_log(&text) {
-        let p = Path::new(&path);
-        if p.is_file() && p.starts_with(&libs) && std::fs::remove_file(p).is_ok() {
+        let Some(rel) = Path::new(&path).strip_prefix(&libs).ok().and_then(Path::to_str) else { continue };
+        let Ok(p) = install::safe_fs::install_path(&libs, rel) else { continue };
+        if p.is_file() && std::fs::remove_file(p).is_ok() {
             removed += 1;
         }
     }

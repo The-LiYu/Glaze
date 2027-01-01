@@ -3,6 +3,7 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::mc::install::safe_fs;
 use crate::net::{self, DlTask, Mirror, Progress};
 use crate::paths;
 
@@ -294,10 +295,13 @@ pub async fn ensure(
 
     let mirror = Mirror::from_settings(settings);
     let comp = if component.is_empty() { component_for(required) } else { component };
-    let target = paths::runtimes_dir().join(comp);
+    safe_fs::validate_segment(comp)?;
+    let root_dir = paths::runtimes_dir();
+    let target = root_dir.join(comp);
+    let exe = safe_fs::install_path(&root_dir, &format!("{comp}/bin/{}", java_exe_name()))?;
     // 目录里可能留着上次中断的半成品（有 java.exe 但缺 dll），要探一次再决定是否重下
-    if target.join("bin").join(java_exe_name()).exists() && probe(&target.join("bin").join(java_exe_name())).is_some() {
-        return Ok(target.join("bin").join(java_exe_name()));
+    if exe.exists() && probe(&exe).is_some_and(|(major, _)| compatible(major, required)) {
+        return Ok(exe);
     }
 
     prog.set_label(&format!("下载 Java {required} 运行时"));
@@ -315,33 +319,52 @@ pub async fn ensure(
         .and_then(|u| u.as_str())
         .ok_or_else(|| "运行时清单缺少 manifest.url".to_string())?;
 
-    let manifest: serde_json::Value = net::get_json(&mirror, manifest_url).await?;
+    let descriptor = &entry["manifest"];
+    let hash = runtime_sha1(descriptor)?;
+    let size = descriptor["size"].as_u64().ok_or("运行时清单缺少大小")?;
+    prog.ensure_not_cancelled()?;
+    let (manifest, _) = net::get_checked_json::<serde_json::Value>(
+        &mirror, manifest_url, Some(size), Some(hash),
+    ).await?;
     let files = manifest
         .get("files")
         .and_then(|f| f.as_object())
         .ok_or_else(|| "运行时清单缺少 files".to_string())?;
 
-    let mut tasks: Vec<DlTask> = Vec::new();
+    let mut tasks = Vec::new();
+    let mut dirs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for (rel, meta) in files {
-        let kind = meta.get("type").and_then(|t| t.as_str()).unwrap_or("");
-        let dest = target.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-        match kind {
-            "directory" => {
-                let _ = std::fs::create_dir_all(&dest);
+        prog.ensure_not_cancelled()?;
+        let rel = safe_fs::validate_relative(rel)?;
+        if rel.eq_ignore_ascii_case(".installed") || !seen.insert(rel.to_lowercase()) {
+            return Err("运行时文件路径重复或占用安装标记".into());
+        }
+        match meta["type"].as_str() {
+            Some("directory") => {
+                dirs.push(safe_fs::install_dir(&target, &rel)?);
             }
-            "file" => {
-                let Some(raw) = meta.get("downloads").and_then(|d| d.get("raw")) else { continue };
-                let Some(url) = raw.get("url").and_then(|u| u.as_str()) else { continue };
-                let sha1 = raw.get("sha1").and_then(|s| s.as_str()).map(|s| s.to_string());
-                let size = raw.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
-                tasks.push(DlTask::new(&mirror, url, dest, sha1, size));
+            Some("file") => {
+                let dest = safe_fs::install_path(&target, &rel)?;
+                let raw = &meta["downloads"]["raw"];
+                let url = raw["url"].as_str().filter(|s| !s.is_empty()).ok_or("运行时文件缺少地址")?;
+                let sha1 = runtime_sha1(raw)?;
+                let size = raw["size"].as_u64().ok_or("运行时文件缺少大小")?;
+                tasks.push(DlTask::new(&mirror, url, dest, Some(sha1.to_owned()), size));
             }
-            _ => {}
+            Some("link") => continue,
+            _ => return Err("未知运行时文件类型".into()),
         }
     }
+    if !tasks.iter().any(|task| task.path == exe) {
+        return Err("运行时清单缺少 Java 程序".into());
+    }
+    for dir in dirs {
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建运行时目录失败：{e}"))?;
+    }
     net::download_all(app.cloned(), tasks, prog, 16).await?;
+    prog.ensure_not_cancelled()?;
 
-    let exe = target.join("bin").join(java_exe_name());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -351,12 +374,29 @@ pub async fn ensure(
             let _ = std::fs::set_permissions(&exe, perm);
         }
     }
-    if exe.exists() && probe(&exe).is_some() {
-        let _ = std::fs::write(target.join(".installed"), comp);
+    if exe.exists() && probe(&exe).is_some_and(|(major, _)| compatible(major, required)) {
+        safe_fs::write_atomic(&target.join(".installed"), comp.as_bytes())
+            .map_err(|e| format!("写入运行时安装标记失败：{e}"))?;
         Ok(exe)
     } else {
         Err("运行时下载完成但 Java 无法启动（可能缺文件）".into())
     }
+}
+
+fn runtime_sha1(entry: &serde_json::Value) -> Result<&str, String> {
+    let hash = entry["sha1"].as_str().ok_or("运行时清单缺少 SHA-1")?;
+    if hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("运行时 SHA-1 格式无效".into());
+    }
+    Ok(hash)
+}
+
+#[test]
+fn runtime_requires_complete_digest() {
+    use serde_json::json;
+    assert!(runtime_sha1(&json!({})).is_err());
+    assert!(runtime_sha1(&json!({"sha1": "a".repeat(39)})).is_err());
+    assert!(runtime_sha1(&json!({"sha1": "B".repeat(40)})).is_ok());
 }
 
 /// 物理内存总量（MB）；取不到返回 0

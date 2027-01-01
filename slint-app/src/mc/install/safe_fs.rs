@@ -6,15 +6,67 @@ use std::path::{Path, PathBuf};
 /// 在目标同一目录完成写入和同步，最后一步才替换原件。
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
+    publish_file(path, true, |file| file.write_all(bytes))
+}
+
+/// 临时文件和目标同目录。新建版本和补缺文件时，提交也必须保持不覆盖语义。
+pub(super) fn publish_file(
+    path: &Path,
+    replace: bool,
+    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let temp = path.with_file_name(format!(".glaze-{}.tmp", uuid::Uuid::new_v4()));
     let mut file = fs::File::create_new(&temp)?;
-    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    let result = write(&mut file).and_then(|_| file.sync_all());
     drop(file);
-    let result = result.and_then(|_| fs::rename(&temp, path));
+    let result = result.and_then(|_| {
+        if replace {
+            fs::rename(&temp, path)
+        } else {
+            crate::mc::mods::rename_without_overwrite(&temp, path)
+        }
+    });
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+pub(crate) fn copy_atomic(src: &Path, dest: &Path, replace: bool) -> std::io::Result<()> {
+    let mut source = fs::File::open(src)?;
+    let size = source.metadata()?.len();
+    publish_file(dest, replace, |out| super::copy_exact(&mut source, out, size))
+}
+
+/// 清单中的文件只能位于指定根目录下。逐级检查已存在的目录和文件。
+pub(crate) fn install_path(root: &Path, relative: &str) -> Result<PathBuf, String> {
+    install_entry(root, relative, false)
+}
+
+pub(crate) fn install_dir(root: &Path, relative: &str) -> Result<PathBuf, String> {
+    install_entry(root, relative, true)
+}
+
+fn install_entry(root: &Path, relative: &str, directory: bool) -> Result<PathBuf, String> {
+    let rel = normalized_relative(relative)?;
+    let mut path = root.to_owned();
+    let mut segments = rel.split('/');
+    loop {
+        let next = segments.next();
+        let expect_dir = next.is_some() || directory;
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if super::cloning::is_reparse(&meta)
+                || (expect_dir && !meta.is_dir())
+                || (!expect_dir && !meta.is_file()) =>
+            {
+                return Err(format!("安装路径类型无效：{}", path.display()));
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+            _ => {}
+        }
+        let Some(segment) = next else { return Ok(path) };
+        path.push(segment);
+    }
 }
 
 /// 校验单个路径片段（拒绝空串、`.`、`..`、控制/非法字符、尾随点或空格、Windows 保留名）。
@@ -79,8 +131,7 @@ pub(crate) fn validate_segment(seg: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 校验整合包内的相对路径，规范化为正斜杠分隔并阻止写入启动器管理目录。
-pub(crate) fn validate_relative(rel: &str) -> Result<String, String> {
+fn normalized_relative(rel: &str) -> Result<String, String> {
     if rel.is_empty() || rel.contains('\0') {
         return Err("路径为空或含非法字符".into());
     }
@@ -88,20 +139,23 @@ pub(crate) fn validate_relative(rel: &str) -> Result<String, String> {
     if norm.starts_with('/') {
         return Err("不允许绝对路径".into());
     }
-    let mut out = Vec::new();
     for seg in norm.split('/') {
         if seg.is_empty() {
             return Err("路径含空片段".into());
         }
         validate_segment(seg)?;
-        out.push(seg);
     }
-    // 包内资源和旧清单都不能向启动器管理目录写入文件。
-    let first = out[0].to_ascii_lowercase();
+    Ok(norm)
+}
+
+/// 包内资源和旧清单不能向启动器管理目录写入文件。普通实例名不受此限制。
+pub(crate) fn validate_relative(rel: &str) -> Result<String, String> {
+    let norm = normalized_relative(rel)?;
+    let first = norm.split('/').next().unwrap_or_default().to_ascii_lowercase();
     if matches!(first.as_str(), "glaze" | "versions") || first.starts_with("versio~") {
         return Err("整合包不能写入启动器管理目录".into());
     }
-    Ok(out.join("/"))
+    Ok(norm)
 }
 
 /// 逐级锁定本地路径的祖先目录句柄，拒绝网络/设备路径与链接/联接点。

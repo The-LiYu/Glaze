@@ -81,16 +81,24 @@ fn push_libs(json: &serde_json::Value, out: &mut Vec<LibArtifact>) {
     }
 }
 
+pub(crate) fn read_profile_text(entry: impl Read) -> Result<String, String> {
+    let mut body = String::new();
+    entry.take(net::MAX_METADATA_BYTES as u64 + 1).read_to_string(&mut body)
+        .map_err(|e| format!("读取安装描述失败：{e}"))?;
+    if body.len() > net::MAX_METADATA_BYTES {
+        return Err("安装描述超过大小上限".into());
+    }
+    Ok(body)
+}
+
 /// 列出安装器会下载的全部库（install_profile + 它引用的 version.json，按路径去重）。
 pub(crate) fn profile_artifacts(installer: &Path) -> Result<Vec<LibArtifact>, String> {
     let file = std::fs::File::open(installer).map_err(|e| format!("打开安装器失败：{e}"))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("安装器不是有效 zip：{e}"))?;
 
-    let mut text = String::new();
-    zip.by_name("install_profile.json")
-        .map_err(|e| format!("安装器里没有 install_profile.json：{e}"))?
-        .read_to_string(&mut text)
-        .map_err(|e| format!("读取 install_profile.json 失败：{e}"))?;
+    let entry = zip.by_name("install_profile.json")
+        .map_err(|e| format!("安装器里没有 install_profile.json：{e}"))?;
+    let text = read_profile_text(entry)?;
     let profile: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("解析 install_profile.json 失败：{e}"))?;
 
@@ -110,14 +118,17 @@ pub(crate) fn profile_artifacts(installer: &Path) -> Result<Vec<LibArtifact>, St
         vec![json_name]
     };
     for name in candidates {
-        let Ok(mut entry) = zip.by_name(&name) else { continue };
-        let mut body = String::new();
-        if entry.read_to_string(&mut body).is_err() {
-            continue;
-        }
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
-            push_libs(&json, &mut out);
-        }
+        let entry = match zip.by_name(&name) {
+            Ok(entry) => entry,
+            Err(zip::result::ZipError::FileNotFound) if profile["json"].as_str().is_none_or(str::is_empty) => continue,
+            Err(e) => return Err(format!("读取安装器版本描述失败：{e}")),
+        };
+        let body = read_profile_text(entry)?;
+        let json = serde_json::from_str(&body).map_err(|e| format!("解析安装器版本描述失败：{e}"))?;
+        push_libs(&json, &mut out);
+    }
+    for artifact in &mut out {
+        artifact.path = install::safe_fs::validate_relative(&artifact.path)?;
     }
     Ok(out)
 }
@@ -133,33 +144,23 @@ pub(crate) async fn prefetch_installer_libs(
     prog: &Progress,
     label: &str,
 ) -> Result<usize, String> {
-    let artifacts = match profile_artifacts(installer) {
-        Ok(list) => list,
-        Err(e) => {
-            crate::log_warn!("[loader] 预下载跳过：{e}");
-            return Ok(0);
-        }
-    };
+    let artifacts = profile_artifacts(installer)?;
     if artifacts.is_empty() {
         return Ok(0);
     }
-    let tasks: Vec<DlTask> = artifacts
-        .into_iter()
-        .map(|a| {
-            DlTask::loader(
-                mirror,
-                &a.url,
-                paths::libraries_dir().join(&a.path),
-                a.sha1,
-                a.size,
-            )
-        })
-        .collect();
+    let libraries = paths::libraries_dir();
+    let mut tasks = Vec::with_capacity(artifacts.len());
+    for a in artifacts {
+        let dest = install::safe_fs::install_path(&libraries, &a.path)?;
+        tasks.push(DlTask::loader(mirror, &a.url, dest, a.sha1, a.size));
+    }
     let n = tasks.len();
     prog.ensure_not_cancelled()?;
     prog.set_label(&format!("预下载 {label} 依赖库（{n} 个）"));
     let threads = settings.download_threads.max(1) as usize;
-    net::download_all(app.cloned(), tasks, prog, threads).await?;
+    if let Err(e) = net::download_all(app.cloned(), tasks, prog, threads).await {
+        crate::log_warn!("[loader] 依赖库预取失败，交给安装器重试：{e}");
+    }
     prog.ensure_not_cancelled()?;
     Ok(n)
 }
@@ -172,11 +173,7 @@ pub(crate) async fn prefetch_installer_libs(
 /// piston-data 下一个 20 多 MB 的 jar（国内只有几百 KB/s，是冷装第二慢的一段）。
 pub(crate) fn client_lib_version(installer: &Path) -> Option<String> {
     let mut zip = zip::ZipArchive::new(File::open(installer).ok()?).ok()?;
-    let mut text = String::new();
-    zip.by_name("install_profile.json")
-        .ok()?
-        .read_to_string(&mut text)
-        .ok()?;
+    let text = read_profile_text(zip.by_name("install_profile.json").ok()?).ok()?;
     let key = "net.minecraft:client:";
     let mut rest = text.as_str();
     while let Some(i) = rest.find(key) {
@@ -209,10 +206,11 @@ pub(crate) async fn seed_client_jar(
     let Some(lib_ver) = client_lib_version(installer) else {
         return Ok(());
     };
-    let target = paths::libraries_dir()
-        .join("net/minecraft/client")
-        .join(&lib_ver)
-        .join(format!("client-{lib_ver}.jar"));
+    install::safe_fs::validate_segment(&lib_ver)?;
+    let target = install::safe_fs::install_path(
+        &paths::libraries_dir(),
+        &format!("net/minecraft/client/{lib_ver}/client-{lib_ver}.jar"),
+    )?;
     if target.exists() {
         return Ok(());
     }
@@ -244,7 +242,7 @@ pub(crate) async fn seed_client_jar(
     if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("创建目录失败：{e}"))?;
     }
-    std::fs::copy(&vanilla, &target).map_err(|e| format!("复制原版 jar 失败：{e}"))?;
+    install::safe_fs::copy_atomic(&vanilla, &target, false).map_err(|e| format!("复制原版 jar 失败：{e}"))?;
     prog.ensure_not_cancelled()?;
     Ok(())
 }
@@ -349,6 +347,16 @@ mod tests {
             );
             assert!(list.iter().any(|a| !a.url.is_empty()));
         }
+    }
+
+    #[test]
+    fn profile_rejects_incomplete_library_path() {
+        let dir = temp_dir("path");
+        let jar = dir.join("installer.jar");
+        let profile = r#"{"libraries":[{"downloads":{"artifact":{"path":"lib/","url":"https://example.invalid/lib.jar"}}}]}"#;
+        build_installer(&jar, profile, None);
+        assert!(profile_artifacts(&jar).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

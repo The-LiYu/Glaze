@@ -40,8 +40,9 @@ pub(crate) fn meta_cache_path(key: &str) -> PathBuf {
 
 /// 读缓存；第二个返回值表示是否还在有效期内
 pub(crate) fn read_meta_cache(key: &str, ttl: Duration) -> Option<(String, bool)> {
+    install::safe_fs::validate_segment(key).ok()?;
     let path = meta_cache_path(key);
-    let text = std::fs::read_to_string(&path).ok()?;
+    let text = net::read_metadata_text(&path).ok()?;
     let fresh = std::fs::metadata(&path)
         .ok()
         .and_then(|m| m.modified().ok())
@@ -52,11 +53,14 @@ pub(crate) fn read_meta_cache(key: &str, ttl: Duration) -> Option<(String, bool)
 }
 
 pub(crate) fn write_meta_cache(key: &str, text: &str) {
+    if install::safe_fs::validate_segment(key).is_err() {
+        return;
+    }
     let path = meta_cache_path(key);
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(&path, text);
+    let _ = install::safe_fs::write_atomic(&path, text.as_bytes());
 }
 
 pub(crate) async fn fetch_text(url: &str) -> Result<String, String> {
@@ -66,10 +70,11 @@ pub(crate) async fn fetch_text(url: &str) -> Result<String, String> {
         .send()
         .await
         .map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status()));
+    if url.starts_with("https://") && resp.url().scheme() != "https" {
+        return Err("加载器元数据地址发生 HTTPS 降级".into());
     }
-    resp.text().await.map_err(|e| e.to_string())
+    let bytes = net::bounded_body(resp, net::MAX_METADATA_BYTES).await?;
+    String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 
 /// 给加载器元数据地址配上一组国内候选（原创地址也保留，一起竞速）
