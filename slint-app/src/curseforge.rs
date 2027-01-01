@@ -519,14 +519,14 @@ pub async fn search_page(
     let hints = crate::localize::search_hints(&q.text);
     if hints.is_empty() {
         let (list, total) = search_raw(q, limit, offset).await?;
-        return Ok((
-            list
-                .into_iter()
-                .map(to_hit)
-                .filter(|h| crate::localize::matches_zh(&h.slug, &h.title, &q.text))
-                .collect(),
-            Some(total),
-        ));
+        let hits: Vec<crate::modrinth::Hit> = list.into_iter().map(to_hit).collect();
+        let filtered: Vec<crate::modrinth::Hit> = hits
+            .iter()
+            .filter(|h| crate::localize::matches_zh(&h.slug, &h.title, &q.text))
+            .cloned()
+            .collect();
+        let out = if filtered.is_empty() { hits } else { filtered };
+        return Ok((out, Some(total)));
     }
     // 合并多词表时要取到 offset+limit 才能切出这一页
     let need = offset.saturating_add(limit).clamp(1, 50);
@@ -544,7 +544,11 @@ pub async fn search_page(
             }
         }
     }
-    all.sort_by_key(|m| std::cmp::Reverse(m.download_count));
+    all.sort_by(|a, b| {
+        let ma = crate::localize::matches_zh(&a.slug, &a.name, &q.text);
+        let mb = crate::localize::matches_zh(&b.slug, &b.name, &q.text);
+        mb.cmp(&ma).then_with(|| b.download_count.cmp(&a.download_count))
+    });
     let page: Vec<crate::modrinth::Hit> = all
         .into_iter()
         .skip(offset as usize)

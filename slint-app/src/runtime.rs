@@ -33,6 +33,7 @@ pub(crate) struct ResIconPixels {
 
 /// 一行搜索结果：原始数据、图标缓存和卡片上的状态文字
 pub(crate) struct ResEntry {
+    pub(crate) src: i32,
     pub(crate) hit: modrinth::Hit,
     pub(crate) icon: Option<PathBuf>,
     pub(crate) icon_pixels: Option<ResIconPixels>,

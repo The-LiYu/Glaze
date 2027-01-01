@@ -257,11 +257,17 @@ fn apply_results(
             })
         })
         .collect();
+    let desc_jobs: Vec<String> = hits
+        .iter()
+        .map(|h| h.project_id.clone())
+        .filter(|id| !id.is_empty())
+        .collect();
     {
         let mut store = res_store().lock().unwrap_or_else(|e| e.into_inner());
         store.clear();
         for h in hits {
             store.push(ResEntry {
+                src,
                 hit: h,
                 icon: None,
                 icon_pixels: None,
@@ -292,10 +298,39 @@ fn apply_results(
     } else {
         format!("第 {page} 页 · 本页 {n} 条")
     }));
-    // 图标第二批补：先让文字结果出来，别等 CDN
+    // 图标与简介翻译异步补：先让文字结果出来，别等 CDN / 翻译服务
     if !icon_jobs.is_empty() {
         spawn_icons(u.as_weak(), src, my, icon_jobs);
     }
+    if !desc_jobs.is_empty() {
+        spawn_translations(u.as_weak(), src, my, desc_jobs);
+    }
+}
+
+/// 异步批量补齐 MCIM 中文简介（失败静默降级为原英文简介）
+fn spawn_translations(weak: slint::Weak<AppWindow>, src: i32, my: u64, ids: Vec<String>) {
+    std::thread::spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+            return;
+        };
+        let added = rt.block_on(localize::fetch_desc_batch(src, &ids));
+        if added == 0 {
+            return;
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            if res_gen().load(Ordering::Relaxed) != my {
+                return;
+            }
+            let Some(u) = weak.upgrade() else { return };
+            u.set_res_items(ModelRc::new(VecModel::from(res_items())));
+            let cur = u.get_res_detail().to_string();
+            if !cur.is_empty() {
+                if let Some(desc) = localize::cached_desc(src, &cur) {
+                    u.set_res_d_desc(SharedString::from(short_text(&desc, 220)));
+                }
+            }
+        });
+    });
 }
 
 /// 图标异步补齐（第一屏先出文字，图标回来再刷一次列表）

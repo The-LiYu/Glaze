@@ -441,10 +441,12 @@ pub async fn search_cn_page(
     if hints.is_empty() {
         // 没有可对应的经典资源，就把原样中文丢给 Modrinth 试一次
         let (hits, total) = search_page(ua, q, need.clamp(1, 50), 0).await?;
-        merged = hits
-            .into_iter()
+        let filtered: Vec<Hit> = hits
+            .iter()
             .filter(|h| crate::localize::matches_zh(&h.slug, &h.title, &q.text))
+            .cloned()
             .collect();
+        merged = if filtered.is_empty() { hits } else { filtered };
         return Ok((page_slice(merged, limit, offset), Some(total)));
     }
     let searches = hints.into_iter().map(|hint| {
@@ -464,7 +466,11 @@ pub async fn search_cn_page(
             true
         }
     });
-    merged.sort_by_key(|h| std::cmp::Reverse(h.downloads));
+    merged.sort_by(|a, b| {
+        let ma = crate::localize::matches_zh(&a.slug, &a.title, &q.text);
+        let mb = crate::localize::matches_zh(&b.slug, &b.title, &q.text);
+        mb.cmp(&ma).then_with(|| b.downloads.cmp(&a.downloads))
+    });
     Ok((page_slice(merged, limit, offset), None))
 }
 

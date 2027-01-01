@@ -152,7 +152,9 @@ pub(crate) fn res_items() -> Vec<ResItem> {
         store
             .iter()
             .map(|e| {
-                let zh = localize::zh_of(&e.hit.slug);
+                let zh = localize::zh_for(&e.hit.slug, &e.hit.title);
+                let desc = localize::cached_desc(e.src, &e.hit.project_id)
+                    .unwrap_or_else(|| e.hit.description.clone());
                 ResRow {
                     id: e.hit.project_id.clone(),
                     // 有中文名就分层：中文名当标题，英文名降一级放在后面
@@ -160,7 +162,7 @@ pub(crate) fn res_items() -> Vec<ResItem> {
                     sub: if zh.is_some() { e.hit.title.clone() } else { String::new() },
                     tags: res_tags(&e.hit),
                     author: format!("作者 {}", e.hit.author),
-                    desc: short_text(&e.hit.description, 78),
+                    desc: short_text(&desc, 78),
                     meta: res_meta(&e.hit),
                     state: e.state.clone(),
                     icon_pixels: e.icon_pixels.clone(),

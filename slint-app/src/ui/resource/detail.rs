@@ -66,7 +66,9 @@ async fn mr_deps(ua: &str, list: &[modrinth::Version]) -> Vec<ResDep> {
         let p = projects.iter().find(|p| p.id == pid);
         let (title, sub, desc, meta, icon) = match p {
             Some(p) => {
-                let zh = localize::zh_of(&p.slug);
+                let zh = localize::zh_for(&p.slug, &p.title);
+                let desc = localize::cached_desc(0, &p.id)
+                    .unwrap_or_else(|| p.description.clone());
                 let icon = match &p.icon_url {
                     Some(u) if !u.is_empty() => modrinth::fetch_icon(u, &p.id).await,
                     _ => None,
@@ -74,7 +76,7 @@ async fn mr_deps(ua: &str, list: &[modrinth::Version]) -> Vec<ResDep> {
                 (
                     zh.unwrap_or(&p.title).to_string(),
                     if zh.is_some() { p.title.clone() } else { String::new() },
-                    short_text(&p.description, 78),
+                    short_text(&desc, 78),
                     format!("{} 次下载 · 来源 Modrinth", fmt_count(p.downloads)),
                     icon,
                 )
@@ -107,7 +109,9 @@ async fn cf_deps(list: &[curseforge::CfFile]) -> Vec<ResDep> {
             let key = id.to_string();
             let dep = match curseforge::project(&key).await {
                 Ok(m) => {
-                    let zh = localize::zh_of(&m.slug);
+                    let zh = localize::zh_for(&m.slug, &m.name);
+                    let desc = localize::cached_desc(1, &key)
+                        .unwrap_or_else(|| m.summary.clone());
                     let icon = match &m.logo {
                         Some(l) => {
                             let u = if l.thumbnail_url.is_empty() { &l.url } else { &l.thumbnail_url };
@@ -120,7 +124,7 @@ async fn cf_deps(list: &[curseforge::CfFile]) -> Vec<ResDep> {
                         src: 1,
                         title: zh.unwrap_or(&m.name).to_string(),
                         sub: if zh.is_some() { m.name.clone() } else { String::new() },
-                        desc: short_text(&m.summary, 78),
+                        desc: short_text(&desc, 78),
                         meta: format!("{} 次下载 · 来源 CurseForge", fmt_count(m.download_count)),
                         icon,
                     }
@@ -189,7 +193,7 @@ fn open_detail(u: &AppWindow, st: &Rc<RefCell<AppState>>, id: String, src: i32, 
         let store = res_store().lock().unwrap_or_else(|e| e.into_inner());
         match store.iter().find(|e| e.hit.project_id == id) {
             Some(e) => {
-                let zh = localize::zh_of(&e.hit.slug);
+                let zh = localize::zh_for(&e.hit.slug, &e.hit.title);
                 (
                     zh.unwrap_or(&e.hit.title).to_string(),
                     if zh.is_some() { e.hit.title.clone() } else { String::new() },
@@ -249,8 +253,12 @@ fn open_detail(u: &AppWindow, st: &Rc<RefCell<AppState>>, id: String, src: i32, 
                 return;
             };
             let out = rt.block_on(async {
-                let project = fetch_retry!(curseforge::project(&id));
-                let files = fetch_retry!(curseforge::files(&id, &mc, &loader, cat));
+                let id_slice = [id.clone()];
+                let (project, files, _) = tokio::join!(
+                    async { fetch_retry!(curseforge::project(&id)) },
+                    async { fetch_retry!(curseforge::files(&id, &mc, &loader, cat)) },
+                    localize::fetch_desc_batch(1, &id_slice),
+                );
                 let deps = match &files {
                     Ok(list) => cf_deps(list).await,
                     Err(_) => Vec::new(),
@@ -276,7 +284,9 @@ fn open_detail(u: &AppWindow, st: &Rc<RefCell<AppState>>, id: String, src: i32, 
                 let (project_ok, vers_ok) = (out.0.is_ok(), out.1.is_ok());
                 match out.0 {
                     Ok(m) => {
-                        let zh = localize::zh_of(&m.slug);
+                        let zh = localize::zh_for(&m.slug, &m.name);
+                        let desc = localize::cached_desc(1, &m.id.to_string())
+                            .unwrap_or_else(|| m.summary.clone());
                         let tags = m
                             .categories
                             .iter()
@@ -296,7 +306,7 @@ fn open_detail(u: &AppWindow, st: &Rc<RefCell<AppState>>, id: String, src: i32, 
                         u.set_res_d_title(SharedString::from(zh.unwrap_or(&m.name)));
                         u.set_res_d_sub(SharedString::from(if zh.is_some() { m.name.clone() } else { String::new() }));
                         u.set_res_d_tags(SharedString::from(tags));
-                        u.set_res_d_desc(SharedString::from(short_text(&m.summary, 220)));
+                        u.set_res_d_desc(SharedString::from(short_text(&desc, 220)));
                         u.set_res_d_meta(SharedString::from(meta));
                         {
                             let mut cur = res_detail_cur().lock().unwrap_or_else(|e| e.into_inner());
@@ -359,8 +369,12 @@ fn open_detail(u: &AppWindow, st: &Rc<RefCell<AppState>>, id: String, src: i32, 
             return;
         };
         let out = rt.block_on(async {
-            let project = fetch_retry!(modrinth::project(&ua, &id));
-            let versions = fetch_retry!(modrinth::version_list(&ua, &id, &mc, &loader, cat));
+            let id_slice = [id.clone()];
+            let (project, versions, _) = tokio::join!(
+                async { fetch_retry!(modrinth::project(&ua, &id)) },
+                async { fetch_retry!(modrinth::version_list(&ua, &id, &mc, &loader, cat)) },
+                localize::fetch_desc_batch(0, &id_slice),
+            );
             let deps = match &versions {
                 Ok(list) => mr_deps(&ua, list).await,
                 Err(_) => Vec::new(),
@@ -384,7 +398,9 @@ fn open_detail(u: &AppWindow, st: &Rc<RefCell<AppState>>, id: String, src: i32, 
             let (project_ok, vers_ok) = (out.0.is_ok(), out.1.is_ok());
             match out.0 {
                 Ok(p) => {
-                    let zh = localize::zh_of(&p.slug);
+                    let zh = localize::zh_for(&p.slug, &p.title);
+                    let desc = localize::cached_desc(0, &p.id)
+                        .unwrap_or_else(|| p.description.clone());
                     let tags = p
                         .categories
                         .iter()
@@ -406,7 +422,7 @@ fn open_detail(u: &AppWindow, st: &Rc<RefCell<AppState>>, id: String, src: i32, 
                     u.set_res_d_title(SharedString::from(zh.unwrap_or(&p.title)));
                     u.set_res_d_sub(SharedString::from(if zh.is_some() { p.title.clone() } else { String::new() }));
                     u.set_res_d_tags(SharedString::from(tags));
-                    u.set_res_d_desc(SharedString::from(short_text(&p.description, 220)));
+                    u.set_res_d_desc(SharedString::from(short_text(&desc, 220)));
                     u.set_res_d_meta(SharedString::from(meta));
                     {
                         let mut cur = res_detail_cur().lock().unwrap_or_else(|e| e.into_inner());
@@ -635,7 +651,7 @@ pub(crate) fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                     ResDetail::Mr(p) => (p.slug.clone(), p.title.clone()),
                     ResDetail::Cf { m, .. } => (m.slug.clone(), m.name.clone()),
                 };
-                let zh = localize::zh_of(&slug).unwrap_or("").to_string();
+                let zh = localize::zh_for(&slug, &title).unwrap_or("").to_string();
                 let en = if title.is_empty() { slug } else { title };
                 let key = if zh.is_empty() { en.clone() } else { zh.clone() };
                 let ua = modrinth_ua(&settings::Settings::load());
