@@ -622,7 +622,7 @@ pub(crate) fn is_png_signature(bytes: &[u8]) -> bool {
 /// 皮肤地址只允许 https，拒绝内嵌凭据与控制字符；历史 http 地址统一升级为 https。
 fn normalize_skin_url(url: &str) -> Result<String, String> {
     let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+    if trimmed.is_empty() || url.chars().any(|c| c.is_control()) {
         return Err("皮肤地址无效".into());
     }
     let normalized = match trimmed.strip_prefix("http://") {
