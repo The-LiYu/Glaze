@@ -128,7 +128,9 @@ mod tests {
                 .write_image_data(&vec![0u8; (MAX_SKIN_DIMENSION as usize + 1) * 4])
                 .unwrap();
         }
-        let err = Skin::decode(&bytes).unwrap_err();
+        let Err(err) = Skin::decode(&bytes) else {
+            panic!("oversized skin should be rejected");
+        };
         assert!(err.contains("尺寸"), "{err}");
     }
 
