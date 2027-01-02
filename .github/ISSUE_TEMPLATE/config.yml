@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: "社区讨论与使用问答"
+    url: https://github.com/The-LiYu/Glaze/discussions
+    about: "交流、提问及讨论尚未成形的功能想法。"
+  - name: "私密安全漏洞报告"
+    url: https://github.com/The-LiYu/Glaze/security/advisories/new
+    about: "不要公开披露安全漏洞或敏感数据。"

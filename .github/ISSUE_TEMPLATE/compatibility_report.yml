@@ -1,0 +1,56 @@
+name: "兼容性反馈"
+description: "记录 Windows 架构、Minecraft、加载器或资源的实际兼容性测试结果"
+title: "[Compatibility] "
+labels: ["compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        成功与失败的实际测试结果都欢迎。请在独立测试实例验证，不要覆盖真实存档。
+        不要上传 config.json、游戏本体、账号令牌、个人 API Key 或私人存档。
+  - type: input
+    id: glaze-version
+    attributes:
+      label: Glaze 版本
+      placeholder: "例如 v1.5.5"
+    validations:
+      required: true
+  - type: dropdown
+    id: windows-architecture
+    attributes:
+      label: Windows 架构
+      options: ["x64", "x86（32 位）", "ARM64", "不确定"]
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 系统、游戏、加载器及 Java 版本
+      placeholder: "Windows 11 / Minecraft 1.21.1 / Forge 52.1.21 / Java 21"
+    validations:
+      required: true
+  - type: dropdown
+    id: test-scope
+    attributes:
+      label: 本次实际验证范围
+      options: ["安装游戏或加载器", "启动到主菜单", "独立世界游玩及退出", "资源或整合包", "启动器更新", "其他"]
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: 测试结果
+      options: ["通过", "部分通过", "失败", "未完成"]
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 测试步骤与结果
+      description: 说明哪些步骤已执行，哪些未验证；下载测试请区分冷缓存与热缓存。
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 已脱敏的日志、截图或补充信息

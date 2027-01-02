@@ -214,13 +214,14 @@ skins\               # 本地皮肤文件
 
 ## 贡献与安全
 
-- 参与开发与提交 PR：[CONTRIBUTING.md](CONTRIBUTING.md)
+- 社区交流和使用问答：[GitHub Discussions](https://github.com/The-LiYu/Glaze/discussions)
+- Bug、功能建议和兼容性反馈：[Issue 模板](https://github.com/The-LiYu/Glaze/issues/new/choose)
+- 参与开发：[贡献指南](CONTRIBUTING.md) · [Good First Issue](https://github.com/The-LiYu/Glaze/labels/good%20first%20issue)
 - 漏洞私下上报：[SECURITY.md](SECURITY.md)（不要公开提 Issue）
-- 普通问题与建议：[GitHub Issues](https://github.com/The-LiYu/Glaze/issues)
 
 ## 源代码许可与隐私
 
-- 代码采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)，并非标准 MIT 许可证；使用、修改及分发须遵守完整许可条款。
+- Glaze 自身代码采用 [MIT License](LICENSE) 开源；第三方依赖遵守各自许可。
 - 数据处理：[PRIVACY.md](PRIVACY.md)
 
 ## 更新日志
