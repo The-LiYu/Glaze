@@ -865,12 +865,14 @@ async fn install_one(
         .as_ref()
         .map(|m| (m.pack_name.clone(), m.pack_version.clone()))
         .unwrap_or_default();
+    let base_id = if vjson.id.trim().is_empty() { id.to_string() } else { vjson.id.clone() };
+    let mc_version = manifest_mc_version(&merged.client_version, &source, &base_id, prev.as_ref());
     let manifest = manifest::InstallManifest {
         schema: 1,
         source,
         loader: prev.and_then(|m| m.loader),
-        base_id: if vjson.id.trim().is_empty() { id.to_string() } else { vjson.id.clone() },
-        mc_version: merged.client_version.trim().to_string(),
+        base_id,
+        mc_version,
         installed_at: manifest::now_iso(),
         asset_index: merged.assets.clone(),
         asset_count,
@@ -882,6 +884,15 @@ async fn install_one(
         .map_err(|e| format!("写入版本 {target} 的安装清单失败：{e}"))?;
     crate::log_info!("版本 {target} 安装完成");
     Ok(())
+}
+
+fn manifest_mc_version(client_version: &str, source: &str, base_id: &str, previous: Option<&manifest::InstallManifest>) -> String {
+    let previous_version = previous.map(|m| m.mc_version.trim()).unwrap_or("");
+    [client_version.trim(), previous_version, if source == "vanilla" { base_id.trim() } else { "" }]
+        .into_iter()
+        .find(|value| !value.is_empty())
+        .unwrap_or("")
+        .to_string()
 }
 
 /// 已知的愚人节版本（清单里的 releaseTime 也都在 4 月 1 日，这里是兜底）
@@ -1098,6 +1109,15 @@ pub fn detail(id: &str) -> Result<VersionDetail, String> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vanilla_manifest_records_base_version_without_client_version() {
+        assert_eq!(super::manifest_mc_version("", "vanilla", "1.21.1", None), "1.21.1");
+        let prior = super::manifest::InstallManifest { mc_version: "1.20.1".into(), ..Default::default() };
+        assert_eq!(super::manifest_mc_version("", "modpack", "renamed", Some(&prior)), "1.20.1");
+        assert_eq!(super::manifest_mc_version("1.21.1", "loader", "fabric-loader", None), "1.21.1");
+        assert_eq!(super::manifest_mc_version("", "loader", "fabric-loader", None), "");
+    }
+
     #[test]
     fn install_path_and_copy_boundaries_preserve_original() {
         use super::{copy_exact, safe_fs};

@@ -108,6 +108,11 @@ pub fn instance_dir(id: &str) -> PathBuf {
 /// （PCL 之类装的实例没有 `glaze/install.json`，但 json 的 libraries 里写着加载器）
 pub(crate) fn game_meta(dir: &Path, mf: &manifest::InstallManifest) -> (String, String, String) {
     let mut mc = mf.mc_version.trim().to_string();
+    // Managed vanilla instances can predate population of mc_version.
+    // Their original base ID is independent of a renamed instance directory.
+    if mc.is_empty() && mf.source == "vanilla" {
+        mc = mf.base_id.trim().to_string();
+    }
     let mut kind = mf.loader.as_ref().map(|l| l.kind.clone()).unwrap_or_default();
     let mut ver = mf.loader.as_ref().map(|l| l.version.clone()).unwrap_or_default();
     if !mc.is_empty() && !kind.is_empty() && !ver.is_empty() {
@@ -121,13 +126,12 @@ pub(crate) fn game_meta(dir: &Path, mf: &manifest::InstallManifest) -> (String, 
     let Some(json) = json else { return (mc, kind, ver) };
 
     if mc.is_empty() {
-        mc = json
-            .get("inheritsFrom")
-            .and_then(|v| v.as_str())
-            .or_else(|| json.get("clientVersion").and_then(|v| v.as_str()))
-            .or_else(|| json.get("id").and_then(|v| v.as_str()))
+        mc = ["inheritsFrom", "clientVersion", "id"]
+            .into_iter()
+            .filter_map(|key| json.get(key).and_then(|v| v.as_str()))
+            .map(str::trim)
+            .find(|value| !value.is_empty())
             .unwrap_or("")
-            .trim()
             .to_string();
     }
     if kind.is_empty() || ver.is_empty() {
@@ -926,6 +930,33 @@ mod tests {
             bundle: true,
             out,
         }
+    }
+
+    #[test]
+    fn vanilla_export_with_empty_client_version_roundtrip() {
+        let root = temp_dir("vanilla-export-metadata");
+        let dir = root.join("renamed-instance");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("renamed-instance.json"), r#"{"id":"1.21.1","clientVersion":"","inheritsFrom":null,"libraries":[]}"#).unwrap();
+        let settings = b"renderDistance:8\n";
+        std::fs::write(dir.join("options.txt"), settings).unwrap();
+        let manifest = InstallManifest { source: "vanilla".into(), base_id: "1.21.1".into(), ..Default::default() };
+        assert_eq!(game_meta(&dir, &InstallManifest::default()).0, "1.21.1");
+        assert_eq!(game_meta(&dir, &manifest).0, "1.21.1");
+        let mut options = opts(root.join("pack.mrpack"));
+        options.mods = false;
+        options.packs = false;
+        options.shaders = false;
+        options.saves = false;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let report = rt.block_on(run_at(&dir, &manifest, &options, &net::Progress::default())).unwrap();
+        assert_eq!(mc::modpack::exported_minecraft_version(&report.path, &root.join("cache")).unwrap(), "1.21.1");
+        let mut zip = ZipArchive::new(std::fs::File::open(&report.path).unwrap()).unwrap();
+        let mut restored = Vec::new();
+        std::io::Read::read_to_end(&mut zip.by_name("overrides/options.txt").unwrap(), &mut restored).unwrap();
+        assert_eq!(restored.as_slice(), &settings[..]);
+        drop(zip);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
