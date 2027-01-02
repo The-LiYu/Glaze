@@ -14,25 +14,27 @@
 | `Glaze-v<版本>-windows-x86.zip` | 32 位 x86（`i686`） | 老式 32 位 Windows 系统 |
 | `Glaze-v<版本>-windows-arm64.zip` | 64 位 ARM（`aarch64`） | Windows on ARM 设备 |
 
-不确定系统架构时，可在 Windows「设置 → 系统 → 系统信息」查看「系统类型」，或在 PowerShell 运行：
-
-```powershell
-$env:PROCESSOR_ARCHITECTURE
-```
-
-通常返回 `AMD64`（选 `x64`）、`x86`（选 `x86`）或 `ARM64`（选 `arm64`）。
+按 `Win + Pause` 或打开 Windows「设置 → 系统 → 关于」，查看「系统类型」。32 位操作系统选 `x86`。64 位操作系统请按处理器类型选择 `x64` 或 `arm64`。
 
 ## 2. 校验 ZIP 文件完整性（SHA-256）
 
-下载完成后，请同时下载对应的 `.sha256` 文件，在同一目录打开 PowerShell 核对哈希值：
+下载完成后，请同时下载对应的 `.sha256` 文件，将两个文件放在同一目录。在该目录打开 PowerShell，将 `$zip` 的值替换为实际下载的 ZIP 文件名，再运行整个代码块：
 
 ```powershell
-$zip = "Glaze-v<版本>-windows-x64.zip"
-$expected = ((Get-Content "$zip.sha256" -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
-$actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-"$expected`n$actual`nmatch=$($expected -eq $actual)"
+& {
+    $ErrorActionPreference = 'Stop'
+    $zip = "Glaze-v<版本>-windows-x64.zip"
+    $raw = Get-Content -LiteralPath "$zip.sha256" -Raw
+    $expected = (([string]$raw).Trim() -split '\s+')[0]
+    if ($expected -notmatch '^[0-9a-fA-F]{64}$') {
+        throw "校验文件缺少有效的 SHA-256 值。"
+    }
+    $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+    "match=$($expected -eq $actual)"
+}
 ```
 
+- 如果报错或没有输出 `match`，请检查目录、文件名和校验文件内容，校验通过前不要解压运行。
 - 输出 `match=True`：文件完整，可以继续解压。
 - 输出 `match=False`：下载不完整或文件损坏。请删除该 ZIP 并重新从官方 Releases 下载，**不要忽略校验错误直接运行**。
 
