@@ -153,18 +153,65 @@ pub(crate) async fn run_installer_async(
 /// `<mirror>/<相对路径>`。地址按用户的下载源设置来，选官方时为空串、不加 `--mirror`，
 /// 见 `Mirror::loader_mirror_arg`。
 pub(crate) fn installer_command(java: &Path, installer: &Path, game: &Path, mirror: &str) -> Command {
+    installer_command_with_proxy(java, installer, game, mirror, &crate::net::proxy_config())
+}
+
+pub(crate) fn installer_command_with_proxy(
+    java: &Path,
+    installer: &Path,
+    game: &Path,
+    mirror: &str,
+    proxy: &crate::net::ProxyConfig,
+) -> Command {
     let mut cmd = Command::new(java);
     // 强制只用 IPv4：这台机器（以及不少国内网络）IPv6 是黑洞，Java 会先在 IPv6 上
     // 等到 Connect timed out（安装器自己的超时只有十几秒），随后整次安装判失败。
     // 加上这个开关后 Forge / NeoForge 的下载阶段不再出现 SSL 层的 connect/read timeout。
     // 输出按 UTF-8 读：中文 Windows 上 JVM 默认用 GBK 写 stdout/stderr，
     // 路径里的中文会变成乱码（`原版` → `ԭ��`）。与启动游戏时的 JVM 参数一致。
-    cmd.arg("-Djava.net.preferIPv4Stack=true")
-        // 官方安装器启动时会 HEAD https://files.minecraftforge.net/ 做连通性检查，
-        // 且这个请求没有超时。直连被墙时 TCP 能连上、TLS 握手永远不回，安装器就挂死。
-        // Java 默认不读系统代理，这里让它跟随系统代理；超时参数兜底，避免代理不可用时无限等。
-        .arg("-Djava.net.useSystemProxies=true")
-        .arg("-Dsun.net.client.defaultConnectTimeout=15000")
+    cmd.arg("-Djava.net.preferIPv4Stack=true");
+    // 代理参数仅在设置页开启网络代理时附加；关闭时不跟随系统代理。
+    if proxy.is_active() {
+        if proxy.mode == "custom" {
+            if let Ok(url) = reqwest::Url::parse(proxy.url.trim()) {
+                if let Some(host) = url.host_str() {
+                    let scheme = url.scheme();
+                    if matches!(scheme, "http" | "https") {
+                        if let Some(port) = url.port_or_known_default() {
+                            cmd.arg(format!("-Dhttp.proxyHost={host}"))
+                                .arg(format!("-Dhttp.proxyPort={port}"))
+                                .arg(format!("-Dhttps.proxyHost={host}"))
+                                .arg(format!("-Dhttps.proxyPort={port}"));
+                            if !url.username().is_empty() {
+                                cmd.arg(format!("-Dhttp.proxyUser={}", url.username()))
+                                    .arg(format!("-Dhttps.proxyUser={}", url.username()));
+                            }
+                            if let Some(pass) = url.password() {
+                                cmd.arg(format!("-Dhttp.proxyPassword={pass}"))
+                                    .arg(format!("-Dhttps.proxyPassword={pass}"));
+                            }
+                        }
+                    } else if matches!(scheme, "socks4" | "socks4a" | "socks5" | "socks5h") {
+                        if let Some(port) = url.port() {
+                            let ver = if scheme.starts_with("socks4") { "4" } else { "5" };
+                            cmd.arg(format!("-DsocksProxyHost={host}"))
+                                .arg(format!("-DsocksProxyPort={port}"))
+                                .arg(format!("-DsocksProxyVersion={ver}"));
+                            if !url.username().is_empty() {
+                                cmd.arg(format!("-Djava.net.socks.username={}", url.username()));
+                            }
+                            if let Some(pass) = url.password() {
+                                cmd.arg(format!("-Djava.net.socks.password={pass}"));
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            cmd.arg("-Djava.net.useSystemProxies=true");
+        }
+    }
+    cmd.arg("-Dsun.net.client.defaultConnectTimeout=15000")
         .arg("-Dsun.net.client.defaultReadTimeout=30000")
         .arg("-Dfile.encoding=UTF-8")
         .arg("-Dstdout.encoding=UTF-8")
@@ -771,14 +818,19 @@ mod tests {
 
     #[test]
     fn installer_command_pins_ipv4() {
-        let cmd = installer_command(
+        let cmd = installer_command_with_proxy(
             Path::new("java.exe"),
             Path::new("forge-installer.jar"),
             Path::new("C:/mc"),
             "https://bmclapi2.bangbang93.com/maven",
+            &crate::net::ProxyConfig {
+                enabled: false,
+                mode: "system".into(),
+                url: String::new(),
+            },
         );
         let dbg = format!("{cmd:?}");
-        assert!(dbg.contains("-Djava.net.useSystemProxies=true"), "{dbg}");
+        assert!(!dbg.contains("useSystemProxies"), "{dbg}");
         assert!(
             dbg.contains("-Djava.net.preferIPv4Stack=true"),
             "安装器必须强制 IPv4，否则国内网络会在 IPv6 上白等到超时：{dbg}"
@@ -790,6 +842,57 @@ mod tests {
                 && dbg.contains("-Dstderr.encoding=UTF-8"),
             "安装器输出必须按 UTF-8 写，否则中文路径会乱码：{dbg}"
         );
+    }
+
+    #[test]
+    fn installer_command_applies_proxy_modes() {
+        let sys = installer_command_with_proxy(
+            Path::new("java.exe"),
+            Path::new("forge-installer.jar"),
+            Path::new("C:/mc"),
+            "",
+            &crate::net::ProxyConfig {
+                enabled: true,
+                mode: "system".into(),
+                url: String::new(),
+            },
+        );
+        let sys_dbg = format!("{sys:?}");
+        assert!(sys_dbg.contains("-Djava.net.useSystemProxies=true"), "{sys_dbg}");
+
+        let http = installer_command_with_proxy(
+            Path::new("java.exe"),
+            Path::new("forge-installer.jar"),
+            Path::new("C:/mc"),
+            "",
+            &crate::net::ProxyConfig {
+                enabled: true,
+                mode: "custom".into(),
+                url: "http://127.0.0.1:7890".into(),
+            },
+        );
+        let http_dbg = format!("{http:?}");
+        assert!(http_dbg.contains("-Dhttp.proxyHost=127.0.0.1"), "{http_dbg}");
+        assert!(http_dbg.contains("-Dhttp.proxyPort=7890"), "{http_dbg}");
+        assert!(http_dbg.contains("-Dhttps.proxyHost=127.0.0.1"), "{http_dbg}");
+        assert!(http_dbg.contains("-Dhttps.proxyPort=7890"), "{http_dbg}");
+        assert!(!http_dbg.contains("useSystemProxies"), "{http_dbg}");
+
+        let socks = installer_command_with_proxy(
+            Path::new("java.exe"),
+            Path::new("forge-installer.jar"),
+            Path::new("C:/mc"),
+            "",
+            &crate::net::ProxyConfig {
+                enabled: true,
+                mode: "custom".into(),
+                url: "socks5://127.0.0.1:1080".into(),
+            },
+        );
+        let socks_dbg = format!("{socks:?}");
+        assert!(socks_dbg.contains("-DsocksProxyHost=127.0.0.1"), "{socks_dbg}");
+        assert!(socks_dbg.contains("-DsocksProxyPort=1080"), "{socks_dbg}");
+        assert!(socks_dbg.contains("-DsocksProxyVersion=5"), "{socks_dbg}");
     }
 
     #[test]

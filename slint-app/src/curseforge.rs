@@ -85,6 +85,7 @@ pub fn client() -> &'static reqwest::Client {
     static C: once_cell::sync::OnceCell<reqwest::Client> = once_cell::sync::OnceCell::new();
     C.get_or_init(|| {
         reqwest::Client::builder()
+            .no_proxy()
             .connect_timeout(Duration::from_secs(12))
             .timeout(Duration::from_secs(30))
             .gzip(true)

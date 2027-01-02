@@ -101,10 +101,17 @@ pub(crate) fn init(settings: &crate::settings::Settings) {
     write_line(
         Level::Info,
         &format!(
-            "下载：引擎={} 线程={} 源={}",
+            "下载：引擎={} 线程={} 源={} 代理={}",
             if settings.download_engine.is_empty() { "v2" } else { settings.download_engine.as_str() },
             settings.download_threads,
-            if settings.mirror.is_empty() { "official" } else { settings.mirror.as_str() }
+            if settings.mirror.is_empty() { "official" } else { settings.mirror.as_str() },
+            if !settings.proxy_enabled {
+                "关闭"
+            } else if settings.proxy_mode == "custom" {
+                "手动"
+            } else {
+                "自动跟随"
+            }
         ),
     );
     write_line(Level::Info, &format!("账号：{} 个", settings.accounts.len()));

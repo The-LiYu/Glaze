@@ -38,6 +38,38 @@ pub(crate) fn normalize_theme(value: &str) -> &str {
     }
 }
 
+pub(crate) fn normalize_proxy_mode(value: &str) -> &'static str {
+    match value {
+        "custom" => "custom",
+        _ => "system",
+    }
+}
+
+pub(crate) fn validate_proxy_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请填写代理地址，例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7890".into());
+    }
+    let url = reqwest::Url::parse(trimmed)
+        .map_err(|_| "代理地址格式无效，请使用 http://、https:// 或 socks5:// 开头".to_string())?;
+    let scheme = url.scheme();
+    let is_socks = matches!(scheme, "socks4" | "socks4a" | "socks5" | "socks5h");
+    if !matches!(scheme, "http" | "https") && !is_socks {
+        return Err("仅支持 http、https、socks4、socks4a、socks5、socks5h 协议".into());
+    }
+    if url.host_str().is_none_or(|h| h.trim().is_empty()) {
+        return Err("代理地址缺少主机名".into());
+    }
+    if is_socks && url.port().is_none() {
+        return Err("SOCKS 代理地址必须包含端口号，例如 socks5://127.0.0.1:1080".into());
+    }
+    if !is_socks && url.port_or_known_default().is_none() {
+        return Err("代理地址缺少有效端口号".into());
+    }
+    reqwest::Proxy::all(trimmed).map_err(|e| format!("代理地址无效：{e}"))?;
+    Ok(trimmed.to_string())
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Account {
     #[serde(default)]
@@ -130,6 +162,12 @@ pub struct Settings {
     pub theme: String,
     /// 下载引擎：v2（全局调度，默认）| v1（旧的分段下载，出问题可切回）
     pub download_engine: String,
+    /// 是否开启网络代理（仅用于游戏下载、资源文件下载与启动器版本更新）
+    pub proxy_enabled: bool,
+    /// 代理方式：system（自动跟随系统代理，默认）| custom（手动代理地址）
+    pub proxy_mode: String,
+    /// 手动代理地址（如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7890）
+    pub proxy_url: String,
     pub memory_mb: u32,
     /// 自动按物理内存分配 Xmx（开启时忽略 memory_mb）
     pub auto_memory: bool,
@@ -191,6 +229,9 @@ impl Default for Settings {
             download_threads: 32,
             theme: "obsidian".into(),
             download_engine: "v2".into(),
+            proxy_enabled: false,
+            proxy_mode: "system".into(),
+            proxy_url: String::new(),
             memory_mb: 4096,
             auto_memory: true,
             optimize_jvm: true,
@@ -256,6 +297,8 @@ impl Settings {
             s.window_mode = "window".into();
         }
         s.theme = normalize_theme(&s.theme).into();
+        s.proxy_mode = normalize_proxy_mode(&s.proxy_mode).into();
+        s.proxy_url = s.proxy_url.trim().to_string();
         // 老配置没有 Key 来源，默认用内置托管 Key
         if !matches!(s.curseforge_key_mode.as_str(), "builtin" | "personal") {
             s.curseforge_key_mode = "builtin".into();
@@ -381,6 +424,45 @@ mod tests {
 
         for invalid in ["0", "65", "1321231", "abc", "１２", "线程"] {
             assert_eq!(parse_download_threads(invalid), DownloadThreadsInput::Invalid, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn legacy_config_defaults_to_proxy_disabled() {
+        let settings: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!settings.proxy_enabled);
+        assert_eq!(settings.proxy_mode, "system");
+        assert_eq!(settings.proxy_url, "");
+    }
+
+    #[test]
+    fn normalize_proxy_mode_handles_known_and_unknown_values() {
+        assert_eq!(super::normalize_proxy_mode("custom"), "custom");
+        assert_eq!(super::normalize_proxy_mode("system"), "system");
+        assert_eq!(super::normalize_proxy_mode(""), "system");
+        assert_eq!(super::normalize_proxy_mode("invalid"), "system");
+    }
+
+    #[test]
+    fn validate_proxy_url_accepts_valid_and_rejects_invalid() {
+        for ok in [
+            "http://127.0.0.1:7890",
+            "https://proxy.example.com:8443",
+            "socks5://127.0.0.1:1080",
+            "socks5h://user:pass@127.0.0.1:1080",
+        ] {
+            assert!(super::validate_proxy_url(ok).is_ok(), "{ok:?}");
+        }
+        for bad in [
+            "",
+            "   ",
+            "ftp://127.0.0.1:21",
+            "http://",
+            "socks5://127.0.0.1",
+            "socks4://127.0.0.1",
+            "not-a-url",
+        ] {
+            assert!(super::validate_proxy_url(bad).is_err(), "{bad:?}");
         }
     }
 }

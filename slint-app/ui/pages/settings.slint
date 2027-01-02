@@ -115,6 +115,9 @@ export component SettingsPage inherits Rectangle {
     // ---- 页面内可写（双向） ----
     in-out property <int> page;
     in-out property <string> cfg-mirror;
+    in-out property <bool> cfg-proxy-enabled;
+    in-out property <string> cfg-proxy-mode;
+    in-out property <string> cfg-proxy-url;
     in-out property <string> cfg-theme;
     // 个人 CurseForge API Key（只写进本机配置文件）
     in-out property <string> cfg-cf-key;
@@ -240,6 +243,36 @@ export component SettingsPage inherits Rectangle {
                                         edited => { root.cfg-changed(); }
                                     }
                                     Text { text: "线程"; color: Theme.text-secondary; font-size: Theme.font-small; vertical-alignment: center; }
+                                }
+                            }
+                            FieldRow {
+                                label: "网络代理";
+                                desc: "开启后自动走代理流量，仅用于游戏下载、资源文件下载与启动器版本更新。";
+                                Switch { checked: root.cfg-proxy-enabled; toggled(v) => { root.cfg-proxy-enabled = v; root.cfg-changed(); } }
+                            }
+                            if root.cfg-proxy-enabled : FieldRow {
+                                label: "代理方式";
+                                desc: root.cfg-proxy-mode == "custom" ? "使用下方填写的代理地址（支持 HTTP / HTTPS / SOCKS5）。" : "自动跟随 Windows 系统代理及 HTTP_PROXY / HTTPS_PROXY 环境变量。";
+                                HorizontalLayout {
+                                    width: 100%;
+                                    spacing: 6px;
+                                    Chip { text: "自动跟随"; active: root.cfg-proxy-mode != "custom"; clicked => { root.cfg-proxy-mode = "system"; root.cfg-changed(); } }
+                                    Chip { text: "手动代理"; active: root.cfg-proxy-mode == "custom"; clicked => { root.cfg-proxy-mode = "custom"; root.cfg-changed(); } }
+                                }
+                            }
+                            if root.cfg-proxy-enabled && root.cfg-proxy-mode == "custom" : FieldRow {
+                                label: "代理地址";
+                                desc: root.cfg-proxy-url == "" ? "填写后点「保存」生效，例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7890。" : "已填写，点「保存」后立即生效。";
+                                HorizontalLayout {
+                                    width: 100%;
+                                    spacing: 8px;
+                                    InsInput {
+                                        value <=> root.cfg-proxy-url;
+                                        placeholder: "http://127.0.0.1:7890";
+                                        width: 260px;
+                                        horizontal-stretch: 0;
+                                    }
+                                    GhostButton { text: "保存"; clicked => { root.cfg-changed(); } }
                                 }
                             }
                             FieldRow {

@@ -743,6 +743,9 @@ export component AppWindow inherits Window {
     in-out property <bool> cfg-isolation: true;
     in-out property <bool> cfg-update-dialog: true;
     in-out property <string> cfg-mirror: "official";
+    in-out property <bool> cfg-proxy-enabled: false;
+    in-out property <string> cfg-proxy-mode: "system";
+    in-out property <string> cfg-proxy-url: "";
     // 设置页里填的个人 CurseForge API Key
     in-out property <string> cfg-cf-key: "";
     // CurseForge API Key 来源：builtin | personal
@@ -1507,6 +1510,9 @@ export component AppWindow inherits Window {
                     acc-sub: root.acc-sub;
                     page <=> root.page;
                     cfg-mirror <=> root.cfg-mirror;
+                    cfg-proxy-enabled <=> root.cfg-proxy-enabled;
+                    cfg-proxy-mode <=> root.cfg-proxy-mode;
+                    cfg-proxy-url <=> root.cfg-proxy-url;
                     cfg-theme <=> root.cfg-theme;
                     cfg-cf-key <=> root.cfg-cf-key;
                     cfg-cf-mode <=> root.cfg-cf-mode;

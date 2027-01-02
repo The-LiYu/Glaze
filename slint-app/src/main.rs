@@ -258,6 +258,10 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     }
     ui.set_cfg_mirror(SharedString::from(settings.mirror.as_str()));
+    net::set_proxy(net::ProxyConfig::from_settings(&settings));
+    ui.set_cfg_proxy_enabled(settings.proxy_enabled);
+    ui.set_cfg_proxy_mode(SharedString::from(settings.proxy_mode.as_str()));
+    ui.set_cfg_proxy_url(SharedString::from(settings.proxy_url.as_str()));
     ui.set_cfg_theme(SharedString::from(settings.theme.as_str()));
     // CurseForge Key 来源与个人 key：灌进全局，界面同时记一份「填没填」
     curseforge::set_mode(&settings.curseforge_key_mode);

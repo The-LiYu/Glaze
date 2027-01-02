@@ -64,7 +64,7 @@ pub(crate) fn write_meta_cache(key: &str, text: &str) {
 }
 
 pub(crate) async fn fetch_text(url: &str) -> Result<String, String> {
-    let resp = net::client()
+    let resp = net::proxy_client()
         .get(url)
         .timeout(META_TIMEOUT)
         .send()

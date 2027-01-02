@@ -35,8 +35,8 @@ impl reqwest::dns::Resolve for PreferIpv4 {
     }
 }
 
-fn build_client(pinned: Option<(&str, IpAddr)>) -> Client {
-    let mut b = Client::builder()
+fn base_client_builder() -> reqwest::ClientBuilder {
+    Client::builder()
         .dns_resolver(Arc::new(PreferIpv4))
         .connect_timeout(Duration::from_secs(20))
         // 下载没有总时长上限（294MB 在 200KB/s 下要 25 分钟，按总时长掐会把正常下载干掉），
@@ -47,17 +47,136 @@ fn build_client(pinned: Option<(&str, IpAddr)>) -> Client {
         // PCL2 全程 HTTP/1.1；实测这条线路的 h2 会握手正常但不出数据，统一降级。
         .http1_only()
         .user_agent(crate::USER_AGENT)
-        .pool_max_idle_per_host(32);
+        .pool_max_idle_per_host(32)
+}
+
+fn build_client(pinned: Option<(&str, IpAddr)>) -> Client {
+    let mut b = base_client_builder().no_proxy();
     if let Some((host, ip)) = pinned {
         b = b.resolve(host, std::net::SocketAddr::new(ip, 443));
     }
     b.build().expect("failed to build http client")
 }
 
-/// 全局 HTTP client；返回克隆，内部共享同一个连接池
+/// 全局直连 HTTP client；严格绕过系统与环境变量代理。
 pub fn client() -> Client {
     static C: OnceCell<Client> = OnceCell::new();
     C.get_or_init(|| build_client(None)).clone()
+}
+
+/// 代理配置（仅用于游戏下载、资源文件下载与启动器版本更新）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProxyConfig {
+    pub enabled: bool,
+    /// system（自动跟随系统代理与环境变量）| custom（手动代理地址）
+    pub mode: String,
+    pub url: String,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: "system".into(),
+            url: String::new(),
+        }
+    }
+}
+
+impl ProxyConfig {
+    pub fn from_settings(s: &crate::settings::Settings) -> Self {
+        Self {
+            enabled: s.proxy_enabled,
+            mode: crate::settings::normalize_proxy_mode(&s.proxy_mode).into(),
+            url: s.proxy_url.trim().to_string(),
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if self.mode == "custom" {
+            crate::settings::validate_proxy_url(&self.url).is_ok()
+        } else {
+            true
+        }
+    }
+}
+
+const SYSTEM_PROXY_CLIENT_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct ProxyState {
+    initialized: bool,
+    config: ProxyConfig,
+    cached: Option<(Instant, Client)>,
+}
+
+fn proxy_state() -> &'static Mutex<ProxyState> {
+    static S: OnceCell<Mutex<ProxyState>> = OnceCell::new();
+    S.get_or_init(|| Mutex::new(ProxyState::default()))
+}
+
+pub(crate) fn build_proxy_client(cfg: &ProxyConfig) -> Result<Client, String> {
+    let mut b = base_client_builder();
+    if !cfg.is_active() {
+        b = b.no_proxy();
+    } else if cfg.mode == "custom" {
+        let proxy = reqwest::Proxy::all(&cfg.url).map_err(|e| format!("代理配置无效：{e}"))?;
+        b = b.proxy(proxy);
+    }
+    b.build().map_err(|e| format!("创建代理客户端失败：{e}"))
+}
+
+/// 更新全局代理配置并清空缓存的代理客户端。
+pub fn set_proxy(cfg: ProxyConfig) {
+    let mut state = proxy_state().lock().unwrap_or_else(|e| e.into_inner());
+    state.initialized = true;
+    state.config = cfg;
+    state.cached = None;
+}
+
+/// 读取当前生效的代理配置；尚未初始化时从配置文件懒加载一次。
+pub fn proxy_config() -> ProxyConfig {
+    let mut state = proxy_state().lock().unwrap_or_else(|e| e.into_inner());
+    if !state.initialized {
+        state.config = ProxyConfig::from_settings(&crate::settings::Settings::load());
+        state.initialized = true;
+    }
+    state.config.clone()
+}
+
+pub fn proxy_enabled() -> bool {
+    proxy_config().is_active()
+}
+
+/// 可走代理的 HTTP client；仅用于游戏下载、资源文件下载与启动器版本更新。
+pub fn proxy_client() -> Client {
+    let mut state = proxy_state().lock().unwrap_or_else(|e| e.into_inner());
+    if !state.initialized {
+        state.config = ProxyConfig::from_settings(&crate::settings::Settings::load());
+        state.initialized = true;
+    }
+    if !state.config.is_active() {
+        return client();
+    }
+    let is_system = state.config.mode != "custom";
+    if let Some((built_at, cached)) = &state.cached {
+        if !is_system || built_at.elapsed() < SYSTEM_PROXY_CLIENT_TTL {
+            return cached.clone();
+        }
+    }
+    match build_proxy_client(&state.config) {
+        Ok(c) => {
+            state.cached = Some((Instant::now(), c.clone()));
+            c
+        }
+        Err(e) => {
+            crate::log_warn!("[proxy] {e}，已回退直连");
+            client()
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -238,6 +357,10 @@ pub async fn download_client(url: &str) -> Client {
         let mut next = NEXT.get_or_init(|| tokio::sync::Mutex::new(Instant::now())).lock().await;
         tokio::time::sleep_until((*next).into()).await;
         *next = Instant::now() + BMCL_REQUEST_GAP;
+    }
+    // 开启代理时直接走代理客户端，不做国内 DoH 边缘 IP 钉扎（否则会与代理路由冲突）。
+    if proxy_enabled() {
+        return proxy_client();
     }
     if !needs_edge_pick(&host) {
         return client();
@@ -1774,7 +1897,7 @@ pub(crate) async fn get_checked_json<T: serde::de::DeserializeOwned>(
     let mut last = String::new();
     for url in mirror.candidates(official_url) {
         let result = async {
-            let resp = client().get(&url).timeout(Duration::from_secs(60))
+            let resp = proxy_client().get(&url).timeout(Duration::from_secs(60))
                 .send().await.map_err(|e| e.to_string())?;
             if url.starts_with("https://") && resp.url().scheme() != "https" {
                 return Err("清单地址发生 HTTPS 降级".to_string());
@@ -1798,7 +1921,7 @@ pub async fn get_json<T: serde::de::DeserializeOwned>(mirror: &Mirror, official_
 
 /// 安装器摘要只取自官方 Maven。明确不存在和请求/格式失败必须分开处理。
 pub async fn maven_sha1(official_url: &str) -> Result<Option<String>, String> {
-    let resp = client().get(format!("{official_url}.sha1"))
+    let resp = proxy_client().get(format!("{official_url}.sha1"))
         .timeout(Duration::from_secs(20)).send().await
         .map_err(|e| format!("读取安装器校验文件失败：{e}"))?;
     if resp.url().scheme() != "https" {
@@ -1832,7 +1955,7 @@ fn content_range_total(value: &str) -> Option<u64> {
 /// 206 读 `Content-Range` 的总量；服务端不认 Range 回 200 时退回 `Content-Length`，
 /// 响应体不读直接丢掉。
 async fn probe_size_one(url: &str) -> u64 {
-    let Ok(resp) = client()
+    let Ok(resp) = proxy_client()
         .get(url)
         .header(reqwest::header::ACCEPT_ENCODING, "identity")
         .header("Range", "bytes=0-0")
@@ -3029,6 +3152,83 @@ mod tests {
             report(&format!("curseforge-{slug}"), start, result);
         }
         assert!(errors.is_empty(), "真实业务失败：{errors:?}");
+    }
+
+    #[test]
+    fn proxy_config_active_state() {
+        let off = ProxyConfig { enabled: false, mode: "system".into(), url: String::new() };
+        assert!(!off.is_active());
+
+        let sys = ProxyConfig { enabled: true, mode: "system".into(), url: String::new() };
+        assert!(sys.is_active());
+
+        let custom_ok = ProxyConfig {
+            enabled: true,
+            mode: "custom".into(),
+            url: "http://127.0.0.1:7890".into(),
+        };
+        assert!(custom_ok.is_active());
+
+        let custom_empty = ProxyConfig { enabled: true, mode: "custom".into(), url: String::new() };
+        assert!(!custom_empty.is_active());
+
+        let custom_bad = ProxyConfig {
+            enabled: true,
+            mode: "custom".into(),
+            url: "socks5://127.0.0.1".into(),
+        };
+        assert!(!custom_bad.is_active());
+    }
+
+    #[tokio::test]
+    async fn custom_proxy_client_routes_through_http_proxy_and_direct_does_not() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = "proxied-ok";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            req
+        });
+
+        let cfg = ProxyConfig {
+            enabled: true,
+            mode: "custom".into(),
+            url: format!("http://{addr}"),
+        };
+        let proxied = build_proxy_client(&cfg).unwrap();
+        let resp = proxied
+            .get("http://example.invalid/glaze-proxy-test")
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.text().await.unwrap(), "proxied-ok");
+        let req_line = server.await.unwrap();
+        assert!(
+            req_line.starts_with("GET http://example.invalid/glaze-proxy-test "),
+            "unexpected proxy request: {req_line}"
+        );
+
+        let direct = build_client(None);
+        assert!(
+            direct
+                .get("http://example.invalid/glaze-proxy-test")
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await
+                .is_err()
+        );
     }
 }
 

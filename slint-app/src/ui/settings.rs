@@ -367,6 +367,19 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             }
             cfg.update_dialog = u.get_cfg_update_dialog();
             cfg.mirror = u.get_cfg_mirror().to_string();
+            let proxy_enabled = u.get_cfg_proxy_enabled();
+            let proxy_mode = settings::normalize_proxy_mode(u.get_cfg_proxy_mode().as_ref()).to_string();
+            let proxy_url = u.get_cfg_proxy_url().trim().to_string();
+            if proxy_enabled && proxy_mode == "custom" && !proxy_url.is_empty() {
+                if let Err(msg) = settings::validate_proxy_url(&proxy_url) {
+                    u.set_toast_text(SharedString::from(msg));
+                    u.set_show_toast(true);
+                    return;
+                }
+            }
+            cfg.proxy_enabled = proxy_enabled;
+            cfg.proxy_mode = proxy_mode;
+            cfg.proxy_url = proxy_url;
             // CurseForge key：去掉粘贴时带进来的空白，空串表示不限（资源页会给提示）
             cfg.curseforge_key = u.get_cfg_cf_key().trim().to_string();
             let cf_mode = u.get_cfg_cf_mode().to_string();
@@ -382,6 +395,7 @@ pub fn bind(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
             cfg.height = num(u.get_cfg_win_h(), cfg.height.max(240), 240, 4320);
             let show_toast = match cfg.save() {
                 Ok(_) => {
+                    net::set_proxy(net::ProxyConfig::from_settings(&cfg));
                     cache::set_limit(cfg.cache_limit_mib);
                     // key 与来源立刻生效：资源页提示条、详情页请求都用新值，不用重启
                     curseforge::set_mode(&cfg.curseforge_key_mode);

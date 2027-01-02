@@ -144,7 +144,7 @@ pub(crate) fn check_latest() -> Result<Release, String> {
         .build()
         .map_err(|e| format!("无法创建运行时：{e}"))?;
     rt.block_on(async {
-        let resp = net::client()
+        let resp = net::proxy_client()
             .get(API_LATEST)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
@@ -216,7 +216,7 @@ fn fetch_sha_text(url: &str) -> Result<String, String> {
         .build()
         .map_err(|e| format!("无法创建运行时：{e}"))?;
     rt.block_on(async {
-        let resp = net::client()
+        let resp = net::proxy_client()
             .get(url)
             .timeout(Duration::from_secs(20))
             .send()
@@ -233,13 +233,25 @@ fn fetch_sha_text(url: &str) -> Result<String, String> {
     })
 }
 
-fn release_download_sources(url: &str) -> Vec<String> {
+fn release_download_sources_for(url: &str, proxy_enabled: bool) -> Vec<String> {
     let mut sources = Vec::with_capacity(RELEASE_ACCELERATORS.len() + 1);
-    if url.starts_with("https://github.com/") {
-        sources.extend(RELEASE_ACCELERATORS.iter().map(|prefix| format!("{prefix}{url}")));
+    if proxy_enabled {
+        sources.push(url.to_string());
+        if url.starts_with("https://github.com/") {
+            sources.extend(RELEASE_ACCELERATORS.iter().map(|prefix| format!("{prefix}{url}")));
+        }
+    } else {
+        if url.starts_with("https://github.com/") {
+            sources.extend(RELEASE_ACCELERATORS.iter().map(|prefix| format!("{prefix}{url}")));
+        }
+        sources.push(url.to_string());
     }
-    sources.push(url.to_string());
     sources
+}
+
+#[cfg(test)]
+fn release_download_sources(url: &str) -> Vec<String> {
+    release_download_sources_for(url, false)
 }
 
 /// 取期望的 SHA256：优先用 GitHub API 返回的资产 digest；缺失时从 GitHub 下载 `.sha256`。
@@ -274,7 +286,7 @@ fn download_source<F: FnMut(u64, u64)>(
 ) -> Result<(), String> {
     on_prog(0, total);
     rt.block_on(async {
-        let resp = net::client()
+        let resp = net::proxy_client()
             .get(url)
             .timeout(Duration::from_secs(600))
             .send()
@@ -329,7 +341,7 @@ pub(crate) fn download_and_stage<F: FnMut(u64, u64)>(
         .map_err(|e| format!("无法创建运行时：{e}"))?;
 
     let mut last_err = "下载更新包失败".to_string();
-    for url in release_download_sources(&rel.zip_url) {
+    for url in release_download_sources_for(&rel.zip_url, net::proxy_enabled()) {
         let path = dir.join(format!("{}.zip.part", uuid::Uuid::new_v4()));
         if !crate::cache::safe_target(&path) {
             return Err("更新缓存路径无效".into());
@@ -436,6 +448,18 @@ mod tests {
         assert_eq!(
             release_download_sources("https://example.com/Glaze.zip"),
             ["https://example.com/Glaze.zip"]
+        );
+        assert_eq!(
+            release_download_sources_for(
+                "https://github.com/The-LiYu/Glaze/releases/download/v1.0.1/Glaze.zip",
+                true
+            ),
+            [
+                "https://github.com/The-LiYu/Glaze/releases/download/v1.0.1/Glaze.zip",
+                "https://gh-proxy.com/https://github.com/The-LiYu/Glaze/releases/download/v1.0.1/Glaze.zip",
+                "https://ghproxy.net/https://github.com/The-LiYu/Glaze/releases/download/v1.0.1/Glaze.zip",
+                "https://ghfast.top/https://github.com/The-LiYu/Glaze/releases/download/v1.0.1/Glaze.zip",
+            ]
         );
     }
 
