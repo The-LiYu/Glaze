@@ -1,6 +1,6 @@
 # Privacy Policy — Glaze
 
-Last updated: 2026-12-29
+Last updated: 2027-01-02
 
 Glaze is an unofficial, non-commercial Minecraft: Java Edition launcher. It is a local desktop
 application (Windows 10/11 x64, x86 and ARM64) built with Rust + Slint. This document explains what data the
@@ -56,6 +56,9 @@ contain them, so delete an existing `logs\latest-command.txt` when upgrading.
   sends your personal key directly to the official API in the `x-api-key` header.
 - File hosts in the CurseForge API response — resource file downloads, independent of the selected metadata mode.
 - `search.mcmod.cn` — optional Chinese resource-name lookup
+- `mod.mcimirror.top` — asynchronous Chinese resource-description lookup. Sends public
+  Modrinth project IDs or CurseForge mod IDs, not account tokens or personal API keys;
+  responses are cached locally in `cache/res_translations.json`. The service can see the source IP.
 - `authlib-injector.yushi.moe` or its BMCLAPI mirror — only if Yggdrasil login needs to download
   the injector
 - The Yggdrasil server URL you enter — only when you use that optional account type
@@ -90,7 +93,7 @@ parental consent) are handled by Microsoft during sign-in; the launcher does not
 
 ## Third parties
 
-Microsoft, Xbox Live, Mojang, Modrinth, CurseForge, MC百科, any selected mirror, and any configured
+Microsoft, Xbox Live, Mojang, Modrinth, CurseForge, MC百科, MCIM, any selected mirror, and any configured
 Yggdrasil server process requests under their own privacy statements. These services can see your
 IP address and the requests made to them. In the default CurseForge mode, the Glaze-operated
 proxy also receives the resource metadata request and its source IP address; in personal-key mode,
@@ -110,7 +113,7 @@ GitHub Issues — <https://github.com/The-LiYu/Glaze/issues>
 
 # 隐私说明（中文）
 
-最后更新：2026-12-29
+最后更新：2027-01-02
 
 Glaze 是**非官方、非商业**的 Minecraft: Java Edition 启动器，本地桌面程序（Windows 10/11 x64、x86 和 ARM64，
 Rust + Slint）。本文说明它处理哪些数据、数据去了哪里。
@@ -161,6 +164,8 @@ Minecraft 的 `--accessToken` 和 `--session` 参数；旧版本生成的 `logs\
   `x-api-key` 头发送给 CurseForge。
 - CurseForge API 返回的文件服务器：下载资源文件，与所选元数据请求模式分开。
 - `search.mcmod.cn`：可选的中文资源名查询
+- `mod.mcimirror.top`：异步查询资源中文简介，发送公开的 Modrinth 项目 ID 或 CurseForge 模组 ID，
+  不发送账号令牌或个人 API Key。译文保存在本地 `cache/res_translations.json`，服务可见请求来源 IP。
 - `authlib-injector.yushi.moe` 或 BMCLAPI 镜像：仅 Yggdrasil 登录需要下载 injector 时访问
 - 用户填写的 Yggdrasil 认证服务器：仅使用该登录方式时访问
 - 你选择的 Minecraft 服务器：仅主动查询状态时进行 DNS 解析（使用域名时）和 TCP 状态请求；
@@ -188,7 +193,7 @@ Minecraft 的 `--accessToken` 和 `--session` 参数；旧版本生成的 `logs\
 
 ## 第三方
 
-微软、Xbox Live、Mojang、Modrinth、CurseForge、MC 百科、你选择的镜像和配置的 Yggdrasil
+微软、Xbox Live、Mojang、Modrinth、CurseForge、MC 百科、MCIM、你选择的镜像和配置的 Yggdrasil
 服务器按各自的隐私声明处理请求；这些服务可看到你的 IP 和对应请求。默认 CurseForge 模式下，
 Glaze 托管代理还会收到资源元数据请求和来源 IP；个人 Key 模式则由客户端直连 CurseForge。
 
