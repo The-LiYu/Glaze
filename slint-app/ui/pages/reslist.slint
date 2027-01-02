@@ -83,27 +83,48 @@ export component ResListPage inherits Rectangle {
                     vertical-alignment: center;
                 }
                 Rectangle { }
-                Rectangle {
+                seg-track := Rectangle {
+                    property <length> pad: 3px;
+                    property <length> gap: 2px;
+                    property <length> tab-w: 98px;
+                    width: self.pad * 2 + self.tab-w * 2 + self.gap;
                     height: 34px;
-                    border-radius: Theme.radius-control;
+                    border-radius: Theme.radius-card;
                     background: Theme.inset;
                     border-width: 1px;
-                    border-color: Theme.border-subtle;
+                    border-color: Theme.border-default;
+
+                    // 滑动选中指示块（参考主页 VersionHighlight 动效曲线）
+                    Rectangle {
+                        x: seg-track.pad + (root.res-src == 1 ? seg-track.tab-w + seg-track.gap : 0px);
+                        y: seg-track.pad;
+                        width: seg-track.tab-w;
+                        height: parent.height - seg-track.pad * 2;
+                        border-radius: 7px;
+                        background: Theme.light-theme ? Theme.surface-1 : Theme.accent-soft-strong;
+                        border-width: 1px;
+                        border-color: Theme.accent-border;
+                        drop-shadow-blur: Theme.light-theme ? 6px : 4px;
+                        drop-shadow-offset-y: 1px;
+                        drop-shadow-color: Theme.shadow;
+                        animate x { duration: 220ms; easing: cubic-bezier(0.22, 0.61, 0.36, 1); }
+                    }
+
                     HorizontalLayout {
-                        padding: 3px;
-                        spacing: 3px;
+                        padding: seg-track.pad;
+                        spacing: seg-track.gap;
                         for src[index] in ["Modrinth", "CurseForge"] : Rectangle {
-                            width: 96px;
-                            height: 26px;
-                            border-radius: Theme.radius-sm;
-                            background: root.res-src == index ? Theme.accent-soft : (src-tab.has-hover ? Theme.control-bg : transparent);
-                            border-width: root.res-src == index ? 1px : 0px;
-                            border-color: Theme.accent-border;
+                            width: seg-track.tab-w;
+                            height: seg-track.height - seg-track.pad * 2;
+                            border-radius: 7px;
+                            background: root.res-src != index && src-tab.has-hover ? Theme.control-bg : transparent;
+                            animate background { duration: Theme.motion-fast; }
                             Text {
                                 text: src;
-                                color: root.res-src == index ? Theme.accent-text : Theme.text-secondary;
+                                color: root.res-src == index ? Theme.accent-text : (src-tab.has-hover ? Theme.text-primary : Theme.text-secondary);
+                                animate color { duration: Theme.motion-base; easing: ease-out; }
                                 font-size: Theme.font-small;
-                                font-weight: root.res-src == index ? 600 : 400;
+                                font-weight: root.res-src == index ? 600 : 500;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
                             }
