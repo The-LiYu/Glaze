@@ -6,7 +6,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   verify:
@@ -29,6 +29,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -48,6 +50,7 @@ jobs:
           $match = Select-String -Path slint-app/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
           if (-not $match) { throw "cannot read version from slint-app/Cargo.toml" }
           $ver = $match.Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_NAME -cne "v$ver") { throw "Release tag does not match package version" }
           $name = "Glaze-v$ver-${{ matrix.label }}.zip"
           $exe = "slint-app/target/${{ matrix.triple }}/release/glaze-slint.exe"
           if (-not (Test-Path $exe)) { throw "missing build output: $exe" }
@@ -65,7 +68,41 @@ jobs:
           name: ${{ matrix.label }}
           path: dist/Glaze-*
 
-      - name: Publish to GitHub Release
+  publish:
+    needs: build
+    runs-on: windows-2025
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: windows-*
+          merge-multiple: true
+      - name: Validate release packages
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $match = Select-String -Path slint-app/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $match) { throw 'Cannot read package version' }
+          $version = $match.Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_NAME -cne "v$version") { throw 'Release tag does not match package version' }
+          $expected = @()
+          foreach ($arch in @('x64','x86','arm64')) {
+            $name = "Glaze-v$version-windows-$arch.zip"
+            $expected += $name, "$name.sha256"
+            $zip = Join-Path dist $name
+            $checksum = Join-Path dist "$name.sha256"
+            if (!(Test-Path -LiteralPath $zip -PathType Leaf) -or !(Test-Path -LiteralPath $checksum -PathType Leaf)) { throw "Missing package: $name" }
+            $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ((Get-Content -LiteralPath $checksum -Raw).Trim() -cne "$actual  $name") { throw "Checksum mismatch: $name" }
+          }
+          $files = @(Get-ChildItem -LiteralPath dist -File | Select-Object -ExpandProperty Name)
+          if ($files.Count -ne $expected.Count -or @(Compare-Object $expected $files).Count -ne 0) { throw 'Unexpected release artifact set' }
+      - name: Publish verified packages
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -86,19 +123,12 @@ jobs:
             on { print }
           ' CHANGELOG.md > "$notes_file"
           if [ ! -s "$notes_file" ]; then
-            echo "CHANGELOG.md 缺少 ${tag} 的更新日志" >&2
+            echo "Missing release notes for $tag" >&2
             exit 1
           fi
-          if ! gh release view "$tag" >/dev/null 2>&1; then
-            gh release create "$tag" --title "$tag" --notes-file "$notes_file" || true
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release already exists; review it before publishing again" >&2
+            exit 1
           fi
-          for attempt in 1 2 3; do
-            if gh release upload "$tag" dist/Glaze-* --clobber; then
-              exit 0
-            fi
-            if [ "$attempt" = 3 ]; then
-              exit 1
-            fi
-            echo "upload failed (attempt $attempt), retrying..."
-            sleep 10
-          done
+          gh release create "$tag" --verify-tag --title "$tag" --notes-file "$notes_file" --draft dist/Glaze-*
+          gh release edit "$tag" --draft=false

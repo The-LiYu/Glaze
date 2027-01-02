@@ -1,5 +1,6 @@
 use crate::report::Emitter;
 use serde::Serialize;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -33,7 +34,17 @@ pub(crate) fn parse_major(version: &str) -> Option<u32> {
 }
 
 fn read_release(home: &Path) -> Option<(u32, String)> {
-    let text = std::fs::read_to_string(home.join("release")).ok()?;
+    const MAX_RELEASE_BYTES: u64 = 64 * 1024;
+    let file = std::fs::File::open(home.join("release")).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_RELEASE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_RELEASE_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
     let mut major = None;
     let mut vendor = String::new();
     for line in text.lines() {
@@ -74,12 +85,21 @@ fn java_exe_name() -> &'static str {
     if cfg!(windows) { "java.exe" } else { "java" }
 }
 
-fn info_from_home(home: &Path, source: &str) -> Option<JavaInfo> {
-    let exe = home.join("bin").join(java_exe_name());
-    if !exe.exists() {
+// Discovery only reads runtime metadata; executing Java is reserved for installation or launch.
+fn release_for_executable(exe: &Path) -> Option<(u32, String)> {
+    let canonical = exe.canonicalize().ok()?;
+    if !canonical.is_file() {
         return None;
     }
-    let (major, vendor) = read_release(home).or_else(|| probe(&exe))?;
+    read_release(canonical.parent()?.parent()?)
+}
+
+fn info_from_home(home: &Path, source: &str) -> Option<JavaInfo> {
+    let exe = home.join("bin").join(java_exe_name());
+    if !exe.is_file() {
+        return None;
+    }
+    let (major, vendor) = read_release(home)?;
     Some(JavaInfo {
         path: exe.to_string_lossy().to_string(),
         major,
@@ -139,7 +159,7 @@ pub fn detect(manual: &str) -> Vec<JavaInfo> {
         let p = PathBuf::from(manual.trim());
         let exe = if p.is_dir() { p.join("bin").join(java_exe_name()) } else { p };
         if exe.exists() {
-            if let Some((major, vendor)) = probe(&exe) {
+            if let Some((major, vendor)) = release_for_executable(&exe) {
                 list.push(JavaInfo {
                     path: exe.to_string_lossy().to_string(),
                     major,
@@ -156,7 +176,7 @@ pub fn detect(manual: &str) -> Vec<JavaInfo> {
             let p = entry.path();
             let exe = p.join("bin").join(java_exe_name());
             if exe.exists() {
-                if let Some((major, vendor)) = probe(&exe) {
+                if let Some((major, vendor)) = release_for_executable(&exe) {
                     push_unique(
                         &mut list,
                         JavaInfo {
@@ -230,7 +250,7 @@ pub fn detect(manual: &str) -> Vec<JavaInfo> {
             }
             let exe = dir.join(java_exe_name());
             if exe.exists() {
-                if let Some((major, vendor)) = probe(&exe) {
+                if let Some((major, vendor)) = release_for_executable(&exe) {
                     push_unique(
                         &mut list,
                         JavaInfo {
@@ -311,9 +331,28 @@ pub async fn ensure(
     component: &str,
     prog: &Progress,
 ) -> Result<PathBuf, String> {
+    // Keep manually selected legacy Java runtimes usable at explicit launch time.
+    if !settings.java_path.trim().is_empty() {
+        let path = PathBuf::from(settings.java_path.trim());
+        let exe = if path.is_dir() { path.join("bin").join(java_exe_name()) } else { path };
+        if exe.is_file()
+            && release_for_executable(&exe).or_else(|| probe(&exe)).is_some_and(|(major, _)| compatible(major, required))
+        {
+            return Ok(exe);
+        }
+    }
     let list = detect(&settings.java_path);
-    if let Some(found) = list.iter().find(|j| compatible(j.major, required)) {
-        return Ok(PathBuf::from(&found.path));
+    // A downloaded runtime may have metadata before all of its files are installed.
+    // Validate the chosen managed runtime only when launching, not during UI discovery.
+    let managed_root = paths::runtimes_dir();
+    for found in list.iter().filter(|j| compatible(j.major, required)) {
+        let exe = PathBuf::from(&found.path);
+        if exe.starts_with(&managed_root)
+            && !probe(&exe).is_some_and(|(major, _)| compatible(major, required))
+        {
+            continue;
+        }
+        return Ok(exe);
     }
 
     let mirror = Mirror::from_settings(settings);
@@ -470,6 +509,23 @@ pub fn resolve_memory(settings: &crate::settings::Settings) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_reads_standard_runtime_release_without_starting_java() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let home = std::env::temp_dir().join(format!("glaze-java-metadata-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        let exe = home.join("bin").join(java_exe_name());
+        std::fs::write(&exe, b"test fixture, not executable").unwrap();
+        std::fs::write(home.join("release"), "JAVA_VERSION=\"21.0.7\"\nIMPLEMENTOR=\"Example JDK\"\n").unwrap();
+        assert_eq!(release_for_executable(&exe), Some((21, "Example JDK".into())));
+        assert_eq!(info_from_home(&home, "test").unwrap().major, 21);
+        std::fs::remove_file(home.join("release")).unwrap();
+        assert!(info_from_home(&home, "test").is_none());
+        std::fs::remove_file(exe).unwrap();
+        std::fs::remove_dir(home.join("bin")).unwrap();
+        std::fs::remove_dir(home).unwrap();
+    }
 
     #[test]
     fn runtime_component_and_relative_paths_reject_traversal() {
