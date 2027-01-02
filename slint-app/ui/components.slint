@@ -435,6 +435,28 @@ export component Panel inherits Rectangle {
     border-color: Theme.border-subtle;
 }
 
+export component NavHighlight inherits Rectangle {
+    in property <bool> selected: false;
+    in property <length> target-y: 0px;
+    in property <length> target-height: 0px;
+    visible: root.selected;
+    y: root.target-y;
+    height: root.target-height;
+    border-radius: Theme.radius-card;
+    background: Theme.accent-soft;
+    animate y, height { duration: 220ms; easing: cubic-bezier(0.22, 0.61, 0.36, 1); }
+
+    // 左侧选中指示条：随选中滑块一起平移
+    Rectangle {
+        x: 0px;
+        y: 10px;
+        width: 3px;
+        height: max(0px, parent.height - 20px);
+        border-radius: 2px;
+        background: Theme.accent;
+    }
+}
+
 export component NavItem inherits Rectangle {
     accessible-role: button;
     accessible-label: root.count > 0 ? root.label + "，" + root.count + " 个任务进行中" : root.label;
@@ -444,20 +466,18 @@ export component NavItem inherits Rectangle {
     in property <int> icon: 0;
     in property <bool> active: false;
     callback clicked();
+    callback selection-geometry(length, length);
+    function report-selection() {
+        if (root.active) { root.selection-geometry(root.y, root.height); }
+    }
+    init => { root.report-selection(); }
+    changed active => { root.report-selection(); }
+    changed y => { root.report-selection(); }
+    changed height => { root.report-selection(); }
     height: 42px;
     border-radius: Theme.radius-card;
-    background: ta.pressed ? Theme.accent-soft-strong : (root.active ? Theme.accent-soft : (ta.has-hover ? Theme.control-bg : transparent));
+    background: ta.pressed ? Theme.accent-soft-strong : (!root.active && ta.has-hover ? Theme.control-bg : transparent);
     animate background { duration: 140ms; }
-
-    // 左侧选中指示条：只选中项有主题紫竖条
-    Rectangle {
-        x: 0px;
-        y: 10px;
-        width: 3px;
-        height: parent.height - 20px;
-        border-radius: 2px;
-        background: root.active ? Theme.accent : transparent;
-    }
 
     HorizontalLayout {
         width: 100%;
@@ -476,6 +496,7 @@ export component NavItem inherits Rectangle {
         Text {
             text: root.label;
             color: root.active ? Theme.accent-text : (ta.has-hover ? Theme.text-primary : Theme.text-secondary);
+            animate color { duration: Theme.motion-base; easing: ease-out; }
             font-size: Theme.font-body;
             font-weight: root.active ? 600 : 400;
             vertical-alignment: center;

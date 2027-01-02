@@ -22,7 +22,7 @@ import { DownloadsPage } from "pages/downloads.slint";
 import { HomePage } from "pages/home.slint";
 
 // 图标：全部用 Path 在 16×16 的 viewbox 里画，绕开字体缺字形的问题
-import { Ico, IconButton, GhostButton, PrimaryButton, DangerButton, QuickCard, Panel, NavItem, SearchBox, Chip, InsInput, Switch, FieldRow, VersionRow, DlRow, HeadAvatar, ResVerRow, ResCard, Tip } from "components.slint";
+import { Ico, IconButton, GhostButton, PrimaryButton, DangerButton, QuickCard, Panel, NavItem, NavHighlight, SearchBox, Chip, InsInput, Switch, FieldRow, VersionRow, DlRow, HeadAvatar, ResVerRow, ResCard, Tip } from "components.slint";
 import { Theme } from "theme.slint";
 
 // 模组安装确认框中的可选前置条目（稳定项目 ID 驱动切换）
@@ -1203,6 +1203,12 @@ export component AppWindow inherits Window {
                     height: 100%;
                     background: Theme.border-subtle;
                 }
+                nav-highlight := NavHighlight {
+                    x: 12px;
+                    width: parent.width - 24px;
+                    target-y: 42px;
+                    selected: nav-highlight.target-height > 0px;
+                }
                 VerticalLayout {
                     padding-top: 16px;
                     padding-bottom: 14px;
@@ -1220,14 +1226,15 @@ export component AppWindow inherits Window {
                             vertical-alignment: center;
                         }
                     }
-                    NavItem { icon: 0; label: "主页"; active: root.page == 0; clicked => { root.nav(0); } }
-                    NavItem { icon: 1; label: "游戏下载"; active: root.page == 1; clicked => { root.nav(1); } }
-                    NavItem { icon: 2; label: "资源下载"; active: root.page == 2; clicked => { root.nav(2); } }
+                    NavItem { icon: 0; label: "主页"; active: root.page == 0; selection-geometry(y, h) => { nav-highlight.target-y = y; nav-highlight.target-height = h; } clicked => { root.nav(0); } }
+                    NavItem { icon: 1; label: "游戏下载"; active: root.page == 1; selection-geometry(y, h) => { nav-highlight.target-y = y; nav-highlight.target-height = h; } clicked => { root.nav(1); } }
+                    NavItem { icon: 2; label: "资源下载"; active: root.page == 2; selection-geometry(y, h) => { nav-highlight.target-y = y; nav-highlight.target-height = h; } clicked => { root.nav(2); } }
                     download-nav := NavItem {
                         icon: 19;
                         label: "下载管理";
                         count: root.task-count;
                         active: root.page == 7;
+                        selection-geometry(y, h) => { nav-highlight.target-y = y; nav-highlight.target-height = h; }
                         clicked => {
                             if (root.page != 7) {
                                 root.downloads-origin = root.page;
@@ -1248,10 +1255,10 @@ export component AppWindow inherits Window {
                             vertical-alignment: center;
                         }
                     }
-                    NavItem { icon: 3; label: "版本设置"; active: root.page == 3; clicked => { root.nav(3); } }
-                    NavItem { icon: 9; label: "Mod 管理"; active: root.page == 6; clicked => { root.nav(6); } }
-                    NavItem { icon: 18; label: "皮肤"; active: root.page == 5; clicked => { root.nav(5); } }
-                    NavItem { icon: 4; label: "启动器设置"; active: root.page == 4; clicked => { root.nav(4); } }
+                    NavItem { icon: 3; label: "版本设置"; active: root.page == 3; selection-geometry(y, h) => { nav-highlight.target-y = y; nav-highlight.target-height = h; } clicked => { root.nav(3); } }
+                    NavItem { icon: 9; label: "Mod 管理"; active: root.page == 6; selection-geometry(y, h) => { nav-highlight.target-y = y; nav-highlight.target-height = h; } clicked => { root.nav(6); } }
+                    NavItem { icon: 18; label: "皮肤"; active: root.page == 5; selection-geometry(y, h) => { nav-highlight.target-y = y; nav-highlight.target-height = h; } clicked => { root.nav(5); } }
+                    NavItem { icon: 4; label: "启动器设置"; active: root.page == 4; selection-geometry(y, h) => { nav-highlight.target-y = y; nav-highlight.target-height = h; } clicked => { root.nav(4); } }
                     Rectangle { }
                     VerticalLayout {
                         padding-left: 10px;
