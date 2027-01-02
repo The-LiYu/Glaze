@@ -39,6 +39,8 @@
 
 升级可按启动器的新版本提示更新（可在设置页关闭「启动时发现新版本」），也可退出程序后下载、校验并解压新版 ZIP，仅替换 `Glaze.exe`。保留 `config.json`、`playtime.json`、游戏目录、存档及其他用户文件。
 
+首次安装、SHA-256 校验、下载源 / 网络代理 / CurseForge 托管代理 / 自动更新排查步骤见 [Windows 首次安装与下载失败排查指南](docs/windows-install-and-download-troubleshooting.md)。
+
 ## 面向谁
 
 用**玩家自己的微软账号**登录，启动玩家**已购买**的 Minecraft: Java Edition。登录时会校验
