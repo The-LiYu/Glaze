@@ -490,6 +490,41 @@ fn redact_secret_values(args: &mut [String], secrets: &[String]) {
     }
 }
 
+/// 构造脱敏后的启动命令摘要（供 `latest-command.txt`、`LaunchResult.command` 与会话日志共用）。
+/// 先按参数位与凭据值做定向脱敏，再统一经过 `logging::scrub` 清理用户目录与常见凭据字段。
+fn format_command_summary(
+    java_exe: &Path,
+    jvm: &[String],
+    main_class: &str,
+    game: &[String],
+    secrets: &[String],
+) -> (String, String, Vec<String>) {
+    let mut display: Vec<String> = jvm
+        .iter()
+        .take(6)
+        .cloned()
+        .chain(std::iter::once(main_class.to_string()))
+        .collect();
+    redact_secret_values(&mut display, secrets);
+    let display_summary = crate::logging::scrub(&display.join(" "));
+
+    let mut logged_game = redact_game_args(game);
+    redact_secret_values(&mut logged_game, secrets);
+    let logged_game: Vec<String> = logged_game
+        .into_iter()
+        .map(|arg| crate::logging::scrub(&arg))
+        .collect();
+
+    let raw_command_text = format!(
+        "{}\n{}\n{}",
+        java_exe.display(),
+        display_summary,
+        logged_game.join(" ")
+    );
+    let command_text = crate::logging::scrub(&raw_command_text);
+    (display_summary, command_text, logged_game)
+}
+
 /// 校验版本元数据里的 mainClass，拒绝会被 JVM 当成额外选项/参数文件的写法。
 fn validate_main_class(raw: &str) -> Result<String, String> {
     if raw.is_empty() {
@@ -1045,21 +1080,14 @@ pub async fn launch(
         cmd.creation_flags(0x08000000);
     }
 
-    let display: Vec<String> = jvm
-        .iter()
-        .take(6)
-        .cloned()
-        .chain(std::iter::once(main_class.clone()))
-        .collect();
     let auth_session = map.get("auth_session").cloned().unwrap_or_default();
-    let mut logged_game = redact_game_args(&game);
-    redact_secret_values(&mut logged_game, &[account.access_token.clone(), auth_session]);
-    let command_text = format!(
-        "{}\n{}\n{}",
-        java_exe.display(),
-        display.join(" "),
-        logged_game.join(" ")
-    );
+    let secrets = [
+        account.access_token.clone(),
+        account.refresh_token.clone(),
+        auth_session,
+    ];
+    let (display_summary, command_text, logged_game) =
+        format_command_summary(&java_exe, &jvm, &main_class, &game, &secrets);
     let _ = install::safe_fs::write_atomic(
         &paths::logs_dir().join("latest-command.txt"),
         command_text.as_bytes(),
@@ -1198,7 +1226,7 @@ pub async fn launch(
         let _ = publish_game_exit(app3.as_ref(), pid, generation, &status);
     });
 
-    Ok(LaunchResult { pid, command: display.join(" ") })
+    Ok(LaunchResult { pid, command: display_summary })
 }
 
 /// 跟着 logs/latest.log 读：文件一出现就切到它，游戏退出后把最后几行读完再收工。
@@ -1324,6 +1352,64 @@ mod tests {
         assert!(!logged.contains("secret-token-value"), "{logged}");
         assert!(logged.contains("--custom-flag <redacted>"), "{logged}");
         assert!(logged.contains("--version 1.20.4"), "{logged}");
+    }
+
+    #[test]
+    fn command_summary_scrubs_paths_and_credentials_while_preserving_context() {
+        let java = Path::new(r"C:\Users\mockuser\jdk-21\bin\java.exe");
+        let jvm = vec![
+            "-Xmx4096M".to_string(),
+            "-Xms2048M".to_string(),
+            r"-Djava.library.path=C:\Users\mockuser\.minecraft\natives".to_string(),
+            "-Dhttp.proxyPassword=mock-proxy-pass".to_string(),
+        ];
+        let game = vec![
+            "--username".to_string(),
+            "DemoPlayer".to_string(),
+            "--version".to_string(),
+            "1.21.4".to_string(),
+            "--gameDir".to_string(),
+            r"C:\Users\mockuser\.minecraft\versions\1.21.4".to_string(),
+            "--accessToken".to_string(),
+            "mock-access-token".to_string(),
+            "--session".to_string(),
+            "token:mock-session-token:0000".to_string(),
+        ];
+        let secrets = vec![
+            "mock-access-token".to_string(),
+            "token:mock-session-token:0000".to_string(),
+        ];
+
+        let (display_summary, command_text, logged_game) = format_command_summary(
+            java,
+            &jvm,
+            "net.minecraft.client.main.Main",
+            &game,
+            &secrets,
+        );
+
+        for text in [&display_summary, &command_text] {
+            assert!(!text.contains("mockuser"), "{text}");
+            assert!(!text.contains("mock-proxy-pass"), "{text}");
+            assert!(!text.contains("mock-access-token"), "{text}");
+            assert!(!text.contains("mock-session-token"), "{text}");
+        }
+        assert!(display_summary.contains("-Xmx4096M"), "{display_summary}");
+        assert!(
+            display_summary.contains("net.minecraft.client.main.Main"),
+            "{display_summary}"
+        );
+        assert!(
+            command_text.contains(r"C:\Users\***\jdk-21\bin\java.exe"),
+            "{command_text}"
+        );
+        assert!(command_text.contains("--username DemoPlayer"), "{command_text}");
+        assert!(command_text.contains("--version 1.21.4"), "{command_text}");
+        assert!(
+            logged_game
+                .iter()
+                .all(|a| !a.contains("mockuser") && !a.contains("mock-access-token"))
+        );
     }
 
     #[test]

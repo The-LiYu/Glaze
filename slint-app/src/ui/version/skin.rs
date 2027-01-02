@@ -199,6 +199,13 @@ fn start_cape_action(ui: &AppWindow, action: CapeAction) {
     });
 }
 
+/// 读取并验证用户选中的本地皮肤 PNG（受限读取 + 完整 PNG 解码校验）。
+fn load_validated_skin_png(src: &std::path::Path) -> Result<Vec<u8>, String> {
+    let bytes = skin::read_skin_file(src)?;
+    let _decoded = skin::Skin::decode(&bytes)?;
+    Ok(bytes)
+}
+
 pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
     let weak = ui.as_weak();
     ui.on_refresh_capes(move || {
@@ -238,23 +245,17 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                     .add_filter("PNG 皮肤", &["png"])
                     .pick_file();
                 let Some(src) = picked else { return };
-                let too_large = std::fs::metadata(&src)
-                    .map(|m| m.len() > auth::MAX_SKIN_BYTES as u64)
-                    .unwrap_or(false);
-                let bytes = if too_large { Vec::new() } else { std::fs::read(&src).unwrap_or_default() };
-                let is_png = auth::is_png_signature(&bytes);
+                let loaded = load_validated_skin_png(&src);
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(u) = weak.upgrade() else { return };
-                    if too_large {
-                        u.set_toast_text(SharedString::from("皮肤 PNG 过大，已拒绝"));
-                        u.set_show_toast(true);
-                        return;
-                    }
-                    if !is_png {
-                        u.set_toast_text(SharedString::from("不是有效的 PNG"));
-                        u.set_show_toast(true);
-                        return;
-                    }
+                    let bytes = match loaded {
+                        Ok(bytes) => bytes,
+                        Err(msg) => {
+                            u.set_toast_text(SharedString::from(msg));
+                            u.set_show_toast(true);
+                            return;
+                        }
+                    };
                     let mut cfg = settings::Settings::load();
                     let idx = cfg.selected_account;
                     if idx < 0 || idx as usize >= cfg.accounts.len() {
@@ -266,7 +267,7 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                     let _ = std::fs::create_dir_all(&dir);
                     let fname = skin_filename(&cfg.accounts[idx as usize]);
                     let dst = dir.join(fname);
-                    if let Err(e) = std::fs::write(&dst, &bytes) {
+                    if let Err(e) = mc::install::safe_fs::write_atomic(&dst, &bytes) {
                         show_error_brief(&u, format!("写入皮肤失败：{e}"));
                         return;
                     }
@@ -449,5 +450,40 @@ mod tests {
             assert_eq!(active, 0);
             assert!(items[0].id.is_empty());
         }
+    }
+
+    #[test]
+    fn load_validated_skin_png_accepts_standard_and_rejects_invalid() {
+        let dir = crate::util::temp_test_dir("skin-pick-validate");
+        let write_png = |name: &str, w: u32, h: u32| {
+            let path = dir.join(name);
+            let mut bytes = Vec::new();
+            {
+                let mut enc = png::Encoder::new(&mut bytes, w, h);
+                enc.set_color(png::ColorType::Rgba);
+                enc.set_depth(png::BitDepth::Eight);
+                let mut writer = enc.write_header().unwrap();
+                writer
+                    .write_image_data(&vec![255u8; (w as usize) * (h as usize) * 4])
+                    .unwrap();
+            }
+            std::fs::write(&path, &bytes).unwrap();
+            (path, bytes)
+        };
+
+        let (p64, b64) = write_png("s64.png", 64, 64);
+        assert_eq!(load_validated_skin_png(&p64).unwrap(), b64);
+
+        let (p32, b32) = write_png("s32.png", 64, 32);
+        assert_eq!(load_validated_skin_png(&p32).unwrap(), b32);
+
+        let bad_sig = dir.join("bad.png");
+        std::fs::write(&bad_sig, b"\x89PNG\r\n\x1a\nnot-a-valid-chunk").unwrap();
+        assert!(load_validated_skin_png(&bad_sig).is_err());
+
+        let (oversized, _) = write_png("oversized.png", skin::MAX_SKIN_DIMENSION + 1, 1);
+        assert!(load_validated_skin_png(&oversized).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

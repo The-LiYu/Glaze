@@ -34,21 +34,28 @@ pub(crate) fn dl_items(s: &AppState, filter: &str, q: &str) -> Vec<DlItem> {
     dl_items_of(&manifest_snapshot(), filter, q)
 }
 
-/// 往右下角日志面板追加一行，只保留最近 80 行。
-pub(crate) fn push_log(u: &AppWindow, line: &str) {
-    let mut cur = u.get_log_text().to_string();
-    if cur.trim_start().starts_with("等待启动游戏") || cur.starts_with("[原型]") {
-        cur.clear();
-    }
+fn append_ui_log_line(current: &str, line: &str) -> String {
+    let mut cur = if current.trim_start().starts_with("等待启动游戏") || current.starts_with("[原型]") {
+        String::new()
+    } else {
+        current.to_string()
+    };
     if !cur.is_empty() {
         cur.push('\n');
     }
-    cur.push_str(line);
+    cur.push_str(&crate::logging::scrub(line));
     let lines: Vec<&str> = cur.lines().collect();
     if lines.len() > 80 {
-        cur = lines[lines.len() - 80..].join("\n");
+        lines[lines.len() - 80..].join("\n")
+    } else {
+        cur
     }
-    u.set_log_text(SharedString::from(cur));
+}
+
+/// 往右下角日志面板追加一行（统一经 `logging::scrub` 脱敏），只保留最近 80 行。
+pub(crate) fn push_log(u: &AppWindow, line: &str) {
+    let next = append_ui_log_line(u.get_log_text().as_str(), line);
+    u.set_log_text(SharedString::from(next));
 }
 
 // UI 请求代次先于后台 spawn 分配；在事件循环执行时复核，避免旧会话的延迟事件污染新会话。
@@ -489,19 +496,34 @@ fn skin_files_isolate_same_named_accounts() {
     assert_ne!(skin_filename(&a), skin_filename(&b));
 }
 
+fn rgba_to_slint_image(width: u32, height: u32, rgba: &[u8]) -> Option<slint::Image> {
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if width == 0 || height == 0 || rgba.len() != expected {
+        return None;
+    }
+    let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(width, height);
+    buf.make_mut_bytes().copy_from_slice(rgba);
+    Some(slint::Image::from_rgba8(buf))
+}
+
+fn save_synced_skin_in(dir: &Path, acc: &settings::Account, png: &[u8]) -> Option<(String, String)> {
+    let decoded = skin::Skin::decode(png).ok()?;
+    let _ = std::fs::create_dir_all(dir);
+    let dst = dir.join(skin_filename(acc));
+    crate::mc::install::safe_fs::write_atomic(&dst, png).ok()?;
+    let variant = if decoded.is_valid_size() {
+        decoded.variant().to_string()
+    } else {
+        String::new()
+    };
+    Some((dst.to_string_lossy().to_string(), variant))
+}
+
 /// 登录时从服务器拉到的皮肤图落到本地 skins 目录，返回 (路径, 模型)
 ///
 /// 头像、皮肤页三维预览都读本地文件，所以在线皮肤必须先存一份下来才能显示。
 pub(crate) fn save_synced_skin(acc: &settings::Account, png: &[u8]) -> Option<(String, String)> {
-    if png.len() > auth::MAX_SKIN_BYTES || !auth::is_png_signature(png) {
-        return None;
-    }
-    let dir = paths::root().join("skins");
-    let _ = std::fs::create_dir_all(&dir);
-    let dst = dir.join(skin_filename(acc));
-    crate::mc::install::safe_fs::write_atomic(&dst, png).ok()?;
-    let variant = auth::skin_variant(png).unwrap_or("").to_string();
-    Some((dst.to_string_lossy().to_string(), variant))
+    save_synced_skin_in(&paths::root().join("skins"), acc, png)
 }
 
 /// 先刷头像相关的三处：主页账号卡、账号弹窗里每行的小头像、当前账号头像图
@@ -532,7 +554,7 @@ pub(crate) fn refresh_account_heads(ui: &AppWindow, cfg: &settings::Settings) {
     ui.set_accounts(ModelRc::new(VecModel::from(items)));
 }
 
-/// 账号头像用：读本地皮肤 PNG，读不到就返回 (false, 空图) 由 UI 退回首字母
+/// 账号头像用：按受限 PNG 解码读本地皮肤 RGBA，读不到或格式异常就返回 (false, 空图) 由 UI 退回首字母
 pub(crate) fn load_head(skin_path: &str) -> (bool, slint::Image) {
     if skin_path.is_empty() {
         return (false, slint::Image::default());
@@ -541,9 +563,12 @@ pub(crate) fn load_head(skin_path: &str) -> (bool, slint::Image) {
     if !p.is_file() {
         return (false, slint::Image::default());
     }
-    match slint::Image::load_from_path(p) {
-        Ok(img) if img.size().width > 0 => (true, img),
-        _ => (false, slint::Image::default()),
+    match skin::Skin::decode_file(p)
+        .ok()
+        .and_then(|s| rgba_to_slint_image(s.width, s.height, &s.rgba))
+    {
+        Some(img) => (true, img),
+        None => (false, slint::Image::default()),
     }
 }
 
@@ -594,12 +619,19 @@ pub(crate) fn start_skin_upload(u: &AppWindow) {
         u.set_show_toast(true);
         return;
     }
-    let bytes = std::fs::read(&acc.skin_path).unwrap_or_default();
-    if bytes.is_empty() {
-        u.set_toast_text(SharedString::from("皮肤文件读不到，先重新选一张 PNG"));
-        u.set_show_toast(true);
-        return;
-    }
+    let bytes = match skin::read_skin_file(Path::new(&acc.skin_path)) {
+        Ok(bytes) if !bytes.is_empty() => bytes,
+        Ok(_) => {
+            u.set_toast_text(SharedString::from("皮肤文件读不到，先重新选一张 PNG"));
+            u.set_show_toast(true);
+            return;
+        }
+        Err(e) => {
+            u.set_toast_text(SharedString::from(e));
+            u.set_show_toast(true);
+            return;
+        }
+    };
     // 尺寸/模型先校验，别等服务器打回来
     let variant = match auth::skin_variant(&bytes) {
         Ok(v) => v,
@@ -692,18 +724,30 @@ pub(crate) fn refresh_skin(ui: &AppWindow, cfg: &settings::Settings) {
     let online = a.kind == "microsoft";
     // 外置账号的皮肤是登录时从皮肤站拉下来的，说法要和「本地上传」区分开
     let from_site = a.kind == "authlib";
-    // 正版账号优先信 Mojang 档案里的模型，本地判定只做兜底
-    let model = skin_model_text(&local, &a.skin_variant);
     if local.exists() {
-        ui.set_skin_image(slint::Image::load_from_path(&local).unwrap_or_default()); ui.set_skin_has(true);
-        ui.set_skin_note(SharedString::from(if online {
-            if a.skin_url.is_empty() { "仅本机生效" } else { "皮肤已上传" }
-        } else if from_site {
-            "已从皮肤站同步"
-        } else {
-            "仅本机生效"
-        }));
-        set_skin_full(ui, &local, &model);
+        match skin::Skin::decode_file(&local) {
+            Ok(decoded) => {
+                let model = skin_model_text(Some(&decoded), &a.skin_variant);
+                let img = rgba_to_slint_image(decoded.width, decoded.height, &decoded.rgba);
+                ui.set_skin_has(img.is_some());
+                ui.set_skin_image(img.unwrap_or_default());
+                ui.set_skin_note(SharedString::from(if online {
+                    if a.skin_url.is_empty() { "仅本机生效" } else { "皮肤已上传" }
+                } else if from_site {
+                    "已从皮肤站同步"
+                } else {
+                    "仅本机生效"
+                }));
+                set_skin_full(ui, &decoded, &model);
+            }
+            Err(_) => {
+                let model = skin_model_text(None, &a.skin_variant);
+                ui.set_skin_image(slint::Image::default());
+                ui.set_skin_has(false);
+                ui.set_skin_note(SharedString::from("本地皮肤文件无效或过大"));
+                clear_skin_full(ui, &model);
+            }
+        }
     } else {
         ui.set_skin_image(slint::Image::default()); ui.set_skin_has(false);
         ui.set_skin_note(SharedString::from(if !a.skin_url.is_empty() {
@@ -721,11 +765,10 @@ pub(crate) fn refresh_skin(ui: &AppWindow, cfg: &settings::Settings) {
 ///
 /// 上传后 Mojang 给的 variant 可能和当前文件对不上（换了图还没传完就会被记住），
 /// 所以不能让配置里的旧值压过真实文件。
-pub(crate) fn skin_model_text(local: &Path, official: &str) -> String {
-    let v = std::fs::read(local)
-        .ok()
-        .and_then(|b| auth::skin_variant(&b).ok().map(|s| s.to_string()))
-        .filter(|s| !s.is_empty())
+fn skin_model_text(decoded: Option<&skin::Skin>, official: &str) -> String {
+    let v = decoded
+        .filter(|s| s.is_valid_size())
+        .map(|s| s.variant().to_string())
         .unwrap_or_else(|| official.to_ascii_lowercase());
     match v.as_str() {
         "slim" => "Slim".to_string(),
@@ -741,28 +784,10 @@ pub(crate) fn clear_skin_full(ui: &AppWindow, model: &str) {
 }
 
 /// 渲染皮肤立体预览并交给 slint（皮肤页左侧那张）
-pub(crate) fn set_skin_full(ui: &AppWindow, local: &Path, model: &str) {
+fn set_skin_full(ui: &AppWindow, decoded: &skin::Skin, model: &str) {
     ui.set_skin_model(SharedString::from(model));
-    let Ok(bytes) = std::fs::read(local) else {
-        ui.set_skin_full(slint::Image::default());
-        ui.set_skin_full_has(false);
-        return;
-    };
-    let img = skin::Skin::decode(&bytes)
-        .ok()
-        .and_then(|s| skin3d::render(&s, 10.0))
-        .map(|p| {
-            let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(p.width, p.height);
-            let dst = buf.make_mut_slice();
-            for (i, px) in dst.iter_mut().enumerate() {
-                let o = i * 4;
-                px.r = p.rgba[o];
-                px.g = p.rgba[o + 1];
-                px.b = p.rgba[o + 2];
-                px.a = p.rgba[o + 3];
-            }
-            slint::Image::from_rgba8(buf)
-        });
+    let img = skin3d::render(decoded, 10.0)
+        .and_then(|p| rgba_to_slint_image(p.width, p.height, &p.rgba));
     match img {
         Some(i) => {
             ui.set_skin_full(i);
@@ -901,6 +926,77 @@ mod tests {
             selected_version_dir("InstA"),
             Some(paths::versions_dir().join("InstA"))
         );
+    }
+
+    #[test]
+    fn append_ui_log_line_scrubs_secrets_and_paths_while_keeping_context() {
+        let first = append_ui_log_line(
+            "等待启动游戏…",
+            r"[Glaze] 出处：C:\Users\mockuser\.minecraft\logs\latest.log access_token=mock-token-1",
+        );
+        assert!(!first.contains("等待启动游戏"), "{first}");
+        assert!(!first.contains("mockuser"), "{first}");
+        assert!(!first.contains("mock-token-1"), "{first}");
+        assert!(first.contains(r"C:\Users\***\.minecraft\logs\latest.log"), "{first}");
+        assert!(first.contains("access_token=***"), "{first}");
+
+        let second = append_ui_log_line(&first, "[Glaze] 游戏已退出（code=0）");
+        assert!(second.ends_with("\n[Glaze] 游戏已退出（code=0）"), "{second}");
+
+        let mut buf = String::new();
+        for i in 1..=85 {
+            buf = append_ui_log_line(&buf, &format!("line-{i}"));
+        }
+        let lines: Vec<&str> = buf.lines().collect();
+        assert_eq!(lines.len(), 80);
+        assert_eq!(lines[0], "line-6");
+        assert_eq!(lines[79], "line-85");
+    }
+
+    #[test]
+    fn save_synced_skin_and_load_head_validate_format_and_preserve_standard_sizes() {
+        let dir = crate::util::temp_test_dir("common-skin-check");
+        let make_png = |w: u32, h: u32| {
+            let mut out = Vec::new();
+            {
+                let mut enc = png::Encoder::new(&mut out, w, h);
+                enc.set_color(png::ColorType::Rgba);
+                enc.set_depth(png::BitDepth::Eight);
+                let mut wr = enc.write_header().unwrap();
+                wr.write_image_data(&vec![255u8; (w as usize) * (h as usize) * 4])
+                    .unwrap();
+            }
+            out
+        };
+
+        let acc = settings::Account::offline("DemoPlayer");
+        let p64 = make_png(64, 64);
+        let (saved64, var64) = save_synced_skin_in(&dir, &acc, &p64).expect("64x64 should save");
+        assert_eq!(var64, "classic");
+        let (has64, img64) = load_head(&saved64);
+        assert!(has64);
+        assert_eq!((img64.size().width, img64.size().height), (64, 64));
+
+        let p32 = make_png(64, 32);
+        let (saved32, var32) = save_synced_skin_in(&dir, &acc, &p32).expect("64x32 should save");
+        assert_eq!(var32, "classic");
+        let (has32, img32) = load_head(&saved32);
+        assert!(has32);
+        assert_eq!((img32.size().width, img32.size().height), (64, 32));
+
+        // 无效或超尺寸 PNG 拒绝落盘，显示端也安全退回空图
+        let bad_dir = dir.join("reject");
+        assert!(save_synced_skin_in(&bad_dir, &acc, b"\x89PNG\r\n\x1a\ncorrupt").is_none());
+        let oversized = make_png(skin::MAX_SKIN_DIMENSION + 1, 1);
+        assert!(save_synced_skin_in(&bad_dir, &acc, &oversized).is_none());
+        assert!(!bad_dir.exists());
+
+        let bad_file = dir.join("corrupt.png");
+        std::fs::write(&bad_file, &oversized).unwrap();
+        let (has_bad, _) = load_head(&bad_file.to_string_lossy());
+        assert!(!has_bad);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

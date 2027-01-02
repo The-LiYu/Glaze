@@ -324,7 +324,13 @@ fn read_bytes(zip: &mut zip::ZipArchive<File>, name: &str) -> Option<Vec<u8>> {
 }
 
 fn decode_icon(bytes: &[u8]) -> Option<Icon> {
-    let img = image::load_from_memory(bytes).ok()?;
+    let img = crate::skin::decode_image_bounded(
+        bytes,
+        None,
+        crate::skin::MAX_ICON_BYTES,
+        crate::skin::MAX_ICON_DIMENSION,
+        crate::skin::MAX_ICON_ALLOC_BYTES,
+    )?;
     let img = img.thumbnail(64, 64).to_rgba8();
     Some(Icon {
         width: img.width(),
@@ -707,5 +713,30 @@ Also item list.
         };
         assert_eq!(read_limited_bytes(&mut over_reader, 8, 4), None);
         assert!(over_reader.bytes_read <= 9, "read {} bytes", over_reader.bytes_read);
+    }
+
+    #[test]
+    fn decode_icon_accepts_small_png_and_rejects_oversized_dimensions() {
+        let encode = |w: u32, h: u32| {
+            let mut out = Vec::new();
+            let mut enc = png::Encoder::new(&mut out, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer
+                .write_image_data(&vec![200u8; (w as usize) * (h as usize) * 4])
+                .unwrap();
+            drop(writer);
+            out
+        };
+
+        let small = encode(128, 64);
+        let icon = decode_icon(&small).expect("normal mod icon should decode");
+        assert_eq!((icon.width, icon.height), (64, 32));
+        assert_eq!(icon.rgba.len(), 64 * 32 * 4);
+
+        let oversized = encode(crate::skin::MAX_ICON_DIMENSION + 1, 1);
+        assert!(decode_icon(&oversized).is_none());
+        assert!(decode_icon(b"invalid").is_none());
     }
 }

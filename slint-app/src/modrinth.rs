@@ -208,12 +208,31 @@ pub async fn search_page(
 }
 
 fn is_png(bytes: &[u8]) -> bool {
-    bytes.len() > 8 && bytes[..4] == [0x89, b'P', b'N', b'G']
+    crate::auth::is_png_signature(bytes)
+}
+
+fn is_valid_bounded_png(bytes: &[u8]) -> bool {
+    is_png(bytes)
+        && crate::skin::decode_image_bounded(
+            bytes,
+            Some(image::ImageFormat::Png),
+            crate::skin::MAX_ICON_BYTES,
+            crate::skin::MAX_ICON_DIMENSION,
+            crate::skin::MAX_ICON_ALLOC_BYTES,
+        )
+        .is_some()
 }
 
 /// 图标统一存成 PNG：Modrinth 多数图标是 webp，Slint 只认 png/jpeg
 fn to_png(bytes: &[u8]) -> Option<Vec<u8>> {
-    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let img = crate::skin::decode_image_bounded(
+        bytes,
+        None,
+        crate::skin::MAX_ICON_BYTES,
+        crate::skin::MAX_ICON_DIMENSION,
+        crate::skin::MAX_ICON_ALLOC_BYTES,
+    )?
+    .to_rgba8();
     let (w, h) = img.dimensions();
     let mut out: Vec<u8> = Vec::new();
     let mut enc = png::Encoder::new(&mut out, w, h);
@@ -225,32 +244,68 @@ fn to_png(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// 图标缓存文件路径（cache/icons/<key>.png）
-pub fn icon_cache_path(key: &str) -> PathBuf {
-    crate::paths::cache_dir().join("icons").join(format!("{key}.png"))
+/// 将项目 ID 安全映射到单层缓存文件名：
+/// 正常 ID（如 Modrinth ID / `cf-<数字>`）直接保留 `<id>.png` 兼容旧缓存；
+/// 非常规 ID 统一映射到 SHA-256 哈希文件名，始终停留在 `cache/icons/` 内。
+fn safe_icon_cache_filename(key: &str) -> String {
+    let trimmed = key.trim();
+    let is_normal_id = !trimmed.is_empty()
+        && trimmed.len() <= 64
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    if is_normal_id {
+        let candidate = format!("{trimmed}.png");
+        if crate::mc::install::safe_fs::validate_segment(&candidate).is_ok() {
+            return candidate;
+        }
+    }
+    use sha2::{Digest, Sha256};
+    format!("h-{:x}.png", Sha256::digest(key.as_bytes()))
 }
 
-/// 缓存里已有合法 PNG 就直接用
+/// 图标缓存文件路径（cache/icons/<safe-key>.png）
+pub fn icon_cache_path(key: &str) -> PathBuf {
+    crate::paths::cache_dir()
+        .join("icons")
+        .join(safe_icon_cache_filename(key))
+}
+
+/// 缓存里已有合法且未超限的 PNG 就直接用
 pub fn cached_icon(path: &std::path::Path) -> Option<PathBuf> {
     if !path.is_file() {
         return None;
     }
-    // 早期版本直接把 webp 存成了 .png，读不到就重下
-    match std::fs::read(path) {
-        Ok(data) if is_png(&data) => Some(path.to_path_buf()),
-        _ => None,
+    // 早期版本直接把 webp 存成了 .png，读不到或超限就重下
+    let data = crate::skin::read_file_bounded(path, crate::skin::MAX_ICON_BYTES).ok()?;
+    if is_valid_bounded_png(&data) {
+        Some(path.to_path_buf())
+    } else {
+        None
     }
+}
+
+fn save_icon_bytes_in(icons_dir: &std::path::Path, bytes: &[u8], key: &str) -> Option<PathBuf> {
+    if key.trim().is_empty() || bytes.is_empty() || bytes.len() > crate::skin::MAX_ICON_BYTES {
+        return None;
+    }
+    let path = icons_dir.join(safe_icon_cache_filename(key));
+    std::fs::create_dir_all(icons_dir).ok()?;
+    let data = if is_png(bytes) {
+        if !is_valid_bounded_png(bytes) {
+            return None;
+        }
+        bytes.to_vec()
+    } else {
+        to_png(bytes)?
+    };
+    crate::mc::install::safe_fs::write_atomic(&path, &data).ok()?;
+    Some(path)
 }
 
 /// 任意图片字节 → 转成 PNG 落盘（Slint 只认 png/jpeg）
 pub fn save_icon_bytes(bytes: &[u8], key: &str) -> Option<PathBuf> {
-    let path = icon_cache_path(key);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).ok()?;
-    }
-    let data = if is_png(bytes) { bytes.to_vec() } else { to_png(bytes)? };
-    std::fs::write(&path, &data).ok()?;
-    Some(path)
+    save_icon_bytes_in(&crate::paths::cache_dir().join("icons"), bytes, key)
 }
 
 /// 图标落到缓存目录，返回本地路径（同一项目只下一次）
@@ -269,10 +324,9 @@ pub async fn fetch_icon(url: &str, project_id: &str) -> Option<PathBuf> {
         .send()
         .await
         .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let bytes = resp.bytes().await.ok()?;
+    let bytes = crate::net::bounded_body(resp, crate::skin::MAX_ICON_BYTES)
+        .await
+        .ok()?;
     save_icon_bytes(&bytes, project_id)
 }
 
@@ -510,5 +564,63 @@ pub fn dir_label(cat: i32) -> &'static str {
         3 => "resourcepacks",
         4 => "shaderpacks",
         _ => "mods",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tiny_png(w: u32, h: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut wr = enc.write_header().unwrap();
+            wr.write_image_data(&vec![180u8; (w as usize) * (h as usize) * 4])
+                .unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn icon_cache_filename_preserves_normal_ids_and_hashes_irregular_keys() {
+        assert_eq!(safe_icon_cache_filename("AANobbMI"), "AANobbMI.png");
+        assert_eq!(safe_icon_cache_filename("cf-238222"), "cf-238222.png");
+        assert_eq!(safe_icon_cache_filename("238222"), "238222.png");
+        assert_eq!(safe_icon_cache_filename("mod_name-1"), "mod_name-1.png");
+
+        for irregular in ["CON", "nested/id", "dir\\id", "id with space", &"a".repeat(65)] {
+            let name = safe_icon_cache_filename(irregular);
+            assert!(name.starts_with("h-") && name.ends_with(".png"), "{name}");
+            assert!(!name.contains('/') && !name.contains('\\'), "{name}");
+            assert!(crate::mc::install::safe_fs::validate_segment(&name).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn icon_cache_validates_small_png_and_rejects_oversized_or_corrupt() {
+        let dir = crate::util::temp_test_dir("modrinth-icon-cache");
+        let small = tiny_png(32, 32);
+
+        // 兼容已缓存的正常图标
+        let saved = save_icon_bytes_in(&dir, &small, "AANobbMI").expect("valid png should save");
+        assert_eq!(saved, dir.join("AANobbMI.png"));
+        assert_eq!(cached_icon(&saved), Some(saved.clone()));
+
+        // 空键与损坏数据拒绝保存
+        assert!(save_icon_bytes_in(&dir, &small, "  ").is_none());
+        assert!(save_icon_bytes_in(&dir, b"\x89PNG\r\n\x1a\nbroken", "cf-1").is_none());
+        assert!(!dir.join("cf-1.png").exists());
+
+        // 超出宽高上限的 PNG 拒绝保存与复用
+        let oversized = tiny_png(crate::skin::MAX_ICON_DIMENSION + 1, 1);
+        assert!(save_icon_bytes_in(&dir, &oversized, "cf-2").is_none());
+        let bad_cached = dir.join("bad-cached.png");
+        std::fs::write(&bad_cached, &oversized).unwrap();
+        assert!(cached_icon(&bad_cached).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

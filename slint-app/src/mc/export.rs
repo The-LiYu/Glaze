@@ -491,6 +491,70 @@ impl Drop for ExportTemp {
     }
 }
 
+/// 固定缓冲流式写入 override 到 ZIP 的缓冲区大小（64 KiB）。
+const OVERRIDE_COPY_BUF: usize = 64 * 1024;
+
+/// 固定缓冲流式拷贝：逐块推进进度、支持中途取消，并严格核对总字节数与预期一致。
+fn copy_stream_exact(
+    reader: &mut impl std::io::Read,
+    expected_size: u64,
+    src_display: &Path,
+    rel: &str,
+    dst: &mut impl Write,
+    buf: &mut [u8],
+    prog: &net::Progress,
+) -> Result<(), String> {
+    if buf.is_empty() {
+        return Err("导出缓冲区无效".into());
+    }
+    let mut copied = 0u64;
+    loop {
+        prog.ensure_not_cancelled()?;
+        let n = reader
+            .read(buf)
+            .map_err(|e| format!("读取导出文件失败 {}：{e}", src_display.display()))?;
+        if n == 0 {
+            break;
+        }
+        let next = copied
+            .checked_add(n as u64)
+            .ok_or_else(|| format!("导出期间文件大小发生变化：{}", src_display.display()))?;
+        if next > expected_size {
+            return Err(format!("导出期间文件大小发生变化：{}", src_display.display()));
+        }
+        dst.write_all(&buf[..n])
+            .map_err(|e| format!("写 {rel} 失败：{e}"))?;
+        copied = next;
+        prog.bytes_done.fetch_add(n as u64, Ordering::Relaxed);
+    }
+    if copied != expected_size {
+        return Err(format!("导出期间文件大小发生变化：{}", src_display.display()));
+    }
+    Ok(())
+}
+
+/// 复用普通文件安全打开原语，按固定缓冲流式写入单个 override 文件。
+fn copy_override_streaming(
+    src: &Path,
+    expected_size: u64,
+    rel: &str,
+    dst: &mut impl Write,
+    buf: &mut [u8],
+    prog: &net::Progress,
+) -> Result<(), String> {
+    prog.ensure_not_cancelled()?;
+    let (mut file, _id, _links) = resource_target::open_regular_file(src, "导出文件", false)
+        .map_err(|e| format!("读取导出文件失败 {}：{e}", src.display()))?;
+    let meta_len = file
+        .metadata()
+        .map_err(|e| format!("读取导出文件信息失败 {}：{e}", src.display()))?
+        .len();
+    if meta_len != expected_size {
+        return Err(format!("导出期间文件大小发生变化：{}", src.display()));
+    }
+    copy_stream_exact(&mut file, expected_size, src, rel, dst, buf, prog)
+}
+
 /// 导出。`dir` 是实例目录（隔离时 versions/<id>），`mf` 是 install.json。
 pub async fn run_at(dir: &Path, mf: &manifest::InstallManifest, opts: &Options, prog: &net::Progress) -> Result<Report, String> {
     if !dir.is_dir() {
@@ -670,18 +734,12 @@ pub async fn run_at(dir: &Path, mf: &manifest::InstallManifest, opts: &Options, 
         zip.write_all(RESOURCE_GUIDE.as_bytes()).map_err(|e| format!("写说明失败：{e}"))?;
     }
 
+    let mut copy_buf = vec![0u8; OVERRIDE_COPY_BUF];
     for (rel, src, size) in &over {
-        if prog.cancel.load(Ordering::Relaxed) {
-            return Err("已取消".into());
-        }
+        prog.ensure_not_cancelled()?;
         zip.start_file(format!("overrides/{rel}"), opt)
             .map_err(|e| format!("写 {rel} 失败：{e}"))?;
-        let bytes = std::fs::read(src).map_err(|e| format!("读取导出文件失败 {}：{e}", src.display()))?;
-        if bytes.len() as u64 != *size {
-            return Err(format!("导出期间文件大小发生变化：{}", src.display()));
-        }
-        zip.write_all(&bytes).map_err(|e| format!("写 {rel} 失败：{e}"))?;
-        prog.bytes_done.fetch_add(*size, Ordering::Relaxed);
+        copy_override_streaming(src, *size, rel, &mut zip, &mut copy_buf, prog)?;
         prog.files_done.fetch_add(1, Ordering::Relaxed);
     }
     zip.finish().map_err(|e| format!("收尾失败：{e}"))?;
@@ -1251,6 +1309,141 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let err = rt.block_on(run_at(&root, &mf, &o, &prog)).unwrap_err();
         assert!(err.contains("什么都没选"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn streaming_override_export_preserves_multi_chunk_content_and_progress() {
+        use std::io::Read;
+        let root = temp_dir("stream-multi-chunk");
+        let payload: Vec<u8> = (0..(OVERRIDE_COPY_BUF * 2 + 123))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let cfg_file = root.join("config/multi.bin");
+        std::fs::create_dir_all(cfg_file.parent().unwrap()).unwrap();
+        std::fs::write(&cfg_file, &payload).unwrap();
+
+        let mf = InstallManifest {
+            schema: 1,
+            mc_version: "1.21.4".into(),
+            ..Default::default()
+        };
+        let out = root.join("stream.mrpack");
+        let mut o = opts(out.clone());
+        o.game_options = false;
+        o.mods = false;
+        o.packs = false;
+        o.shaders = false;
+        o.shader_cfg = false;
+        o.saves = false;
+        o.servers = false;
+        o.mod_cfg = true;
+
+        let prog = net::Progress::new("stream-test");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rep = rt.block_on(run_at(&root, &mf, &o, &prog)).unwrap();
+
+        assert_eq!(rep.bundled, 1);
+        assert_eq!(prog.bytes_done.load(Ordering::Relaxed), payload.len() as u64);
+        assert_eq!(prog.files_done.load(Ordering::Relaxed), 1);
+
+        let mut z = ZipArchive::new(std::fs::File::open(&rep.path).unwrap()).unwrap();
+        let mut entry = z.by_name("overrides/config/multi.bin").unwrap();
+        assert_eq!(entry.size(), payload.len() as u64);
+        let mut got = Vec::new();
+        entry.read_to_end(&mut got).unwrap();
+        assert_eq!(got, payload);
+        assert_eq!(std::fs::read(&cfg_file).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn streaming_override_copy_checks_size_and_cancel_with_rollback() {
+        use std::io::Read;
+
+        // 1. 大小不一致（流短于或长于预期）必须报错
+        let prog = net::Progress::new("size-check");
+        let mut out_buf = Vec::new();
+        let mut copy_buf = [0u8; 16];
+        let mut short_reader = std::io::Cursor::new(b"hello".to_vec());
+        let err = copy_stream_exact(
+            &mut short_reader,
+            10,
+            Path::new("demo.txt"),
+            "config/demo.txt",
+            &mut out_buf,
+            &mut copy_buf,
+            &prog,
+        )
+        .unwrap_err();
+        assert!(err.contains("大小发生变化"), "{err}");
+
+        let mut long_reader = std::io::Cursor::new(b"0123456789abcdef".to_vec());
+        out_buf.clear();
+        let err = copy_stream_exact(
+            &mut long_reader,
+            8,
+            Path::new("demo.txt"),
+            "config/demo.txt",
+            &mut out_buf,
+            &mut copy_buf,
+            &prog,
+        )
+        .unwrap_err();
+        assert!(err.contains("大小发生变化"), "{err}");
+
+        // 2. 流式拷贝中途取消立即中止
+        struct CancelAfterFirstRead {
+            data: Vec<u8>,
+            pos: usize,
+            cancel: std::sync::Arc<AtomicBool>,
+        }
+        impl Read for CancelAfterFirstRead {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let remain = &self.data[self.pos..];
+                let n = remain.len().min(buf.len());
+                buf[..n].copy_from_slice(&remain[..n]);
+                self.pos += n;
+                if self.pos > 0 {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+                Ok(n)
+            }
+        }
+        let prog_cancel = net::Progress::new("cancel-mid");
+        let mut cancel_reader = CancelAfterFirstRead {
+            data: vec![9u8; 40],
+            pos: 0,
+            cancel: prog_cancel.cancel.clone(),
+        };
+        out_buf.clear();
+        let err = copy_stream_exact(
+            &mut cancel_reader,
+            40,
+            Path::new("demo.bin"),
+            "config/demo.bin",
+            &mut out_buf,
+            &mut copy_buf,
+            &prog_cancel,
+        )
+        .unwrap_err();
+        assert_eq!(err, "已取消");
+        assert_eq!(out_buf.len(), 16);
+
+        // 3. 导出取消时保留原目标文件且不残留 .part 临时文件
+        let root = temp_dir("stream-cancel-rollback");
+        let mf = fake_instance(&root);
+        let dest = root.join("pack.mrpack");
+        std::fs::write(&dest, b"keep-original").unwrap();
+        let prog_run = net::Progress::new("cancel-run");
+        prog_run.cancel.store(true, Ordering::Relaxed);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let err = rt.block_on(run_at(&root, &mf, &opts(dest.clone()), &prog_run)).unwrap_err();
+        assert_eq!(err, "已取消");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"keep-original");
+        assert!(!std::fs::read_dir(&root)
+            .unwrap()
+            .any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".part")));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

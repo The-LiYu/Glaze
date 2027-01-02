@@ -28,20 +28,52 @@ pub fn bind(ui: &AppWindow) {
             }
             Err(e) => {
                 log_error!("导出错误报告失败：{e}");
-                u.set_toast_text(SharedString::from(format!("导出错误报告失败：{e}")));
+                u.set_toast_text(SharedString::from(logging::scrub(&format!("导出错误报告失败：{e}"))));
                 u.set_show_toast(true);
             }
         }
     });
 }
 
+const MAX_ERROR_FIELD_CHARS: usize = 2000;
+
+fn sanitize_error_field(text: &str) -> String {
+    let scrubbed = logging::scrub(text);
+    if scrubbed.chars().count() <= MAX_ERROR_FIELD_CHARS {
+        return scrubbed;
+    }
+    let mut cut: String = scrubbed.chars().take(MAX_ERROR_FIELD_CHARS).collect();
+    cut.push('…');
+    cut
+}
+
+fn format_error_display(
+    title: &str,
+    brief: &str,
+    detail: &str,
+    diag: &str,
+) -> (String, String, String, String) {
+    (
+        sanitize_error_field(title),
+        sanitize_error_field(brief),
+        sanitize_error_field(detail),
+        sanitize_error_field(diag),
+    )
+}
+
 /// 打开错误弹窗并记住上下文。
 pub(crate) fn show_error(ui: &AppWindow, ctx: error_report::ErrorContext) {
     log_error!("{}：{}", ctx.title, ctx.brief);
-    ui.set_error_title(SharedString::from(ctx.title.as_str()));
-    ui.set_error_brief(SharedString::from(ctx.brief.as_str()));
-    ui.set_error_detail(SharedString::from(ctx.detail.as_str()));
-    ui.set_error_diag(SharedString::from(error_report::diagnostics_text()));
+    let (title, brief, detail, diag) = format_error_display(
+        &ctx.title,
+        &ctx.brief,
+        &ctx.detail,
+        &error_report::diagnostics_text(),
+    );
+    ui.set_error_title(SharedString::from(title));
+    ui.set_error_brief(SharedString::from(brief));
+    ui.set_error_detail(SharedString::from(detail));
+    ui.set_error_diag(SharedString::from(diag));
     ui.set_show_error(true);
     error_report::remember(ctx);
 }
@@ -56,4 +88,32 @@ pub(crate) fn show_error_brief(ui: &AppWindow, brief: impl Into<String>) {
             ..Default::default()
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_display_scrubs_secrets_and_paths_and_bounds_length() {
+        let (title, brief, detail, diag) = format_error_display(
+            "游戏异常退出",
+            "请求失败 access_token=mock-token-1",
+            r"建议：检查日志\n出处：C:\Users\mockuser\.minecraft\logs\latest.log Authorization: Bearer mock-jwt",
+            r"根目录：C:\Users\mockuser\Glaze",
+        );
+        assert_eq!(title, "游戏异常退出");
+        assert!(!brief.contains("mock-token-1"), "{brief}");
+        assert!(brief.contains("access_token=***"), "{brief}");
+        assert!(!detail.contains("mockuser"), "{detail}");
+        assert!(!detail.contains("mock-jwt"), "{detail}");
+        assert!(detail.contains("建议：检查日志"), "{detail}");
+        assert!(!diag.contains("mockuser"), "{diag}");
+        assert!(diag.contains(r"C:\Users\***\Glaze"), "{diag}");
+
+        let long = "a".repeat(MAX_ERROR_FIELD_CHARS + 50);
+        let cut = sanitize_error_field(&long);
+        assert_eq!(cut.chars().count(), MAX_ERROR_FIELD_CHARS + 1);
+        assert!(cut.ends_with('…'));
+    }
 }

@@ -316,12 +316,25 @@ fn load_entries(ctx: &ServerContext) -> Result<Vec<ServerEntry>, String> {
     backend::read_servers_dat(&dir)
 }
 
+const MAX_SERVER_ICON_BYTES: usize = 256 * 1024;
+const MAX_SERVER_ICON_DIMENSION: u32 = 256;
+const MAX_SERVER_ICON_ALLOC_BYTES: u64 = 4 * 1024 * 1024;
+
 fn decode_icon(png: &[u8]) -> Option<slint::Image> {
-    let rgba = image::load_from_memory_with_format(png, image::ImageFormat::Png)
-        .ok()?
-        .to_rgba8();
+    let rgba = crate::skin::decode_image_bounded(
+        png,
+        Some(image::ImageFormat::Png),
+        MAX_SERVER_ICON_BYTES,
+        MAX_SERVER_ICON_DIMENSION,
+        MAX_SERVER_ICON_ALLOC_BYTES,
+    )?
+    .to_rgba8();
     let (width, height) = rgba.dimensions();
-    if width == 0 || height == 0 || width > 256 || height > 256 {
+    if width == 0
+        || height == 0
+        || width > MAX_SERVER_ICON_DIMENSION
+        || height > MAX_SERVER_ICON_DIMENSION
+    {
         return None;
     }
     let expected = (width as usize)
@@ -1074,6 +1087,25 @@ mod tests {
             "Hello World!"
         );
         assert_eq!(sanitize_inline("abcdef", 4), "abcd…");
+    }
+
+    #[test]
+    fn decode_icon_accepts_small_png_and_rejects_oversized_dimensions() {
+        let img = decode_icon(&tiny_png()).expect("valid small server icon");
+        assert_eq!(img.size().width, 2);
+        assert_eq!(img.size().height, 2);
+
+        let mut wide = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut wide, MAX_SERVER_ICON_DIMENSION + 1, 2);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut wr = enc.write_header().unwrap();
+            wr.write_image_data(&vec![0u8; (MAX_SERVER_ICON_DIMENSION as usize + 1) * 2 * 4])
+                .unwrap();
+        }
+        assert!(decode_icon(&wide).is_none());
+        assert!(decode_icon(b"not-a-png").is_none());
     }
 
     #[test]

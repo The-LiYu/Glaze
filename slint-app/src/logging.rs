@@ -266,9 +266,10 @@ pub(crate) fn scrub(text: &str) -> String {
 
 /// `C:\Users\alice\...` → `C:\Users\***\...`
 fn mask_after_marker(text: &str, marker: &str) -> String {
+    let marker_lower = marker.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(pos) = rest.find(marker) {
+    while let Some(pos) = rest.to_ascii_lowercase().find(&marker_lower) {
         let cut = pos + marker.len();
         let (before, after) = rest.split_at(cut);
         out.push_str(before);
@@ -276,7 +277,7 @@ fn mask_after_marker(text: &str, marker: &str) -> String {
         // 消费掉它再遮用户名，避免用户名原样残留。
         let after = after.strip_prefix(['\\', '/']).unwrap_or(after);
         let end = after
-            .find(['\\', '/', '"', '\'', ' ', '\n', '\r'])
+            .find(['\\', '/', '"', '\'', ' ', '\t', '\n', '\r', ')', '）', ',', '，', ';', '；'])
             .unwrap_or(after.len());
         out.push_str("***");
         rest = &after[end..];
@@ -306,11 +307,12 @@ fn mask_credentials(text: &str) -> String {
         match key {
             "access_token" | "accesstoken" | "access-token"
             | "refresh_token" | "refreshtoken" | "refresh-token"
+            | "identitytoken" | "idtoken" | "rpsticket"
             | "client_secret" | "clientsecret" | "client_token" | "clienttoken"
             | "device_code" | "devicecode" | "authorization" | "bearer"
             | "token" | "auth_session" | "curseforge_key" | "curseforgekey"
             | "x-api-key" | "api_key" | "apikey"
-            | "password" | "passwd" | "pwd" | "passphrase" => {}
+            | "password" | "passwd" | "pwd" | "passphrase" | "proxypassword" => {}
             _ if key.ends_with("_access_token")
                 || key.ends_with("_refresh_token")
                 || key.ends_with("_token")
@@ -455,17 +457,25 @@ mod tests {
         let out = scrub(escaped);
         assert!(!out.contains("alice"), "{out}");
         assert!(out.contains("***"), "{out}");
+
+        // 小写路径与中文括号包裹上下文也正确打码并保留标点
+        let wrapped = r"出处（c:\users\mockuser\.minecraft）";
+        let out = scrub(wrapped);
+        assert_eq!(out, r"出处（c:\users\***\.minecraft）");
     }
 
     #[test]
     fn scrub_masks_password_and_suffix_credentials() {
-        let text = "password=hunter2 passwd:abc pwd=xyz my_token=tok-123 x-secret:sec-456";
+        let text = "password=hunter2 passwd:abc pwd=xyz my_token=tok-123 x-secret:sec-456 -Dhttp.proxyPassword=mock-proxy identityToken=mock-id rpsTicket=mock-rps";
         let out = scrub(text);
         assert!(!out.contains("hunter2"), "{out}");
         assert!(!out.contains("abc"), "{out}");
         assert!(!out.contains("xyz"), "{out}");
         assert!(!out.contains("tok-123"), "{out}");
         assert!(!out.contains("sec-456"), "{out}");
+        assert!(!out.contains("mock-proxy"), "{out}");
+        assert!(!out.contains("mock-id"), "{out}");
+        assert!(!out.contains("mock-rps"), "{out}");
     }
 
     #[test]
