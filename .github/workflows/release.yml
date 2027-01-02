@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: glaze-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   verify:
     permissions:
@@ -126,9 +130,39 @@ jobs:
             echo "Missing release notes for $tag" >&2
             exit 1
           fi
+          marker="<!-- glaze-release-run:${GITHUB_RUN_ID}:${GITHUB_SHA} -->"
+          printf '\n%s\n' "$marker" >> "$notes_file"
+          owns_draft() {
+            local body
+            body=$(gh release view "$tag" --json isDraft,body --jq 'if .isDraft then .body else "" end') || return 1
+            grep -Fqx -- "$marker" <<< "$body"
+          }
           if gh release view "$tag" >/dev/null 2>&1; then
-            echo "Release already exists; review it before publishing again" >&2
+            if ! owns_draft; then
+              echo "Release exists and is not this run's draft; review it manually" >&2
+              exit 1
+            fi
+          else
+            gh release create "$tag" --verify-tag --title "$tag" --notes-file "$notes_file" --draft
+          fi
+          uploaded=false
+          for attempt in 1 2 3; do
+            if ! owns_draft; then
+              echo "Draft ownership or status could not be confirmed" >&2
+              exit 1
+            fi
+            if gh release upload "$tag" dist/Glaze-* --clobber; then
+              uploaded=true
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then sleep 10; fi
+          done
+          if [ "$uploaded" != true ]; then
+            echo "Package upload failed; rerun this workflow to resume its draft" >&2
             exit 1
           fi
-          gh release create "$tag" --verify-tag --title "$tag" --notes-file "$notes_file" --draft dist/Glaze-*
+          if ! owns_draft; then
+            echo "Draft status changed; review manually" >&2
+            exit 1
+          fi
           gh release edit "$tag" --draft=false

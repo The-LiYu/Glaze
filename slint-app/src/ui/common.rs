@@ -216,11 +216,7 @@ fn report_crash(u: &AppWindow, code: i64) {
 pub(crate) fn java_rows(list: &[java::JavaInfo]) -> Vec<JavaItem> {
     list.iter()
         .map(|j| {
-            let ver = if j.vendor.trim().is_empty() {
-                format!("Java {}", j.major)
-            } else {
-                format!("Java {} · {}", j.major, j.vendor)
-            };
+            let ver = j.version_label();
             JavaItem {
                 path: SharedString::from(j.path.as_str()),
                 ver: SharedString::from(ver),

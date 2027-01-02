@@ -91,7 +91,15 @@ fn release_for_executable(exe: &Path) -> Option<(u32, String)> {
     if !canonical.is_file() {
         return None;
     }
-    read_release(canonical.parent()?.parent()?)
+    let home = canonical.parent()?.parent()?;
+    read_release(home).or_else(|| {
+        let name = home.file_name()?.to_str()?;
+        if name.eq_ignore_ascii_case("jre") {
+            read_release(home.parent()?)
+        } else {
+            None
+        }
+    })
 }
 
 fn info_from_home(home: &Path, source: &str) -> Option<JavaInfo> {
@@ -99,7 +107,7 @@ fn info_from_home(home: &Path, source: &str) -> Option<JavaInfo> {
     if !exe.is_file() {
         return None;
     }
-    let (major, vendor) = read_release(home)?;
+    let (major, vendor) = release_for_executable(&exe)?;
     Some(JavaInfo {
         path: exe.to_string_lossy().to_string(),
         major,
@@ -111,8 +119,7 @@ fn info_from_home(home: &Path, source: &str) -> Option<JavaInfo> {
 /// 从 java 可执行文件推断 JAVA_HOME 并读取自带 `release` 文件，不启动新进程。
 /// 拿不到（没有 release 文件等）返回 `None`，调用方写「不可获取」。
 pub(crate) fn version_of(exe: &Path) -> Option<String> {
-    let home = exe.parent()?.parent()?;
-    let (major, vendor) = read_release(home)?;
+    let (major, vendor) = release_for_executable(exe)?;
     Some(if vendor.trim().is_empty() {
         format!("{major}")
     } else {
@@ -152,22 +159,49 @@ fn scan_root(root: &Path, source: &str, list: &mut Vec<JavaInfo>) {
     }
 }
 
+fn manual_metadata(manual: &str) -> Option<JavaInfo> {
+    if manual.trim().is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(manual.trim());
+    let exe = if path.is_dir() { path.join("bin").join(java_exe_name()) } else { path };
+    if !exe.is_file() {
+        return None;
+    }
+    let (major, vendor) = release_for_executable(&exe).unwrap_or_default();
+    Some(JavaInfo {
+        path: exe.to_string_lossy().to_string(),
+        major,
+        vendor,
+        source: "\u{624b}\u{52a8}\u{6307}\u{5b9a}".into(),
+    })
+}
+
+impl JavaInfo {
+    pub(crate) fn version_label(&self) -> String {
+        if self.major == 0 {
+            "Java \u{7248}\u{672c}\u{5f85}\u{786e}\u{8ba4}".into()
+        } else if self.vendor.trim().is_empty() {
+            format!("Java {}", self.major)
+        } else {
+            format!("Java {} · {}", self.major, self.vendor)
+        }
+    }
+}
+
 pub fn detect(manual: &str) -> Vec<JavaInfo> {
     let mut list: Vec<JavaInfo> = Vec::new();
 
-    if !manual.trim().is_empty() {
-        let p = PathBuf::from(manual.trim());
-        let exe = if p.is_dir() { p.join("bin").join(java_exe_name()) } else { p };
-        if exe.exists() {
-            if let Some((major, vendor)) = release_for_executable(&exe) {
-                list.push(JavaInfo {
-                    path: exe.to_string_lossy().to_string(),
-                    major,
-                    vendor: if vendor.is_empty() { "手动指定".into() } else { vendor },
-                    source: "手动指定".into(),
-                });
-            }
-        }
+    if let Some(info) = manual_metadata(manual) {
+        list.push(info);
+    }
+
+    if let Some(info) = std::env::var_os("JAVA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .and_then(|home| info_from_home(&home, "JAVA_HOME"))
+    {
+        push_unique(&mut list, info);
     }
 
     // 启动器自己下载的运行时（必须真能跑起来，缺文件的半成品不算）
@@ -175,7 +209,7 @@ pub fn detect(manual: &str) -> Vec<JavaInfo> {
         for entry in entries.flatten() {
             let p = entry.path();
             let exe = p.join("bin").join(java_exe_name());
-            if exe.exists() {
+            if p.join(".installed").is_file() && exe.is_file() {
                 if let Some((major, vendor)) = release_for_executable(&exe) {
                     push_unique(
                         &mut list,
@@ -524,6 +558,28 @@ mod tests {
         assert!(info_from_home(&home, "test").is_none());
         std::fs::remove_file(exe).unwrap();
         std::fs::remove_dir(home.join("bin")).unwrap();
+        std::fs::remove_dir(home).unwrap();
+    }
+
+    #[test]
+    fn legacy_nested_jre_and_manual_path_without_metadata() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let home = std::env::temp_dir().join(format!("glaze-java-legacy-{}-{stamp}", std::process::id()));
+        let bin = home.join("jre").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join(java_exe_name());
+        std::fs::write(&exe, b"test fixture, not executable").unwrap();
+        std::fs::write(home.join("release"), "JAVA_VERSION=\"1.8.0_402\"\n").unwrap();
+        assert_eq!(release_for_executable(&exe), Some((8, String::new())));
+        assert_eq!(manual_metadata(&exe.to_string_lossy()).unwrap().major, 8);
+        std::fs::remove_file(home.join("release")).unwrap();
+        let manual = manual_metadata(&exe.to_string_lossy()).unwrap();
+        assert_eq!(manual.major, 0);
+        assert!(!compatible(manual.major, 8));
+        assert_eq!(manual.path, exe.to_string_lossy());
+        std::fs::remove_file(exe).unwrap();
+        std::fs::remove_dir(bin).unwrap();
+        std::fs::remove_dir(home.join("jre")).unwrap();
         std::fs::remove_dir(home).unwrap();
     }
 

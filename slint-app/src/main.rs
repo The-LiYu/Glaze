@@ -156,11 +156,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let javas: Vec<(String, String)> = java::detect(&settings.java_path)
         .into_iter()
         .map(|j| {
-            let ver = if j.vendor.trim().is_empty() {
-                format!("Java {}", j.major)
-            } else {
-                format!("Java {} · {}", j.major, j.vendor)
-            };
+            let ver = j.version_label();
             (j.path, ver)
         })
         .collect();
