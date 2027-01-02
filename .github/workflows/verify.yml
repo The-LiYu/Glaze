@@ -7,6 +7,10 @@ on:
       - 'ci/**'
   pull_request:
   workflow_call:
+    outputs:
+      verified_sha256:
+        description: SHA-256 of the verified Windows x64 release executable
+        value: ${{ jobs.verify.outputs.verified_sha256 }}
   workflow_dispatch:
 
 permissions:
@@ -21,6 +25,8 @@ jobs:
     name: Windows x64 regression
     runs-on: windows-2025
     timeout-minutes: 90
+    outputs:
+      verified_sha256: ${{ steps.verified_build.outputs.sha256 }}
     env:
       CARGO_BUILD_JOBS: '1'
       CARGO_INCREMENTAL: '0'
@@ -85,11 +91,13 @@ jobs:
         working-directory: slint-app
         run: cargo build --locked --release
       - name: Record test build checksum
+        id: verified_build
         if: ${{ env.PREFLIGHT != 'true' }}
         shell: pwsh
         run: |
           $file = 'slint-app/target/release/glaze-slint.exe'
           $sha = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT "sha256=$sha"
           Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY "Test executable SHA-256: $sha"
       - uses: actions/upload-artifact@v4
         if: ${{ env.PREFLIGHT != 'true' }}

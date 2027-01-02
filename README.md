@@ -137,7 +137,7 @@ powershell -NoProfile -File scripts\package-release.ps1
 
 在 x64 默认工具链下，脚本在 `dist\` 生成 `Glaze-v<版本>-windows-x64.zip` 和对应的 `.sha256`，包内包含 `Glaze.exe`、README、隐私说明和许可证。它不会覆盖既有同名包。
 
-[release.yml](.github/workflows/release.yml) 由 `v*` 标签触发：先运行验证，再构建 Windows x64、x86、ARM64 三种架构，核验产物与校验文件后统一发布。编译版本号来自 `slint-app/Cargo.toml`。
+[release.yml](.github/workflows/release.yml) 由 `v*` 标签触发：Windows x64 完整回归与 x86、ARM64 构建并行执行，x64 发布包直接复用回归阶段的 Release 可执行文件。三架构产物、校验文件及 x64 哈希全部核验后才统一发布。编译版本号来自 `slint-app/Cargo.toml`。
 
 ## 目录结构
 
