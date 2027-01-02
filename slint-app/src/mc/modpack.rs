@@ -286,14 +286,30 @@ fn find_entry<R: Read + Seek>(zip: &mut ZipArchive<R>, name: &str) -> Option<Str
         .find(|n| n.eq_ignore_ascii_case(name) && !n.ends_with('/'))
 }
 
+const INITIAL_TEXT_READ_CAP: usize = 64 * 1024;
+
+fn read_limited_text<R: Read>(reader: R, cap: u64, hint: u64) -> Option<String> {
+    let limit = usize::try_from(cap).ok()?;
+    let max_read = cap.checked_add(1)?;
+    let initial = usize::try_from(hint)
+        .unwrap_or(INITIAL_TEXT_READ_CAP)
+        .min(limit)
+        .min(INITIAL_TEXT_READ_CAP);
+    let mut buf = Vec::with_capacity(initial);
+    reader.take(max_read).read_to_end(&mut buf).ok()?;
+    if buf.len() > limit {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 fn read_entry_text<R: Read + Seek>(zip: &mut ZipArchive<R>, name: &str, cap: u64) -> Option<String> {
-    let mut e = zip.by_name(name).ok()?;
+    let e = zip.by_name(name).ok()?;
     if e.size() > cap {
         return None;
     }
-    let mut text = String::new();
-    e.read_to_string(&mut text).ok()?;
-    Some(text)
+    let size = e.size();
+    read_limited_text(e, cap, size)
 }
 
 /// 版本 json 长什么样：有 id，且有 mainClass / libraries / inheritsFrom 之一
@@ -1784,5 +1800,58 @@ mod tests {
         assert_eq!(parse_cf_loader("neoforge-21.1.80").unwrap().0, loader::Kind::NeoForge);
         assert_eq!(parse_cf_loader("fabric-0.15.11").unwrap().0, loader::Kind::Fabric);
         assert!(parse_cf_loader("").is_none());
+    }
+
+    #[test]
+    fn read_entry_text_enforces_cap_and_utf8() {
+        let mut z = make_zip(&[
+            ("small.json", br#"{"id":"demo"}"#),
+            ("invalid.txt", &[0xff, 0xfe]),
+        ]);
+        assert_eq!(
+            read_entry_text(&mut z, "small.json", 13).as_deref(),
+            Some(r#"{"id":"demo"}"#)
+        );
+        assert_eq!(read_entry_text(&mut z, "small.json", 12), None);
+        assert_eq!(read_entry_text(&mut z, "invalid.txt", 16), None);
+        assert_eq!(read_entry_text(&mut z, "missing.json", 16), None);
+    }
+
+    #[test]
+    fn read_limited_text_bounds_actual_stream_read() {
+        struct CountingReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            bytes_read: usize,
+        }
+        impl Read for CountingReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let remain = &self.data[self.pos..];
+                let n = remain.len().min(buf.len());
+                buf[..n].copy_from_slice(&remain[..n]);
+                self.pos += n;
+                self.bytes_read += n;
+                Ok(n)
+            }
+        }
+
+        let mut ok_reader = CountingReader {
+            data: b"hello",
+            pos: 0,
+            bytes_read: 0,
+        };
+        assert_eq!(
+            read_limited_text(&mut ok_reader, 5, 5).as_deref(),
+            Some("hello")
+        );
+        assert_eq!(ok_reader.bytes_read, 5);
+
+        let mut over_reader = CountingReader {
+            data: b"0123456789abcdefghij",
+            pos: 0,
+            bytes_read: 0,
+        };
+        assert_eq!(read_limited_text(&mut over_reader, 5, 2), None);
+        assert!(over_reader.bytes_read <= 6, "read {} bytes", over_reader.bytes_read);
     }
 }

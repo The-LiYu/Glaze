@@ -123,9 +123,10 @@ fn norm(s: &str) -> String {
 
 /// 「钠 · 扩展 (Sodium Extra)」→「Sodium Extra」
 fn paren(s: &str) -> Option<&str> {
-    let open = s.find(['(', '（'])?;
-    let close = s[open..].find([')', '）'])?;
-    Some(&s[open + 1..open + close])
+    let (open, ch) = s.char_indices().find(|&(_, c)| matches!(c, '(' | '（'))?;
+    let rest = &s[open + ch.len_utf8()..];
+    let close = rest.find([')', '）'])?;
+    Some(&rest[..close])
 }
 
 fn pick(items: &[(u32, String)], en: &str, zh: &str) -> Option<u32> {
@@ -185,5 +186,37 @@ mod tests {
         assert_eq!(pick(&items, "Sodium", "钠"), Some(2785));
         assert_eq!(pick(&items, "Sodium Extra", "钠"), Some(3701));
         assert_eq!(pick(&items, "Create", "机械动力"), None);
+    }
+
+    #[test]
+    fn paren_parses_ascii_and_fullwidth_brackets() {
+        assert_eq!(paren("钠 (Sodium)"), Some("Sodium"));
+        assert_eq!(paren("钠 · 扩展 (Sodium Extra)"), Some("Sodium Extra"));
+        assert_eq!(paren("钠（Sodium）"), Some("Sodium"));
+        assert_eq!(paren("钠 · 扩展（Sodium Extra）"), Some("Sodium Extra"));
+        assert_eq!(paren("机械动力（Create 中文）"), Some("Create 中文"));
+        assert_eq!(paren("混合（Sodium)"), Some("Sodium"));
+        assert_eq!(paren("混合 (Sodium）"), Some("Sodium"));
+        assert_eq!(paren("空括号()"), Some(""));
+        assert_eq!(paren("空括号（）"), Some(""));
+
+        let items = vec![
+            (2785, "钠（Sodium）".to_string()),
+            (3701, "钠 · 扩展（Sodium Extra）".to_string()),
+        ];
+        assert_eq!(pick(&items, "Sodium", "钠"), Some(2785));
+        assert_eq!(pick(&items, "Sodium Extra", "钠"), Some(3701));
+    }
+
+    #[test]
+    fn paren_handles_missing_brackets() {
+        assert_eq!(paren("无括号标题"), None);
+        assert_eq!(paren(""), None);
+        assert_eq!(paren("缺少右括号 (Sodium"), None);
+        assert_eq!(paren("缺少右括号（Sodium"), None);
+        assert_eq!(paren("缺少左括号 Sodium)"), None);
+        assert_eq!(paren("缺少左括号 Sodium）"), None);
+        assert_eq!(paren("末尾左括号("), None);
+        assert_eq!(paren("末尾左括号（"), None);
     }
 }

@@ -13,7 +13,7 @@ pub mod batch;
 
 use serde_json::Value;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
 /// 解出来的图标：统一转成 RGBA，宽度限制在 64 以内，避免一堆大图白占内存。
@@ -274,20 +274,53 @@ fn read_entry(path: &Path, stem: &str, with_icon: bool) -> ModEntry {
     entry
 }
 
-fn read_text(zip: &mut zip::ZipArchive<File>, name: &str) -> Option<String> {
-    let bytes = read_bytes(zip, name)?;
+const MAX_META_BYTES: u64 = 2 * 1024 * 1024;
+const INITIAL_META_READ_CAP: usize = 64 * 1024;
+
+fn read_limited_bytes<R: Read>(reader: R, cap: u64, hint: u64) -> Option<Vec<u8>> {
+    let limit = usize::try_from(cap).ok()?;
+    let max_read = cap.checked_add(1)?;
+    let initial = usize::try_from(hint)
+        .unwrap_or(INITIAL_META_READ_CAP)
+        .min(limit)
+        .min(INITIAL_META_READ_CAP);
+    let mut buf = Vec::with_capacity(initial);
+    reader.take(max_read).read_to_end(&mut buf).ok()?;
+    if buf.len() > limit {
+        return None;
+    }
+    Some(buf)
+}
+
+fn read_bytes_with_cap<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    name: &str,
+    cap: u64,
+) -> Option<Vec<u8>> {
+    let f = zip.by_name(name).ok()?;
+    // 元数据都很小，超过上限直接放弃，防止坏包拖死扫描
+    if f.size() > cap {
+        return None;
+    }
+    let size = f.size();
+    read_limited_bytes(f, cap, size)
+}
+
+fn read_text_with_cap<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    name: &str,
+    cap: u64,
+) -> Option<String> {
+    let bytes = read_bytes_with_cap(zip, name, cap)?;
     String::from_utf8(bytes).ok()
 }
 
+fn read_text(zip: &mut zip::ZipArchive<File>, name: &str) -> Option<String> {
+    read_text_with_cap(zip, name, MAX_META_BYTES)
+}
+
 fn read_bytes(zip: &mut zip::ZipArchive<File>, name: &str) -> Option<Vec<u8>> {
-    let mut f = zip.by_name(name).ok()?;
-    // 元数据都很小，超过 2MB 的直接放弃，防止坏包拖死扫描
-    if f.size() > 2 * 1024 * 1024 {
-        return None;
-    }
-    let mut buf = Vec::with_capacity(f.size() as usize);
-    f.read_to_end(&mut buf).ok()?;
-    Some(buf)
+    read_bytes_with_cap(zip, name, MAX_META_BYTES)
 }
 
 fn decode_icon(bytes: &[u8]) -> Option<Icon> {
@@ -596,5 +629,83 @@ Also item list.
     fn clean_text_strips_format() {
         assert_eq!(clean_line("§aFast\n  engine"), "Fast engine");
         assert_eq!(clean_text(""), "");
+    }
+
+    #[test]
+    fn read_meta_bytes_and_text_enforce_caps() {
+        use std::io::{Cursor, Write};
+
+        let meta_json = br#"{"id":"demo","name":"Demo Mod","version":"1.2.3"}"#;
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        w.start_file("fabric.mod.json", opts).unwrap();
+        w.write_all(meta_json).unwrap();
+        w.start_file("invalid.txt", opts).unwrap();
+        w.write_all(&[0xff, 0xfe]).unwrap();
+        let bytes = w.finish().unwrap().into_inner();
+
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes.clone())).unwrap();
+        let text = read_text_with_cap(&mut zip, "fabric.mod.json", meta_json.len() as u64).unwrap();
+        let parsed = parse_fabric(&text);
+        assert_eq!(parsed.id, "demo");
+        assert_eq!(parsed.name, "Demo Mod");
+        assert_eq!(parsed.version, "1.2.3");
+        assert_eq!(
+            read_text_with_cap(&mut zip, "fabric.mod.json", meta_json.len() as u64 - 1),
+            None
+        );
+        assert_eq!(
+            read_bytes_with_cap(&mut zip, "fabric.mod.json", meta_json.len() as u64 - 1),
+            None
+        );
+        assert_eq!(read_text_with_cap(&mut zip, "invalid.txt", 16), None);
+
+        let dir = crate::util::temp_test_dir("mods-meta-read");
+        let jar_path = dir.join("demo.jar");
+        std::fs::write(&jar_path, &bytes).unwrap();
+        let entry = read_meta(&jar_path, "fallback");
+        assert_eq!(entry.id, "demo");
+        assert_eq!(entry.name, "Demo Mod");
+        assert_eq!(entry.version, "1.2.3");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_limited_bytes_bounds_actual_stream_read() {
+        struct CountingReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            bytes_read: usize,
+        }
+        impl Read for CountingReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let remain = &self.data[self.pos..];
+                let n = remain.len().min(buf.len());
+                buf[..n].copy_from_slice(&remain[..n]);
+                self.pos += n;
+                self.bytes_read += n;
+                Ok(n)
+            }
+        }
+
+        let mut ok_reader = CountingReader {
+            data: b"12345678",
+            pos: 0,
+            bytes_read: 0,
+        };
+        assert_eq!(
+            read_limited_bytes(&mut ok_reader, 8, 8),
+            Some(b"12345678".to_vec())
+        );
+        assert_eq!(ok_reader.bytes_read, 8);
+
+        let mut over_reader = CountingReader {
+            data: b"0123456789abcdefghij",
+            pos: 0,
+            bytes_read: 0,
+        };
+        assert_eq!(read_limited_bytes(&mut over_reader, 8, 4), None);
+        assert!(over_reader.bytes_read <= 9, "read {} bytes", over_reader.bytes_read);
     }
 }
