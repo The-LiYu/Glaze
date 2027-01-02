@@ -228,15 +228,6 @@ impl Skin {
             "classic"
         }
     }
-
-    /// 手臂宽（皮肤像素）：slim 3，classic 4
-    pub fn arm_width(&self) -> f32 {
-        if self.variant() == "slim" {
-            3.0
-        } else {
-            4.0
-        }
-    }
 }
 
 #[cfg(test)]

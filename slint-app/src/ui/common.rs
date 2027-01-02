@@ -597,7 +597,7 @@ fn skin_upload_follows_account_and_rejects_stale_sessions() {
 }
 
 /// 选完皮肤后自动把本地皮肤推到 Mojang（正版账号才做，离线账号只提示本地生效）
-pub(crate) fn start_skin_upload(u: &AppWindow) {
+pub(crate) fn start_skin_upload(u: &AppWindow, variant: &str) {
     let cfg = settings::Settings::load();
     let Some(acc) = cfg.current_account().cloned() else { return };
     if acc.kind != "microsoft" {
@@ -628,8 +628,8 @@ pub(crate) fn start_skin_upload(u: &AppWindow) {
             return;
         }
     };
-    // 尺寸/模型先校验，别等服务器打回来
-    let variant = match auth::skin_variant(&bytes) {
+    // 尺寸先校验，别等服务器打回来；模型允许用户覆盖自动识别结果
+    let detected = match auth::skin_variant(&bytes) {
         Ok(v) => v,
         Err(e) => {
             u.set_toast_text(SharedString::from(e));
@@ -637,6 +637,7 @@ pub(crate) fn start_skin_upload(u: &AppWindow) {
             return;
         }
     };
+    let variant = normalize_skin_variant(variant).unwrap_or(detected);
     u.set_toast_text(SharedString::from("皮肤已保存，正在上传到 Mojang…"));
     u.set_show_toast(true);
 
@@ -691,7 +692,11 @@ pub(crate) fn start_skin_upload(u: &AppWindow) {
                     if !skin_url.is_empty() {
                         a.skin_url = skin_url;
                     }
-                    a.skin_variant = skin_variant;
+                    a.skin_variant = if skin_variant.is_empty() {
+                        variant.to_string()
+                    } else {
+                        skin_variant
+                    };
                     if let Err(e) = cfg.save() {
                         show_error_brief(&u, format!("皮肤已上传，但保存账号失败：{e}"));
                         return;
@@ -723,6 +728,7 @@ pub(crate) fn refresh_skin(ui: &AppWindow, cfg: &settings::Settings) {
     if local.exists() {
         match skin::Skin::decode_file(&local) {
             Ok(decoded) => {
+                let variant = resolved_skin_variant(Some(&decoded), &a.skin_variant);
                 let model = skin_model_text(Some(&decoded), &a.skin_variant);
                 let img = rgba_to_slint_image(decoded.width, decoded.height, &decoded.rgba);
                 ui.set_skin_has(img.is_some());
@@ -734,7 +740,7 @@ pub(crate) fn refresh_skin(ui: &AppWindow, cfg: &settings::Settings) {
                 } else {
                     "仅本机生效"
                 }));
-                set_skin_full(ui, &decoded, &model);
+                set_skin_full(ui, &decoded, &model, variant == "slim");
             }
             Err(_) => {
                 let model = skin_model_text(None, &a.skin_variant);
@@ -757,16 +763,31 @@ pub(crate) fn refresh_skin(ui: &AppWindow, cfg: &settings::Settings) {
     }
 }
 
-/// 模型文案：以本地文件的实际像素为准，Mojang 的 variant 只在本地判不出来时兜底
-///
-/// 上传后 Mojang 给的 variant 可能和当前文件对不上（换了图还没传完就会被记住），
-/// 所以不能让配置里的旧值压过真实文件。
-fn skin_model_text(decoded: Option<&skin::Skin>, official: &str) -> String {
-    let v = decoded
+/// 归一化皮肤模型值，仅接受 slim / classic（忽略大小写）
+pub(crate) fn normalize_skin_variant(v: &str) -> Option<&'static str> {
+    if v.eq_ignore_ascii_case("slim") {
+        Some("slim")
+    } else if v.eq_ignore_ascii_case("classic") {
+        Some("classic")
+    } else {
+        None
+    }
+}
+
+/// 解析最终皮肤模型：优先采用账号已选或服务端记录的模型，本地像素判定仅作兜底
+pub(crate) fn resolved_skin_variant(decoded: Option<&skin::Skin>, configured: &str) -> &'static str {
+    if let Some(v) = normalize_skin_variant(configured) {
+        return v;
+    }
+    decoded
         .filter(|s| s.is_valid_size())
-        .map(|s| s.variant().to_string())
-        .unwrap_or_else(|| official.to_ascii_lowercase());
-    match v.as_str() {
+        .map(|s| s.variant())
+        .unwrap_or("")
+}
+
+/// 模型文案：优先采用账号已选或服务端记录的模型，本地像素判定作为兜底
+fn skin_model_text(decoded: Option<&skin::Skin>, official: &str) -> String {
+    match resolved_skin_variant(decoded, official) {
         "slim" => "Slim".to_string(),
         "classic" => "Classic".to_string(),
         _ => "未知".to_string(),
@@ -780,9 +801,9 @@ pub(crate) fn clear_skin_full(ui: &AppWindow, model: &str) {
 }
 
 /// 渲染皮肤立体预览并交给 slint（皮肤页左侧那张）
-fn set_skin_full(ui: &AppWindow, decoded: &skin::Skin, model: &str) {
+fn set_skin_full(ui: &AppWindow, decoded: &skin::Skin, model: &str, slim: bool) {
     ui.set_skin_model(SharedString::from(model));
-    let img = skin3d::render(decoded, 10.0)
+    let img = skin3d::render_with_variant(decoded, 10.0, slim)
         .and_then(|p| rgba_to_slint_image(p.width, p.height, &p.rgba));
     match img {
         Some(i) => {
@@ -1345,6 +1366,47 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolved_skin_variant_prefers_configured_over_pixels() {
+        let mut classic_rgba = vec![0u8; 64 * 64 * 4];
+        for px in classic_rgba.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[200, 150, 100, 255]);
+        }
+        let classic = skin::Skin {
+            width: 64,
+            height: 64,
+            rgba: classic_rgba,
+        };
+        assert_eq!(classic.variant(), "classic");
+        assert_eq!(resolved_skin_variant(Some(&classic), "slim"), "slim");
+        assert_eq!(skin_model_text(Some(&classic), "SLIM"), "Slim");
+        assert_eq!(resolved_skin_variant(Some(&classic), ""), "classic");
+        assert_eq!(skin_model_text(Some(&classic), ""), "Classic");
+
+        let mut slim_rgba = vec![0u8; 64 * 64 * 4];
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let a = if (54..56).contains(&x) && (20..32).contains(&y) {
+                    0
+                } else {
+                    255
+                };
+                let o = ((y * 64 + x) * 4) as usize;
+                slim_rgba[o..o + 4].copy_from_slice(&[200, 150, 100, a]);
+            }
+        }
+        let slim = skin::Skin {
+            width: 64,
+            height: 64,
+            rgba: slim_rgba,
+        };
+        assert_eq!(slim.variant(), "slim");
+        assert_eq!(resolved_skin_variant(Some(&slim), "classic"), "classic");
+        assert_eq!(skin_model_text(Some(&slim), "CLASSIC"), "Classic");
+        assert_eq!(resolved_skin_variant(Some(&slim), ""), "slim");
+        assert_eq!(skin_model_text(Some(&slim), ""), "Slim");
     }
 }
 

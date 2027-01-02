@@ -199,11 +199,18 @@ fn start_cape_action(ui: &AppWindow, action: CapeAction) {
     });
 }
 
-/// 读取并验证用户选中的本地皮肤 PNG（受限读取 + 完整 PNG 解码校验）。
-fn load_validated_skin_png(src: &std::path::Path) -> Result<Vec<u8>, String> {
+/// 读取并验证用户选中的本地皮肤 PNG（受限读取 + 完整 PNG 解码校验 + 尺寸校验）。
+/// 返回 (原始字节, 自动识别是否为 slim 模型)。
+fn load_validated_skin_png(src: &std::path::Path) -> Result<(Vec<u8>, bool), String> {
     let bytes = skin::read_skin_file(src)?;
-    let _decoded = skin::Skin::decode(&bytes)?;
-    Ok(bytes)
+    let decoded = skin::Skin::decode(&bytes)?;
+    if !decoded.is_valid_size() {
+        return Err(format!(
+            "皮肤必须是 64×64 或 64×32 的 PNG（当前 {}×{}）",
+            decoded.width, decoded.height
+        ));
+    }
+    Ok((bytes, decoded.variant() == "slim"))
 }
 
 pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
@@ -224,9 +231,12 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
         let id = (selected != 0).then(|| item.id.to_string());
         start_cape_action(&ui, CapeAction::Apply(id));
     });
-    // 换肤：选 PNG
+    let pending_skin: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    // 换肤：选 PNG 后弹窗让用户确认/更改模型（Classic / Slim）
     {
         let u = ui.as_weak();
+        let pending = pending_skin.clone();
         ui.on_pick_skin(move || {
             let Some(u) = u.upgrade() else { return };
             // 外置账号的皮肤来自皮肤站，本机选图会和服务端不一致，直接挡掉
@@ -240,6 +250,7 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                 return;
             }
             let weak = u.as_weak();
+            let pending_ui = pending.clone();
             std::thread::spawn(move || {
                 let picked = rfd::FileDialog::new()
                     .add_filter("PNG 皮肤", &["png"])
@@ -248,45 +259,127 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                 let loaded = load_validated_skin_png(&src);
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(u) = weak.upgrade() else { return };
-                    let bytes = match loaded {
-                        Ok(bytes) => bytes,
+                    let (bytes, detected_slim) = match loaded {
+                        Ok(res) => res,
                         Err(msg) => {
                             u.set_toast_text(SharedString::from(msg));
                             u.set_show_toast(true);
                             return;
                         }
                     };
-                    let mut cfg = settings::Settings::load();
-                    let idx = cfg.selected_account;
-                    if idx < 0 || idx as usize >= cfg.accounts.len() {
-                        u.set_toast_text(SharedString::from("先选一个账号"));
-                        u.set_show_toast(true);
-                        return;
+                    if let Ok(mut guard) = pending_ui.lock() {
+                        *guard = Some(bytes);
                     }
-                    let dir = paths::root().join("skins");
-                    let _ = std::fs::create_dir_all(&dir);
-                    let fname = skin_filename(&cfg.accounts[idx as usize]);
-                    let dst = dir.join(fname);
-                    if let Err(e) = mc::install::safe_fs::write_atomic(&dst, &bytes) {
-                        show_error_brief(&u, format!("写入皮肤失败：{e}"));
-                        return;
-                    }
-                    cfg.accounts[idx as usize].skin_path = dst.to_string_lossy().to_string();
-                    cfg.accounts[idx as usize].skin_url.clear();
-                    // 新图还没上传，模型等本地判定/上传结果再填
-                    cfg.accounts[idx as usize].skin_variant.clear();
-                    match cfg.save() {
-                        Ok(_) => {
-                            refresh_skin(&u, &cfg);
-                            // 选完就自动传，不再单独给上传按钮
-                            start_skin_upload(&u);
-                        }
-                        Err(e) => {
-                            show_error_brief(&u, format!("保存失败：{e}"));
-                        }
-                    }
+                    u.set_skin_model_detected_slim(detected_slim);
+                    u.set_skin_model_slim(detected_slim);
+                    u.set_show_skin_model(true);
                 });
             });
+        });
+    }
+    // 取消皮肤模型选择
+    {
+        let u = ui.as_weak();
+        let pending = pending_skin.clone();
+        ui.on_cancel_skin_model(move || {
+            if let Ok(mut guard) = pending.lock() {
+                *guard = None;
+            }
+            if let Some(u) = u.upgrade() {
+                u.set_show_skin_model(false);
+            }
+        });
+    }
+    // 确认皮肤模型：落盘并自动上传（正版）
+    {
+        let u = ui.as_weak();
+        let pending = pending_skin;
+        ui.on_confirm_skin_model(move || {
+            let Some(u) = u.upgrade() else { return };
+            u.set_show_skin_model(false);
+            let Some(bytes) = pending.lock().ok().and_then(|mut g| g.take()) else { return };
+            let variant = if u.get_skin_model_slim() { "slim" } else { "classic" };
+            let mut cfg = settings::Settings::load();
+            let idx = cfg.selected_account;
+            if idx < 0 || idx as usize >= cfg.accounts.len() {
+                u.set_toast_text(SharedString::from("先选一个账号"));
+                u.set_show_toast(true);
+                return;
+            }
+            if cfg.accounts[idx as usize].kind == "authlib" {
+                u.set_toast_text(SharedString::from("外置账号的皮肤请在皮肤站修改"));
+                u.set_show_toast(true);
+                return;
+            }
+            let dir = paths::root().join("skins");
+            let _ = std::fs::create_dir_all(&dir);
+            let fname = skin_filename(&cfg.accounts[idx as usize]);
+            let dst = dir.join(fname);
+            if let Err(e) = mc::install::safe_fs::write_atomic(&dst, &bytes) {
+                show_error_brief(&u, format!("写入皮肤失败：{e}"));
+                return;
+            }
+            cfg.accounts[idx as usize].skin_path = dst.to_string_lossy().to_string();
+            cfg.accounts[idx as usize].skin_url.clear();
+            cfg.accounts[idx as usize].skin_variant = variant.to_string();
+            match cfg.save() {
+                Ok(_) => {
+                    refresh_skin(&u, &cfg);
+                    // 选完模型确认后自动传，不再单独给上传按钮
+                    start_skin_upload(&u, variant);
+                }
+                Err(e) => {
+                    show_error_brief(&u, format!("保存失败：{e}"));
+                }
+            }
+        });
+    }
+    // 对已有本地皮肤一键切换模型（Classic / Slim）
+    {
+        let u = ui.as_weak();
+        ui.on_switch_skin_model(move |target| {
+            let Some(u) = u.upgrade() else { return };
+            let Some(variant) = normalize_skin_variant(target.as_str()) else { return };
+            let mut cfg = settings::Settings::load();
+            let idx = cfg.selected_account;
+            if idx < 0 || idx as usize >= cfg.accounts.len() {
+                return;
+            }
+            let acc = &cfg.accounts[idx as usize];
+            if acc.kind == "authlib" {
+                u.set_toast_text(SharedString::from("外置账号的皮肤请在皮肤站修改"));
+                u.set_show_toast(true);
+                return;
+            }
+            let local = std::path::PathBuf::from(&acc.skin_path);
+            if acc.skin_path.is_empty() || !local.is_file() {
+                u.set_toast_text(SharedString::from("还没有本地皮肤，请先选择 PNG"));
+                u.set_show_toast(true);
+                return;
+            }
+            let decoded = skin::Skin::decode_file(&local).ok();
+            let current = resolved_skin_variant(decoded.as_ref(), &acc.skin_variant);
+            if current == variant {
+                return;
+            }
+            let is_ms = acc.kind == "microsoft";
+            cfg.accounts[idx as usize].skin_variant = variant.to_string();
+            if let Err(e) = cfg.save() {
+                show_error_brief(&u, format!("保存失败：{e}"));
+                return;
+            }
+            refresh_skin(&u, &cfg);
+            if is_ms {
+                start_skin_upload(&u, variant);
+            } else {
+                let msg = if variant == "slim" {
+                    "已切换为纤细（Slim）模型"
+                } else {
+                    "已切换为经典（Classic）模型"
+                };
+                u.set_toast_text(SharedString::from(msg));
+                u.set_show_toast(true);
+            }
         });
     }
     // 外置账号：从皮肤站重新拉一次，省得为了换皮肤再登录一遍
@@ -326,26 +419,26 @@ pub(crate) fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                 let res = rt.block_on(async {
                     let s = auth::fetch_ygg_skin(&acc.auth_server, &acc.uuid).await?;
                     if s.skin_url.is_empty() {
-                        return Ok::<Option<Vec<u8>>, String>(None);
+                        return Ok::<Option<(Vec<u8>, bool)>, String>(None);
                     }
                     let png = auth::download_png(&s.skin_url).await?;
-                    Ok(Some(png))
+                    Ok(Some((png, s.slim)))
                 });
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(u) = weak.upgrade() else { return };
                     match res {
-                        Ok(Some(png)) => {
+                        Ok(Some((png, slim))) => {
                             let mut cfg = settings::Settings::load();
                             let Some(a) = sync_account(&mut cfg.accounts, &acc) else {
                                 show_error_brief(&u, "账号已移除或重新登录，已取消同步");
                                 return;
                             };
-                            let Some((path, variant)) = save_synced_skin(a, &png) else {
+                            let Some((path, _)) = save_synced_skin(a, &png) else {
                                 show_error_brief(&u, "皮肤图写入失败");
                                 return;
                             };
                             a.skin_path = path;
-                            a.skin_variant = variant;
+                            a.skin_variant = if slim { "slim" } else { "classic" }.into();
                             if let Err(e) = cfg.save() {
                                 show_error_brief(&u, format!("保存账号失败：{e}"));
                                 return;
@@ -472,10 +565,10 @@ mod tests {
         };
 
         let (p64, b64) = write_png("s64.png", 64, 64);
-        assert_eq!(load_validated_skin_png(&p64).unwrap(), b64);
+        assert_eq!(load_validated_skin_png(&p64).unwrap(), (b64, false));
 
         let (p32, b32) = write_png("s32.png", 64, 32);
-        assert_eq!(load_validated_skin_png(&p32).unwrap(), b32);
+        assert_eq!(load_validated_skin_png(&p32).unwrap(), (b32, false));
 
         let bad_sig = dir.join("bad.png");
         std::fs::write(&bad_sig, b"\x89PNG\r\n\x1a\nnot-a-valid-chunk").unwrap();

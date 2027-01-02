@@ -85,6 +85,8 @@ pub struct MsProfile {
     pub xuid: String,
     /// 当前皮肤图地址（登录/刷新时顺手记下，给账号头像用）
     pub skin_url: String,
+    /// 当前皮肤模型（CLASSIC / SLIM）
+    pub skin_variant: String,
     /// 续签时已获取档案，刷新披风无需再请求一次。
     #[serde(skip)]
     pub capes: Vec<CapeEntry>,
@@ -490,6 +492,7 @@ pub async fn login_with_ms(
     let (mc_token, mc_expires) = minecraft_login(&xsts, &uhs).await?;
     let profile = fetch_profile(&mc_token).await?;
     let skin_url = active_skin_url(&profile);
+    let skin_variant = active_skin_variant(&profile);
     Ok(MsProfile {
         name: profile.name,
         uuid: profile.id,
@@ -498,6 +501,7 @@ pub async fn login_with_ms(
         expires_at: now_secs() + if mc_expires == 0 { 3600 } else { mc_expires },
         xuid: uhs,
         skin_url,
+        skin_variant,
         capes: profile.capes,
     })
 }

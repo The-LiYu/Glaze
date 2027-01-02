@@ -187,12 +187,17 @@ impl Camera {
     }
 }
 
-/// 渲染正面略偏的立体视图。`px` 是每个皮肤像素占多少屏幕像素
+/// 渲染正面略偏的立体视图。`px` 是每个皮肤像素占多少屏幕像素，模型按贴图像素自动判定
 pub fn render(skin: &Skin, px: f32) -> Option<Preview> {
+    render_with_variant(skin, px, skin.variant() == "slim")
+}
+
+/// 渲染正面略偏的立体视图，按指定模型宽度（slim 3px / classic 4px）构建手臂
+pub fn render_with_variant(skin: &Skin, px: f32, slim: bool) -> Option<Preview> {
     if skin.width < 64 || skin.height < 64 {
         return None;
     }
-    let aw = skin.arm_width();
+    let aw = if slim { 3.0 } else { 4.0 };
 
     // 内层 + 第二层，几何一致、只是第二层每边大 0.5 像素
     let parts: Vec<Part> = vec![
@@ -407,5 +412,30 @@ fn rasterize(
             color[ci + 2] = skin.rgba[si + 2] as f32 / 255.0 * shade;
             color[ci + 3] = a;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_with_variant_changes_arm_geometry_for_same_skin() {
+        let mut rgba = vec![0u8; 64 * 64 * 4];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[120, 180, 220, 255]);
+        }
+        let skin = Skin {
+            width: 64,
+            height: 64,
+            rgba,
+        };
+        assert_eq!(skin.variant(), "classic");
+        let classic = render_with_variant(&skin, 4.0, false).expect("classic render");
+        let slim = render_with_variant(&skin, 4.0, true).expect("slim render");
+        assert!(
+            classic.width != slim.width || classic.rgba != slim.rgba,
+            "slim and classic renders should differ"
+        );
     }
 }

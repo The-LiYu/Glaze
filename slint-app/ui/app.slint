@@ -502,6 +502,9 @@ export component AppWindow inherits Window {
     in-out property <image> skin-full;
     in-out property <bool> skin-full-has: false;
     in-out property <string> skin-model: "未知";
+    in-out property <bool> show-skin-model: false;
+    in-out property <bool> skin-model-slim: false;
+    in-out property <bool> skin-model-detected-slim: false;
     in-out property <bool> cape-busy;
     in-out property <bool> show-capes;
     in-out property <string> cape-owner;
@@ -958,6 +961,9 @@ export component AppWindow inherits Window {
     callback install-version(string);
     callback pick-skin();
     callback clear-skin();
+    callback confirm-skin-model();
+    callback cancel-skin-model();
+    callback switch-skin-model(string);
     /// 外置账号：重新从皮肤站拉一次皮肤，不需要再登录
     callback sync-skin();
     callback refresh-capes();
@@ -1568,6 +1574,7 @@ export component AppWindow inherits Window {
                     open-account() => { root.open-account(); }
                     pick-skin() => { root.pick-skin(); }
                     clear-skin() => { root.clear-skin(); }
+                    switch-skin-model(v) => { root.switch-skin-model(v); }
                     sync-skin() => { root.sync-skin(); }
                 }
 
@@ -2267,6 +2274,105 @@ export component AppWindow inherits Window {
                 width: 104px;
                 clicked => { root.apply-cape(); }
             }
+        }
+    }
+
+    Dialog {
+        open: root.show-skin-model;
+        dismissed => { root.cancel-skin-model(); }
+        card-width: 420px;
+        Text { text: "选择皮肤模型"; height: 22px; color: Theme.text-primary; font-size: 17px; font-weight: 600; }
+        Text {
+            text: "经典贴图也可选择纤细模型上传（游戏内将按细手臂渲染）。";
+            color: Theme.text-secondary;
+            font-size: Theme.font-small;
+            wrap: word-wrap;
+        }
+        VerticalLayout {
+            spacing: 8px;
+            Rectangle {
+                height: 46px;
+                accessible-role: radio-button;
+                accessible-label: "Classic（Steve · 粗手臂）";
+                accessible-checkable: true;
+                accessible-checked: !root.skin-model-slim;
+                accessible-action-default => { root.skin-model-slim = false; }
+                border-radius: Theme.radius-control;
+                background: !root.skin-model-slim ? Theme.accent-soft : classic-row.has-hover ? Theme.control-bg-hover : Theme.surface-2;
+                border-width: 1px;
+                border-color: !root.skin-model-slim ? Theme.accent-border : Theme.border-subtle;
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 10px;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 14px;
+                            height: 14px;
+                            border-radius: 7px;
+                            border-width: 1px;
+                            border-color: !root.skin-model-slim ? Theme.accent : Theme.text-muted;
+                            if !root.skin-model-slim : Rectangle {
+                                width: 8px; height: 8px; border-radius: 4px; background: Theme.accent;
+                            }
+                        }
+                    }
+                    Text { text: "Classic（Steve · 粗手臂）"; color: Theme.text-primary; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; }
+                    if !root.skin-model-detected-slim : Text {
+                        text: "自动识别"; color: Theme.accent-text; font-size: Theme.font-caption; vertical-alignment: center;
+                    }
+                }
+                classic-row := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.skin-model-slim = false; }
+                }
+            }
+            Rectangle {
+                height: 46px;
+                accessible-role: radio-button;
+                accessible-label: "Slim（Alex · 细手臂）";
+                accessible-checkable: true;
+                accessible-checked: root.skin-model-slim;
+                accessible-action-default => { root.skin-model-slim = true; }
+                border-radius: Theme.radius-control;
+                background: root.skin-model-slim ? Theme.accent-soft : slim-row.has-hover ? Theme.control-bg-hover : Theme.surface-2;
+                border-width: 1px;
+                border-color: root.skin-model-slim ? Theme.accent-border : Theme.border-subtle;
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 10px;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 14px;
+                            height: 14px;
+                            border-radius: 7px;
+                            border-width: 1px;
+                            border-color: root.skin-model-slim ? Theme.accent : Theme.text-muted;
+                            if root.skin-model-slim : Rectangle {
+                                width: 8px; height: 8px; border-radius: 4px; background: Theme.accent;
+                            }
+                        }
+                    }
+                    Text { text: "Slim（Alex · 细手臂）"; color: Theme.text-primary; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; }
+                    if root.skin-model-detected-slim : Text {
+                        text: "自动识别"; color: Theme.accent-text; font-size: Theme.font-caption; vertical-alignment: center;
+                    }
+                }
+                slim-row := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.skin-model-slim = true; }
+                }
+            }
+        }
+        HorizontalLayout {
+            height: 32px;
+            spacing: 8px;
+            Rectangle { horizontal-stretch: 1; }
+            GhostButton { text: "取消"; width: 84px; clicked => { root.cancel-skin-model(); } }
+            PrimaryButton { text: "确定"; width: 84px; clicked => { root.confirm-skin-model(); } }
         }
     }
 

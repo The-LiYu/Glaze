@@ -157,13 +157,15 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                                 xuid: p.xuid.clone(),
                                 skin_path: String::new(),
                                 skin_url: p.skin_url.clone(),
-                                skin_variant: String::new(),
+                                skin_variant: p.skin_variant.clone(),
                                 auth_server: String::new(),
                             };
                             if let Some(png) = &skin {
                                 if let Some((path, variant)) = save_synced_skin(&acc, png) {
                                     acc.skin_path = path;
-                                    acc.skin_variant = variant;
+                                    if acc.skin_variant.is_empty() {
+                                        acc.skin_variant = variant;
+                                    }
                                 }
                             }
                             let mut pos = None;
@@ -251,10 +253,13 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                     let p = auth::login_yggdrasil(&server, &user, &pass).await?;
                     // 登录成功后顺手把皮肤站上的皮肤拉下来（拿不到就当没有，不阻断登录）
                     let skin = match auth::fetch_ygg_skin(&p.api_root, &p.uuid).await {
-                        Ok(s) if !s.skin_url.is_empty() => auth::download_png(&s.skin_url).await.ok(),
+                        Ok(s) if !s.skin_url.is_empty() => auth::download_png(&s.skin_url)
+                            .await
+                            .ok()
+                            .map(|png| (png, s.slim)),
                         _ => None,
                     };
-                    Ok::<(auth::YggProfile, Option<Vec<u8>>), String>((p, skin))
+                    Ok::<(auth::YggProfile, Option<(Vec<u8>, bool)>), String>((p, skin))
                 });
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(u) = weak.upgrade() else { return };
@@ -269,10 +274,10 @@ pub fn bind(ui: &AppWindow, _state: Rc<RefCell<AppState>>) {
                                 &p.api_root,
                             );
                             // 顺手把皮肤落成本地 png，头像/皮肤页立刻就能用
-                            if let Some(png) = &skin {
-                                if let Some((path, variant)) = save_synced_skin(&acc, png) {
+                            if let Some((png, slim)) = &skin {
+                                if let Some((path, _)) = save_synced_skin(&acc, png) {
                                     acc.skin_path = path;
-                                    acc.skin_variant = variant;
+                                    acc.skin_variant = if *slim { "slim" } else { "classic" }.into();
                                 }
                             }
                             // 同一认证服务器 + 同一角色 → 覆盖旧记录，避免重复条目

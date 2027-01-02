@@ -1,7 +1,7 @@
 //! 皮肤页：正版/离线皮肤切换、上传与 3D 预览
 
 import { Theme } from "../theme.slint";
-import { GhostButton, PrimaryButton, Panel } from "../components.slint";
+import { GhostButton, PrimaryButton, Panel, Chip } from "../components.slint";
 
 export component SkinPage inherits Rectangle {
     // ---- 输入 ----
@@ -23,6 +23,7 @@ export component SkinPage inherits Rectangle {
     callback open-account();
     callback pick-skin();
     callback clear-skin();
+    callback switch-skin-model(string);
     /// 外置账号：从皮肤站重新拉取皮肤，无需重新登录
     callback sync-skin();
     callback refresh-capes();
@@ -116,13 +117,29 @@ export component SkinPage inherits Rectangle {
                             min-width: 0px;
                             vertical-stretch: 1;
                             spacing: 14px;
-                            // 模型：一行紧凑展示，权重靠字号而不是靠底色
+                            // 模型：正版/离线已有皮肤时允许一键切换 Classic / Slim
                             HorizontalLayout {
                                 width: 100%;
                                 spacing: 8px;
-                                height: 28px;
+                                height: 30px;
                                 Text { text: "模型"; color: Theme.text-muted; font-size: Theme.font-caption; vertical-alignment: center; }
-                                Text { text: root.skin-model; color: Theme.text-primary; font-size: 14px; font-weight: 600; vertical-alignment: center; }
+                                if root.skin-has && (root.acc-kind == "microsoft" || root.acc-kind == "offline") : Chip {
+                                    text: "Classic";
+                                    active: root.skin-model == "Classic";
+                                    clicked => { root.switch-skin-model("classic"); }
+                                }
+                                if root.skin-has && (root.acc-kind == "microsoft" || root.acc-kind == "offline") : Chip {
+                                    text: "Slim";
+                                    active: root.skin-model == "Slim";
+                                    clicked => { root.switch-skin-model("slim"); }
+                                }
+                                if !(root.skin-has && (root.acc-kind == "microsoft" || root.acc-kind == "offline")) : Text {
+                                    text: root.skin-model;
+                                    color: Theme.text-primary;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
                                 Rectangle { }
                             }
                             // 状态：按账号类型上色，和左侧预览的色彩呼应
