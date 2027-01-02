@@ -1,0 +1,126 @@
+name: Release packaging rehearsal (no publishing)
+
+on:
+  push:
+    branches:
+      - ci/release-rehearsal-20270102
+
+permissions:
+  contents: read
+
+env:
+  REHEARSAL_TAG: v1.5.4
+
+concurrency:
+  group: glaze-rehearsal-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - triple: x86_64-pc-windows-msvc
+            label: windows-x64
+          - triple: i686-pc-windows-msvc
+            label: windows-x86
+          - triple: aarch64-pc-windows-msvc
+            label: windows-arm64
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.triple }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: slint-app
+
+      - name: Build
+        working-directory: slint-app
+        run: cargo build --locked --release --target ${{ matrix.triple }}
+
+      - name: Package Windows
+        shell: pwsh
+        run: |
+          $match = Select-String -Path slint-app/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $match) { throw "cannot read version from slint-app/Cargo.toml" }
+          $ver = $match.Matches[0].Groups[1].Value
+          if ($env:REHEARSAL_TAG -cne "v$ver") { throw "Release tag does not match package version" }
+          $name = "Glaze-v$ver-${{ matrix.label }}.zip"
+          $exe = "slint-app/target/${{ matrix.triple }}/release/glaze-slint.exe"
+          if (-not (Test-Path $exe)) { throw "missing build output: $exe" }
+          New-Item -ItemType Directory -Force -Path dist/stage | Out-Null
+          Copy-Item $exe dist/stage/Glaze.exe
+          Copy-Item README.md, PRIVACY.md, LICENSE dist/stage
+          Compress-Archive -Path dist/stage/* -DestinationPath "dist/$name" -Force
+          Remove-Item -Recurse -Force dist/stage
+          $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name" | Set-Content "dist/$name.sha256" -Encoding ascii
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.label }}
+          path: dist/Glaze-*
+
+  validate:
+    needs: build
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: windows-*
+          merge-multiple: true
+      - name: Validate release packages
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $match = Select-String -Path slint-app/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $match) { throw 'Cannot read package version' }
+          $version = $match.Matches[0].Groups[1].Value
+          if ($env:REHEARSAL_TAG -cne "v$version") { throw 'Release tag does not match package version' }
+          $expected = @()
+          foreach ($arch in @('x64','x86','arm64')) {
+            $name = "Glaze-v$version-windows-$arch.zip"
+            $expected += $name, "$name.sha256"
+            $zip = Join-Path dist $name
+            $checksum = Join-Path dist "$name.sha256"
+            if (!(Test-Path -LiteralPath $zip -PathType Leaf) -or !(Test-Path -LiteralPath $checksum -PathType Leaf)) { throw "Missing package: $name" }
+            $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ((Get-Content -LiteralPath $checksum -Raw).Trim() -cne "$actual  $name") { throw "Checksum mismatch: $name" }
+          }
+          $files = @(Get-ChildItem -LiteralPath dist -File | Select-Object -ExpandProperty Name)
+          if ($files.Count -ne $expected.Count -or @(Compare-Object $expected $files).Count -ne 0) { throw 'Unexpected release artifact set' }
+          foreach ($arch in @('x64','x86','arm64')) {
+            $name = "Glaze-v$version-windows-$arch.zip"
+            $extract = Join-Path $env:RUNNER_TEMP "glaze-rehearsal-$arch"
+            Expand-Archive -LiteralPath (Join-Path dist $name) -DestinationPath $extract
+            foreach ($file in @('Glaze.exe','README.md','PRIVACY.md','LICENSE')) {
+              if (!(Test-Path -LiteralPath (Join-Path $extract $file) -PathType Leaf)) { throw "Missing package member: $file" }
+            }
+            $stream = [IO.File]::OpenRead((Join-Path $extract 'Glaze.exe'))
+            try {
+              $reader = [IO.BinaryReader]::new($stream)
+              $stream.Position = 0x3c
+              $pe = $reader.ReadInt32()
+              $stream.Position = $pe
+              if ($reader.ReadUInt32() -ne 0x4550) { throw 'Invalid PE header' }
+              $machine = $reader.ReadUInt16()
+              $expectedMachine = @{ x64=0x8664; x86=0x014c; arm64=0xaa64 }[$arch]
+              if ($machine -ne $expectedMachine) { throw "Machine architecture mismatch for $arch" }
+              Write-Output "$arch package verified"
+            } finally { $stream.Dispose() }
+          }
