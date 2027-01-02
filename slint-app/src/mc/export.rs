@@ -948,6 +948,9 @@ mod tests {
         options.packs = false;
         options.shaders = false;
         options.saves = false;
+        options.servers = false;
+        options.mod_cfg = false;
+        options.shader_cfg = false;
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let report = rt.block_on(run_at(&dir, &manifest, &options, &net::Progress::default())).unwrap();
         assert_eq!(mc::modpack::exported_minecraft_version(&report.path, &root.join("cache")).unwrap(), "1.21.1");
